@@ -1,0 +1,14 @@
+{
+  "schema": "unode-transcription-verified-formats/v1",
+  "note": "Which recording groups each transcription source and model has accepted. WAV and MP3 are the existing verified groups. A new group is added only after one real sample through that source succeeded (design §6; the Owner approved the samples on 2026-11-27).",
+  "sources": [
+    { "connectionId": "unode", "modelId": "gpt-transcribe", "groups": [
+      { "group": "wav", "basis": "existing" },
+      { "group": "mp3", "basis": "existing" }
+    ] },
+    { "connectionId": "unode", "modelId": "whisper-1", "groups": [
+      { "group": "wav", "basis": "existing" },
+      { "group": "mp3", "basis": "existing" }
+    ] }
+  ]
+}

@@ -1,0 +1,33 @@
+{
+  "schema": "unode-codex-native-image-qualification/v3",
+  "contract": "unode-native-image-presence-v1",
+  "note": "Codex native image generation is offered only on a runtime listed in qualified, matched by version, platform and binary SHA-256, and only through an exposure listed for it. A runtime that has not passed every row of the current contract stays unavailable; nothing falls back to a paid API. Evaluations under an earlier contract are kept in historical and never satisfy the current one.",
+  "qualified": [],
+  "evaluated": [],
+  "historical": [
+    {
+      "contract": "unode-native-image-r7-v1",
+      "evaluated": [
+        {
+          "version": "0.171.0-alpha.13.2",
+          "platform": "win32-x64",
+          "sha256": "3b0b6d91b32a43b6e708a200445a7dff190b0116009ca29c3bca3623a1bbb69e",
+          "evaluatedOn": "2026-11-27",
+          "result": "unavailable",
+          "rows": {
+            "Q0": "pass for reachability: with a ChatGPT sign-in (the CLI default model, read-only sandbox, features.image_generation true) the model reported image_gen__imagegen and one request produced an imageGeneration item, started then completed, with an inline PNG result; with no credentials (loopback mock, custom provider or API-key mode) no image tool was declared",
+            "Q0-T": "not-run: switching the feature false-true-false-true on one thread is not yet measured",
+            "Q1": "partial: under R6 a session overlay added one PreToolUse group and kept one scratch user hook unchanged on start, trust and resume; the hook name of the image tool and the hook-to-item id mapping are not yet measured (the model-visible name image_gen__imagegen is not its hook name)",
+            "Q2-N": "not-run for the image call: on exec_command the same hook mechanism blocked a normal deny but let the call run on a crash, a non-zero exit, invalid JSON, a timeout and a missing program, and rejected permissionDecision allow; that is mechanism evidence only",
+            "Q2-L": "not-run",
+            "Q2-U": "not-run",
+            "Q3": "not-run",
+            "Q4": "not-run: the observed image item id began exec-, so the call may have come through Code Mode",
+            "Q5": "not-run: the one observed result was inline and saved under CODEX_HOME/generated_images; the save root's initialization is not yet proven",
+            "Q-R": "not-run"
+          }
+        }
+      ]
+    }
+  ]
+}

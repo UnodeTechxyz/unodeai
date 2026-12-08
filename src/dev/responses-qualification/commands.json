@@ -1,0 +1,4 @@
+[
+  { "route": "unode", "command": "unode.dev.qualifyUnodeResponses", "title": "UnodeAi Dev: Qualify Unode Responses" },
+  { "route": "openai", "command": "unode.dev.qualifyOpenAIResponses", "title": "UnodeAi Dev: Qualify OpenAI Responses" }
+]

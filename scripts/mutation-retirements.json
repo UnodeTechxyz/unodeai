@@ -1,0 +1,15 @@
+{
+  "schema": "unode-mutation-retirements/v1",
+  "retirements": [
+    {
+      "group": "main",
+      "ids": [
+        "main-v09114-v1b-package-omission",
+        "main-v09114-v1b-package-extra"
+      ],
+      "removedBy": "Owner decision 2026-12-07: v0.9.114 voice off, Windows dictation hint",
+      "reason": "Recorder controls/scripts and required native package payload no longer ship.",
+      "replacement": "main-v09114-voice-package-dormant; host refusal and platform hint proofs replace shipped UI behaviour."
+    }
+  ]
+}
