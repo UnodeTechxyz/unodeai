@@ -1,0 +1,21 @@
+name: Feature request
+description: Propose a change to UnodeAi.
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      value: This issue is public. Use examples without private data.
+  - type: textarea
+    id: problem
+    attributes:
+      label: What are you trying to do?
+      description: Tell us where the current workflow gets in your way.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What would help?
+      description: Describe the result you want.
+    validations:
+      required: true

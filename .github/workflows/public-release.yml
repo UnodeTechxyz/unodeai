@@ -1,0 +1,369 @@
+# Draft. Install as .github/workflows/public-release.yml at the approved switch.
+name: Public release
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: public-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  source:
+    name: Release source
+    if: ${{ github.repository == 'UnodeTechxyz/unodeai' && github.ref_type == 'tag' && github.ref_protected && github.event.created && !github.event.deleted && !github.event.forced }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22.23.4'
+      - run: node scripts/public-release.mjs source
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+
+  unit:
+    name: Release unit tests (${{ matrix.shard }}/3)
+    needs: source
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Setup Node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22.23.4'
+
+      - name: Install dependencies
+        run: npm ci --ignore-scripts
+
+      - name: Build
+        run: npm run build
+
+      - name: Run this shard of the release suite once
+        run: node scripts/run-release-tests.mjs --release-shard=${{ matrix.shard }}/3 --shard-out=${{ runner.temp }}/release-shards
+
+      - name: Keep this shard's record for the gate
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: release-shard-${{ matrix.shard }}-of-3-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/release-shards/release-shard-${{ matrix.shard }}-of-3.json
+          if-no-files-found: warn
+          retention-days: 7
+
+  validate:
+    name: Release validation
+    needs: [source, unit]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Setup Node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22.23.4'
+
+      - name: Install dependencies
+        run: npm ci --ignore-scripts
+
+      - name: Audit shipped dependencies
+        run: npm audit --omit=dev --audit-level=high
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Build
+        run: npm run build
+
+      - name: Public source scripts are supplied by the built allowlisted drop
+        run: npm run check:public-drop-scripts
+
+      - name: Documentation integrity (public boundary, package links, UI facts, version stamps)
+        run: npm run check:docs
+
+      - name: Internal doc cross-references resolve
+        run: npm run check:internal-doc-refs
+
+      - name: Skill attribution notices guard
+        run: npm run check:notices
+
+      - name: Check published identifiers
+        run: npm run test:rebrand
+
+      - name: Source checks before the tests (pretest)
+        run: npm run pretest
+
+      - name: Collect the shard records
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          pattern: release-shard-*-of-3-${{ github.run_attempt }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/release-shards
+
+      - name: Unit tests
+        run: node scripts/run-release-tests.mjs --merge-shards="$RUNNER_TEMP/release-shards" --shards=3
+
+      - name: Harness Lab Tier 1 (isolated scripted task set)
+        run: node out/harness/cli.js
+
+  release-integrity:
+    name: Release integrity
+    needs: source
+    outputs:
+      sha256: ${{ steps.record.outputs.sha256 }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Setup Node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22.23.4'
+
+      - name: Install dependencies
+        run: npm ci --ignore-scripts
+
+      - name: Build must run from a clean tree
+        run: |
+          set -euo pipefail
+          DIRT="$(git status --porcelain)"
+          if [ -n "$DIRT" ]; then
+            echo "::error::Working tree is dirty before the release build; BUILD_SHA would be stamped -dirty."
+            echo "$DIRT"
+            exit 1
+          fi
+          echo "OK: clean tree — BUILD_SHA will carry no -dirty suffix."
+
+
+      - name: Frozen publish guard rejects a planted mismatch before upload
+        run: npm run check:frozen-publish-guard
+
+      - name: Canonical-artifact preflight needs no credential and rejects a mismatch
+        run: npm run check:canonical-artifact-rehearsal
+
+      - name: Bundled VSIX is byte-identical across two clean builds
+        run: npm run check:bundle-determinism
+
+      - name: Record tag, public tree and canonical package hash
+        id: record
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          node scripts/public-release.mjs record "unodeai-${GITHUB_REF_NAME#v}-bundled.vsix"
+          echo "sha256=$(node -p "require('./release-artifact.json').sha256")" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: canonical-vsix-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            unodeai-*-bundled.vsix
+            release-artifact.json
+          if-no-files-found: error
+          retention-days: 14
+
+  e2e:
+    name: Release E2E
+    needs: [source, release-integrity]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Setup Node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22.23.4'
+
+      - name: Install dependencies
+        run: npm ci --ignore-scripts
+
+      - name: Build
+        run: npm run build
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: canonical-vsix-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/canonical
+
+      - name: Install xvfb + unzip (headless display + VSIX/zip extraction)
+        run: sudo apt-get update && sudo apt-get install -y xvfb unzip
+
+      - name: Bundled VSIX smoke (activation, commands, panels, onboarding)
+        env:
+          CANONICAL_SHA256: ${{ needs.release-integrity.outputs.sha256 }}
+        run: |
+          vsix="$RUNNER_TEMP/canonical/unodeai-${GITHUB_REF_NAME#v}-bundled.vsix"
+          node scripts/publish-frozen.mjs --file "$vsix" --sha256 "$CANONICAL_SHA256" --dry-run
+          npm run compile:e2e
+          xvfb-run -a node scripts/smoke-bundled-vsix.mjs "$vsix"
+
+      - name: Extension-host e2e (routing, concurrency, profile cleanup)
+        run: xvfb-run -a npm run test:e2e
+
+  mutation-warm:
+    name: Mutation warm (${{ matrix.part }}/3)
+    needs: source
+    runs-on: windows-latest
+    timeout-minutes: 35
+    permissions:
+      contents: read
+      actions: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - part: 1
+            job: warm-1
+          - part: 2
+            job: warm-2
+          - part: 3
+            job: warm-3
+    env:
+      MUTATION_JOB: ${{ matrix.job }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Setup Node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '25'
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Compile the workers that proofs spawn
+        run: npm run compile
+
+      - name: Mutation contract self-tests
+        shell: bash
+        run: |
+          node scripts/mutation-runtime.selftest.mjs
+          node scripts/mutation-focused-runtime.selftest.mjs
+          node scripts/mutation-receipts.selftest.mjs
+
+      - name: Warm mutation coordinator
+        id: coordinator
+        env:
+          TMP: ${{ runner.temp }}
+          TEMP: ${{ runner.temp }}
+        run: node scripts/mutation-warm-main.mjs --job=$env:MUTATION_JOB --workers=3 --auxiliary=overlap --report=.mutation-receipts/$env:MUTATION_JOB.json
+
+      - name: Upload coordinator receipt
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: mutation-warm-receipt-${{ matrix.job }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: .mutation-receipts/${{ matrix.job }}.json
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Wait for every coordinator's receipt of this run
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          MUTATION_RUN_HEAD_SHA: ${{ github.sha }}
+        run: node scripts/mutation-rendezvous.mjs --job=$env:MUTATION_JOB --receipt=.mutation-receipts/$env:MUTATION_JOB.json --out=.mutation-rendezvous --record=.mutation-rendezvous.json --timeout-seconds=900
+
+      - name: Verify receipt contracts and exact complete population (in place)
+        env:
+          MUTATION_EXPECTED_COMMIT: ${{ github.sha }}
+          MUTATION_MATRIX_RESULT: ${{ steps.coordinator.outcome }}
+        run: node scripts/aggregate-mutation-receipts.mjs --receipts=.mutation-rendezvous --report=.mutation-aggregate.json
+
+      - name: Upload aggregate report and rendezvous record
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: mutation-warm-aggregate-${{ matrix.job }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            .mutation-aggregate.json
+            .mutation-rendezvous.json
+          include-hidden-files: true
+          if-no-files-found: warn
+          retention-days: 7
+
+  publish:
+    name: Publish the verified VSIX
+    needs: [source, validate, e2e, release-integrity, mutation-warm]
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    env:
+      BUILT_SHA256: ${{ needs.release-integrity.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22.23.4'
+      - run: npm ci --ignore-scripts
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: canonical-vsix-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/canonical
+      - name: Verify the approved release evidence
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          RELEASE_AUDIT_JSON: ${{ vars.RELEASE_AUDIT_JSON }}
+          ACCEPTED_SHA256: ${{ vars.RELEASE_VSIX_SHA256 }}
+        run: |
+          test -n "$ACCEPTED_SHA256"
+          test "$BUILT_SHA256" = "$ACCEPTED_SHA256"
+          printf '%s\n' "$RELEASE_AUDIT_JSON" > "$RUNNER_TEMP/release-audit.json"
+          vsix="$RUNNER_TEMP/canonical/unodeai-${GITHUB_REF_NAME#v}-bundled.vsix"
+          node scripts/publish-frozen.mjs --file "$vsix" --sha256 "$ACCEPTED_SHA256" \
+            --audit "$RUNNER_TEMP/release-audit.json" --run "$GITHUB_RUN_ID" --dry-run
+          printf 'ACCEPTED_SHA256=%s\n' "$ACCEPTED_SHA256" >> "$GITHUB_ENV"
+      - name: Publish to Visual Studio Marketplace using OIDC
+        if: ${{ vars.MARKETPLACE_TRUSTED_PUBLISHING == 'true' }}
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          vsix="$RUNNER_TEMP/canonical/unodeai-${GITHUB_REF_NAME#v}-bundled.vsix"
+          node scripts/publish-frozen.mjs --file "$vsix" --sha256 "$ACCEPTED_SHA256" \
+            --audit "$RUNNER_TEMP/release-audit.json" --run "$GITHUB_RUN_ID" --registry vsce --oidc
+      - name: Publish to Open VSX
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          OVSX_PAT: ${{ secrets.OVSX_PAT }}
+        run: |
+          vsix="$RUNNER_TEMP/canonical/unodeai-${GITHUB_REF_NAME#v}-bundled.vsix"
+          node scripts/publish-frozen.mjs --file "$vsix" --sha256 "$ACCEPTED_SHA256" \
+            --audit "$RUNNER_TEMP/release-audit.json" --run "$GITHUB_RUN_ID" --registry ovsx

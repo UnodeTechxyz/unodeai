@@ -1,0 +1,316 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { projectionFixture } from './support/transcriptFixture';
+import { bootWebviewScript, type WebviewElement } from './support/webviewBoot';
+vi.mock('vscode', () => ({ env: { clipboard: { writeText: vi.fn() } } }));
+import * as vscode from 'vscode';
+import { ChatViewProvider } from '../ChatViewProvider';
+
+const ts = '2026-11-12T10:00:00.000Z';
+const cap = '(shortened by UnodeAi)';
+const nodes = (root: unknown): WebviewElement[] => {
+  const node = root as WebviewElement;
+  return node ? [node, ...((node.children as unknown[]) || []).flatMap(nodes)] : [];
+};
+const attr = (node: WebviewElement, name: string) => (node.getAttribute as ((name: string) => string) | undefined)?.(name);
+const tool = (id: string, extra: Record<string, unknown> = {}) => ({
+  kind: 'tool', id, name: 'read_file', title: id, category: 'read', phase: 'result', ts, ok: true,
+  summary: 'short headline', ...extra,
+});
+afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); });
+
+for (const container of ['sidebar', 'workbench'] as const) {
+  describe('Report copy ' + container, () => {
+    function setup(rows: Record<string, unknown>[], shell = {}) {
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date('2026-11-12T10:12:00.000Z'));
+      const write = vi.mocked(vscode.env.clipboard.writeText);
+      write.mockReset().mockResolvedValue(undefined);
+      // Embedded Workbench clipboard may resolve without changing the client clipboard.
+      const embeddedClipboard = vi.fn().mockResolvedValue(undefined);
+      vi.stubGlobal('navigator', { clipboard: { writeText: embeddedClipboard } });
+      const provider = new ChatViewProvider({} as never, {
+        listAgents: () => [{ id: 'pm', name: 'PM', role: 'pm' }],
+        send: vi.fn(), interject: vi.fn(), interrupt: vi.fn(), onReply: () => vi.fn(),
+        state: { get: () => undefined, update: async () => {} },
+        getApprovals: () => ({ command: 'ask', write: 'none' }), setApproval: vi.fn(),
+      } as never);
+      provider.selectAgent('pm');
+      const page = bootWebviewScript((provider as any).getHtml({ cspSource: 'test:' }, container), { mutations: true, focusModel: {} });
+      const surface = { visible: true, webview: { postMessage: vi.fn((data: unknown) => {
+        page.listeners.message[0]({ data });
+        return Promise.resolve(true);
+      }) } };
+      (provider as any)[container === 'sidebar' ? 'sidebarView' : 'workbenchPanel'] = surface;
+      page.listeners.message[0]({ data: projectionFixture(page, { ...(provider as any).currentState(), ...shell }, rows.map((row, index) => ({ seq: index + 1, ts, ...row }))) });
+      const root = page.elements.get('transcript')!;
+      const buttons = (label: string, area = root) => nodes(area).filter(node => attr(node, 'aria-label') === label);
+      const click = (button: WebviewElement, keyboard = false) => {
+        expect(button.type).toBe('button');
+        const stopPropagation = vi.fn();
+        const preventDefault = vi.fn();
+        const posts = page.postedMessages.length;
+        const saved = page.savedStates.length;
+        (button.focus as () => void)();
+        // Native buttons produce click events with detail=0 for Enter and Space.
+        const event = { stopPropagation, preventDefault, detail: keyboard ? 0 : 1 };
+        page.dispatchElementEvent(button, 'click', event);
+        if (!stopPropagation.mock.calls.length) {
+          for (const parent of page.ancestors(button)) page.dispatchElementEvent(parent as WebviewElement, 'click', event);
+        }
+        expect(stopPropagation).toHaveBeenCalled();
+        expect(preventDefault).toHaveBeenCalled();
+        expect(page.activeElement()).toBe(button);
+        expect(page.postedMessages).toHaveLength(posts + 1);
+        const request = page.postedMessages[posts];
+        expect(request).toMatchObject({ command: 'copyChatText', page: expect.any(String), id: expect.any(Number), text: expect.any(String) });
+        (provider as any).onMessage(request, container);
+        expect(embeddedClipboard).not.toHaveBeenCalled();
+        expect(page.savedStates).toHaveLength(saved);
+        return write.mock.lastCall![0];
+      };
+      const copy = (label: string, index = 0, area = root) => click(buttons(label, area)[index]);
+      return { page, root, buttons, write, click, copy, provider, surface };
+    }
+
+    it('copies full tool fields and known caps, even closed, with fenced literal whitespace', () => {
+      const input = '  redacted: [REDACTED]\n    indented\n';
+      const detail = 'cause\n' + String.fromCharCode(96).repeat(4) + '\n  details\n[detail truncated 13 chars]';
+      const diff = '+ new\n- old\n\n… [diff truncated — 5 more characters not kept in the transcript]';
+      const title = 'Long clipped title '.repeat(20);
+      const h = setup([tool('blocked', { title, ok: false, failureKind: 'blocked', input, detail, diff,
+        completedAt: '2026-11-12T10:00:03.000Z', humanWaitMs: 1000, retainedOutput: 'PRIVATE-SENTINEL' }),
+        tool('run', { category: 'run', name: 'run', detail: 'stdout\n  next' }),
+        tool('preview', { category: 'other', detail: '# Markdown source', detailBlocks: [] }),
+        tool('running', { phase: 'use', summary: '', detail: undefined }),
+        tool('missing', { ok: false, failureKind: 'outcome_unknown' }),
+        tool('equal', { detail: 'short headline' }),
+        tool('exact', { category: 'other', detail: 'x'.repeat(4000) }),
+        tool('output-cap', { category: 'other', detail: 'output\n\n… [output truncated — 1,000 more characters not kept in the transcript]' }),
+        tool('receipt', { category: 'read', detail: 'retained receipt', detailTruncatedChars: 24 }),
+        tool('failed', { category: 'other', ok: false, failureKind: 'integration_error', detail: 'typed error details' }),
+      ]);
+      const card = nodes(h.root).find(node => String(node.className).includes('tool-card read blocked'))!;
+      card.classList.remove('expanded');
+      const copied = h.copy('Copy tool card');
+      for (const value of [title, 'Blocked', '2.0s', 'human approval 1.0s excluded', input, diff]) expect(copied).toContain(value);
+      const fence = String.fromCharCode(96).repeat(5);
+      expect(copied).toContain(fence + '\n' + detail + '\n' + fence + '\n' + cap);
+      expect(copied.split(cap)).toHaveLength(3);
+      expect(copied).not.toContain('PRIVATE-SENTINEL');
+      expect(card.classList.contains('expanded')).toBe(false);
+      expect(h.copy('Copy tool card', 1)).toContain('Output:');
+      expect(h.copy('Copy tool card', 1)).toContain('stdout\n  next');
+      expect(h.copy('Copy tool card', 2)).toContain('# Markdown source');
+      expect(h.copy('Copy tool card', 3)).toContain('Running');
+      expect(h.copy('Copy tool card', 3)).toContain('duration not recorded');
+      expect(h.copy('Copy tool card', 4)).toContain('No result');
+      expect(h.copy('Copy tool card', 5).split('short headline')).toHaveLength(2);
+      expect(h.copy('Copy tool card', 6)).not.toContain(cap);
+      expect(h.copy('Copy tool card', 7)).toContain(cap);
+      expect(h.copy('Copy tool card', 8)).toContain(cap);
+      expect(h.copy('Copy tool card', 9)).toContain('Integration error');
+    });
+
+    it('copies a closed group in display order, or only a selected child', () => {
+      const h = setup([tool('first', { detail: 'first child details', completedAt: '2026-11-12T10:00:02.000Z' }),
+        tool('second', { detail: 'second child details' })]);
+      const group = nodes(h.root).find(node => String(node.className).includes('tool-group'))!;
+      const copied = h.click(h.buttons('Copy tool group')[0], true);
+      expect(copied).toContain('partial span');
+      expect(copied.indexOf('first child details')).toBeGreaterThan(-1);
+      expect(copied.indexOf('second child details')).toBeGreaterThan(copied.indexOf('first child details'));
+      expect(group.classList.contains('expanded')).toBe(false);
+      const child = h.copy('Copy tool card', 1);
+      expect(child).toContain('second child details');
+      expect(child).not.toContain('first child details');
+    });
+
+    it('copies every delegation row, scope and disposition, not private identifiers', () => {
+      const reason = 'No executor: task scope requires per turn enforcement';
+      const h = setup([{ kind: 'delegation', id: 'private-run', renderKey: 'd1', coordinatorName: 'PM', done: 1, partial: 1, blocked: 1,
+        historical: 1, closeoutCompletionState: 'partial', items: [
+          { agentName: 'Builder', status: 'done', instruction: 'a'.repeat(160), result: 'Delivery complete', scope: 'workspace', scopeMode: 'per-turn-enforced' },
+          { agentName: 'Reviewer', status: 'blocked', completionState: 'partial', dispositionReason: reason, activity: 'Attempt refused', historical: 'retried', scopeMode: 'fixed-session-permissions' },
+          { agentName: 'Gap', status: 'blocked', scope: 's'.repeat(160), taskState: { kind: 'context-gap', inputId: 'brief', reason: 'not read', purpose: 'Understand requirements' } },
+        ] }]);
+      const summary = h.copy('Copy delegation summary');
+      for (const value of ['1 complete · 1 partial · 1 blocked · 1 in history · run partial', 'Delivery complete', 'Temporary scope ended: workspace', reason, 'retried by the host', cap]) expect(summary).toContain(value);
+      expect(summary).not.toContain('private-run');
+      expect(summary).toContain('Understand requirements');
+      expect(h.copy('Copy task row', 2)).toContain(cap);
+      const row = h.copy('Copy task row', 1);
+      expect(row).toContain(reason);
+      expect(row).toContain('Fixed session permissions used');
+      expect(row).not.toContain('Builder');
+      expect(row).not.toContain(cap);
+    });
+
+    it('escapes inline Markdown in short fields', () => {
+      const h = setup([{ kind: 'delegation', id: 'scope', renderKey: 'scope', items: [
+        { agentName: 'Builder', status: 'done', scope: String.raw`C:\AI_Program\[draft]*`, scopeMode: 'per-turn-enforced' },
+      ] }]);
+      expect(h.copy('Copy task row')).toContain(String.raw`Temporary scope ended: C:\\AI\_Program\\\[draft\]\*`);
+    });
+
+    it('keeps the latest click result if an earlier write resolves later', async () => {
+      const h = setup([tool('one')]);
+      const button = h.buttons('Copy tool card')[0];
+      let resolve!: () => void;
+      h.write.mockImplementationOnce(() => new Promise<void>(done => { resolve = done; }));
+      h.click(button);
+      h.write.mockRejectedValueOnce(new Error('newer failure'));
+      h.click(button);
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(button.textContent).toBe('Copy failed');
+      resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(button.textContent).toBe('Copy failed');
+    });
+
+    it('confirms only the host clipboard result for the originating visible page', async () => {
+      const h = setup([tool('one', { detail: 'fixture detail' })]);
+      const button = h.buttons('Copy tool card')[0];
+      let resolve!: () => void;
+      h.write.mockImplementationOnce(() => new Promise<void>(done => { resolve = done; }));
+      h.click(button);
+      const request = h.page.postedMessages.at(-1) as { page: string; id: number; text: string; command: string };
+      expect(h.write).toHaveBeenCalledExactlyOnceWith(request.text);
+      expect(button.textContent).toBe('⧉');
+      const reply = { command: 'copyChatTextResult', page: request.page, id: request.id, ok: true };
+      h.page.listeners.message[0]({ data: { ...reply, page: 'other-page' } });
+      h.page.listeners.message[0]({ data: { ...reply, id: request.id + 1 } });
+      await Promise.resolve();
+      expect(button.textContent).toBe('⧉');
+      (h.provider as any).onMessage({ ...request, page: 'old-page' }, container);
+      (h.provider as any).onMessage(request, container === 'sidebar' ? 'workbench' : 'sidebar');
+      h.surface.visible = false;
+      (h.provider as any).onMessage(request, container);
+      h.surface.visible = true;
+      expect(h.write).toHaveBeenCalledTimes(1);
+      resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(h.surface.webview.postMessage).toHaveBeenCalledWith(reply);
+      expect(button.textContent).toBe('✓');
+    });
+
+    it('uses the same client clipboard route for the entire chat webview', () => {
+      const h = setup([tool('one')]);
+      expect(h.page.script).not.toContain('navigator.clipboard');
+      expect(h.page.script).toContain("bindLiveCopy(copy, 'Copy path', result.path)");
+      expect(h.page.script).toContain("bindLiveCopy(copy, 'Copy', block.code)");
+    });
+
+    it('does not claim success or retry when the write result cannot reach the page', async () => {
+      const h = setup([tool('one')]);
+      const button = h.buttons('Copy tool card')[0];
+      h.surface.webview.postMessage.mockImplementationOnce(() => Promise.resolve(false));
+      h.click(button);
+      await Promise.resolve();
+      expect(button.textContent).toBe('⧉');
+      await vi.advanceTimersByTimeAsync(15000);
+      expect(button.textContent).toBe('Copy failed');
+      expect(h.write).toHaveBeenCalledTimes(1);
+      const request = h.page.postedMessages.find((m: any) => m.command === 'copyChatText') as { page: string; id: number };
+      h.page.listeners.message[0]({ data: { command: 'copyChatTextResult', page: request.page, id: request.id, ok: true } });
+      await Promise.resolve();
+      expect(button.textContent).toBe('Copy failed');
+    });
+
+    it('copies error details, count, missing details and repair labels without hidden fields', () => {
+      const h = setup([
+        { id: 'error', role: 'agent', text: 'Full projected error', isError: true, interruption: {}, interruptionDetail: { name: 'ProviderError', code: 'ERR', message: 'x'.repeat(1000), codexSandboxFolder: "fixture's folder", private: 'PRIVATE' }, notice: { key: 'PRIVATE', count: 3 } },
+        { id: 'missing', role: 'agent', text: 'Restored interruption', interruption: {}, interruptedReply: true },
+        { id: 'repair', role: 'agent', outcomeCard: { title: 'Repair is needed', detail: 'Repair details', actions: [{ label: 'Review', kind: 'PRIVATE' }], outcomeId: 'PRIVATE' } },
+        { id: 'reply', role: 'agent', text: 'Ordinary reply', turnFinal: true },
+        { id: 'notice', role: 'agent', text: 'Compacted', runtimeNotice: true, compactionSummary: 'Model context summary' },
+      ]);
+      const error = h.copy('Copy notice');
+      for (const value of ['Full projected error', 'ProviderError', 'ERR', 'x'.repeat(1000), cap, 'Identical notices', '3', 'Review logs before sharing']) expect(error).toContain(value);
+      expect(error).not.toContain('PRIVATE');
+      const check = "(Get-Acl -LiteralPath 'fixture''s folder').Owner";
+      expect(error).toContain('one possible cause');
+      expect(error).toContain(check);
+      expect(h.click(h.buttons('Copy read-only folder owner check')[0])).toBe(check);
+      expect(h.copy('Copy notice', 1)).toContain('No live error details are retained here');
+      expect(h.copy('Copy repair notice')).toContain('Repair details');
+      expect(h.copy('Copy repair notice')).toContain('Review');
+      expect(h.copy('Copy repair notice')).not.toContain('PRIVATE');
+      expect(h.copy('Copy notice', 2)).toContain('Model context summary');
+      const replies = nodes(h.root).filter(node => node.title === 'Copy reply');
+      expect(replies).toHaveLength(1);
+      expect(h.click(replies[0])).toBe('Ordinary reply');
+    });
+
+    it('copies job sections, earlier reports and lazy earlier-results without opening anything', () => {
+      const job = { kind: 'jobOutcome', id: 'PRIVATE', renderKey: 'job', reports: 2, notVerifiedAfterRestore: true,
+        view: { available: true, headline: [{ text: 'Partial' }], sections: [
+          { title: 'Timing', rows: [{ label: 'Closed', value: ts, instant: ts }] },
+          { title: 'Files', items: ['File item'], note: 'Section note' },
+        ], actions: [{ section: 'Files', label: 'Open evidence', id: 'PRIVATE' }] },
+        entries: [{ section: 'Files', label: 'report.txt', id: 'PRIVATE', openRefusal: 'not available' }],
+        earlier: [{ recordedAt: ts, report: 1, revised: true, headline: [{ text: 'Earlier headline' }], sections: [{ title: 'Earlier section', note: 'Earlier note' }] }] };
+      const h = setup([job, { ...job, id: 'req', renderKey: 'req', kind: 'requestSummary' },
+        { kind: 'earlierResults', id: 'wrapper', renderKey: 'wrapper', cards: [{ ...job, reply: 'trimmed' }] }]);
+      const copied = h.copy('Copy job outcome');
+      for (const value of ['Partial', 'Not verified after restore', 'Latest of 2 reports', 'Closed', 'Files', 'File item', 'Section note', 'report.txt: not available', 'Open evidence', 'Report 1, as it read earlier', 'Earlier note']) expect(copied).toContain(value);
+      expect(copied).not.toContain('PRIVATE');
+      expect(copied).not.toContain(ts);
+      const renderedTimeRow = nodes(h.root).find(node => node.className === 'job-outcome-rows')!;
+      const localTime = String((renderedTimeRow.children as WebviewElement[])[1].textContent);
+      expect(localTime).not.toBe('');
+      expect(copied).toContain(localTime);
+      expect(h.copy('Copy request summary')).toContain('Observed by UnodeAi');
+      expect(h.copy('Copy earlier results')).toContain('Its reply is older than');
+      expect(h.copy('Copy earlier results')).toContain('Earlier note');
+      expect(h.copy('Copy earlier report')).toContain('Earlier note');
+      expect(h.copy('Copy earlier report')).not.toContain('Section note');
+      expect(nodes(h.root).filter(node => node.className === 'earlier-results-body')[0].children).toEqual([]);
+      expect(nodes(h.root).filter(node => node.className === 'job-outcome-earlier-report')[0].open).toBe(false);
+    });
+
+    it('copies PM text and current running/quiet facts without prompts or controls; reports resolved and rejected writes', async () => {
+      const h = setup([], { pmLive: { lines: [
+        { kind: 'continue', text: 'Visible update', prompt: 'PRIVATE' },
+        { kind: 'running', tasks: [{ agent: 'Dev', since: ts }, { agent: 'Native', nativeSubagent: { openParents: 1, kinds: ['Agent'], openedAt: ts } }] },
+        { kind: 'task', text: 'Individual projected task', taskControl: { label: 'Hidden label', prompt: 'PRIVATE', action: { label: 'Cancel', ref: 'PRIVATE' } } },
+        { kind: 'more', text: '2 more tasks', items: [{ label: 'PRIVATE', prompt: 'PRIVATE' }], prompt: 'PRIVATE' },
+        { kind: 'quiet', teammates: [{ handle: 'PRIVATE', agent: 'Quiet', quietSince: ts, phase: 'provider-wait' },
+          { handle: 'OTHER', agent: 'Not yet quiet', quietSince: '2026-11-12T10:11:59.000Z' }] },
+      ] } });
+      const lines = h.page.elements.get('pmLiveLines')!;
+      const quiet = h.page.elements.get('pmLiveQuiet')!;
+      const button = h.buttons('Copy PM live row', lines)[0];
+      const runningButton = h.buttons('Copy PM live row', lines)[1];
+      expect(h.copy('Copy PM live row', 2, lines)).toBe('Individual projected task');
+      expect(h.copy('Copy PM live row', 3, lines)).toBe('2 more tasks');
+      let resolve!: () => void;
+      h.write.mockImplementationOnce(() => new Promise<void>(done => { resolve = done; }));
+      expect(button.textContent).toBe('⧉');
+      expect(h.click(button, true)).toBe('Visible update');
+      expect(button.textContent).toBe('⧉');
+      resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(button.textContent).toBe('✓');
+      vi.advanceTimersByTime(1200);
+      expect(button.textContent).toBe('⧉');
+      h.write.mockRejectedValueOnce(new Error('denied'));
+      h.click(button);
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(button.textContent).toBe('Copy failed');
+      const quietButton = h.buttons('Copy quiet row', quiet)[0];
+      vi.setSystemTime(new Date('2026-11-12T10:13:00.000Z'));
+      const runningText = h.click(runningButton);
+      expect(runningText).toContain('Dev (13 min)');
+      expect(runningText).toContain('Native: Claude subagent call open (Agent) - open 13m 0s');
+      const quietText = h.click(quietButton);
+      expect(quietText).toContain('Quiet (13 min, waiting on the model provider)');
+      expect(quietText).not.toContain('Not yet quiet');
+      expect(quietText).not.toContain('PRIVATE');
+    });
+  });
+}

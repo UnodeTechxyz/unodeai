@@ -1,0 +1,71 @@
+# UnodeAi Privacy Policy
+
+**Last updated:** 2026-12-16
+
+## Who we are
+
+UnodeAi is a Visual Studio Code extension made by **Unode Technologies Inc.**, a company in Canada. It also runs in compatible editors such as Cursor and Devin Desktop.
+
+Questions about this policy or your privacy: **support@unodetech.xyz**
+
+## What this policy covers
+
+This policy covers the UnodeAi extension. For how an AI provider handles your data, see its privacy policy. See the [Unode gateway privacy policy](https://www.unodetech.xyz/privacy?lang=en) for requests sent to that service.
+
+## The short version
+
+- UnodeAi has no ads and sends no usage statistics or automatic crash reports.
+- Your AI provider can receive your messages and files included in a request. Web searches and connected tools can also share information from your work.
+- Some features can contact the Unode gateway even when you use another chat provider. Examples include Unode web search, live dictation and approved price checks.
+- UnodeAi saves the API keys you enter in its provider settings in your editor's secure storage.
+
+## What can leave your computer, and when
+
+The table shows what UnodeAi and the programs it starts may send, and when. Some requests run in the background after you turn on a feature or allow a service.
+
+| Where | What is sent | When |
+|---|---|---|
+| Your chosen AI provider | Your messages, the model name, the API key for the connection, and any files or tool results included in the request. Images can include attachments and previews of document pages. | When an agent makes a request on a connection you set up and chose, or when UnodeAi uses it to summarize the chat. Images an agent opens or views through this connection are subject to a separate upload permission. |
+| The provider you choose for image generation | The image prompt, size, model name and API key. | When an agent with write access in a trusted project asks to make an image and that provider is allowed. |
+| The provider you choose to transcribe recordings | The recording, model name and API key. | When an agent with read access asks for a transcript, outside Plan mode, with permission to send audio to that provider. **Send sample** sends one recording you pick to check its format. |
+| The provider you choose for reply suggestions | Recent chat text, with sensitive details UnodeAi recognizes removed, plus the model name and API key. The text can include code or quoted passages. | Off by default. If you choose a model, UnodeAi can request one suggestion after the final answer, while the message box is empty and that provider is allowed to receive requests. This provider can differ from your chat provider. |
+| Claude Code or Codex | Your task, included files or context, and what the program gathers while it works. The program uses its own account and settings to connect to Anthropic, OpenAI or the provider set in the program. | When you use a Claude Code or Codex agent. Codex can also connect when you ask to load models from your account. |
+| Codex's own image tool | Codex decides what its image requests send. | When you choose **Codex native** for an agent and turn on **Native image generation** (off by default). The agent needs permission to write in a trusted project and must be outside Plan mode. |
+| Online actions in Claude Code | What the action needs, such as the text of a message or notification. | After you approve that action in UnodeAi. |
+| Unode gateway, for live dictation | Up to 60 seconds of microphone audio, plus the API key and model name. | Only after you choose Unode dictation and press **Start**, with permission to send audio. **Stop** starts releasing the microphone before UnodeAi waits for the text. The text goes into your draft; you decide whether to send it. |
+| Websites and search services | The page request or search words, which can include text the agent has read. Unode web search sends the query and your Unode API key to the Unode gateway. | When an agent with read access uses a web tool and your web settings allow it. Agent web access is on by default. |
+| A web page you add with `@` in chat | A request for the page. If UnodeAi loads the page, its text can go to your AI provider with your message. | When you send a message with `@` right before a web address, even if web access for agents is off. |
+| Websites a spreadsheet uses | Requests made by Excel or LibreOffice. The spreadsheet app decides what it sends. | When an agent recalculates a spreadsheet that fetches data from the web and your web settings allow it. |
+| Services for prices, model lists and account balance | A request for the list or balance, with an API key where the service needs one. No chat messages or project files. Public reference prices are requested without a key. | Only to sites you allowed: when you choose a model, test a connection, or check prices or balance. Live prices can also refresh once a day; this is on by default and can be turned off. Updating Unode or Roam reference prices is a separate action. |
+| External tools you connect (MCP servers) | Basic connection details, and the information passed to a tool when it is used. | When UnodeAi connects to a server you allowed, when you test a connection, or when an agent you gave access uses a tool. |
+| Sites that publish Claude Code and Codex | Requests to check versions, verify downloads or download software. No API keys, chat messages or project files. | UnodeAi can look up versions when you choose or check either program. On 64-bit Windows with an Intel or AMD processor, UnodeAi can also check for and download updates if you let it manage Codex. It can do that in the background if you turn on automatic updates. These requests go only to sites you allowed. |
+
+After a reload, an eligible built-in workflow can resume at your first interaction. It can send its saved step to the assigned agent. That agent can start its CLI or request its selected provider under the usual permissions.
+
+Commands and other programs you allow can make their own network requests. When you open a link from UnodeAi, such as a Unode account page, your browser connects to that site.
+
+## Where UnodeAi saves data
+
+- **API keys** entered in UnodeAi's provider settings are saved in your editor's secure storage. Values you type directly into an agent's environment settings can be saved in team files, so use the provider settings for keys.
+- **Chats, task history and copies used to restore files** are saved in your editor's storage. Team settings and saved teams can also be kept in the project folder. With a remote project, some data may be saved on the remote computer.
+- **Managed Codex** keeps downloaded programs and update records in a separate store under `%LOCALAPPDATA%\UnodeAi\cli-store` on Windows x64. Normal agent runs use your configured Codex home. An idle update check uses its own empty Codex home.
+- **Claude Code launch files** include private hook wrappers in a temporary folder and hook settings and MCP configuration under the agent's launch folder. UnodeAi tries to remove these files when it cleans up the session.
+
+**UnodeAi: Reset Workspace State** clears the editor's records for the current project, including chats, task history, workflows, connected tool approvals and an unsent first goal. It also removes the active team file and reloads the window. If UnodeAi can't confirm that the file was removed, it tells you and leaves the window open. Named saved teams, saved task batches, copies used to restore files, and files created or exported in the project can remain. Provider approvals stay in place. **Reset + clear built-in API keys** also removes saved keys for built-in providers, including keys used by other projects. To remove a custom provider's key, use **Settings > Providers**.
+
+## Problem reports
+
+**Report a problem** prepares a draft you can read and edit. UnodeAi sends no report automatically. **Open email draft** can put the report in your email app for you to send. **Open public issue form** opens GitHub, where you can paste and submit the report yourself. GitHub issues are public.
+
+## Children
+
+UnodeAi is a tool for professional use. It is not directed at children.
+
+## Changes
+
+If we change this policy, we update the date at the top.
+
+## Contact
+
+Unode Technologies Inc., Canada
+support@unodetech.xyz

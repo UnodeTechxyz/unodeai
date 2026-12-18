@@ -1,0 +1,321 @@
+[
+  {
+    "source": "tool-stream.jsonl",
+    "records": [
+      {
+        "type": "system",
+        "subtype": "init",
+        "claude_code_version": "2.1.335",
+        "tools": [
+          "Task",
+          "Artifact",
+          "ArtifactComments",
+          "ArtifactData",
+          "Bash",
+          "CronCreate",
+          "CronDelete",
+          "CronList",
+          "DesignSync",
+          "Edit",
+          "EnterWorktree",
+          "ExitWorktree",
+          "Glob",
+          "Grep",
+          "ListAgents",
+          "McpTaskCheck",
+          "Monitor",
+          "NotebookEdit",
+          "PowerShell",
+          "PushNotification",
+          "Read",
+          "RemoteTrigger",
+          "ReportFindings",
+          "ScheduleWakeup",
+          "SendMessage",
+          "Skill",
+          "TaskStop",
+          "ToolSearch",
+          "WebSearch",
+          "Workflow",
+          "Write"
+        ]
+      },
+      {
+        "type": "assistant",
+        "parent_tool_use_id": null,
+        "message": {
+          "content": [
+            {
+              "type": "tool_use",
+              "id": "toolu_01ASPBgt9Mecc6sMKSxAv4J5",
+              "name": "NotARealTool",
+              "input": {
+                "input": "{}"
+              },
+              "caller": {
+                "type": "direct"
+              }
+            }
+          ]
+        }
+      },
+      {
+        "type": "user",
+        "parent_tool_use_id": null,
+        "tool_use_result": "Error: No such tool available: NotARealTool",
+        "message": {
+          "content": [
+            {
+              "type": "tool_result",
+              "content": "<tool_use_error>Error: No such tool available: NotARealTool</tool_use_error>",
+              "is_error": true,
+              "tool_use_id": "toolu_01ASPBgt9Mecc6sMKSxAv4J5"
+            }
+          ]
+        }
+      },
+      {
+        "type": "assistant",
+        "parent_tool_use_id": null,
+        "message": {
+          "content": [
+            {
+              "type": "tool_use",
+              "id": "toolu_01Apq4WHy8sFBAFvq3Yk7GxP",
+              "name": "Edit",
+              "input": {
+                "replace_all": false,
+                "file_path": "C:\\AI_Program\\unode\\.claude-probe-v09113-p3\\probe.txt",
+                "old_string": "a",
+                "new_string": "b"
+              },
+              "caller": {
+                "type": "direct"
+              }
+            }
+          ]
+        }
+      },
+      {
+        "type": "user",
+        "parent_tool_use_id": null,
+        "tool_use_result": {
+          "filePath": "C:\\AI_Program\\unode\\.claude-probe-v09113-p3\\probe.txt",
+          "oldString": "a",
+          "newString": "b",
+          "originalFile": "a\n",
+          "structuredPatch": [
+            {
+              "oldStart": 1,
+              "oldLines": 1,
+              "newStart": 1,
+              "newLines": 1,
+              "lines": [
+                "-a",
+                "+b"
+              ]
+            }
+          ],
+          "userModified": false,
+          "replaceAll": false,
+          "contentNotInModelContext": true
+        },
+        "tool_result_meta": [
+          {
+            "id": "toolu_01Apq4WHy8sFBAFvq3Yk7GxP",
+            "permission_decision": {
+              "decision": "accept",
+              "source": "config",
+              "reason_type": "mode"
+            }
+          }
+        ],
+        "message": {
+          "content": [
+            {
+              "tool_use_id": "toolu_01Apq4WHy8sFBAFvq3Yk7GxP",
+              "type": "tool_result",
+              "content": "The file C:\\AI_Program\\unode\\.claude-probe-v09113-p3\\probe.txt has been updated successfully."
+            }
+          ]
+        }
+      },
+      {
+        "type": "assistant",
+        "parent_tool_use_id": null,
+        "message": {
+          "content": [
+            {
+              "type": "tool_use",
+              "id": "toolu_013k2o4zBYkjEZikMjcyQDuQ",
+              "name": "Read",
+              "input": {
+                "file_path": ""
+              },
+              "caller": {
+                "type": "direct"
+              }
+            }
+          ]
+        }
+      },
+      {
+        "type": "user",
+        "parent_tool_use_id": null,
+        "tool_use_result": "Error: EISDIR: illegal operation on a directory, read 'C:\\AI_Program\\unode\\.claude-probe-v09113-p3'",
+        "tool_result_meta": [
+          {
+            "id": "toolu_013k2o4zBYkjEZikMjcyQDuQ",
+            "file_refusal": {
+              "reason": "is_folder"
+            },
+            "permission_decision": {
+              "decision": "accept",
+              "source": "config",
+              "reason_type": "mode"
+            }
+          }
+        ],
+        "message": {
+          "content": [
+            {
+              "type": "tool_result",
+              "content": "EISDIR: illegal operation on a directory, read 'C:\\AI_Program\\unode\\.claude-probe-v09113-p3'",
+              "is_error": true,
+              "tool_use_id": "toolu_013k2o4zBYkjEZikMjcyQDuQ"
+            }
+          ]
+        }
+      }
+    ]
+  },
+  {
+    "source": "tool-stream2.jsonl",
+    "records": [
+      {
+        "type": "system",
+        "subtype": "init",
+        "claude_code_version": "2.1.335",
+        "tools": [
+          "Task",
+          "Artifact",
+          "ArtifactComments",
+          "ArtifactData",
+          "Bash",
+          "CronCreate",
+          "CronDelete",
+          "CronList",
+          "DesignSync",
+          "Edit",
+          "EnterWorktree",
+          "ExitWorktree",
+          "Glob",
+          "Grep",
+          "ListAgents",
+          "McpTaskCheck",
+          "Monitor",
+          "NotebookEdit",
+          "PowerShell",
+          "PushNotification",
+          "Read",
+          "RemoteTrigger",
+          "ReportFindings",
+          "ScheduleWakeup",
+          "SendMessage",
+          "Skill",
+          "TaskStop",
+          "ToolSearch",
+          "WebSearch",
+          "Workflow",
+          "Write"
+        ]
+      },
+      {
+        "type": "assistant",
+        "parent_tool_use_id": null,
+        "message": {
+          "content": [
+            {
+              "type": "tool_use",
+              "id": "toolu_01HuvbpoBgwhzPyv7d1MjhBy",
+              "name": "Read",
+              "input": {
+                "limit": 5
+              },
+              "caller": {
+                "type": "direct"
+              }
+            }
+          ]
+        }
+      },
+      {
+        "type": "user",
+        "parent_tool_use_id": null,
+        "tool_use_result": "InputValidationError: [\n  {\n    \"expected\": \"string\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"file_path\"\n    ],\n    \"message\": \"Invalid input: expected string, received undefined\"\n  }\n]",
+        "tool_result_meta": [
+          {
+            "id": "toolu_01HuvbpoBgwhzPyv7d1MjhBy",
+            "remedy": {
+              "kind": "advice_to_claude"
+            },
+            "input_invalid": true
+          }
+        ],
+        "message": {
+          "content": [
+            {
+              "type": "tool_result",
+              "content": "<tool_use_error>InputValidationError: Read failed due to the following issue:\nThe required parameter `file_path` is missing</tool_use_error>",
+              "is_error": true,
+              "tool_use_id": "toolu_01HuvbpoBgwhzPyv7d1MjhBy"
+            }
+          ]
+        }
+      },
+      {
+        "type": "assistant",
+        "parent_tool_use_id": null,
+        "message": {
+          "content": [
+            {
+              "type": "tool_use",
+              "id": "toolu_01HLQqUbYVhVhTvjmmWCkEDg",
+              "name": "Bash",
+              "input": {
+                "description": "x"
+              },
+              "caller": {
+                "type": "direct"
+              }
+            }
+          ]
+        }
+      },
+      {
+        "type": "user",
+        "parent_tool_use_id": null,
+        "tool_use_result": "InputValidationError: [\n  {\n    \"expected\": \"string\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"command\"\n    ],\n    \"message\": \"Invalid input: expected string, received undefined\"\n  }\n]",
+        "tool_result_meta": [
+          {
+            "id": "toolu_01HLQqUbYVhVhTvjmmWCkEDg",
+            "remedy": {
+              "kind": "advice_to_claude"
+            },
+            "input_invalid": true
+          }
+        ],
+        "message": {
+          "content": [
+            {
+              "type": "tool_result",
+              "content": "<tool_use_error>InputValidationError: Bash failed due to the following issue:\nThe required parameter `command` is missing</tool_use_error>",
+              "is_error": true,
+              "tool_use_id": "toolu_01HLQqUbYVhVhTvjmmWCkEDg"
+            }
+          ]
+        }
+      }
+    ]
+  }
+]

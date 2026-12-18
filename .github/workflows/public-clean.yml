@@ -1,0 +1,74 @@
+name: Public clean check
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: public-pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  public-clean:
+    if: ${{ github.repository == 'UnodeTechxyz/unodeai' }}
+    runs-on: ubuntu-latest
+    outputs:
+      docs_only: ${{ steps.clean.outputs.docs_only }}
+      docs_tests: ${{ steps.clean.outputs.docs_tests }}
+    steps:
+      - name: Check out the scanner from the base
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: trusted
+          persist-credentials: false
+      - name: Check out the candidate and its history
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          path: candidate
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check the PR commits and candidate tree
+        id: clean
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          MERGE_SHA: ${{ github.sha }}
+        run: node trusted/scripts/check-public-clean.mjs candidate "$BASE_SHA" "$HEAD_SHA" "$MERGE_SHA"
+
+  public-basic:
+    if: ${{ github.repository == 'UnodeTechxyz/unodeai' }}
+    needs: public-clean
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the candidate
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Set up Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22.23.4'
+      - name: Check documentation and public script inputs
+        run: |
+          npm run check:docs
+          npm run check:internal-doc-refs
+          npm run check:public-drop-scripts
+      - name: Install from the lockfile
+        if: needs.public-clean.outputs.docs_only != 'true' || needs.public-clean.outputs.docs_tests != 'false'
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Run documentation reader tests
+        if: needs.public-clean.outputs.docs_only == 'true' && needs.public-clean.outputs.docs_tests != 'false'
+        run: node scripts/doc-reader-tests.mjs
+      - name: Build
+        if: needs.public-clean.outputs.docs_only != 'true'
+        run: npm run build
+      - name: Lint
+        if: needs.public-clean.outputs.docs_only != 'true'
+        run: npm run lint
+      - name: Run default tests
+        if: needs.public-clean.outputs.docs_only != 'true'
+        run: npm test -- --maxWorkers=2

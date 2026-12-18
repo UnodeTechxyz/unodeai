@@ -1,0 +1,206 @@
+/*---------------------------------------------------------------------------------------------
+ * What a committed change touches, read from Git's own tree delta and from nothing else.
+ *
+ * Two questions are answered here, both fail-closed: a change either provably fits the narrow
+ * answer or it does not, and "does not" always means the complete gate.
+ *
+ *   docsOnlyScope       every changed path is a regular file under docs/, outside docs/wiki/
+ *   ciChangeScope       the lane of CI: internal documentation, documentation that ships, or the complete workflow
+ *   packageDocScope     the change is README.md, files under docs/, and PNG images a reviewer named
+ *
+ * This module runs no command and reads no file. Callers hand it the output of
+ *   git diff --raw -z --no-renames --no-abbrev <base> <head> --
+ * Rename detection is off on purpose: similarity scoring is a heuristic, and a rename read as a
+ * delete plus an add must be safe on both paths.
+ *--------------------------------------------------------------------------------------------*/
+
+const REGULAR_FILE = '100644';
+const ABSENT = '000000';
+const RAW_RECORD = /^:(\d{6}) (\d{6}) ([0-9a-f]{40,64}) ([0-9a-f]{40,64}) ([A-Z])$/;
+const IMAGE_PATH = /^images\/(?:[A-Za-z0-9._-]+\/)*[A-Za-z0-9._-]+\.png$/;
+
+/**
+ * Parse the NUL-separated raw diff. With --no-renames every record is one header and one path.
+ * Anything that is not exactly that shape throws: an inventory that cannot be read is not a small one.
+ */
+export function parseRawDiff(text) {
+  if (typeof text !== 'string') throw new Error('the raw diff is not text');
+  if (text === '') return [];
+  if (!text.endsWith('\0')) throw new Error('the raw diff does not end with a NUL');
+  const fields = text.slice(0, -1).split('\0');
+  if (fields.length % 2 !== 0) throw new Error('the raw diff has a record without a path');
+  const entries = [];
+  for (let index = 0; index < fields.length; index += 2) {
+    const header = RAW_RECORD.exec(fields[index]);
+    const path = fields[index + 1];
+    if (!header) throw new Error(`unreadable raw diff record: ${JSON.stringify(fields[index])}`);
+    if (!path) throw new Error('a raw diff record has an empty path');
+    entries.push({ status: header[5], oldMode: header[1], newMode: header[2], path });
+  }
+  return entries;
+}
+
+/** A repository path Git would print for a tracked file: forward slashes, no empty, `.` or `..` segment. */
+function isPlainPath(path) {
+  if (typeof path !== 'string' || path === '' || path.includes('\\') || path.startsWith('/')) return false;
+  return path.split('/').every((segment) => segment !== '' && segment !== '.' && segment !== '..');
+}
+
+/**
+ * An added, changed or deleted regular file whose mode did not change. A symbolic link, a submodule, an
+ * executable bit, a type change and every status other than A, M and D are not this.
+ */
+function isRegularFileChange(entry) {
+  if (entry.status === 'A') return entry.oldMode === ABSENT && entry.newMode === REGULAR_FILE;
+  if (entry.status === 'D') return entry.oldMode === REGULAR_FILE && entry.newMode === ABSENT;
+  if (entry.status === 'M') return entry.oldMode === REGULAR_FILE && entry.newMode === REGULAR_FILE;
+  return false;
+}
+
+function isInternalDocPath(path) {
+  return path.startsWith('docs/') && !path.startsWith('docs/wiki/');
+}
+
+/**
+ * True only for a change that is not empty and whose every path is a regular file under docs/ and outside
+ * docs/wiki/. The wiki is public, so it is not internal documentation: at most it takes the lane of documentation
+ * that ships (ciChangeScope).
+ */
+export function docsOnlyScope(entries) {
+  if (!Array.isArray(entries)) return { docsOnly: false, reason: 'no change inventory' };
+  if (entries.length === 0) return { docsOnly: false, reason: 'the change is empty' };
+  for (const entry of entries) {
+    if (!isPlainPath(entry.path)) return { docsOnly: false, reason: `not a plain repository path: ${JSON.stringify(entry.path)}` };
+    if (!isInternalDocPath(entry.path)) return { docsOnly: false, reason: `outside docs/, or under docs/wiki/: ${entry.path}` };
+    if (!isRegularFileChange(entry)) {
+      return { docsOnly: false, reason: `not a plain add, change or delete of a regular file: ${entry.path} (${entry.status} ${entry.oldMode} ${entry.newMode})` };
+    }
+  }
+  return { docsOnly: true, reason: `${entries.length} path(s), all regular files under docs/ outside docs/wiki/` };
+}
+
+/**
+ * The documents the package carries (.vscodeignore includes exactly these four at the root). Only a change in
+ * place counts: adding or deleting one changes what the package is, and takes the complete workflow.
+ */
+const SHIPPED_ROOT_DOCS = new Set(['README.md', 'USAGE.md', 'CHANGELOG.md', 'SECURITY.md']);
+const PUBLIC_ROOT_DOCS = new Set([
+  ...SHIPPED_ROOT_DOCS, 'AGENTS.md', 'BUILDING.md', 'CODE_OF_CONDUCT.md', 'CONTRIBUTING.md', 'THIRD_PARTY_NOTICES.md', 'TRADEMARK.md',
+]);
+
+export function publicDocsOnlyScope(entries) {
+  return entries.length > 0 && entries.every((entry) =>
+    isRegularFileChange(entry) && (
+      (entry.status === 'M' && PUBLIC_ROOT_DOCS.has(entry.path))
+      || (entry.path.startsWith('docs/') && entry.path.endsWith('.md'))
+      || entry.path === 'docs/wiki/index.html'
+    ));
+}
+
+export function publicChangeScope(entries) {
+  const docsOnly = publicDocsOnlyScope(entries);
+  const docsTests = docsOnly && entries.some(({ path }) => SHIPPED_ROOT_DOCS.has(path) || isWikiPath(path));
+  return { docsOnly, docsTests };
+}
+
+function isWikiPath(path) {
+  return path.startsWith('docs/wiki/');
+}
+
+/**
+ * The lane of CI for a change, from exact path lists only:
+ *
+ *   internal-docs   every path is a regular file under docs/, outside docs/wiki/
+ *   shipped-docs    every path is README.md, USAGE.md, CHANGELOG.md or SECURITY.md changed in place, or a regular
+ *                   file under docs/wiki/, or internal documentation as above; and at least one is not internal
+ *   full            everything else: skills/ (Markdown included), src/, scripts, tests, package.json, the
+ *                   workflow, any other path, an empty or unreadable inventory
+ *
+ * The extension .md decides nothing. A path is documentation because it is on a list, not because of its name.
+ */
+export function ciChangeScope(entries) {
+  const full = (reason) => ({ scope: 'full', reason });
+  if (!Array.isArray(entries)) return full('no change inventory');
+  if (entries.length === 0) return full('the change is empty');
+  const seen = new Set();
+  let shipped = 0;
+  for (const entry of entries) {
+    if (!isPlainPath(entry.path)) return full(`not a plain repository path: ${JSON.stringify(entry.path)}`);
+    if (!isRegularFileChange(entry)) {
+      return full(`not a plain add, change or delete of a regular file: ${entry.path} (${entry.status} ${entry.oldMode} ${entry.newMode})`);
+    }
+    if (seen.has(entry.path)) return full(`path listed twice: ${entry.path}`);
+    seen.add(entry.path);
+    if (SHIPPED_ROOT_DOCS.has(entry.path)) {
+      if (entry.status !== 'M') return full(`${entry.path} must be changed in place, not added or deleted`);
+      shipped += 1;
+    } else if (isWikiPath(entry.path)) {
+      shipped += 1;
+    } else if (!isInternalDocPath(entry.path)) {
+      return full(`not on a documentation list: ${entry.path}`);
+    }
+  }
+  if (shipped === 0) {
+    return { scope: 'internal-docs', reason: `${entries.length} path(s), all regular files under docs/ outside docs/wiki/` };
+  }
+  return {
+    scope: 'shipped-docs',
+    reason: `${entries.length} path(s): ${shipped} of documentation that ships (README.md, USAGE.md, CHANGELOG.md, SECURITY.md, docs/wiki/), the rest under docs/`,
+  };
+}
+
+/** What a status of the diff must show up as in the package. */
+const PAYLOAD_KIND = { A: 'added', M: 'changed', D: 'removed' };
+
+/**
+ * Whether a change may take the short package-document gate: README.md changed in place, regular files under
+ * docs/, and exactly the PNG images a reviewer named. An image that changed and was not named, and an image
+ * that was named and did not change, both refuse: the reviewer's statement and the diff must be the same list.
+ *
+ * `payload` is what the change must do to the package, and all it may do: one `{ path, kind }` for README.md
+ * when it changed and one for each named image, where `kind` is `added`, `changed` or `removed` as Git says.
+ * A change of docs/ alone has an empty payload: the package may not differ at all.
+ */
+export function packageDocScope(entries, namedImages) {
+  const refuse = (reason) => ({ eligible: false, reason, payload: [] });
+  if (!Array.isArray(entries) || !Array.isArray(namedImages)) return refuse('no change inventory or no image list');
+  if (entries.length === 0) return refuse('the change is empty');
+  const named = new Set();
+  for (const image of namedImages) {
+    if (!isPlainPath(image) || !IMAGE_PATH.test(image) || image.startsWith('images/_brand/')) {
+      return refuse(`not a documentation image path: ${JSON.stringify(image)}`);
+    }
+    if (named.has(image)) return refuse(`image named twice: ${image}`);
+    named.add(image);
+  }
+  const seen = new Set();
+  const payload = [];
+  for (const entry of entries) {
+    if (!isPlainPath(entry.path)) return refuse(`not a plain repository path: ${JSON.stringify(entry.path)}`);
+    if (!isRegularFileChange(entry)) {
+      return refuse(`not a plain add, change or delete of a regular file: ${entry.path} (${entry.status} ${entry.oldMode} ${entry.newMode})`);
+    }
+    // Git lists a path once. An inventory that lists one twice would ask the package for two things at once.
+    if (seen.has(entry.path)) return refuse(`path listed twice: ${entry.path}`);
+    seen.add(entry.path);
+    if (entry.path === 'README.md') {
+      if (entry.status !== 'M') return refuse('README.md must be changed in place, not added or deleted');
+      payload.push({ path: entry.path, kind: PAYLOAD_KIND.M });
+    } else if (entry.path.startsWith('docs/')) {
+      // Every file under docs/ is outside the package, the public wiki included.
+    } else if (named.has(entry.path)) {
+      payload.push({ path: entry.path, kind: PAYLOAD_KIND[entry.status] });
+    } else {
+      return refuse(`outside README.md, docs/ and the named images: ${entry.path}`);
+    }
+  }
+  for (const image of named) {
+    if (!seen.has(image)) return refuse(`a named image did not change: ${image}`);
+  }
+  payload.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+  return {
+    eligible: true,
+    reason: `${entries.length} path(s): ${payload.map((item) => `${item.path} ${item.kind}`).join(', ') || 'nothing that is packaged'}; the rest under docs/`,
+    payload,
+  };
+}

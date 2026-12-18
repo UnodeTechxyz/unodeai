@@ -1,0 +1,44 @@
+{
+  "schema": 1,
+  "sourceSha256": "01e12cd8fd4af16bb21735030394ad6699a1f95faa104d9ac73aa0beed8733b5",
+  "toolchain": {
+    "release": "llvm-mingw-20261202-ucrt-x86_64",
+    "archiveSha256": "89853ceeae5863c9e69b13576d0da910b586aff5b250a3a4c2951cd71b497158",
+    "files": {
+      "bin/clang++.exe": "52d71f40514a420c7f3aca15cd8ab9e3f61a31e7b942e82fcf0378fa1d3dea58",
+      "bin/clang-23.exe": "83a3524b62e5f210a755bbb602c46302bbd46677372ef09e44bc9de86c9dcacb",
+      "bin/ld.lld.exe": "71158e1b8e266ed2c6b80701495584cb34f55b222b16e23902270d663838f9cf",
+      "bin/llvm-objdump.exe": "765a2223ebb9af667e8dacca403dc2640823102ee949b200bb95be79a5624e5d",
+      "bin/mingw32-common.cfg": "0924577cab6fd9256fdd640f0ff5a7382446e968f2401a3df648d3bf4012bde6",
+      "bin/x86_64-w64-windows-gnu.cfg": "ee12d9ca9abf3df1bd9312af1175c1751ca23dcbc2c67c70a326ff5679d439f5",
+      "lib/clang/23/lib/windows/libclang_rt.builtins-x86_64.a": "a946bd374ce40a8d9602199fa00902f9cf657e03569538866e83597bd5952297",
+      "x86_64-w64-mingw32/lib/crtbegin.o": "47ccbb756e193520bbc4fa72a38ef50ab66a59716497655ad7c08608fe19f06b",
+      "x86_64-w64-mingw32/lib/crtend.o": "2c7be3b05946a1541fe724767c45448c5b5fb0cb1d7c83cf89e53c8fd0525f17",
+      "x86_64-w64-mingw32/lib/dllcrt2.o": "cc7a8def620e485fcfb4d4a97ef1c521306c26ae17bf3353de84b20a383bac3f",
+      "x86_64-w64-mingw32/lib/libadvapi32.a": "25af7787cd9a365f6485900f0f39ce42b40e90561e41843e3e13cb77a5273270",
+      "x86_64-w64-mingw32/lib/libc++.a": "91726e083ddecb616d141af751efd801b0488bf24501532b765f002335ffa53d",
+      "x86_64-w64-mingw32/lib/libkernel32.a": "22c5f3b4a067a2785f6f4bbcb965b7de984636b5b7560b77d16d9a1a74e953f3",
+      "x86_64-w64-mingw32/lib/libmingw32.a": "b95a640ea930ad17f87656f7dd6654f9280ba6060e18ef6cfbf8396cf42efc6a",
+      "x86_64-w64-mingw32/lib/libmingwex.a": "fc7d9eb78f85de709118a6c3774380a2e3c2b3a0fcbdf901a7985461188ae36c",
+      "x86_64-w64-mingw32/lib/libmoldname.a": "f47a9c0235e6bfc570fceb65cda07852d60286aebe1b7eb2ecd16e9a6ce58bb8",
+      "x86_64-w64-mingw32/lib/libmsvcrt.a": "78b0319b9f2374ef7b65a5cbb6f1d5555b369f0668b2c9e356ad35224e8e1161",
+      "x86_64-w64-mingw32/lib/libole32.a": "a708363a6239cdc8c9f1612aa5e80445b15b7777da17226965312b475cf4c639",
+      "x86_64-w64-mingw32/lib/libshell32.a": "1e0b8da6de20c0c1f9cdca178233fbb5e3a7f36407c3468050d22e6015998911",
+      "x86_64-w64-mingw32/lib/libunwind.a": "96079437239f82fe1e50c5e3b4ca65fc2f520a8271b8842155eb0e48ce698590",
+      "x86_64-w64-mingw32/lib/libuser32.a": "6b2bea0a02e6a95bcbb684ff4ede16a4a51c8bd0a55e7e15b81255c4467190bb",
+      "x86_64-w64-mingw32/lib/libuuid.a": "4db36ba8b9b6a50c06d5385205ae7a50c4ff861b59d8ac1255d929df2b340fa7"
+    }
+  },
+  "headers": {
+    "release": "node-api-headers-1.9.0",
+    "archiveSha256": "6cbfac49542194ae2c8f1dee5fa2dc00d66bec9cbf3b59e3a4e5f16d14eb0d19",
+    "files": {
+      "def/js_native_api.def": "77653a554fbb27f6c5666f4ba05f87d26f0de72bc3d0439961ac030030c2be66",
+      "def/node_api.def": "e0d5e3da0520a42e26b563f6321291081bd15bdd20821d46818e5f47900f77d6",
+      "include/js_native_api.h": "0953395662ea63697cd7a77a9320d94aa2829f9c9569abf3a74272b7a2923ce8",
+      "include/js_native_api_types.h": "e785c16a9ce200e801242275cfd59090b029b5dae309a1a258f48d1570bf35ab",
+      "include/node_api.h": "2d4560831e525b47b060ec8a0864ab73993df9e20215ce9f0fe7b24cd31af32a",
+      "include/node_api_types.h": "a25356630d3058f0a0c8937d9f297e9471e037fda58c2696d8a505c2bd99cb00"
+    }
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "schema": 1,
+  "platform": "darwin",
+  "arch": "arm64",
+  "path": "resources/voice/darwin-arm64/audio-capture",
+  "status": "pinned",
+  "size": 97136,
+  "sha256": "7c7cf86ebc579a721cf14b224fa077347807f4a803f865d65e754af4fad56313",
+  "sourceSha256": "ae2dcbdd898b0a178faa80b0fbe8cd8f4e8f4b51257f9597557b1bcfaf92ff37",
+  "buildLockSha256": "fbdd5f8eebec328b882898641c7b8c4d8afc72af9bff987a22a1894cca7a2bba",
+  "signature": "ad-hoc"
+}

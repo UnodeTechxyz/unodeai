@@ -1,0 +1,29 @@
+# Release artifacts must be reproducible across Windows and Linux.
+# Keep all textual sources in the repository's canonical LF form.
+* text=auto eol=lf
+
+# Do not let Git's text normalization touch binary release assets.
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.webp binary
+*.ico binary
+*.bmp binary
+*.pdf binary
+*.docx binary
+*.dotx binary
+*.pptx binary
+*.potx binary
+*.xlsx binary
+*.xltx binary
+# Runtime notice pins cover original archive line endings, including mixed CRLF/LF.
+scripts/license-texts/docx-9.7.1-embedded.txt -text whitespace=cr-at-eol
+*.zip binary
+*.vsix binary
+*.woff binary
+*.woff2 binary
+*.ttf binary
+*.otf binary
+*.node binary
+resources/voice/darwin-arm64/audio-capture binary

@@ -1,0 +1,28 @@
+name: Connection or provider problem
+description: Report a failure with a provider, gateway or CLI connection.
+labels: [bug, "area: connections"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This issue is public. Leave out keys, account names, logs and private
+        gateway addresses. For private help, email support@unodetech.xyz.
+  - type: input
+    id: connection_type
+    attributes:
+      label: Connection type
+      description: Give the type, such as Codex CLI or a custom gateway.
+    validations:
+      required: true
+  - type: textarea
+    id: connection_problem
+    attributes:
+      label: What failed?
+      description: Describe the action, what you expected and what happened.
+    validations:
+      required: true
+  - type: input
+    id: versions
+    attributes:
+      label: Versions
+      description: Include UnodeAi, your editor, your system and the CLI version if relevant.

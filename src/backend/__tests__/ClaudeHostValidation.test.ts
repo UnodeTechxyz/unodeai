@@ -1,0 +1,222 @@
+import * as fs from 'node:fs';
+import * as path from 'node:path';
+import { describe, expect, it, vi } from 'vitest';
+import { ClaudeHeadlessBackend, claudeRejectedBeforeExecution } from '../ClaudeHeadlessBackend';
+import type { BackendEvent } from '../AgentBackend';
+import type { AgentConfig } from '../../types';
+import { createLocalMcpServer } from '../../mcp/LocalMcpServer';
+import { TeamMcpBridge } from '../../mcp/TeamMcpBridge';
+import { TeamTools } from '../TeamTools';
+import { TaskInputResolver } from '../TaskContract';
+import { ContentAssetStore } from '../../content/ContentAssetStore';
+import { WorkspaceTools } from '../WorkspaceTools';
+import { MessageBus } from '../../bus/MessageBus';
+import { hostToolRefused, hostToolSucceeded } from '../toolSummary';
+
+function harness() {
+  const config: AgentConfig = { id: 'claude', name: 'Claude', role: 'developer', skill: '',
+    provider: { providerId: 'anthropic', apiKeySecretName: 'fixture' }, model: 'fixture', systemPrompt: '',
+    autoApprove: true, allowedTools: ['read'], backend: 'claude', workingDirectory: process.cwd() };
+  const backend = new ClaudeHeadlessBackend(config);
+  const internal = backend as any;
+  const launch = { started: true, failed: false, callbacks: new Set<string>(), uses: new Map(), resolved: new Set(),
+    hostOwnedTools: new Set(), admissions: new Map(), resolvedDiagnostics: new Map(), versions: new Set(['2.1.335']), tools: new Set(['Read']) };
+  internal.gateLaunch = launch;
+  const events: BackendEvent[] = [];
+  backend.onEvent(event => events.push(event));
+  const stop = vi.spyOn(backend, 'stop').mockResolvedValue({ stopped: true });
+  vi.spyOn(internal, 'enqueueEvent').mockImplementation(() => {});
+  vi.spyOn(internal, 'failOpenTurn').mockImplementation(() => {});
+  const server = createLocalMcpServer();
+  const handler = vi.fn(async () => ({ text: 'ok', outcome: hostToolSucceeded('ok') }));
+  server.addLocalTool({ name: 'read_fixture', description: 'Synthetic fixture only', handler,
+    inputSchema: { type: 'object', required: ['options'], properties: { options: { type: 'object', required: ['count'], properties: { count: { type: 'integer' } } } } } });
+  const outcomes = vi.fn();
+  server.observeToolOutcomes(outcomes);
+  const dispatch = (args: unknown, id = 'toolu_fixture') => (server as any).dispatch({ method: 'tools/call', params: {
+    name: 'read_fixture', arguments: args, _meta: { 'claudecode/toolUseId': id },
+  } }, new AbortController().signal);
+  const tool = 'mcp__fixture__read_fixture';
+  const use = (name = tool, id = 'toolu_fixture') => internal.acceptGateOutput([{ type: 'assistant', parent_tool_use_id: null,
+    message: { content: [{ type: 'tool_use', id, name, input: { options: { count: 'wrong' } }, caller: { type: 'direct' } }] } }], launch);
+  const result = (content: string, extra: Record<string, unknown> = {}, id = 'toolu_fixture', isError = true) =>
+    internal.acceptGateOutput([{ type: 'user', parent_tool_use_id: null, ...extra, message: { content: [
+      { type: 'tool_result', tool_use_id: id, is_error: isError, content },
+    ] } }], launch);
+  return { backend, internal, launch, events, stop, server, handler, outcomes, dispatch, tool, use, result,
+    register: () => internal.observeHostTools(server, 'fixture'), flush: () => internal.eventChain };
+}
+
+describe('ordinary host handlers and unjoined diagnostics (no process or socket)', () => {
+  it('preserves a typed permission refusal from a handler', async () => {
+    const h = harness();
+    await h.register();
+    h.handler.mockResolvedValueOnce({ text: 'Denied', outcome: hostToolRefused('Denied', 'scope') } as any);
+    expect(await h.dispatch({ options: { count: 1 } })).toMatchObject({ isError: true });
+    expect(h.outcomes).toHaveBeenCalledWith(expect.objectContaining({ fact: expect.objectContaining({ status: 'refused', observedBy: 'host', reason: 'scope' }) }));
+  });
+
+  it('lets the real team handler accept a null offset and return its own typed error for an unusable offset', async () => {
+    const h = harness();
+    const bus = new MessageBus();
+    const assets = new ContentAssetStore();
+    try {
+      const resolver = new TaskInputResolver(assets, process.cwd());
+      // Only the saved-batch source is synthetic; the team handler and MCP bridge are real.
+      const savedBatches = vi.spyOn(resolver, 'savedBatchesForCoordinator').mockReturnValue({
+        summary: {
+          attemptId: 'attempt-fixture', agentId: 'writer', coordinatorId: 'pm', handle: 'handle-fixture',
+          objective: 'Fixture', plan: { mode: 'incremental', sections: [{ key: 'body' }] },
+          state: 'running', startedAt: '2026-01-01T00:00:00.000Z', batches: 0, bytes: 0,
+          coveredSections: [], remainingSections: ['body'], pinned: false,
+          finalCheck: { status: 'incomplete', selection: [], missingSections: ['body'], conflicts: [], requiredInputsNotRead: 0 },
+        },
+        batches: [],
+      });
+      const team = new TeamTools('pm', { list: () => [], resolve: () => undefined }, bus, { taskInputResolver: resolver });
+      const bridge = new TeamMcpBridge(team);
+      const forward = vi.spyOn(bridge, 'callToolOutcome');
+      const server = createLocalMcpServer();
+      // Install the same bridge start() would install, without opening a socket.
+      (server as any).bridge = bridge;
+      const outcomes = vi.fn();
+      server.observeToolOutcomes(outcomes);
+      await h.internal.observeHostTools(server, 'team');
+      const files = createLocalMcpServer();
+      for (const tool of h.internal.buildFilesBridgeTools(new WorkspaceTools(process.cwd(), new Set(['read'])))) files.addLocalTool(tool);
+      await h.internal.observeHostTools(files, 'files');
+      expect(h.launch.hostOwnedTools).toContain('mcp__files__read_file');
+      expect((await bridge.listTools()).find(tool => tool.name === 'read_saved_batches')?.inputSchema)
+        .toMatchObject({ properties: { offset: { type: 'integer' } } });
+      const dispatch = (offset: unknown, id: string) => (server as any).dispatch({ method: 'tools/call', params: {
+        name: 'read_saved_batches', arguments: { handle: 'handle-fixture', offset },
+        _meta: { 'claudecode/toolUseId': id },
+      } }, new AbortController().signal);
+      expect(await dispatch(null, 'toolu_tolerated')).toEqual({ content: [{ type: 'text', text: 'saved batches: none yet.' }] });
+      expect(forward).toHaveBeenCalledWith('read_saved_batches', { handle: 'handle-fixture', offset: null });
+      expect(savedBatches).toHaveBeenCalledWith('handle-fixture', 'pm', undefined);
+      expect(outcomes).toHaveBeenCalledWith({ name: 'read_saved_batches', toolUseId: 'toolu_tolerated', fact: { status: 'success', observedBy: 'host' } });
+      h.use('mcp__team__read_saved_batches');
+      const refused = await dispatch('wrong', 'toolu_fixture');
+      expect(refused).toEqual({ isError: true, content: [{ type: 'text', text: 'Error: offset must be a whole number of characters, 0 or more. Use the offset an earlier read named.' }] });
+      expect(forward).toHaveBeenLastCalledWith('read_saved_batches', { handle: 'handle-fixture', offset: 'wrong' });
+      expect(outcomes).toHaveBeenLastCalledWith({ name: 'read_saved_batches', toolUseId: 'toolu_fixture', fact: { status: 'failed', observedBy: 'host', failureKind: 'error' } });
+      h.result(refused.content[0].text);
+      await h.flush();
+      expect(h.events).toContainEqual(expect.objectContaining({ kind: 'log', line: expect.stringContaining('tool=read_saved_batches host-owned=yes is_error=true errorClass=other metadataKeys=none gateCallback=no serverAdmission=yes') }));
+    } finally { bus.dispose(); await assets.dispose(); }
+  });
+
+  it('records only the sanitized shape, and still stops if a host admission has no callback', async () => {
+    const h = harness();
+    await h.register();
+    h.use();
+    await h.dispatch({ options: { count: 'wrong' } });
+    const secret = 'sk-fixture-secret';
+    const privatePath = '/private/fixture/data.txt';
+    const raw = `InputValidationError: ${secret} ${privatePath}`;
+    h.result(raw, { tool_use_result: raw, tool_result_meta: [{ id: 'toolu_fixture', input_invalid: true, remedy: secret, [privatePath]: secret }] });
+    await h.flush();
+    expect(h.stop).toHaveBeenCalledTimes(1);
+    const lines = h.events.filter(event => event.kind === 'log');
+    expect(lines).toEqual([{ kind: 'log', stream: 'stderr', line: '[claude-unjoined] tool=read_fixture host-owned=yes is_error=true errorClass=InputValidationError metadataKeys=id,input_invalid,remedy gateCallback=no serverAdmission=yes cliVersion=2.1.335' }]);
+    expect(JSON.stringify(lines)).not.toContain(secret);
+    expect(JSON.stringify(lines)).not.toContain(privatePath);
+    expect(h.events).toContainEqual(expect.objectContaining({ kind: 'runtime_notice', text: expect.stringContaining('could not confirm whether read_fixture ran') }));
+    expect(h.events).toContainEqual(expect.objectContaining({ kind: 'runtime_notice', text: expect.stringContaining('starts Claude again if needed and attempts to resume the same conversation') }));
+    expect(JSON.stringify(h.events)).not.toContain('Safety limit');
+    expect(h.events).toContainEqual({ kind: 'tool_coverage_gap', reason: 'host-decision-unjoined' });
+    expect(h.events).toContainEqual(expect.objectContaining({ kind: 'tool_result', outcome: { status: 'failed', observedBy: 'host', failureKind: 'outcome_unknown' } }));
+  });
+
+  it.each(['mcp__fixture__read_fixture', 'mcp__fixture__not_exported', 'mcp__other__read_fixture'])('stops an unknown rejection for %s without admission or callback', async name => {
+    const h = harness();
+    await h.register();
+    h.use(name);
+    h.result('<tool_use_error>unknown shape</tool_use_error>');
+    await h.flush();
+    expect(h.stop).toHaveBeenCalledTimes(1);
+    expect(h.events).toContainEqual(expect.objectContaining({ kind: 'log', line: expect.stringContaining(`host-owned=${name === h.tool ? 'yes' : 'no'} is_error=true errorClass=tool_use_error metadataKeys=none gateCallback=no serverAdmission=no`) }));
+  });
+
+  it('uses a fixed label for an unjoined tool name containing field separators', async () => {
+    const h = harness();
+    await h.register();
+    h.use('mcp__other__x host-owned=yes');
+    h.result('unknown result');
+    await h.flush();
+    expect(h.stop).toHaveBeenCalledTimes(1);
+    expect(h.events).toContainEqual(expect.objectContaining({ kind: 'log', line: expect.stringContaining('tool=tool host-owned=no') }));
+    expect(h.events).toContainEqual(expect.objectContaining({ kind: 'runtime_notice', text: expect.stringContaining('could not confirm whether tool ran') }));
+  });
+
+  it('stops on missing callback even if an admitted handler threw after entry (no outcome)', async () => {
+    const h = harness();
+    await h.register();
+    h.use();
+    h.handler.mockRejectedValueOnce(new Error('fixture failure after entry'));
+    await expect(h.dispatch({ options: { count: 1 } })).rejects.toThrow('fixture failure');
+    expect(h.handler).toHaveBeenCalledTimes(1);
+    expect(h.outcomes).not.toHaveBeenCalled();
+    h.result('unknown result');
+    await h.flush();
+    expect(h.stop).toHaveBeenCalledTimes(1);
+    expect(h.events).toContainEqual(expect.objectContaining({ kind: 'log', line: expect.stringContaining('serverAdmission=yes') }));
+  });
+
+  it('does not attribute a host admission to a different endpoint with the same tool label and call id', async () => {
+    const h = harness();
+    await h.register();
+    h.use('mcp__external__read_fixture');
+    await h.dispatch({ options: { count: 1 } });
+    h.result('unknown result');
+    await h.flush();
+    expect(h.stop).toHaveBeenCalledTimes(1);
+    expect(h.events).toContainEqual(expect.objectContaining({ kind: 'log', line: expect.stringContaining('tool=read_fixture host-owned=no is_error=true errorClass=other metadataKeys=none gateCallback=no serverAdmission=no') }));
+  });
+
+  it('stops on a success without a callback and does not mistake a local-looking name for an exported tool', async () => {
+    const h = harness();
+    await h.register();
+    h.use('mcp__fixture__read_fixture_extra');
+    h.result('success', {}, 'toolu_fixture', false);
+    await h.flush();
+    expect(h.stop).toHaveBeenCalledTimes(1);
+    expect(h.events).toContainEqual(expect.objectContaining({ kind: 'log', line: expect.stringContaining('host-owned=no is_error=false errorClass=other') }));
+  });
+
+  it('keeps positive diagnostic observations for a duplicate result without accepting it', async () => {
+    const h = harness();
+    await h.register();
+    h.use();
+    h.launch.callbacks.add('toolu_fixture');
+    await h.dispatch({ options: { count: 1 } });
+    h.result('ok', {}, 'toolu_fixture', false);
+    expect(h.stop).not.toHaveBeenCalled();
+    h.result('ok', {}, 'toolu_fixture', false);
+    await h.flush();
+    expect(h.stop).toHaveBeenCalledTimes(1);
+    expect(h.events).toContainEqual(expect.objectContaining({ kind: 'log', line: expect.stringContaining('tool=read_fixture host-owned=yes is_error=false errorClass=other metadataKeys=none gateCallback=yes serverAdmission=yes') }));
+  });
+
+  it('keeps the measured rejection decisions exactly as recorded', () => {
+    const captures = JSON.parse(fs.readFileSync(path.join(__dirname, 'claudeRejectionMeasured.fixture.json'), 'utf8'));
+    const decisions: boolean[] = [];
+    for (const { records } of captures) {
+      const launch = { tools: new Set<string>(), versions: new Set<string>() };
+      const uses = new Map<string, any>();
+      for (const event of records) {
+        if (event.type === 'system' && event.subtype === 'init') {
+          event.tools.forEach((name: string) => launch.tools.add(name));
+          launch.versions.add(event.claude_code_version);
+        }
+        for (const block of event.message?.content ?? []) {
+          if (block.type === 'tool_use') uses.set(block.id, { name: block.name, input: block.input, complete: true,
+            topLevel: event.parent_tool_use_id === null, direct: block.caller?.type === 'direct' });
+          if (block.type === 'tool_result') decisions.push(claudeRejectedBeforeExecution(event, block, uses.get(block.tool_use_id), launch));
+        }
+      }
+    }
+    expect(decisions).toEqual([true, false, false, true, true]);
+  });
+});

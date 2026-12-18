@@ -1,0 +1,47 @@
+[
+  {
+    "id": "steps_to_reproduce",
+    "type": "textarea",
+    "label": "Steps to reproduce"
+  },
+  {
+    "id": "expected_result",
+    "type": "textarea",
+    "label": "Expected result"
+  },
+  {
+    "id": "actual_result",
+    "type": "textarea",
+    "label": "Actual result"
+  },
+  {
+    "id": "unodeai_version",
+    "type": "input",
+    "label": "UnodeAi version"
+  },
+  {
+    "id": "vscode_version",
+    "type": "input",
+    "label": "VS Code version"
+  },
+  {
+    "id": "system_version",
+    "type": "input",
+    "label": "System version"
+  },
+  {
+    "id": "connection_type",
+    "type": "input",
+    "label": "Connection type"
+  },
+  {
+    "id": "last_error",
+    "type": "textarea",
+    "label": "Last error"
+  },
+  {
+    "id": "gateway_request_id",
+    "type": "input",
+    "label": "Gateway request ID"
+  }
+]

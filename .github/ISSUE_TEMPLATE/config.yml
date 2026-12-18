@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Questions and ideas
+    url: https://github.com/UnodeTechxyz/unodeai/discussions
+    about: Ask a question or discuss an idea with the community.
+  - name: Report a vulnerability privately
+    url: https://github.com/UnodeTechxyz/unodeai/security/advisories/new
+    about: Send a security report to maintainers in private.
+  - name: Private support
+    url: https://github.com/UnodeTechxyz/unodeai#contact-and-support
+    about: Email support@unodetech.xyz if you need help in private.

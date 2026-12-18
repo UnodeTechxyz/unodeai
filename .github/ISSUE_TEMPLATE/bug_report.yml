@@ -1,0 +1,58 @@
+name: Bug report
+description: Report something that went wrong in UnodeAi.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This issue is public. Leave out keys, private links, file names and paths,
+        and private chat or file content. For support, email support@unodetech.xyz.
+        For a vulnerability, use the private reporting link on the issue chooser.
+  - type: textarea
+    id: steps_to_reproduce
+    attributes:
+      label: Steps to reproduce
+      description: What did you do? Use sample data if you can.
+    validations:
+      required: true
+  - type: textarea
+    id: expected_result
+    attributes:
+      label: Expected result
+      description: What did you expect?
+  - type: textarea
+    id: actual_result
+    attributes:
+      label: Actual result
+      description: What happened?
+    validations:
+      required: true
+  - type: input
+    id: unodeai_version
+    attributes:
+      label: UnodeAi version
+  - type: input
+    id: vscode_version
+    attributes:
+      label: VS Code version
+      description: For a compatible editor, give its VS Code base version if known.
+  - type: input
+    id: system_version
+    attributes:
+      label: System version
+      description: Give the system that runs the extension. Include the remote type if relevant.
+  - type: input
+    id: connection_type
+    attributes:
+      label: Connection type
+      description: Give the type, such as Claude CLI or OpenAI-compatible API.
+  - type: textarea
+    id: last_error
+    attributes:
+      label: Last error
+      description: Share a short summary with private details removed.
+  - type: input
+    id: gateway_request_id
+    attributes:
+      label: Gateway request ID
+      description: Optional. Share it only if it can be public.

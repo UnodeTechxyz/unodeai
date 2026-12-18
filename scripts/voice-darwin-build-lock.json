@@ -1,0 +1,36 @@
+{
+  "schema": 1,
+  "arch": "arm64",
+  "deploymentTarget": "11.0",
+  "identifier": "xyz.unodetech.voice-recorder",
+  "signature": "ad-hoc",
+  "toolchain": {
+    "status": "pinned",
+    "clangVersion": "Apple clang version 21.0.0 (clang-2100.1.1.101)",
+    "sdkVersion": "26.5",
+    "sdkBuild": "25F70"
+  },
+  "inputs": {
+    "audio-capture.mm": "ae2dcbdd898b0a178faa80b0fbe8cd8f4e8f4b51257f9597557b1bcfaf92ff37",
+    "Info.plist": "83dedc29da176dbc9bb1d0e244a3bac9e0372a4adbf9fe38b7602889b3002f4a"
+  },
+  "requiredFrameworks": [
+    "AVFoundation",
+    "CFNetwork",
+    "CoreAudio",
+    "Foundation"
+  ],
+  "allowedFrameworks": [
+    "AVFoundation",
+    "AVFAudio",
+    "CFNetwork",
+    "CoreAudio",
+    "CoreFoundation",
+    "Foundation"
+  ],
+  "allowedLibraries": [
+    "/usr/lib/libSystem.B.dylib",
+    "/usr/lib/libc++.1.dylib",
+    "/usr/lib/libobjc.A.dylib"
+  ]
+}
