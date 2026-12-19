@@ -20,13 +20,14 @@ Open **UnodeAi: Report a Problem** from the Command Palette or choose **Report a
 
 ## 1. Install UnodeAi
 
-**Four channels exist and they are not equivalent.** Sideloading a VSIX successfully does not mean the
-extension can be found in a marketplace. The two kinds of failure look nothing alike, so this section names each
-channel and says what it does and does not give you.
+### Visual Studio Marketplace (VS Code)
 
-### Open VSX — the channel for this release
+Open **Extensions** in desktop VS Code and search for `UnodeAi`. Select publisher `unode` and extension ID
+`unode.unodeai`, then choose **Install**. You can also open the [Visual Studio Marketplace listing](https://marketplace.visualstudio.com/items?itemName=unode.unodeai).
 
-UnodeAi publishes to [Open VSX](https://open-vsx.org). In any editor that uses Open VSX as its registry, search
+### Open VSX
+
+UnodeAi also publishes to [Open VSX](https://open-vsx.org/extension/unode/unodeai). In any editor that uses Open VSX as its registry, search
 for `UnodeAi` in Extensions and install it. Reload if prompted.
 
 ### Cursor
@@ -59,12 +60,6 @@ the old extension host stays in place. The new version is not registered until y
 
 `--force` matters when the version string is unchanged. Without it, an install of the same version is skipped
 silently, and you end up testing the build you thought you had replaced.
-
-### Microsoft Marketplace — not a channel for this release
-
-UnodeAi is **not** on the Microsoft VS Code Marketplace. The publisher account is blocked. Microsoft has declined
-to reinstate it or to give a reason. See `SECURITY.md` and the project's release notes. Any listing there that
-claims to be UnodeAi is not ours.
 
 ### From source
 

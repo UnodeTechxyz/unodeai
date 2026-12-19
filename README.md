@@ -16,7 +16,7 @@ UnodeAi brings a team of AI agents to VS Code, Cursor, Devin Desktop, and other 
 
 You can approve or refuse what an agent asks to do, and stop it at any time.
 
-[Quick start](#quick-start) · [User guide](USAGE.md) · [Security model](SECURITY.md) · [Privacy policy](PRIVACY.md) ·
+[Install for VS Code](https://marketplace.visualstudio.com/items?itemName=unode.unodeai) · [Quick start](#quick-start) · [User guide](USAGE.md) · [Security model](SECURITY.md) · [Privacy policy](PRIVACY.md) ·
 [Support](#contact-and-support) · [Changelog](CHANGELOG.md) · [Models and pricing](https://www.unodetech.xyz/pricing?lang=en)
 
 ## Fix a failing test
@@ -35,7 +35,7 @@ Ask for a PowerPoint slide that compares regional sales from an Excel workbook. 
 
 ## Quick start
 
-1. **Install UnodeAi** from [Open VSX](https://open-vsx.org/extension/unode/unodeai), then open a project folder.
+1. **Install UnodeAi** from the [Visual Studio Marketplace](https://marketplace.visualstudio.com/items?itemName=unode.unodeai) for VS Code, or from [Open VSX](https://open-vsx.org/extension/unode/unodeai) for editors that use it. Then open a project folder.
    Open the UnodeAi tab in the editor if it appears, or run **UnodeAi: Get Started** from the Command Palette.
 2. **Pick a small task.** Under **What do you want to get done?**, type “Fix the failing test in this repo and run it again.” Press **Send** to check the connection.
 3. **Choose how to connect.** If the displayed connection is ready and you want to use it, continue to step 4.

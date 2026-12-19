@@ -2820,8 +2820,7 @@ matched content, path, or file body enters any of the new strings.
 
 **v0.9.50 review:** context-window discovery adds no network destination. It reads the model list the user
 already asked for and already consented to, through the same `consentGatedFetch` path, and there is no
-activation-time, timed, or speculative probe — the constraint that the v0.9.29a incident below exists to
-enforce. A provider's refusal of an oversized request is recorded as a per-model ceiling: a model id, a token
+activation-time, timed, or speculative probe. A provider's refusal of an oversized request is recorded as a per-model ceiling: a model id, a token
 count, and an ISO timestamp, stored with the agent roster. It carries no conversation content, no path, and
 no credential, and it can only lower a limit, never raise one or grant anything. The streaming and retry
 deadlines added here bound how long a request may run and stop an oversized body from being resent; both
@@ -2854,9 +2853,9 @@ UnodeAi can make outbound requests to these categories of host:
 | **Transcription through a chat model (since v0.9.112)** (the member's chosen API connection: for a `gemini-` model, `{origin}/v1beta/models/{model}:generateContent`; otherwise `{endpoint}/chat/completions`) | The recording bytes (base64, unchanged, or the same-codec parts described above, each at most 14,000,000 bytes per request, a local bound), a fixed transcription instruction, the model ID and that connection's API key. For the Gemini native endpoint the key goes, as Unode documents it, in the `key` query parameter of the request URL: UnodeAi appends it to the URL it sends and to nothing else (not to the egress check, activity, receipts, logs, errors or quoted reasons), sends no `Authorization` header, and does not follow redirects. Other chat endpoints use the `Authorization` header | As for the Audio transcription row: Read, outside Plan, the model-egress grant and the audio-transcription egress decision, and the local limits, re-checked before each send, including that the chosen method has not changed. Only a reply in the requested transcript form is saved as a transcript (on OpenAI-style chat, one that starts `TRANSCRIPT:`); any other reply is reported as quoted, bounded text and nothing is written. An explicit shape refusal tries the other request shape once. |
 | **Reply suggestions (since v0.9.110)** (the API connection chosen in Settings > Providers > Defaults > Reply suggestions, `{its endpoint}/chat/completions`) | The visible text of the conversation shown, redacted first: at most the last 8 user and agent messages and 12,000 characters (the last user message at most 4,000, the last answer at most 6,000). Code or file content that the person or a member quoted is part of it. A fixed instruction, the exact model ID and that connection's API key are also sent. No attachments, tool output, host notices or compaction summaries | Only when the person chose a reply suggestion model in User Settings (`unode.replySuggestions.model`; workspace values are ignored; default None sends nothing), after a final answer of the member shown, while the message box is empty. The connection's model-egress decision must hold (§2), and the request must fit in what is left of the answered request's limit, without a Continue decision. It is one request: no tools, no retry, and no other connection or model. It can be a different connection from the member's own, including for a Claude CLI or Codex member. The result is one line of at most 300 characters that Tab puts in the message box; nothing is sent until Send. It is billed to that connection, and Spend shows it as Reply suggestion. Stop, typing, a switch, or a change of the setting, the connection, its key or its consent ends it. Since v0.9.112 a model that requires the Responses API is asked at `{its endpoint}/responses`; if the provider explicitly refuses that endpoint, the next suggestion uses `chat/completions` on the same connection. |
 | **Web reads by Excel or LibreOffice while `recalculate_workbook` runs (since v0.9.108)** (the hosts the workbook's formulas or refresh-on-open web connections name, or an address a formula builds) | Whatever the spreadsheet application sends for `WEBSERVICE`, `IMAGE`, `STOCKHISTORY` (`RTD` is local code and is not run; see the v0.9.108 audit log entry) or a web connection: UnodeAi does not see or limit it | Only when a scan of the workbook before the engine starts finds such a formula or connection, and `unode.webAccess` allows it: `allow` (the default) runs, `ask` shows the existing web-access card naming the hosts it found or saying that a formula builds the address, `off` does not run the recalculation. The setting is read again after each wait and right before the engine starts. On a Codex member whose session network is Off the recalculation is not run at all. UnodeAi itself sends nothing; the application's own requests are outside UnodeAi's network control, as for `render_office`. Formulas that run local code (`CALL`, `REGISTER.ID`, DDE) and refresh-on-open local-file or database connections are not run in this version. |
-| **Provider billing and model metadata** (live prices, balance, the service's `/models` endpoint, and an optional curated catalog) | A GET. Authenticated requests use the service's key in the Authorization header. The curated catalog receives no key. No prompts, code or workspace content are sent. | Each destination host needs model or metadata consent. A user action can show **Allow model metadata requests?** for planned hosts that need consent. Background refresh uses existing consent. The shared fetch follows up to four redirects to hosts with existing consent. It sends the headers supplied by UnodeAi, including the key, only to the original origin. |
+| **Provider billing and model metadata** (live prices, balance, the service's `/models` endpoint, and an optional curated catalog) | A GET. Authenticated requests use the service's key in the Authorization header. The curated catalog receives no key. No prompts, code or workspace content are sent. | Each destination host needs model or metadata consent. A user action can show **Allow model metadata requests?** for planned hosts that need consent. Only the hosts you tick are allowed. A host you decline is skipped and not asked about again in that session by a model picker, which then shows the built-in models and prices. Background refresh uses existing consent. The shared fetch follows up to four redirects to hosts with existing consent. It sends the headers supplied by UnodeAi, including the key, only to the original origin. |
 | **Unode or Roam public price list, for a dated reference** (the provider's profile-pinned `https://…/api/pricing`) | Nothing but a GET with `Accept: application/json` — **no API key**, no prompts, no code | Only when you run **Update Unode/Roam reference prices** (a command, or the button on that provider card) and approve the host under the metadata consent above. Redirects are refused, the body is bounded to 2 MiB and fully validated, and the previous capture stays in use on any failure. Nothing refreshes it on activation or in the background. |
-| **Opt-in hosted skill catalog** (a URL you set) | Nothing (a GET request) | Only if you set a catalog URL, enable `unode.marketplace.fetchCatalog` (default **off**), **and** the catalog is validly signed. With no signing key configured — the state this build ships in — it is **not fetched at all**. |
+| **Opt-in hosted skill catalog** (a URL you set) | Nothing (a GET request) | Only if you set a catalog URL, enable `unode.marketplace.fetchCatalog` (default **off**), **and** a signing key is configured. With no signing key — the state this build ships in — it is **not fetched at all**. A fetched catalog is used only after its signature is verified. The **UnodeAi: Security** panel shows the state that applies now. |
 | **A public URL or search requested through `fetch_url`, Claude `WebFetch`, or Claude `WebSearch`** | The URL or search query and normal HTTP request metadata — not an automatic workspace upload | Only when the agent has `read` and the public-web policy allows it. Since v0.9.99 `unode.webAccess` defaults to **allow**, which permits it without a card (each search or fetch still shows as a tool card in the chat, and a URL or search term can carry text the agent has read; see §7); `ask` presents a human approval card and `off` denies it. A value you set yourself is kept. A session approval under `ask` is crew-wide but is not persisted. Private, loopback, link-local, and cloud-metadata URL targets are blocked on the gateway `fetch_url` path. |
 | **A URL you type yourself as an `@url` mention in the chat composer** | A GET request for that URL, then the fetched text is attached to your message (and so goes to your model provider under the model-egress consent) | Only when you type `@https://…` in a message you send. It uses the same SSRF-hardened fetch as `fetch_url` (private, loopback, link-local and cloud-metadata targets refused, every redirect hop re-checked, bounded size). Since v0.9.99 it has no time limit: the message waits for the page, a reminder offers **Send without it** or **Keep waiting**, and Stop of the message ends the read, including during the address lookup. **It does not consult `unode.webAccess`**, so `off` does not block a URL you typed yourself. This is a known gap in the current release. |
 | **Claude native external-effect tools** (`Artifact`, `CronCreate`/`CronDelete`, `RemoteTrigger`, `PushNotification`, `ScheduleWakeup`, `SendMessage`) | Tool-specific content/arguments to Claude/claude.ai features | Only after a UnodeAi approval card for that tool effect; the inherited fail-closed `PreToolUse` hook also applies inside native subagents |
@@ -2913,11 +2912,7 @@ outward guarantee — only that no ungated activation path exists **in the sourc
 the recorded exit criterion for upgrading this from a source-level to an effect-level claim; until it is run,
 the guarantee is exactly as strong as the source review and the path lint below, and no stronger.
 
-This was **not** true before v0.9.29a, and it is the most serious defect this project has shipped. Activation
-called a live-price refresh unconditionally, so a brand-new install — no API key, no configured provider, no
-approved host — sent a request to two vendor gateways the moment the editor finished starting. It contradicted
-this document, and "install → unsolicited vendor beacon" is the behavioural signature registries classify as
-unwanted software. It is fixed at the root: **the gate is on the fetch, not on the callers.** Every metadata service — live
+**The gate is on the fetch, not on the callers.** Every metadata service — live
 prices, account balance, and the model catalog (both its curated URL and the gateway's own `{base}/models`) —
 is constructed with a fetch wrapped in `consentGatedFetch`
 ([`src/models/LivePriceService.ts`](src/models/LivePriceService.ts)), which refuses an unapproved host before a
@@ -2929,10 +2924,6 @@ separate, user-owned **Automatic daily price refresh** toggles; unbound `unode.p
 global toggle. Both default on to preserve existing behaviour. A repository cannot enable them. Scheduled
 requests coalesce, back off after failure, never run at activation, never prompt, and still cannot contact an
 unapproved host. Balance, model-catalog and Marketplace requests remain user-triggered.
-
-The first version of this fix guarded the *price call site*, and review immediately found `ModelCatalog`
-fetching straight past it. That is why the check moved to the fetch: "every caller remembers to check" is not
-a property anything can hold.
 
 **What the source-level assurance rests on.** [`src/__tests__/noPhoneHome.smoke.test.ts`](src/__tests__/noPhoneHome.smoke.test.ts)
 scans for known activation-time fetch paths. That test is a **lint, not a packet capture** — it proves the
@@ -7290,8 +7281,7 @@ recorded in the release summaries at the top of this file, and the log resumes w
   a model's advertised window is the model picker the user opened: it presents the metadata-consent plan,
   then reads the gateway's already-requested `/models` response through `metadataFetch` / `consentGatedFetch`.
   The parser has no fetch path of its own and cannot originate a request. There is no activation-time probe,
-  no timer, and no speculative prefetch — the exact constraint the v0.9.29a entry below exists to enforce,
-  re-verified on this tree by the `noPhoneHome` source-shape suite
+  no timer, and no speculative prefetch, re-verified on this tree by the `noPhoneHome` source-shape suite
   (`src/__tests__/noPhoneHome.smoke.test.ts`, 25 cases), which asserts among other things that context-window
   metadata is read only from the already-consented, user-triggered model-picker response. A missing or malformed window is the normal
   response and writes nothing.
@@ -7572,78 +7562,6 @@ recorded in the release summaries at the top of this file, and the log resumes w
     Onboarding wizard sanitizes its href, and the Settings panel opens only host-owned URLs keyed from the view.
   - The release also adds role and team templates, provider-scoped Add-Agent metadata consent, and build-chain
     dependency upgrades. These change configuration and build tooling; they add no Codex approval path.
-
-- **2026-07-13 — v0.9.29a: the activation phone-home (the most serious defect this project has shipped).**
-  `activate()` called `refreshPrices()` unconditionally, so a fresh install with **no API key, no configured
-  provider, and no approved host** issued a live request to two vendor gateways (`/api/pricing`) the moment
-  VS Code finished starting. The account-balance lookup had the same shape: a stored key was treated as
-  consent to contact the host. Neither passed the egress gate.
-  - **This document was wrong.** §1 stated those endpoints were contacted "only if a key is stored" — they
-    were contacted regardless. A security document that overstates its own guarantees is worse than no
-    document, because it is what a reviewer and a user rely on.
-  - **Harm:** an unsolicited beacon to vendor infrastructure on install. It leaks the fact of installation and
-    an approximate install-time to the vendor, from users who had approved nothing. It is also the classic
-    behavioural signature of unwanted software — and it is, as far as we can tell, the most plausible
-    explanation for the v0.9.8 (legacy brand) marketplace takedown, which we were never given a reason for.
-  - **Fix, at the root rather than the call site:** the rule is now a pure function, `consentedSources` — *a
-    convenience fetch may ride on a host the user already approved; it may never open a network relationship
-    with one.* Both conveniences (prices, balance) are filtered through it. A background refresh (activation,
-    daily timer) skips **silently** — prompting at startup would merely trade a beacon for a nag. Only a
-    user-initiated path (model picker, provider switch, the new **UnodeAi: Refresh Model Prices** command) may
-    ask, and it asks with an accurate prompt: this request sends no prompts, code, or workspace content.
-  - **Two grants, never conflated.** Model-egress consent (prompts + workspace files) implies metadata consent
-    (prices/balance). The reverse never holds — "yes, fetch prices" cannot authorize shipping source code. The
-    sets are stored separately and rendered separately in the Security panel, each revocable.
-  - **Tests:** `consentedSources` is unit-tested, including the named fresh-install case (nothing approved →
-    nothing fetched) and fail-closed on an unparseable URL. `src/__tests__/noPhoneHome.smoke.test.ts` guards
-    what a unit test cannot: that no future caller skips the gate, that the consent predicate stays read-only
-    (it can never become a startup modal), that the activation and daily-timer calls never pass `interactive`,
-    and that a metadata grant is never displayed as a model-egress grant.
-  - Found by Codex in the v0.9.29 Marketplace-risk review. It had survived every prior security audit in this
-    log, because every one of them asked "is this request gated?" of the request paths we thought about, and
-    never asked "what does a fresh install do before the user touches anything?"
-  - **Second round, same class.** The first fix gated the *price call site*. Re-review found `ModelCatalog`
-    fetching `{base}/models` (with the `Authorization` header when a key is stored) and the configurable
-    `unode.modelCatalogUrl` straight past it — so a user could decline the price prompt and still have
-    `api.openai.com/v1/models` fetched a moment later, a decline that declined nothing. **The gate therefore
-    moved onto the fetch itself** (`consentGatedFetch`): every metadata service is *constructed* with it, so
-    there is no ungated path to forget and a future service inherits the rule. The interactive prompt now
-    covers every host the picker is about to contact, not just the pricing ones. `unode.modelCatalogUrl` was
-    added to `restrictedConfigurations` (a repository's own settings could otherwise name the URL). Regression:
-    a declined model picker makes **zero** fetch calls and still renders the static model list.
-  - **Hosted skill catalog: unsigned no longer merges, and verification is no longer optional.** It ran
-    "warn-only" — an unsigned hosted catalog merged with a console warning. A catalog entry can carry an MCP
-    server's stdio `command`/`args`, which makes this the one place remote content can influence what runs on a
-    user's machine, so the failure mode of "signing isn't set up yet" must be *the feature is off*, not *the
-    protection is off*. Now: blank key → **not fetched at all**; missing signature → rejected; wrong-key or
-    tampered-body signature → rejected; valid → merged.
-    **Third round of the same lesson.** The first pass fixed the *behaviour* but left `verify` an OPTIONAL
-    field checked behind `if (o.verify)`. Both production call sites passed a key, so the code was correct —
-    but "an unverified catalog never merges" then rested on every future caller remembering an optional field,
-    and one who omitted it would silently re-accept unverified remote MCP `command`/`args`. **An invariant you
-    can opt out of by omission is a convention, not an invariant.** `verify` is now required and the check is
-    unconditional: there is no branch that reaches `JSON.parse` on unverified bytes. The test that asserted an
-    unverified body parses-and-merges was deleted — it was documenting the escape hatch, which is how the
-    escape hatch stayed open. A caller that omits `verify` at runtime is refused *without a request*.
-  - **The two grants are now separately revocable, as documented.** A host holding both showed one row whose
-    single revoke deleted both. Each grant now renders its own row, labelled with what it permits, with its
-    own revoke.
-  - **The consent prompt was over-asking, which is a security defect and not a UX one.** The first flow asked
-    about `pricingSources()` — which always contains both default gateways — so opening the *OpenAI* model
-    picker produced three modals: weroam, unodetech, then openai. Two of them were about hosts the action was
-    never going to contact. **A prompt that asks for more than the action needs trains the user to click
-    through it, and a consent the user clicks through protects nobody.** Replaced with a pure, provider-scoped
-    access plan (`src/models/metadataPlan.ts`) shared by the prompt, the enforcement and the tests: one
-    aggregate, per-host-selectable question, listing each host's real purposes, covering exactly the hosts that
-    action will contact. Escape or unticking grants nothing, fetches nothing, and opens no second dialog; the
-    static model list and built-in prices render immediately. A decline is remembered for the session (in
-    memory, never persisted) so re-opening the picker does not re-nag.
-  - **The Security panel was reporting the setting instead of the behaviour.** `unode.marketplace.fetchCatalog:
-    true` rendered as "Catalog fetch: ON" even with a blank signing key — the state this build ships in, in
-    which no catalog request is made at all. It was telling the user the opposite of what the extension does,
-    on the one screen a user reads *because* they do not want to read the code. It now renders the effective
-    state (`describeHostedCatalogStatus`): off / signing-not-configured / enabled-awaiting-verified-fetch /
-    verified / unverified. The test that asserted the old badge was deleted — it was asserting the lie.
 
 - **2026-07-13 - v0.9.29 security review.** Three changes in this release touch the security surface. All
   three were reviewed against the boundary they could weaken; none does.
