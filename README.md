@@ -4,9 +4,12 @@
 
 # UnodeAi
 
-**Accountable AI teams for office work.**
+**Accountable AI teams for office work and coding.**
 
-Analyze Excel and CSV data, write Word and PDF reports, build PowerPoint decks with editable charts, and draft tracked changes to contracts. UnodeAi has team presets for finance, marketing, sales, contracts and compliance, procurement, and business operations.
+- **Office work.** Analyze Excel and CSV data, write Word and PDF reports, build PowerPoint decks with editable charts, and draft tracked changes to contracts.
+- **Coding.** Fix bugs, build features and run your project’s tests. Put Codex on the fix and Claude on the review.
+
+UnodeAi has team presets for finance, marketing, sales, contracts and compliance, procurement, business operations, and software engineering.
 
 Start with one agent or have a project manager hand work to specialists. The Workbench shows recorded changes, checks, and open findings. UnodeAi runs in VS Code, Cursor, and Devin Desktop and connects through your API key or an existing Claude Code or Codex CLI login. UnodeAi sends no telemetry; see the [privacy policy](PRIVACY.md).
 
@@ -51,6 +54,14 @@ Put an Excel workbook in your project folder and ask Solo to total sales by regi
 
 ![Illustration of a regional sales table in Excel and the same totals in a PowerPoint bar chart.](images/excel-to-powerpoint.png)
 
+## Fix a failing test
+
+Run **UnodeAi: Create, Save or Open Team…** from the Command Palette and choose **Starter Team**. In **Team connections & models**, assign **Codex CLI** to the Generalist and **Claude CLI** to the Reviewer. Ask the Project Manager to reproduce a failing test, fix it, rerun the test, and have the reviewer check the diff. Open **Job outcome** to see recorded changes, check results, and review findings when available.
+
+To have UnodeAi run your test command itself and record the result, set it under **UnodeAi Settings** → **Team** → **Completion checks**. Follow the [Claude Code and Codex walkthrough](https://github.com/UnodeTechxyz/unodeai/blob/HEAD/docs/wiki/README.md#use-claude-code-and-codex-together-in-vs-code).
+
+![Illustration of Codex fixing a bug, Claude reviewing the diff, and the user inspecting the recorded results.](images/code-fix-review.png)
+
 ## Office work
 
 - **Excel and CSV.** It reads XLSX and CSV files, including formulas and their saved results. It does not calculate
@@ -76,6 +87,18 @@ Put an Excel workbook in your project folder and ask Solo to total sales by regi
 Advanced Office generation can run model-written code with ordinary command authority. See the [payload inventory](SECURITY.md#payload-inventory).
 
 More on formats, requirements and limits: [Office documents, spreadsheets and presentations](USAGE.md#office-documents-spreadsheets-and-presentations).
+
+## Coding
+
+- Agents read and edit your code and run your project's own commands, such as tests and builds, under the command
+  setting you choose. File changes made through UnodeAi get restore points when it can keep a copy. If it can't,
+  the change still goes ahead and UnodeAi tells you what it can restore, if anything.
+- A **Request summary** can show recorded file changes, the project checks UnodeAi ran, and the cost when the
+  provider reports usage. A turn that closes a team run shows **Job outcome**.
+- In the optional worktree mode each agent gets its own git worktree. If you set up and approve a verify command,
+  its result can decide whether work is merged into the integration branch. Automatic finalization is off by default.
+  When enabled, it waits for pending work to pass its checks or be accepted in **Crew Worktrees**.
+- Solo takes small, focused tasks itself. For bigger ones, a project manager splits the work among specialists.
 
 ## Working as a team
 
@@ -131,26 +154,6 @@ sandbox to those folders. MCP tool calls that Codex routes for approval get a Un
 
 Codex connects to OpenAI and to the model provider configured in your Codex. UnodeAi does not control those
 network destinations. It also does not claim that Codex reads are confined to the workspace.
-
-## Coding
-
-- Agents read and edit your code and run your project's own commands, such as tests and builds, under the command
-  setting you choose. File changes made through UnodeAi get restore points when it can keep a copy. If it can't,
-  the change still goes ahead and UnodeAi tells you what it can restore, if anything.
-- A **Request summary** can show recorded file changes, the project checks UnodeAi ran, and the cost when the
-  provider reports usage. A turn that closes a team run shows **Job outcome**.
-- In the optional worktree mode each agent gets its own git worktree. If you set up and approve a verify command,
-  its result can decide whether work is merged into the integration branch. Automatic finalization is off by default.
-  When enabled, it waits for pending work to pass its checks or be accepted in **Crew Worktrees**.
-- Solo takes small, focused tasks itself. For bigger ones, a project manager splits the work among specialists.
-
-## Fix a failing test
-
-Run **UnodeAi: Create, Save or Open Team…** from the Command Palette and choose **Starter Team**. In **Team connections & models**, assign **Codex CLI** to the Generalist and **Claude CLI** to the Reviewer. Ask the Project Manager to reproduce a failing test, fix it, rerun the test, and have the reviewer check the diff. Open **Job outcome** to see recorded changes, check results, and review findings when available.
-
-To have UnodeAi run your test command itself and record the result, set it under **UnodeAi Settings** → **Team** → **Completion checks**. Follow the [Claude Code and Codex walkthrough](https://github.com/UnodeTechxyz/unodeai/blob/HEAD/docs/wiki/README.md#use-claude-code-and-codex-together-in-vs-code).
-
-![Illustration of Codex fixing a bug, Claude reviewing the diff, and the user inspecting the recorded results.](images/code-fix-review.png)
 
 ## Choose image and transcription models
 
