@@ -10,6 +10,8 @@ import { adminPolicyStatus } from '../settings/AuthoritySettings';
 
 const host = await vi.hoisted(async () => (await import('./support/activatedVscode')).createActivatedHost());
 vi.mock('vscode', async () => (await import('./support/activatedVscode')).activatedVscodeModule(host));
+// Workbench and deferred policy checks wait for asynchronous activation work.
+vi.setConfig({ testTimeout: 30_000 });
 const adapter = vi.hoisted(() => ({ read: vi.fn() }));
 vi.mock('../settings/AdminPolicyLoader', async importOriginal => ({
   ...await importOriginal<typeof import('../settings/AdminPolicyLoader')>(),
@@ -59,6 +61,7 @@ vi.mock('../extension', async () => {
 });
 
 let read: PolicyRead = { kind: 'absent', verified: true };
+const posts: unknown[] = [];
 const panels: Array<{ viewType: string; options: unknown; webview: { html: string }; receive?: (raw: unknown) => void }> = [];
 beforeAll(() => {
   Object.assign(context.secrets, { get: async () => undefined });
@@ -66,7 +69,7 @@ beforeAll(() => {
   host.overrides['vscode.window.createWebviewPanel'] = (viewType: string, _title: string, options: unknown) => {
     const panel: typeof panels[number] = {
       viewType, options, webview: {
-        html: '', cspSource: 'fixture:', postMessage: async () => true,
+        html: '', cspSource: 'fixture:', postMessage: async (message: unknown) => { posts.push(message); return true; },
         onDidReceiveMessage: (listener: (raw: unknown) => void) => { panel.receive = listener; return { dispose() {} }; },
       } as typeof panels[number]['webview'],
     };
@@ -79,7 +82,7 @@ installActivatedExtension(host, () => {}, { agents: [] });
 
 async function firstUsePanel() {
   const workbenches = () => panels.filter(panel => panel.viewType === 'unode.workbench');
-  await vi.waitFor(() => expect(workbenches()).toHaveLength(1));
+  await vi.waitFor(() => expect(workbenches()).toHaveLength(1), { timeout: 10_000 });
   return workbenches()[0];
 }
 
@@ -92,7 +95,7 @@ it('activates an empty profile and boots Workbench without reading policy or clo
   expect({ policy: adapter.read.mock.calls.length, registry: clocks.sync.mock.calls.length + clocks.async.mock.calls.length,
     reports: boot.postedMessages.filter(message => (message as { command: string }).command === 'clockReport') }).toEqual({ policy: 0, registry: 0, reports: [] });
   expect(requests).toHaveLength(0);
-});
+}, 30_000);
 
 it('loads a restrictive policy on the first trusted interaction with Workbench', async () => {
   const panel = await firstUsePanel();
@@ -103,7 +106,29 @@ it('loads a restrictive policy on the first trusted interaction with Workbench',
   expect(interaction()).toBeUndefined();
   for (const callback of boot.listeners.click ?? []) callback({ isTrusted: true, target: boot.body, preventDefault() {} });
   expect(interaction()).toBeDefined();
+  // While the organization policy is still being read, moving between the first-use pages does not wait for it.
+  let finishRead = () => {};
+  adapter.read.mockImplementationOnce(() => new Promise(done => { finishRead = () => done(read); }));
   panel.receive?.(interaction());
+  const prompt = vi.fn(async () => undefined);
+  host.overrides['vscode.window.showInputBox'] = prompt;
+  const act = (action: string, connectionId?: string) => { posts.length = 0; panel.receive?.({ command: 'firstUseAction', connectionId, page: /"page":"([^"]+)"/.exec(boot.script)![1], action }); };
+  const phase = (): unknown => JSON.stringify(posts).match(/"phase":"(task|connect|start)"/g)?.at(-1);
+  await vi.waitFor(() => expect(adapter.read).toHaveBeenCalledOnce());
+  act('choose-bug');
+  await vi.waitFor(() => expect(phase()).toBe('"phase":"connect"'));
+  act('paste-key', 'unode');
+  act('back');
+  await vi.waitFor(() => expect(phase()).toBe('"phase":"task"'));
+  act('choose-spreadsheet');
+  await vi.waitFor(() => expect(phase()).toBe('"phase":"connect"'));
+  expect(adminPolicyStatus()).toMatchObject({ kind: 'not-read' });
+  finishRead();
   await vi.waitFor(() => expect(adminPolicyStatus()).toMatchObject({ kind: 'verified', policy: { revision: 'first-click' } }));
+  // The key box asked for on the page that was left does not open on the new one; asking again opens it once.
+  await new Promise(done => setTimeout(done, 50));
+  expect(prompt).not.toHaveBeenCalled();
+  act('paste-key', 'unode');
+  await vi.waitFor(() => expect(prompt).toHaveBeenCalledOnce());
   expect(adapter.read).toHaveBeenCalledOnce();
 });

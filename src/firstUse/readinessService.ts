@@ -1,4 +1,4 @@
-import { firstUseReadiness, type FirstUseCli, type FirstUseReadiness, type FirstUseReadinessInput,
+import { firstUseReadiness, uncheckedFirstUseCli, type FirstUseCli, type FirstUseReadiness, type FirstUseReadinessInput,
   type FirstUseReadinessProbes, type FirstUseRepairAction } from './firstUseReadiness';
 
 /** What a CLI program choice did: a program was chosen and confirmed, or nothing changed (cancelled or kept). */
@@ -20,7 +20,7 @@ export interface ReadinessServiceHost {
   /** A terminal of its own with the login command typed in and not run. */
   openLoginTerminal: (cli: FirstUseCli, command: string) => void;
   /** Settings → Providers. */
-  openProviders: () => Promise<void>;
+  openProviders: (connectionId?: string) => Promise<void>;
 }
 
 export interface ReadinessService {
@@ -34,8 +34,24 @@ export interface ReadinessService {
 }
 
 export function createReadinessService(host: ReadinessServiceHost): ReadinessService {
+  const checked = new Map<FirstUseCli, { identity: string | undefined; result?: FirstUseReadiness }>();
   const service: ReadinessService = {
-    check: (input) => firstUseReadiness(input, host.probes()),
+    check: async (input) => {
+      const probes = host.probes();
+      const cli = probes.profile(input.connectionId)?.authKind;
+      if (!input.cliCheck || (cli !== 'claude-cli' && cli !== 'codex-cli')) return firstUseReadiness(input, probes);
+      const identity = probes.cliIdentity?.(cli);
+      const previous = checked.get(cli);
+      if (input.localOnly && identity && identity === previous?.identity && previous.result) return previous.result;
+      if (input.localOnly && input.cliCheck !== 'start') return uncheckedFirstUseCli(cli);
+      const attempt: { identity: string | undefined; result?: FirstUseReadiness } = { identity };
+      checked.set(cli, attempt);
+      const result = await firstUseReadiness({ ...input, localOnly: false }, probes);
+      const current = host.probes().cliIdentity?.(cli);
+      if (identity !== current && result.ready) return uncheckedFirstUseCli(cli);
+      if (result.ready && identity) attempt.result = result;
+      return result;
+    },
     setApiKey: async (secretName) => (await host.storeKey(secretName) ? 'stored' : 'cancelled'),
     getUnodeKey: (secretName) => host.unodeOnboarding(secretName),
     chooseCli: (cli) => host.chooseCli(cli),
@@ -52,7 +68,7 @@ export function createReadinessService(host: ReadinessServiceHost): ReadinessSer
           service.openLogin(action.cli, action.command);
           return 'outside';
         default:
-          await service.openProviders();
+          await host.openProviders(action.kind === 'open-providers' ? action.connectionId : undefined);
           return 'outside';
       }
     },

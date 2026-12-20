@@ -223,7 +223,7 @@ if (!existsSync(SOURCE_ROOT)) {
     'the first-task screen and the setup guide do not use the provider-key prompt and storage boundary.',
   );
   // First use has two key prompts: the readiness repair and the paste cards. Both go through one function.
-  requireMatch(extension, /function\s+storeFirstUseKey\s*\(secretName: string\)\s*:\s*Promise<boolean>\s*\{\s*return\s+dialogs\.promptAndStoreProviderKey\(dialogDeps\(\{ localKeySave: true \}\), secretName\);\s*\}/,
+  requireMatch(extension, /function\s+storeFirstUseKey\s*\(secretName: string\)\s*:\s*Promise<boolean>\s*\{\s*return\s+dialogs\.promptAndStoreProviderKey\(dialogDeps\(\{ localKeySave: true \}\), secretName, undefined, true\);\s*\}/,
     'First-use paste must use the shared key prompt with its local follow-up.');
   requireMatch(extension, /\n\s*storeFirstUseKey,\n/,
     "First use's key repair must use the shared first-use key prompt.");

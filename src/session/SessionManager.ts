@@ -3933,7 +3933,7 @@ export class SessionManager {
       const open = this.grantNotices.add(sessionId, { ...item, topLevel: origin.from === 'user' || origin.from === 'unode' });
       const current = this.sessions.get(sessionId);
       const backend = this.backends.get(sessionId);
-      const steer = current && !this.handoffBlockReason(current, undefined, backend) ? backend?.steerNotice?.(notice) : undefined;
+      const steer = current && !this.handoffBlockReason(current, undefined, backend) ? backend?.steerNotice?.(notice, status => this.grantNotices.receipt(sessionId, open, status)) : undefined;
       if (!steer) { this.grantNotices.answered(sessionId, open, false); return; }
       void steer.then((accepted) => accepted === true, () => false).then((accepted) => this.grantNotices.answered(sessionId, open, accepted));
       return;
@@ -4033,8 +4033,8 @@ export class SessionManager {
   private settleGrantNoticesAtTurnEnd(info: SessionInfo, origin: Message | undefined, failed: boolean): boolean {
     let continues = false;
     this.grantNotices.endTurn(info.id, (items) => {
+      if (!origin) return { kind: 'not-told', reason: 'turn-failed' };
       const requestId = items[0].requestId;
-      if (failed || !origin) return { kind: 'not-told', reason: 'turn-failed' };
       const outcome = this.continuationOutcome(info.id, requestId);
       if (outcome.kind === 'not-told') return outcome;
       const correlationId = origin.correlationId ?? origin.id;
@@ -4049,7 +4049,7 @@ export class SessionManager {
       this.oweGrantContinuation(info.id, requestId, correlationId, items.map((item) => item.text));
       continues = true;
       return { kind: 'continues' };
-    });
+    }, failed || !origin);
     return continues;
   }
 

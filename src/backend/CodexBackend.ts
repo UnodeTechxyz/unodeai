@@ -1305,7 +1305,7 @@ export class CodexBackend implements AgentBackend {
   }
 
   /** The server's answer to this exact turn is the receipt: a turn that has already ended refuses it. */
-  steerNotice(text: string): Promise<boolean> {
+  steerNotice(text: string, grantReceipt?: (status: 'accepted') => void): Promise<boolean> {
     const threadId = this.threadId;
     const turnId = this.turnId;
     if (!threadId || !turnId || !this.proc || !text.trim()) return Promise.resolve(false);
@@ -1314,7 +1314,7 @@ export class CodexBackend implements AgentBackend {
       threadId,
       expectedTurnId: turnId,
       input: [{ type: 'text', text, text_elements: [] }],
-    }).then(() => true, () => false);
+    }).then(() => { grantReceipt?.('accepted'); return true; }, () => false);
   }
 
   setModel(model: string): void { if (model) this.config.model = model; }

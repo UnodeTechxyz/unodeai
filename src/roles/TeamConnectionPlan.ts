@@ -12,21 +12,34 @@ export interface TeamConnectionForm {
   initial: TeamConnectionPlan;
 }
 
-export function parseTeamConnectionPlan(value: unknown, form: TeamConnectionForm): TeamConnectionPlan {
+export function teamRoleModel(
+  choice: TeamRoleConnectionChoice | undefined, defaultConnectionId: string, defaultModel: string | undefined,
+  inheritedModel: string,
+): string {
+  return choice?.model ?? (!choice || choice.connectionId === defaultConnectionId ? defaultModel : undefined) ?? inheritedModel;
+}
+
+export function parseTeamConnectionPlan(value: unknown, form: TeamConnectionForm, allowUnusedDefault = false): TeamConnectionPlan {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Review the connection and model choices.');
   const raw = value as Record<string, unknown>;
+  const hasDefault = form.connections.some(connection => connection.id === raw.connectionId);
   if (Object.keys(raw).some(key => !['connectionId', 'model', 'roleConnections'].includes(key))
-    || typeof raw.connectionId !== 'string' || !form.connections.some(connection => connection.id === raw.connectionId)
+    || typeof raw.connectionId !== 'string' || !raw.connectionId.trim() || raw.connectionId.length > 512 || /[\r\n]/.test(raw.connectionId)
+    || !hasDefault && !allowUnusedDefault
     || raw.model !== undefined && (typeof raw.model !== 'string' || !raw.model.trim() || raw.model.length > 512 || /[\r\n]/.test(raw.model))) throw new Error('Choose an available default connection and model.');
   const choices = parseTeamRoleConnections(raw.roleConnections, form.roles.map(role => role.roleKey));
+  if (!hasDefault && choices.size < form.roles.length) {
+    throw new Error('Choose an available default connection and model.');
+  }
   for (const [index, role] of form.roles.entries()) {
     const choice = choices.get(index);
     const connection = form.connections.find(connection => connection.id === (choice?.connectionId ?? raw.connectionId));
     if (!connection) throw new Error(`Choose an available connection for ${role.label}.`);
-    const model = choice?.model ?? (!choice || choice.connectionId === raw.connectionId ? raw.model : undefined) ?? connection.models[index];
+    const model = teamRoleModel(choice, raw.connectionId, raw.model as string | undefined, connection.models[index]);
     if (!model) throw new Error(`Enter a model for ${role.label}, or set a default model for its inherited connection.`);
   }
-  return { connectionId: raw.connectionId, ...(typeof raw.model === 'string' ? { model: raw.model.trim() } : {}), roleConnections: [...choices.values()] };
+  return { connectionId: raw.connectionId, ...(typeof raw.model === 'string' ? { model: raw.model.trim() } : {}),
+    roleConnections: [...choices.values()].sort((a, b) => a.roleIndex - b.roleIndex) };
 }
 
 /** Configuration validation only. No discovery, process, login, model request or mutation. */

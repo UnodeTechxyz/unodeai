@@ -2,6 +2,40 @@
 
 All notable changes to UnodeAi are documented here.
 
+## [1.0.2] - 2026-12-20
+
+### Getting started
+
+- **Start with your task.** Pick a ready-made task or write your own, then choose a connection. You can also connect first. Your own task stays saved when you look at another one.
+- **See the project before you connect.** For a folder on your computer, **Explain this project** shows what it finds: the README description, top-level folders, start commands and a count of Office files. It sends nothing.
+- **Connect shows who you are setting up.** Sign up with Unode or Roam, paste a key for Unode, Roam or OpenRouter, add any OpenAI-compatible provider, or use Claude Code or Codex. Each step names the provider, and a missing coding tool gets its own install, choose and check buttons.
+- **Review the team before it starts.** The Start page lists Project Manager, Generalist, Reviewer and Solo with their connection and model. **Edit** changes one of them. The agents UnodeAi creates match this list.
+- **Use several connections in one team.** **Use my other connections too** can fill unset crew roles with ready connections. Setup remembers recent model choices from role edits.
+- **Your choices survive a reload.** In a workspace where setup isn’t finished, the task, the connection and the plan come back.
+- **Move through setup while the organization policy loads.** Local page moves no longer wait for that read.
+
+### Agents and chat
+
+- **Save and Cancel stay in view** at the top of an agent’s settings, with **Unsaved changes** next to them.
+- **Know what a save adds.** If a save gives an agent a new permission, the page names it and says how to prevent it.
+- **A missing key no longer hides your conversation.** Chat keeps the messages and your draft, and **Open Settings** goes to the right service.
+- **Clearer news about access.** Chat says **The notice was sent to the agent.** after an OpenAI-compatible service responds successfully to the request carrying it, or after Codex accepts it and the turn succeeds. If the turn fails while the notice is pending, Chat says the agent may not have seen it.
+- **The Workbench can show the hidden sidebar once per folder by default,** including when you open the folder through a saved workspace.
+
+### Reviews and files
+
+- **A finding closes only after a real recheck.** Someone other than the fixer has to recheck a changed version of the file and report it resolved. If the file is unchanged, the card says so.
+- **CSV files that mix Windows and Unix line endings** keep their rows, and UnodeAi tells you when a file does.
+
+### Settings
+
+- Voice input, image generation, reply suggestions and web search say which key they need when a key from your environment is not enough.
+
+### Documentation
+
+- The README and the user guide say where to install UnodeAi for VS Code, Cursor and Devin Desktop.
+- The README, user guide, wiki and privacy policy cover the new first-task pages and what UnodeAi stores locally for them.
+
 ## [1.0.1] - 2026-12-19
 
 ### Getting started

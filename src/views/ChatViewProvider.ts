@@ -288,7 +288,7 @@ export interface ChatViewDeps {
   bindProblemReport?: (fields: ReportProblemFields) => () => void;
   voiceInput?: VoiceInputHost;
   osDictation?: () => ReturnType<typeof osDictationHint>;
-  openVoiceSettings?: () => void;
+  openVoiceSettings?: (connectionId?: string) => void;
   voiceNotice?: (kind: 'information' | 'warning', message: string) => void;
   pmTaskAction?: (coordinatorId: string, ref: string) => Promise<void>;
   /** The host approval broker shared with native-modal and route approvals; a private one is used when absent. */
@@ -393,7 +393,7 @@ export interface ChatViewDeps {
   /** Host-only readiness check for the selected agent. It returns no credential or route detail to the webview. */
   getRepairState?: (agentId: string) => Promise<ChatRepairState | undefined>;
   /** Maps a known repair state to one explicit host-owned setup action. */
-  runRepairAction?: (state: ChatRepairState) => void;
+  runRepairAction?: (state: ChatRepairState, selectedAgentId: string) => void;
   /**
    * v0.9.106 (first use): the host's first-goal flow. With no agent the Chat shows its goal box instead of the no-team
    * repair card, and the page reports the goal's text and the person's actions here. Absent: the repair card stays.
@@ -401,7 +401,7 @@ export interface ChatViewDeps {
   firstUse?: {
     view: () => FirstUseView | undefined;
     draft: (text: string) => void;
-    action: (action: FirstUseAction, offerId?: string, connectionId?: string, text?: string) => void;
+    action: (action: FirstUseAction, offerId?: string, connectionId?: string, text?: string, roleIndex?: number, model?: string) => void;
     handoverResult: (revision: number, applied: boolean) => void;
   };
   openGatewayRepair?: (connectionId: string, page?: 'add-funds' | 'create-key') => PromiseLike<unknown> | void;
@@ -460,7 +460,7 @@ export interface ChatViewDeps {
 }
 
 export interface ComposerSendRejection {
-  clause: 'empty' | 'unknown-agent' | 'stopped' | 'unknown-intent' | 'handoff-held';
+  clause: 'empty' | 'unknown-agent' | 'stopped' | 'unknown-intent' | 'handoff-held' | 'missing-credential' | 'admission-error';
   requestedAgentId: string;
   selectedAgentId: string;
   requestId?: string;
@@ -903,6 +903,7 @@ interface ChatRepairCopy {
   title: string;
   detail: string;
   action: string;
+  actionTitle?: string;
 }
 
 export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disposable {
@@ -1002,6 +1003,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
    * message stays in the composer.
    */
   private stopGeneration = 0;
+  private sendAdmission?: Promise<void>;
   private allCancelledAt: CancellationPoint = { generation: 0, kind: 'stop' };
   private readonly agentCancelledAt = new Map<string, CancellationPoint>();
   private turnEpochs = new Map<string, number>();
@@ -1017,7 +1019,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
   private inspectorOpen = false;
   /** Last host-readiness result. No secret name, key, endpoint, or route id reaches webview state. */
   private repairState: ChatRepairState | undefined;
+  private repairStateAgentId = '';
   private repairStateRefreshInFlight = false;
+  private repairStateRefreshPending = false;
   /** The first resolved repair is initial UI, never an announcement. Later replacements are polite. */
   private repairAnnouncementInitialized = false;
   private lastRepairForAnnouncement: ChatRepairState | undefined;
@@ -1509,20 +1513,24 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
 
   /** Refresh readiness without making live transcript updates depend on SecretStorage timing. */
   private async refreshRepairState(): Promise<void> {
-    if (!this.deps.getRepairState || this.repairStateRefreshInFlight) {
+    if (!this.deps.getRepairState) return;
+    if (this.repairStateRefreshInFlight) {
+      this.repairStateRefreshPending = true;
       return;
     }
     this.repairStateRefreshInFlight = true;
+    this.repairStateRefreshPending = false;
     const agentId = this.selectedAgentId;
     try {
       const state = await this.deps.getRepairState(agentId);
       // Selection can change while SecretStorage resolves. Do not paint agent A's readiness over agent B.
-      if (agentId !== this.selectedAgentId) {
+      if (agentId !== this.selectedAgentId || this.repairStateRefreshPending) {
         return;
       }
       const next = isChatRepairState(state) ? state : undefined;
-      if (next !== this.repairState) {
+      if (next !== this.repairState || (next === 'missing-credential' && agentId !== this.repairStateAgentId)) {
         this.repairState = next;
+        this.repairStateAgentId = agentId;
         this.postState();
       }
     } catch {
@@ -1530,7 +1538,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       // Backend execution remains fail-closed at its existing route and credential boundaries.
     } finally {
       this.repairStateRefreshInFlight = false;
-      if (agentId !== this.selectedAgentId) {
+      if (agentId !== this.selectedAgentId || this.repairStateRefreshPending) {
         void this.refreshRepairState();
       }
     }
@@ -3077,13 +3085,6 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     return latest.generation > stopSeen ? latest : undefined;
   }
 
-  /**
-   * v0.9.99: the one admission rule of a composer send, decided synchronously before it is handed on. A send that
-   * completes a waiting intent ends that intent here, so it is submitted at most once; an intent the host does not hold
-   * (never announced, ended, or from before a restart it was not told of again) is not begun afresh. A send whose
-   * composer had not observed a cancellation point of its agent is not admitted. A send from an older page that
-   * carries no `stopSeen` and no intent cannot be checked against cancellation points and is admitted as before.
-   */
   /** A pending scope choice observes the same Stop/Clear/removal points as a pending composer Send. */
   captureScopeDecision(agentId: string): () => boolean {
     this.syncAgents();
@@ -3091,6 +3092,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     return () => this.agentIds.has(agentId) && !this.crossedCancellation(agentId, observed);
   }
 
+  /** Consume the waiting intent and check cancellation immediately before admission. */
   private composerSendRefusal(source: ChatContainer | undefined, agentId: string, intentId: string | undefined, stopSeen: number | undefined)
     : { clause: ComposerSendRejection['clause']; reason: string } | undefined {
     // Every cancellation of a held intent (a Stop, a clear, a removal) is also a cancellation point, so the point
@@ -3278,10 +3280,19 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       })();
       return;
     }
-    if (msg.command === 'voiceStart' || msg.command === 'voiceVisible' || msg.command === 'voiceHeartbeat'
+    if (msg.command === 'voiceKeySettings' || msg.command === 'voiceStart' || msg.command === 'voiceVisible' || msg.command === 'voiceHeartbeat'
       || msg.command === 'voiceStop' || msg.command === 'voiceTranscribe' || msg.command === 'voiceCancel') {
       if (!source || this.voiceGenerations.get(source) !== msg.generation || !this.voiceVisible(source)) return;
       const voice = this.deps.voiceInput;
+      if (msg.command === 'voiceKeySettings') {
+        const agentId = this.selectedAgentId;
+        void voice?.availability(agentId).catch(() => undefined).then(availability => {
+          if (this.voiceGenerations.get(source) !== msg.generation || !this.voiceVisible(source) || this.selectedAgentId !== agentId) return;
+          if (availability?.keySettingsConnection) this.deps.openVoiceSettings?.(availability.keySettingsConnection);
+          else void this.voiceAvailability(source, msg.generation);
+        });
+        return;
+      }
       if (msg.command === 'voiceVisible' && !msg.sessionId) { void this.voiceAvailability(source, msg.generation); return; }
       if (!voice) return;
       if (msg.command === 'voiceStart') {
@@ -3546,7 +3557,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       return;
     }
     if (msg.command === 'firstUseAction') {
-      this.deps.firstUse?.action(msg.action, msg.offerId, msg.connectionId, msg.text);
+      this.deps.firstUse?.action(msg.action, msg.offerId, msg.connectionId, msg.text, msg.roleIndex, msg.model);
       return;
     }
     if (msg.command === 'firstUseHandover') {
@@ -3555,15 +3566,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     }
     // v0.9.106 (setup guide, the Owner's Q1): the link under the first-task screen opens the guide, and nothing else.
     if (msg.command === 'firstUseSetupGuide') {
-      if (this.deps.firstUse?.view()?.phase === 'connect') {
-        void Promise.resolve(vscode.window.showQuickPick(['Choose a connection', 'Open the setup guide'], { title: 'More setup options' }))
-          .then(pick => {
-            if (pick === 'Choose a connection') this.deps.firstUse?.action('more-connections');
-            if (pick === 'Open the setup guide') void vscode.commands.executeCommand('unode.setupGuide');
-          });
-      } else {
-        void vscode.commands.executeCommand('unode.setupGuide');
-      }
+      if (this.deps.firstUse?.view()?.active) void vscode.commands.executeCommand('unode.setupGuide');
       return;
     }
     if (msg.command === 'repairAction') {
@@ -3572,7 +3575,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
         || msg.kind === 'grant-path-access' || msg.kind === 'continue-request') {
         void this.runOutcomeRepair(msg.outcomeId, msg.kind, source);
       } else {
-        this.deps.runRepairAction?.(msg.kind);
+        this.deps.runRepairAction?.(msg.kind, this.selectedAgentId);
       }
       return;
     }
@@ -3637,111 +3640,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       return;
     }
     if (msg.command === 'send') {
-      // v0.9.110: any Send ends the suggestion; the one sent is an ordinary message, whatever filled the composer.
-      this.endReplySuggestion('send');
-      this.syncAgents();
-      const agentId = msg.agentId;
-      const text = msg.text.trim();
-      const requestId = msg.requestId;
-      if (requestId !== undefined) {
-        const key = waitingSendKey(source, requestId);
-        if (this.seenSendRequests.has(key)) return;
-        this.seenSendRequests.add(key);
-      }
-      const attachmentInputs = msg.attachments;
-      const reject = (clause: ComposerSendRejection['clause'], reason: string) => {
-        const rejection: ComposerSendRejection = {
-          clause,
-          requestedAgentId: agentId,
-          selectedAgentId: this.selectedAgentId,
-          requestId,
-        };
-        this.deps.onSendRejected?.(rejection);
-        this.postToContainer(source, {
-          command: 'sendRejected',
-          requestId,
-          reason,
-          requestedAgentId: agentId,
-          selectedAgentId: this.selectedAgentId,
-        });
-      };
-      // v0.9.99: cancellation and the intent's single completion are decided here, before anything is handed on.
-      const refusal = this.composerSendRefusal(source, agentId, msg.intentId, msg.stopSeen);
-      if (refusal) {
-        reject(refusal.clause, refusal.reason);
-        return;
-      }
-      if (!text && attachmentInputs.length === 0 && !msg.attachmentErrors?.length) {
-        reject('empty', 'Your message is empty. It was not sent.');
-        return;
-      }
-      if (!this.agentIds.has(agentId)) {
-        reject('unknown-agent', UNKNOWN_AGENT_REASON);
-        return;
-      }
-      const handoffHold = this.deps.handoffAdmissionReason?.(agentId);
-      if (handoffHold) { reject('handoff-held', handoffHold); this.postState(); return; }
-      // The webview names an existing agent. Its selection may have raced a state update from the
-      // other chat surface, but that is not a reason to discard the user's turn. Make the explicit
-      // send authoritative so the accepted bubble remains visible in both shared containers.
-      if (agentId !== this.selectedAgentId) {
-        this.selectedAgentId = agentId;
-        this.deps.draftMirror?.setSelected(agentId);
-        this.loadHistory(agentId);
-        this.deps.onSelectAgent?.(agentId);
-      }
-      // v0.9.96: the Workbench's saved copy of exactly this text is retired once the send is accepted, never before.
-      const accepted = (): ChatWebviewOutboundMessage => {
-        const draftSeq = source === 'workbench' && msg.draftRevision !== undefined
-          ? this.deps.draftMirror?.acceptSend(msg.draftSurface === this.workbenchSurface ? msg.draftSurface : undefined, agentId, msg.draftRevision)
-          : undefined;
-        return { command: 'sendAccepted', requestId, ...(draftSeq !== undefined ? { draftSeq } : {}) };
-      };
-      if (this.runningAgentIds.has(agentId)) {
-        if (!text) {
-          reject('empty', 'A steering message needs text. Your attachments were kept.');
-          return;
-        }
-        // Show the steer in the transcript (the normal send path below does this too). Without it the
-        // box just clears and the steer feels IGNORED even when the backend folds it in.
-        this.append(agentId, { role: 'user', text, ts: new Date().toISOString() });
-        this.deps.interject(agentId, text);
-        // v0.9.99: a message to a working agent carries its text only. Its files are let go of, and the person is told.
-        if (attachmentInputs.length > 0) {
-          for (const input of attachmentInputs) {
-            if (isStagedAttachmentReference(input)) this.attachmentStaging.discard(attachmentScope(source), input.uploadId);
-          }
-          this.postRuntimeNotice(agentId, `${attachmentInputs.map((input) => input.name).join(', ')} ${attachmentInputs.length === 1 ? 'was' : 'were'} `
-            + 'not sent: a message to an agent that is working carries its text only. Attach the files to your next message.');
-        }
-        this.postState();
-        this.postToContainer(source, accepted());
-        return;
-      }
-      // v0.9.99: the files of this message, read from the host's own copies; one that cannot be taken is named.
-      const { attachments, notes } = this.admitComposerAttachments(attachmentScope(source), attachmentInputs, msg.attachmentErrors ?? []);
-      if (!text && attachments.length === 0) {
-        reject('empty', `${notes.join(' ')} Your message had nothing else, so it was not sent.`);
-        return;
-      }
-      const turnEpoch = this.bumpTurnEpoch(agentId);
-      const mode = normalizeChatMode(msg.mode ?? this.modes.get(agentId));
-      this.modes.set(agentId, mode);
-      const task = newTaskRef();
-      this.append(agentId, {
-        role: 'user',
-        text,
-        ts: new Date().toISOString(),
-        turnEpoch,
-        attachments: attachmentMetadata(attachments),
-      }, task);
-      for (const note of notes) this.postRuntimeNotice(agentId, note);
-      if (this.markRunning(agentId)) {
-        this.queueTurnStarted(agentId);
-      }
-      this.deps.send(agentId, text, mode, attachments, turnEpoch, task, 'typed-send');
-      this.postState();
-      this.postToContainer(source, accepted());
+      const admission = this.handleComposerSend(msg, source);
+      if (this.deps.getRepairState) this.sendAdmission = admission;
+      const release = () => { if (this.sendAdmission === admission) this.sendAdmission = undefined; };
+      void admission.then(release, release);
       return;
     }
     if (msg.command === 'jobOutcomeAction') {
@@ -3883,6 +3785,138 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
         .catch(() => undefined)
         .finally(() => this.postState());
       return;
+    }
+  }
+
+  private async handleComposerSend(
+    msg: Extract<ChatWebviewInboundMessage, { command: 'send' }>,
+    source: ChatContainer | undefined,
+  ): Promise<void> {
+    const { agentId, requestId, attachments: attachmentInputs } = msg;
+    const selectedAtReceipt = this.selectedAgentId;
+    const stopSeen = msg.stopSeen ?? (msg.intentId === undefined ? this.stopGeneration : undefined);
+    const previousAdmission = this.sendAdmission;
+    let admitted = false;
+    const reject = (clause: ComposerSendRejection['clause'], reason: string) => {
+      const selectedAgentId = this.selectedAgentId;
+      this.postToContainer(source, { command: 'sendRejected', requestId, reason, requestedAgentId: agentId, selectedAgentId });
+      // Diagnostics must not interfere with the composer's reply.
+      try { this.deps.onSendRejected?.({ clause, requestedAgentId: agentId, selectedAgentId, requestId }); } catch { /* best effort */ }
+    };
+    try {
+      if (requestId !== undefined) {
+        const key = waitingSendKey(source, requestId);
+        if (this.seenSendRequests.has(key)) return;
+        this.seenSendRequests.add(key);
+      }
+      // Keep send admission in arrival order across both chat surfaces. Other commands remain synchronous.
+      if (previousAdmission) await previousAdmission.catch(() => undefined);
+      this.endReplySuggestion('send');
+      this.syncAgents();
+      const text = msg.text.trim();
+      // The webview's readiness can be stale. Check the named agent before admitting a new turn or steer.
+      const readiness = this.agentIds.has(agentId) && this.deps.getRepairState
+        ? await this.deps.getRepairState(agentId)
+        : undefined;
+      // Check cancellation and the current roster after the credential lookup, before consuming the intent.
+      this.syncAgents();
+      const refusal = this.composerSendRefusal(source, agentId, msg.intentId, stopSeen);
+      if (refusal) {
+        reject(refusal.clause, refusal.reason);
+        return;
+      }
+      if (!text && attachmentInputs.length === 0 && !msg.attachmentErrors?.length) {
+        reject('empty', 'Your message is empty. It was not sent.');
+        return;
+      }
+      if (!this.agentIds.has(agentId)) {
+        reject('unknown-agent', UNKNOWN_AGENT_REASON);
+        return;
+      }
+      if (readiness === 'missing-credential') {
+        reject('missing-credential', 'Add an API key to send this. Your draft is kept.');
+        void this.refreshRepairState();
+        return;
+      }
+      const handoffHold = this.deps.handoffAdmissionReason?.(agentId);
+      if (handoffHold) {
+        this.postState();
+        reject('handoff-held', handoffHold);
+        return;
+      }
+      // Send to the named agent, even from a stale composer. Preserve a newer selection made during admission.
+      if (agentId !== this.selectedAgentId && this.selectedAgentId === selectedAtReceipt) {
+        this.selectedAgentId = agentId;
+        this.deps.draftMirror?.setSelected(agentId);
+        this.loadHistory(agentId);
+        this.deps.onSelectAgent?.(agentId);
+      }
+      if (this.runningAgentIds.has(agentId)) {
+        if (!text) {
+          reject('empty', 'A steering message needs text. Your attachments were kept.');
+          return;
+        }
+        this.deps.interject(agentId, text);
+        admitted = true;
+        this.append(agentId, { role: 'user', text, ts: new Date().toISOString() });
+        // v0.9.99: a message to a working agent carries its text only. Its files are let go of, and the person is told.
+        if (attachmentInputs.length > 0) {
+          for (const input of attachmentInputs) {
+            if (isStagedAttachmentReference(input)) this.attachmentStaging.discard(attachmentScope(source), input.uploadId);
+          }
+          this.postRuntimeNotice(agentId, `${attachmentInputs.map((input) => input.name).join(', ')} ${attachmentInputs.length === 1 ? 'was' : 'were'} `
+            + 'not sent: a message to an agent that is working carries its text only. Attach the files to your next message.');
+        }
+        this.postState();
+        return;
+      }
+      // v0.9.99: the files of this message, read from the host's own copies; one that cannot be taken is named.
+      const { attachments, notes } = this.admitComposerAttachments(attachmentScope(source), attachmentInputs, msg.attachmentErrors ?? []);
+      if (!text && attachments.length === 0) {
+        reject('empty', `${notes.join(' ')} Your message had nothing else, so it was not sent.`);
+        return;
+      }
+      const turnEpoch = this.bumpTurnEpoch(agentId);
+      const mode = normalizeChatMode(msg.mode ?? this.modes.get(agentId));
+      this.modes.set(agentId, mode);
+      const task = newTaskRef();
+      // Publish the optimistic transcript and running state once dispatch returns.
+      this.deps.send(agentId, text, mode, attachments, turnEpoch, task, 'typed-send');
+      admitted = true;
+      this.append(agentId, {
+        role: 'user',
+        text,
+        ts: new Date().toISOString(),
+        turnEpoch,
+        attachments: attachmentMetadata(attachments),
+      }, task);
+      for (const note of notes) this.postRuntimeNotice(agentId, note);
+      if (this.markRunning(agentId)) {
+        this.queueTurnStarted(agentId);
+      }
+      this.postState();
+    } catch {
+      if (!admitted) {
+        const intentKey = msg.intentId === undefined ? undefined : waitingSendKey(source, msg.intentId);
+        try {
+          if (intentKey && this.waitingSends.has(intentKey)) this.endWaitingSend(intentKey);
+        } finally {
+          reject('admission-error', 'The message could not be sent. Your draft is kept. Try sending it again.');
+        }
+      }
+    } finally {
+      if (admitted) {
+        // Retire exactly the accepted Workbench draft. Always acknowledge the handoff even if draft bookkeeping fails.
+        let draftSeq;
+        try {
+          if (source === 'workbench' && msg.draftRevision !== undefined) {
+            draftSeq = this.deps.draftMirror?.acceptSend(
+              msg.draftSurface === this.workbenchSurface ? msg.draftSurface : undefined, agentId, msg.draftRevision);
+          }
+        } finally {
+          this.postToContainer(source, { command: 'sendAccepted', requestId, ...(draftSeq !== undefined ? { draftSeq } : {}) });
+        }
+      }
     }
   }
 
@@ -4713,7 +4747,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     const firstUse = this.rosterKnown ? this.deps.firstUse?.view() : undefined;
     const repair = agents.length === 0
       ? (firstUse?.active || (this.deps.firstUse && !this.rosterKnown) ? undefined : 'no-team')
-      : this.repairState;
+      : this.repairState === 'missing-credential' && this.repairStateAgentId !== this.selectedAgentId
+        ? undefined : this.repairState;
     return {
       fileLinkActions: this.fileLinkActions(),
       hostInstanceId: this.hostInstanceId,
@@ -4756,7 +4791,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       inspectorOpen: this.inspectorOpen,
       changedFileGroups: this.changedFileGroups(agents),
       repair,
-      repairCopy: repair ? repairCopyFor(repair) : undefined,
+      repairCopy: repair ? repairCopyFor(repair, agents.find(agent => agent.id === this.selectedAgentId)?.routeLabel) : undefined,
       announcement: this.announcement,
       composerInsertion: this.composerInsertion,
       ...(this.taskHistoryRequest > 0 ? { taskHistoryRequest: this.taskHistoryRequest } : {}),
@@ -5041,7 +5076,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       return;
     }
     const state = this.currentState();
-    this.observeRepairState(state.repair);
+    this.observeRepairState(state.repair, state.repairCopy);
     state.announcement = this.announcement;
     this.publishProjection(this.commitProjection(state), state);
   }
@@ -5062,15 +5097,14 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       : scoped;
   }
 
-  private observeRepairState(repair: ChatRepairState | undefined): void {
+  private observeRepairState(repair: ChatRepairState | undefined, copy: ChatRepairCopy | undefined): void {
     if (!this.repairAnnouncementInitialized) {
       this.repairAnnouncementInitialized = true;
       this.lastRepairForAnnouncement = repair;
       return;
     }
-    if (repair && repair !== this.lastRepairForAnnouncement) {
-      const copy = repairCopyFor(repair);
-      this.queueAnnouncement(`${copy.title}. ${copy.detail}`, 'polite');
+    if (copy && repair !== this.lastRepairForAnnouncement) {
+      this.queueAnnouncement(copy.detail ? `${copy.title}. ${copy.detail}` : copy.title, 'polite');
     }
     this.lastRepairForAnnouncement = repair;
   }
@@ -6130,6 +6164,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
        In the sidebar the dock is display:contents and already reserves no phantom gutter. */
     .composer-dock, .composer-shell { display: contents; }
     .composer-statuses { display: contents; }
+    .credential-repair:not([hidden]) { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; }
+    .credential-repair span { overflow-wrap: anywhere; }
     #composerDock[hidden] { display: none; }
     body.container-workbench .composer-dock {
       display: block; position: fixed; left: 0; right: 0; bottom: 0; width: auto;
@@ -7453,12 +7489,12 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       position: static; width: min(100%, 640px); padding: 0 4px; flex: none;
     }
     body.container-workbench.first-use-task .composer-shell { padding: 0; border: 0; background: none; box-shadow: none; backdrop-filter: none; }
-    body.first-use-task .approval-bar { flex-wrap: wrap; }
+    body.first-use-task .approval-bar,
+    body.container-workbench.first-use-task .composer-shell .approval-bar {
+      justify-content: center; margin: 24px 0 0; padding: 0; border: 0;
+    }
+    body.first-use-task .composer-actions { justify-content: center; width: 100%; margin: 0; }
     .first-use-block { flex: none; width: 100%; max-width: 640px; align-self: center; padding: 12px 4px; text-align: left; overflow-wrap: anywhere; }
-    .fu-hero { display: flex; align-items: center; gap: 12px; }
-    .fu-hero h1 { margin: 0; font-size: 22px; line-height: 1.15; }
-    .first-use-block .fu-hero p { margin: 4px 0 0; color: var(--vscode-descriptionForeground); }
-    .fu-hero img { flex: none; }
     ol.fu-steps {
       --fu-success: var(--vscode-terminal-ansiGreen, var(--vscode-testing-iconPassed, var(--vscode-foreground)));
       display: flex; gap: 8px; margin: 16px 0 20px; padding: 0; list-style: none;
@@ -7493,7 +7529,6 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     }
     @media (max-width: 240px) {
       body.container-workbench.first-use { padding-inline: 8px; }
-      .fu-hero { flex-direction: column; align-items: flex-start; }
       ol.fu-steps, .fu-steps li { gap: 4px; }
       .fu-steps li:not(:last-child)::after { flex-basis: 2px; }
       .fu-step-name { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
@@ -7516,6 +7551,15 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     .fu-card > .fu-note, .first-use-block > .fu-note { margin-block: 6px; }
     .fu-card > h3 { margin: 0; font: inherit; font-weight: 700; }
     .fu-workspace { margin-bottom: 8px; }
+    .fu-overview {
+      display: grid; gap: 8px; margin-block: 14px; overflow-wrap: anywhere;
+    }
+    .first-use-block .fu-overview p { margin: 0; }
+    .fu-overview-fact { display: grid; gap: 2px; min-width: 0; }
+    .fu-overview-fact code { display: block; white-space: pre-wrap; }
+    .fu-overview-command { display: grid; gap: 2px; }
+    .fu-overview-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+    .fu-overview-actions button { max-width: 100%; white-space: normal; }
     .fu-workspace, .fu-grid:not(.fu-workspace + .fu-grid) > :first-child {
       border-color: var(--vscode-focusBorder, var(--vscode-button-background));
     }
@@ -7561,9 +7605,133 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     .fu-row { display: flex; flex-wrap: wrap; align-items: center; min-width: 0; gap: 6px 8px; }
     .first-use-block > .fu-row { margin-block: 8px; }
     .fu-error { color: var(--vscode-errorForeground); }
-    .first-use-block .fu-guide { margin: 10px 0 0; }
+    .first-use-block .fu-guide { margin: 14px 0 0; gap: 6px 10px; }
     .fu-button:focus-visible, .fu-link:focus-visible, .fu-suggestion:focus-visible, .fu-step:focus-visible, #firstUseHeading:focus-visible {
       outline: 1px solid var(--vscode-focusBorder); outline-offset: 2px;
+    }
+    .fu-onboarding { max-width: 800px; }
+    .fu-onboarding h2 { font-size: clamp(20px, 4vw, 34px); line-height: 1.2; margin: 0 0 12px; }
+    .fu-onboarding .fu-back { display: block; margin: 10px 0 18px; }
+    .fu-connect > h2 { margin-bottom: 0; }
+    .fu-connect > .fu-task-summary, .fu-connect > .fu-note:not(.fu-guide) { margin-bottom: 14px; }
+    .fu-task > .fu-note:first-of-type { margin-top: 14px; }
+    .fu-task > .fu-task-link { display: block; margin-top: 10px; }
+    .first-use-block.fu-task > .fu-task-link + .fu-note { margin-top: 10px; }
+    .fu-task-hero {
+      display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 12px;
+      padding: clamp(12px, 4vw, 30px);
+      border: 1px solid var(--vscode-contrastBorder, var(--vscode-panel-border));
+      border-radius: 12px;
+      background: var(--vscode-editorWidget-background);
+      background: linear-gradient(110deg, var(--vscode-editorWidget-background),
+        color-mix(in srgb, var(--vscode-focusBorder) 16%, var(--vscode-editorWidget-background)));
+    }
+    .fu-task-hero h2 { margin: 0; }
+    .fu-task-hero img { flex: none; width: clamp(40px, 12vw, 90px); }
+    .fu-task .fu-suggestion { display: flex; flex-direction: column; align-items: stretch; gap: 10px; }
+    .fu-task .fu-suggestion[aria-pressed="true"] {
+      border-color: var(--vscode-focusBorder);
+      background: var(--vscode-list-hoverBackground);
+    }
+    .fu-art {
+      display: grid; place-items: center; min-height: 72px; border-radius: 6px;
+      border: 1px solid var(--vscode-contrastBorder, transparent);
+      background: var(--vscode-input-background);
+      background: radial-gradient(ellipse, color-mix(in srgb, var(--fu-art-color) 24%, var(--vscode-input-background)), var(--vscode-input-background));
+    }
+    .fu-art-project { --fu-art-color: var(--vscode-textLink-foreground); }
+    .fu-art-bug { --fu-art-color: var(--vscode-terminal-ansiBlue, var(--vscode-textLink-foreground)); }
+    .fu-art-spreadsheet { --fu-art-color: var(--vscode-terminal-ansiGreen, var(--vscode-textLink-foreground)); }
+    .fu-art .fu-icon { width: 40px; height: 40px; }
+    .fu-connect-pane {
+      display: grid; gap: 0; padding: 12px;
+      border: 1px solid var(--vscode-contrastBorder, var(--vscode-panel-border));
+      border-radius: 10px; background: var(--vscode-editorWidget-background);
+    }
+    .fu-connect-group {
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;
+      padding-block: 10px; border-block-end: 1px solid var(--vscode-contrastBorder, var(--vscode-panel-border));
+    }
+    .fu-connect-group h3 { margin: 0; font-size: inherit; }
+    .fu-connect-group:last-child { border-block-end: 0; }
+    .fu-connect-group .fu-row { max-width: 100%; }
+    .fu-connect-copy { min-width: 0; overflow-wrap: anywhere; }
+    .fu-connect-copy h3 { font-size: 16px; }
+    .fu-connect-copy > p { margin: 2px 0 0; }
+    .fu-connect-pane .fu-existing, .fu-connect-pane .fu-connect-detail {
+      border: 1px solid var(--vscode-contrastBorder, var(--vscode-panel-border));
+      border-radius: 6px; padding: 8px; margin-block: 4px;
+    }
+    .fu-key-source { display: block; font-size: 11px; }
+    body.container-workbench.first-use-task .composer-dock { width: min(100%, 800px); }
+    body.first-use-task #firstUseOwnLabel { display: block; margin: 4px 0; font-weight: 600; }
+    body.first-use-task #firstUseOwnLabel[hidden] { display: none; }
+    body.first-use-task #send, .fu-page-action {
+      box-sizing: border-box; width: min(200px, 100%); min-width: 0; height: auto;
+      padding: 9px 12px; font-size: 14px; white-space: normal;
+    }
+    .fu-start .fu-goal { margin-bottom: 14px; overflow-wrap: anywhere; }
+    .fu-start .fu-task-summary { margin-block: 8px 10px; }
+    .fu-start .fu-goal .fu-row { justify-content: space-between; }
+    .fu-start .fu-plan {
+      background: color-mix(in srgb, var(--vscode-focusBorder) 8%, var(--vscode-editorWidget-background));
+    }
+    .fu-start .fu-role {
+      display: grid; grid-template-columns: minmax(105px, 1fr) minmax(0, 2fr) minmax(180px, 1fr);
+      align-items: start; gap: 6px 12px; padding-block: 8px; overflow-wrap: anywhere;
+      border-block-start: 1px solid var(--vscode-contrastBorder, var(--vscode-panel-border));
+    }
+    .fu-start .fu-plan-head { justify-content: space-between; margin-bottom: 8px; }
+    .fu-start .fu-plan-head h3 { margin: 0; }
+    .fu-start .fu-plan-head .fu-link { margin-inline-start: auto; max-width: 100%; text-align: end; }
+    .fu-role-name > strong { display: block; }
+    .first-use-block .fu-role-problem { margin: 0; font-weight: 600; }
+    .fu-role-problem > [aria-hidden] { margin-inline-end: .3em; }
+    .fu-role-actions { justify-content: flex-end; }
+    .fu-start .fu-plan-actions { justify-content: center; align-items: center; margin-top: 14px; }
+    .fu-plan-actions > * { width: min(200px, 100%); }
+    .fu-plan-actions .fu-page-action { text-align: center; }
+    .fu-plan-actions > div > .fu-page-action { width: 100%; }
+    .fu-plan-actions > div > button:disabled { pointer-events: none; }
+    .first-use-block .fu-plan-note { text-align: center; }
+    .fu-role-editor { grid-column: 1 / -1; }
+    .fu-role-editor .fu-role-detail { grid-column: 1 / -1; }
+    .fu-role-editor {
+      display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px;
+      padding: 10px; background: var(--vscode-editorWidget-background);
+      border: 1px solid var(--vscode-contrastBorder, var(--vscode-panel-border)); border-radius: 6px;
+    }
+    .fu-role-editor label { display: grid; gap: 4px; min-width: 0; }
+    .fu-role-editor input, .fu-role-editor select {
+      width: 100%; min-width: 0; box-sizing: border-box; height: calc(1.5em + 12px); font: inherit; padding: 5px;
+      color: var(--vscode-input-foreground); background: var(--vscode-input-background);
+      border: 1px solid var(--vscode-contrastBorder, var(--vscode-input-border, var(--vscode-panel-border)));
+    }
+    .fu-role-editor :is(input, select):focus-visible { outline: 1px solid var(--vscode-focusBorder); outline-offset: 1px; }
+    .fu-start .fu-role-editor .fu-row { grid-column: 1 / -1; justify-content: flex-start; }
+    @media (max-width: 480px) {
+      .fu-start .fu-role, .fu-role-editor { grid-template-columns: minmax(0, 1fr); }
+      .fu-role-actions { justify-content: flex-start; reading-flow: flex-visual; }
+      .fu-role-actions > [data-first-use-action="edit-role"] { order: -1; }
+      .fu-start .fu-plan-actions { flex-direction: column; }
+    }
+    .fu-onboarding .fu-task-summary {
+      display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3;
+      overflow: hidden; overflow-wrap: anywhere; white-space: pre-wrap; line-height: 1.45;
+    }
+    .fu-onboarding button:disabled { opacity: .65; cursor: default; }
+    @media (max-width: 480px) {
+      .fu-task .fu-suggestion { display: grid; grid-template-columns: minmax(30px, 28%) minmax(0, 1fr); align-items: center; }
+      .fu-art { min-height: 44px; }
+      .fu-art .fu-icon { width: 24px; height: 24px; }
+    }
+    @media (max-width: 240px) {
+      .fu-task-hero img { display: none; }
+      .fu-onboarding .fu-step { flex-direction: column; gap: 3px; min-width: 0; }
+      .fu-onboarding .fu-step-name { position: static; width: auto; height: auto; clip-path: none; font-size: 11px; }
+      .fu-onboarding .fu-steps li { flex: 1; justify-content: center; }
+      .fu-onboarding .fu-steps li::after { display: none; }
+      .fu-onboarding .fu-connect-group, .fu-onboarding .fu-connect-group .fu-row { align-items: stretch; flex-direction: column; }
     }
     .fu-notice { margin: 0 0 6px; padding: 6px 8px; border: 1px solid var(--vscode-panel-border); border-radius: 6px; font-size: 12px; }
     .fu-notice .fu-quote { color: var(--vscode-descriptionForeground); overflow-wrap: anywhere; }
@@ -7618,10 +7786,19 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
   <div class="composer-statuses" id="composerStatuses">
     <div class="send-status" id="sendStatus" role="status" aria-live="polite" hidden></div>
     <div class="draft-status" id="draftStatus" role="status" aria-live="polite" hidden></div>
+    <div class="credential-repair" id="credentialRepair" hidden>
+      <span id="credentialRepairText"></span>
+      <button type="button" id="credentialRepairAction" class="fu-button">Open Settings</button>
+    </div>
+    <div class="credential-repair" id="voiceKeyRepair" hidden>
+      <span id="voiceKeyRepairText" role="status"></span>
+      <button id="voiceKeySettings" type="button" class="fu-button" title="Open this provider to save a key.">Open Settings</button>
+    </div>
   </div>
   <div class="fu-notice" id="firstUseNotice" role="status" aria-live="polite" hidden></div>
   <div id="managedPolicyStatus" role="status" aria-live="polite" hidden></div>
   <div class="attachment-chips" id="attachmentChips" hidden></div>
+  <label id="firstUseOwnLabel" for="input" hidden>Your own task</label>
   <div class="composer" id="composer">
     <textarea id="input" placeholder="Message the selected agent" aria-describedby="replySuggestion"></textarea>
     <div id="voiceDraftPreview" aria-hidden="true" hidden><span id="voiceDraftBefore"></span><span id="voiceDraftWords"></span><span id="voiceDraftAfter"></span></div>
@@ -7726,6 +7903,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       if (!document.hidden && awaitingDraftState) vscode.postMessage({ command: 'transcriptSnapshotRequest', page: initialProjection.page, selection: projectionReducer.selection() });
     });
     const sendButton = document.getElementById('send');
+    const firstUseOwnLabel = document.getElementById('firstUseOwnLabel');
+    const credentialRepair = document.getElementById('credentialRepair');
+    const credentialRepairText = document.getElementById('credentialRepairText');
+    const credentialRepairAction = document.getElementById('credentialRepairAction');
     const stopButton = document.getElementById('stop');
     const attachButton = document.getElementById('attach');
     const fileInput = document.getElementById('fileInput');
@@ -10118,9 +10299,10 @@ ${WEBVIEW_TRANSCRIPT_RENDERER_SOURCE}
       // The goal box's cap differs in first use; measure the box again when the mode changes.
       if (wasFirstUse !== !!firstUse) autoGrow();
       // The goal box shows the host's copy of the goal unless this page holds an edit not yet sent to the host.
-      if (firstUse && firstUseDraftTimer === undefined && input.value !== firstUse.text) {
+      const taskText = firstUse?.phase === 'task' && firstUse.taskKind && firstUse.taskKind !== 'own' ? '' : firstUse?.text;
+      if (firstUse && firstUseDraftTimer === undefined && input.value !== taskText) {
 
-        input.value = firstUse.text;
+        input.value = taskText;
         autoGrow();
       }
       applyFirstUseHandover();
@@ -10226,13 +10408,6 @@ ${WEBVIEW_TRANSCRIPT_RENDERER_SOURCE}
       return node;
     }
 
-    function fuCard(title, detail) {
-      const card = document.createElement('div');
-      card.className = 'fu-card';
-      card.append(fuText('h3', title), fuText('p', detail, 'fu-note'));
-      return card;
-    }
-
     function fuIcon(name) {
       const paths = {
         terminal: 'M2 4h20v16H2z M6 9l3 3-3 3m7 0h5',
@@ -10259,25 +10434,12 @@ ${WEBVIEW_TRANSCRIPT_RENDERER_SOURCE}
       return svg;
     }
 
-    function fuChoice(node, icon, title, detail, tag) {
+    function fuChoice(node, icon, title, detail) {
       const copy = document.createElement('span');
       copy.className = 'fu-copy';
       copy.append(fuText('strong', title), fuText('small', detail, 'fu-note'));
       node.textContent = '';
       node.append(fuIcon(icon), copy);
-      if (tag) node.appendChild(fuText('span', tag, 'fu-tag'));
-    }
-
-    function fuSplitCard(icon, title, detail) {
-      const card = document.createElement('div');
-      card.className = 'fu-card fu-split fu-wide';
-      const choice = document.createElement('div');
-      choice.className = 'fu-choice';
-      fuChoice(choice, icon, title, detail);
-      const actions = document.createElement('div');
-      actions.className = 'fu-row';
-      card.append(choice, actions);
-      return { card, actions };
     }
 
     function fuCommand(label, command, style = 'fu-link') {
@@ -10287,159 +10449,502 @@ ${WEBVIEW_TRANSCRIPT_RENDERER_SOURCE}
       return button;
     }
 
-    function firstUseHeader(phase, busy) {
+    function firstUseHeader(phase, busy, taskChosen) {
       const header = document.createElement('header');
-      const hero = document.createElement('div');
-      hero.className = 'fu-hero';
-      const logo = document.createElement('img');
-      logo.src = ${jsonForScript(firstUseLogo)};
-      logo.alt = '';
-      logo.width = logo.height = 56;
-      const welcome = document.createElement('div');
-      welcome.append(fuText('h1', 'Welcome to UnodeAi'), fuText('p', 'An AI team in your editor. 3 quick steps.'));
-      hero.append(logo, welcome);
       const steps = document.createElement('ol');
       steps.className = 'fu-steps';
       steps.setAttribute('aria-label', 'Setup steps');
-      const names = ['Connect', 'Choose a task', 'Start'];
-      const current = ['connect', 'task', 'start'].indexOf(phase);
+      const names = ['Task', 'Connect', 'Start'];
+      const hints = ['Choose a task.', 'Choose how to connect.', 'Review your task and team.'];
+      const current = ['task', 'connect', 'start'].indexOf(phase);
       names.forEach((name, index) => {
         const item = document.createElement('li');
-        const complete = index < current;
-        const step = complete
-          ? fuButton('', index === 0 ? 'change-connection' : 'change-task', 'fu-step')
+        const canGoBack = index < current || (index === 1 && current === 0);
+        const complete = index < current && (index !== 0 || taskChosen);
+        const step = canGoBack
+          ? fuButton('', index === 0 ? 'change-task' : 'change-connection', 'fu-step')
           : fuText('span', '', 'fu-step');
         const number = fuText('span', complete ? '✓' : String(index + 1), 'fu-step-number');
         number.setAttribute('aria-hidden', 'true');
         step.append(number, fuText('span', name, 'fu-step-name'));
-        if (complete) {
-          item.className = 'fu-done';
+        if (complete) item.className = 'fu-done';
+        if (canGoBack) {
           step.disabled = !!busy;
-          step.setAttribute('aria-label', name + ', completed. Go back');
+          step.setAttribute('aria-label', name + (complete ? ', completed' : ''));
         } else {
           item.setAttribute('aria-label', name);
           if (index === current) item.setAttribute('aria-current', 'step');
         }
+        step.title = hints[index];
         item.appendChild(step);
         steps.appendChild(item);
       });
-      header.append(hero, steps);
+      header.appendChild(steps);
       return header;
+    }
+
+    function firstUseBrand() {
+      const logo = document.createElement('img');
+      logo.src = ${jsonForScript(firstUseLogo)};
+      logo.alt = '';
+      return logo;
+    }
+
+    const firstUseTasks = [
+      ['project', 'book', 'Explain this project', 'See the project without connecting.'],
+      ['bug', 'bug', 'Find and fix a bug', 'Investigate a bug and check the fix.'],
+      ['spreadsheet', 'chart', 'Turn a spreadsheet into a slide', 'Make an editable chart from your numbers.'],
+    ];
+
+    function fuAction(label, action, title, style = 'fu-button fu-secondary', fields, accessibleName) {
+      const button = fuButton(label, action, style, fields);
+      button.title = title;
+      if (accessibleName) button.setAttribute('aria-label', accessibleName);
+      return button;
+    }
+
+    function fuStatus(text, urgent = false) {
+      const status = fuText('p', text, urgent ? 'fu-error' : 'fu-note');
+      status.setAttribute('role', urgent ? 'alert' : 'status');
+      return status;
+    }
+
+    function fuGroup(title, buttons, detail) {
+      const row = document.createElement('div');
+      row.className = 'fu-connect-group';
+      const actions = document.createElement('div');
+      actions.className = 'fu-row';
+      actions.append(...buttons);
+      const heading = fuText('h3', title);
+      if (detail) {
+        const copy = fuText('div', '', 'fu-connect-copy');
+        copy.append(heading, detail);
+        row.classList.add('fu-connect-detail');
+        row.append(copy, actions);
+      } else row.append(heading, actions);
+      return row;
     }
 
     function firstUseConnect(section, firstUse) {
       const options = firstUse.connections || [];
+      const keys = ['unode', 'roam', 'openrouter'].map(id => options.find(option => option.id === id)).filter(Boolean);
+      const ready = options.filter(option => option.installCommand ? option.usable
+        : option.status === 'saved' || option.status === 'environment');
+      const preferred = options.find(option => option.preferred && !option.installCommand && !ready.includes(option));
       const clis = options.filter(option => option.installCommand)
         .sort((a, b) => Number(b.status === 'found') - Number(a.status === 'found'));
-      const keys = options.filter(option => ['unode', 'roam', 'openrouter'].includes(option.id));
-      const hasKey = option => option.status === 'saved' || option.status === 'environment';
-      const ready = options.filter(option => !option.installCommand && (hasKey(option) || option.preferred));
-      const found = clis.some(option => option.status === 'found');
-      const connect = (option, icon, detail, tag, wide = false) => {
-        const button = fuButton('', 'connect', 'fu-suggestion fu-choice' + (wide ? ' fu-wide' : ''), { connectionId: option.id });
-        fuChoice(button, icon, 'Use ' + option.label, detail, tag);
-        return button;
-      };
-      const cards = document.createElement('div');
-      cards.className = 'fu-grid';
+      const connection = firstUse.connection?.label || 'this connection';
+      const pane = document.createElement('div');
+      pane.className = 'fu-connect-pane';
+      const withId = (option) => ({ connectionId: option.id });
       const paste = firstUse.pasteKey;
-      if (paste) {
-        const button = fuButton('', 'paste-key', 'fu-suggestion fu-choice fu-wide', { connectionId: paste.id });
-        fuChoice(button, 'key', 'Paste your ' + paste.label + ' key', 'Copied it from the website? Paste it here.');
-        cards.appendChild(button);
-        if (paste.id === 'unode') {
-          const links = document.createElement('div');
-          links.className = 'fu-row fu-wide';
-          links.append(fuButton('Create a key', 'create-key-page', 'fu-link'), fuButton('Add funds', 'add-funds-page', 'fu-link'));
-          cards.appendChild(links);
+      const retry = firstUse.keySaveFailed;
+      const secondary = 'fu-button fu-secondary';
+      const keyLinks = [];
+      const keyPageId = firstUse.keyPageConnectionId;
+      if (keyPageId) keyLinks.push(fuAction('Create a key', 'create-key-page', 'Open the provider’s key page.',
+        secondary, { connectionId: keyPageId }));
+      if (keyPageId === 'unode') keyLinks.push(fuAction('Add funds', 'add-funds-page', 'Open the provider’s funding page.',
+        secondary, { connectionId: keyPageId }));
+      if (ready.length) {
+        const group = fuGroup('Use an existing connection', ready.map(option => {
+          const source = option.installCommand ? 'Ready' : option.status === 'saved' ? 'Saved key' : 'Key from your environment';
+          const button = fuAction('', 'connect', 'Use this connection and return.', secondary, withId(option),
+            'Use ' + option.label + ' (' + source.toLowerCase() + ')');
+          button.append(fuText('strong', option.label), fuText('small', source, 'fu-key-source'));
+          return button;
+        }));
+        group.classList.add('fu-existing');
+        pane.appendChild(group);
+      }
+
+      if (firstUse.checking) pane.appendChild(fuStatus('Checking ' + connection + '…'));
+      if (!firstUse.checking && retry) {
+        const provider = options.find(option => option.id === retry.id)?.label || connection;
+        pane.appendChild(fuGroup(provider, [
+          fuAction('Paste ' + provider + ' key', retry.retryRepair ? 'repair' : 'paste-key',
+            'Reopen the secure key box.', 'fu-button', retry.retryRepair ? undefined : withId(retry)),
+          ...keyLinks,
+        ], fuStatus('We couldn’t save your API key. Paste it again.', true)));
+      } else if (firstUse.connectionCheckFailed) {
+        pane.appendChild(fuGroup(connection, [
+          fuAction('Try again', 'retry-connection', 'Repeat this connection check.', 'fu-button'),
+          ...(paste ? [fuAction('Paste ' + paste.label + ' key', 'paste-key', 'Open the secure key box.', secondary, withId(paste))] : []),
+          ...keyLinks,
+        ], fuStatus(firstUse.error, true)));
+      } else if (paste) {
+        const style = firstUse.canRetryConnection ? secondary : 'fu-button';
+        pane.appendChild(fuGroup(paste.label, [
+          fuAction('Paste ' + paste.label + ' key', 'paste-key', 'Open the secure key box.', style, withId(paste)),
+          ...keyLinks,
+        ], fuStatus(firstUse.openingWebsite ? 'Opening the provider’s website…'
+          : firstUse.error ? 'Paste your API key here.' : 'The provider’s website is open. Paste your API key when you return.')));
+      } else if (!firstUse.checking && !firstUse.error) {
+        const repair = firstUse.repair;
+        const missing = clis.find(option => option.id === firstUse.installCli);
+        if (repair?.cli || missing) {
+          const tool = clis.find(option => option.id === repair?.cli)?.label || missing?.label || connection;
+          const signIn = repair?.kind === 'cli-login';
+          const issue = repair?.cliIssue || (missing ? 'missing' : 'failed');
+          const detail = signIn ? (repair.outside ? 'Run the sign-in command in the terminal, then check again.' : 'Sign in to continue.')
+            : issue === 'missing' ? 'We couldn’t find it on this computer.'
+            : issue === 'version' ? 'Update it to continue.' : 'We couldn’t start it. Choose a program or check again.';
+          const buttons = [];
+          if (signIn && !repair.outside) buttons.push(fuAction('Sign in', 'repair', 'Open the sign-in terminal.', 'fu-button'));
+          if (!signIn && issue !== 'failed') buttons.push(fuAction((issue === 'version' ? 'Update ' : 'Install ') + tool,
+            'cli-instructions', 'Open the official instructions.', 'fu-button'));
+          if (!signIn) buttons.push(fuAction('Choose program…', 'choose-program', 'Choose from the programs on this computer.',
+            issue === 'failed' ? 'fu-button' : secondary));
+          buttons.push(fuAction('Check again', 'check-program', 'Check the current connection.',
+            signIn && repair.outside ? 'fu-button' : secondary));
+          pane.appendChild(fuGroup(tool, buttons, fuStatus(detail)));
+        } else if (repair) {
+          const needsKey = repair.kind === 'set-api-key' || repair.kind === 'unode-onboarding';
+          const needsModel = repair.kind === 'choose-model';
+          const openSettings = repair.kind === 'open-providers';
+          const detail = repair.missingKey ? (repair.outside ? 'Add your API key in Settings, then check again.'
+            : 'Add your ' + connection + ' API key in Settings.')
+            : repair.outside ? 'Check again after reviewing your settings.'
+            : needsKey ? 'Add your ' + connection + ' API key to continue.'
+              : needsModel ? 'Choose a model to continue.'
+                : openSettings ? 'Review your connection in Settings.' : 'We couldn’t connect. Try again.';
+          const buttons = [fuAction(repair.outside ? 'Check again' : needsKey ? 'Paste ' + connection + ' key'
+            : needsModel ? 'Choose a model…' : openSettings ? 'Open Settings' : 'Try again',
+            'repair', repair.outside ? 'Repeat this connection check.' : needsKey ? 'Open the secure key box.'
+              : needsModel ? 'Open the model picker.' : openSettings ? 'Open this provider’s settings.' : 'Repeat this connection check.', 'fu-button')];
+          buttons.push(...keyLinks);
+          pane.appendChild(fuGroup(connection, buttons, fuStatus(detail)));
+        } else if (preferred) {
+          pane.appendChild(fuGroup('Your selected connection', [
+            fuAction(preferred.label, 'connect', 'Check this connection or show its setup.', secondary, withId(preferred),
+              'Set up ' + preferred.label),
+          ]));
         }
       }
-      for (const option of ready) {
-        const detail = option.status === 'saved' ? 'Uses your saved key.'
-          : option.status === 'environment' ? 'Uses the key from your environment.' : 'Uses your preferred connection.';
-        const tag = option.status === 'saved' ? 'Key saved' : option.status === 'environment' ? 'Key found' : '';
-        cards.appendChild(connect(option, 'key', detail, tag, true));
-      }
-      const appendCliCards = () => {
-        for (const option of clis) {
-          const available = option.status === 'found';
-          const button = connect(option, 'terminal',
-            available ? 'Uses your own sign-in and billing.' : 'Not found yet. Shows how to install it.', available ? 'Found' : '');
+
+      pane.append(
+        fuGroup('New here? Sign up', keys.filter(option => option.website && option.id !== 'openrouter').map(option =>
+          fuAction(option.label, 'provider-website', 'Open the provider’s signup page.',
+            option.id === 'unode' && !paste && !retry && !firstUse.repair && !firstUse.installCli && !firstUse.error
+              && !ready.length && !clis.some(cli => cli.status === 'found') ? 'fu-button' : secondary, withId(option),
+            'Sign up for ' + option.label))),
+        fuGroup('I have a key', [
+          ...keys.map(option => fuAction(option.label, 'paste-key', 'Open the secure key box.', secondary, withId(option),
+            'Paste your ' + option.label + ' key')),
+          fuAction('Add my own provider', 'other-service', 'Use another OpenAI-compatible service.', secondary,
+            undefined, 'Add my own provider'),
+        ]),
+        fuGroup('Use a coding tool', clis.map(option => {
+          const button = fuAction(option.label, 'connect', 'Check the tool or show its setup.', secondary, withId(option),
+            'Check or set up ' + option.label);
           button.dataset.cli = option.id;
-          cards.appendChild(button);
+          if (option.status === 'found' && !option.usable) button.appendChild(fuText('small', 'Found', 'fu-key-source'));
+          return button;
+        })),
+      );
+      section.appendChild(pane);
+    }
+
+    let overviewFocusTask = false;
+
+    function renderProjectOverview(section, firstUse) {
+      if (firstUse.taskKind !== 'project' || firstUse.workspace === 'folder') return;
+      const overview = firstUse.overview;
+      const card = fuText('section', '', 'fu-card fu-overview');
+      card.setAttribute('aria-label', 'Project overview');
+      card.setAttribute('aria-live', 'polite');
+      const actions = fuText('div', '', 'fu-overview-actions');
+      const action = (label, name, hint) => actions.appendChild(fuAction(label, name, hint, 'fu-button fu-secondary'));
+      const note = (text) => card.appendChild(fuText('p', text, 'fu-note'));
+      if (!overview) {
+        note('Your task is saved.');
+        action('Show project overview', 'overview-show', 'Read the workspace folder again.');
+      } else if (overview.kind === 'choose') {
+        note('Choose a folder to describe.');
+        action('Choose folder…', 'overview-choose', 'Pick a workspace folder.');
+      } else if (overview.kind === 'loading') {
+        note('Reading ' + overview.folder + '…');
+      } else {
+        const facts = overview.facts;
+        if (facts.kind === 'empty') {
+          note('This folder is empty. You can write your own task.');
+          const own = fuText('button', 'Write your own task', 'fu-button fu-secondary');
+          own.type = 'button';
+          own.addEventListener('click', () => {
+            if (firstUse.phase === 'task') input.focus();
+            else {
+              overviewFocusTask = true;
+              postFirstUseAction('change-task');
+            }
+          });
+          actions.appendChild(own);
+        } else if (facts.kind === 'unreadable') {
+          card.appendChild(fuText('h3', 'Project overview · ' + overview.folder));
+          note('We couldn’t read this folder. You can still choose a task.');
+          action('Try again', 'overview-show', 'Retry the local overview.');
+        } else {
+          renderProjectFacts(card, overview.folder, facts, note);
         }
-        const option = clis.find(option => firstUse.installCli === option.id);
-        if (!option) return;
-        const command = fuText('code', option.installCommand);
-        const copy = fuText('button', 'Copy', 'fu-link');
-        copy.type = 'button';
-        const status = fuText('span', '', 'fu-note');
-        status.setAttribute('role', 'status');
-        copy.addEventListener('click', () => {
-          void writeChatClipboard(option.installCommand).then(
-            () => { status.textContent = 'Copied.'; },
-            () => { status.textContent = 'Could not copy. Select the command to copy it.'; });
-        });
-        const actions = document.createElement('div');
-        actions.className = 'fu-row';
-        actions.append(copy, fuButton('Choose program…', 'choose-program', 'fu-link'),
-          fuButton('Check again', 'check-program', 'fu-button fu-secondary'), status);
-        const instructions = document.createElement('div');
-        instructions.className = 'fu-card fu-wide';
-        instructions.append(fuText('p', 'Run this in a terminal, then choose Check again.'), command, actions);
-        cards.appendChild(instructions);
+        if (firstUse.phase === 'start' && overview.teamFolder) note('The team will work in ' + overview.teamFolder + '.');
+        if (overview.canChoose) action('Choose folder…', 'overview-choose', 'Pick a workspace folder.');
+      }
+      if (actions.children.length) card.appendChild(actions);
+      section.appendChild(card);
+    }
+
+    function renderProjectFacts(card, folder, facts, note) {
+      const labels = [['Word file', 'Word files'], ['spreadsheet', 'spreadsheets'], ['slide file', 'slide files']];
+      const counts = facts.office.flatMap((count, index) => count ? [count + ' ' + labels[index][count === 1 ? 0 : 1]] : []);
+      if (!facts.description && !facts.folders.length && !facts.commands.length && !counts.length) {
+        card.appendChild(fuText('p', facts.partial
+          ? 'No description or start commands found in the first 160 items checked.'
+          : 'No description or start commands found.'));
+        return;
+      }
+      card.appendChild(fuText('h3', 'Project overview · ' + folder));
+      const fact = (label, value) => {
+        const row = fuText('div', '', 'fu-overview-fact');
+        row.append(fuText('strong', label), ...value);
+        card.appendChild(row);
       };
-      const have = fuSplitCard('key', 'I have a key', 'Choose the service, then paste your key.');
-      const setup = fuSplitCard('plus', 'New here? Set up a provider', 'Opens its website: sign up, add funds, copy your key.');
-      for (const option of keys) {
-        have.actions.appendChild(fuButton(option.label, 'paste-key', 'fu-button fu-secondary', { connectionId: option.id }));
-        if (option.website) setup.actions.appendChild(fuButton(option.label, 'provider-website', !options.some(hasKey) && !found && option.id === 'unode'
-          ? 'fu-button' : 'fu-button fu-secondary', { connectionId: option.id }));
+      if (facts.description) fact('Description (' + facts.description.source + ')', [fuText('span', facts.description.text)]);
+      if (facts.folders.length) fact('Folders (top level)', [fuText('span', facts.folders.join(', '))]);
+      if (facts.commands.length) {
+        fact('Start commands (' + facts.commands[0].source + ')', facts.commands.map(command => {
+          const row = fuText('div', '', 'fu-overview-command');
+          row.append(fuText('code', command.invocation), fuText('code', command.text, 'fu-note'));
+          return row;
+        }));
       }
-      setup.actions.appendChild(fuButton('Other service…', 'other-service', 'fu-link'));
-      if (found) appendCliCards();
-      cards.append(...(ready.length || found ? [have.card, setup.card] : [setup.card, have.card]));
-      if (!found) appendCliCards();
-      section.appendChild(cards);
-      if (firstUse.checking) {
-        const checking = fuText('p', 'Checking ' + (firstUse.connection ? firstUse.connection.label : 'the connection') + '…', 'fu-note');
-        checking.setAttribute('role', 'status');
-        section.appendChild(checking);
-      }
-      if (firstUse.repair && !firstUse.checking && !paste && !firstUse.installCli) {
-        const card = fuCard(firstUse.repair.title, firstUse.repair.detail);
-        card.className = 'fu-card fu-repair';
-        if (Array.isArray(firstUse.repair.steps) && firstUse.repair.steps.length) {
-          const steps = document.createElement('ol');
-          for (const step of firstUse.repair.steps) steps.appendChild(fuText('li', step));
-          card.appendChild(steps);
-        }
-        const actions = document.createElement('div');
-        actions.className = 'fu-row';
-        actions.appendChild(fuButton(firstUse.repair.actionLabel, 'repair', 'fu-button'));
-        if (firstUse.unodeKeyLinks) actions.append(fuButton('Create a key', 'create-key-page', 'fu-link'), fuButton('Add funds', 'add-funds-page', 'fu-link'));
-        card.appendChild(actions);
-        section.appendChild(card);
-      }
+      if (counts.length) card.appendChild(fuText('p', counts.join(', ')));
+      if (facts.partial) note('Counts show only the first 160 items checked.');
     }
 
     let renderedFirstUsePhase;
+    let firstUseRoleFocus;
+    function firstUseRoleButton(row, label, action, hint, className, fields) {
+      const button = fuText('button', label, className || 'fu-link');
+      button.type = 'button';
+      button.title = hint;
+      button.dataset.firstUseAction = action;
+      button.dataset.roleIndex = String(row.roleIndex);
+      button.setAttribute('aria-label', label + ' for ' + row.label);
+      button.addEventListener('click', () => {
+        if (button.disabled) return;
+        firstUseRoleFocus = row.roleIndex;
+        postFirstUseAction(action, { roleIndex: row.roleIndex, ...(fields ? fields() : {}) });
+      });
+      return button;
+    }
+
+    function renderFirstUseRoleEditor(row, editor, defaultId) {
+      const panel = document.createElement('div');
+      panel.className = 'fu-role-editor';
+      const connection = document.createElement('select');
+      const model = document.createElement('input');
+      model.type = 'text';
+      model.maxLength = 512;
+      model.placeholder = 'Enter a model';
+      connection.setAttribute('aria-label', 'Connection for ' + row.label);
+      model.setAttribute('aria-label', 'Model for ' + row.label);
+      if (editor.connectionId && !editor.connections.some(choice => choice.id === editor.connectionId)) {
+        const unavailable = fuText('option', 'Unavailable connection');
+        unavailable.value = editor.connectionId;
+        unavailable.disabled = true;
+        connection.appendChild(unavailable);
+      }
+      for (const choice of editor.connections) {
+        const option = fuText('option', choice.label);
+        option.value = choice.id;
+        connection.appendChild(option);
+      }
+      connection.value = editor.connectionId;
+      model.value = editor.model;
+      const connectionLabel = fuText('label', '');
+      connectionLabel.append(fuText('span', 'Connection'), connection);
+      const modelLabel = fuText('label', '');
+      modelLabel.append(fuText('span', 'Model'), model);
+      const tools = fuText('div', '', 'fu-row');
+      const actions = fuText('div', '', 'fu-row');
+      const fields = () => ({ connectionId: connection.value, model: model.value.trim() });
+      const apply = firstUseRoleButton(row, 'Apply', 'role-apply', 'Save this role on the plan.', 'fu-button', fields);
+      const browse = firstUseRoleButton(row, 'Browse models…', 'role-browse', 'Open model choices for this connection.', 'fu-link', fields);
+      const reason = fuText('small', '', 'fu-note fu-role-detail');
+      reason.id = 'fu-role-edit-status-' + row.roleIndex;
+      apply.setAttribute('aria-describedby', reason.id);
+      const update = () => {
+        const available = editor.connections.some(choice => choice.id === connection.value);
+        apply.disabled = !available || (!!connection.value && !model.value.trim());
+        browse.disabled = !available || !(connection.value || defaultId);
+        reason.textContent = !available ? 'Choose an available connection.' :
+          apply.disabled ? 'Enter a model or browse models.' : '';
+        apply.title = reason.textContent || 'Save this role on the plan.';
+        reason.hidden = !reason.textContent;
+      };
+      const resetModel = () => {
+        model.value = editor.connections.find(choice => choice.id === connection.value)?.model || '';
+        update();
+      };
+      connection.addEventListener('change', resetModel);
+      model.addEventListener('input', () => {
+        if (!connection.value && defaultId) connection.value = defaultId;
+        update();
+      });
+      tools.append(firstUseRoleButton(row, 'Connect another…', 'role-connect', 'Set up another connection for this role.', 'fu-link', fields), browse);
+      actions.append(apply, firstUseRoleButton(row, 'Cancel', 'role-cancel', 'Return to the plan with the prior choice.'));
+      panel.append(connectionLabel, modelLabel, tools, reason, actions);
+      update();
+      return { panel, connection };
+    }
+
+    function renderFirstUseStart(section, firstUse, busy) {
+      const focusTargets = new Map();
+      const secondary = 'fu-button fu-secondary';
+      const goal = fuText('div', '', 'fu-goal');
+      const task = fuText('div', '', 'fu-row');
+      task.append(fuText('small', 'Your task', 'fu-note'),
+        fuAction('Change task', 'change-task', 'Open Task with this goal.', 'fu-link'));
+      const fallback = fuText('div', '', 'fu-row');
+      const roles = firstUse.roles || [];
+      const defaultMissing = firstUse.defaultMissing;
+      const defaultLabel = firstUse.connection?.label;
+      const needsConnection = defaultMissing && firstUse.teamBlocked && firstUse.teamBlocked === firstUse.soloBlocked
+        && firstUse.workspace !== 'folder' && !firstUse.roleEditor;
+      const summary = fuText('strong', firstUse.text.trim(), 'fu-task-summary');
+      summary.title = summary.textContent;
+      goal.append(task, summary);
+      if (!needsConnection) {
+        fallback.append(fuText('span', 'Default connection' + (defaultLabel && !defaultMissing ? ' · ' + defaultLabel : ''), 'fu-note'),
+          fuAction('Change', 'change-connection', 'Open Connect for the default.', 'fu-link'));
+        goal.appendChild(fallback);
+      }
+      section.appendChild(goal);
+      renderProjectOverview(section, firstUse);
+      const plan = fuText('div', '', 'fu-card fu-plan');
+      const planHead = fuText('div', '', 'fu-row fu-plan-head');
+      planHead.appendChild(fuText('h3', 'Starter Team'));
+      if (firstUse.canMixConnections && !busy && !firstUse.roleEditor) {
+        planHead.appendChild(fuAction('Use my other connections too', 'mix-connections',
+          'Use your other connections for roles you have not set.', 'fu-link'));
+      }
+      plan.appendChild(planHead);
+      const roleDescriptions = {
+        pm: 'Your main contact.', generalist: 'Does the work.', reviewer: 'Checks the work.', solo: 'Works alone, outside the team.',
+      };
+      const hasOverrides = roles.some(row => row.usesDefault === false);
+      const status = busy ? firstUse.roleBrowsing ? 'Choosing a model…'
+        : firstUse.checking ? 'Checking your connections…' : 'Starting your task…' : '';
+      const teamReason = status || firstUse.teamBlocked;
+      const soloReason = status || firstUse.soloBlocked;
+      for (const row of roles) {
+        const item = fuText('div', '', 'fu-role');
+        item.setAttribute('role', 'group');
+        const problem = needsConnection && row.usesDefault ? '' : row.problem;
+        item.setAttribute('aria-label', row.label + (row.usesDefault ? ', uses default' : '') + (row.problem ? '. ' + row.problem : ''));
+        const name = fuText('div', '', 'fu-role-name');
+        name.appendChild(fuText('strong', row.label));
+        if (problem) {
+          const note = fuText('p', '', 'fu-error fu-role-problem');
+          const sign = fuText('span', '!');
+          sign.setAttribute('aria-hidden', 'true');
+          note.append(sign, fuText('span', row.problemSummary || problem));
+          name.appendChild(note);
+        }
+        name.appendChild(fuText('small', roleDescriptions[row.roleKey], 'fu-note'));
+        const assignment = fuText('div', '');
+        if (row.connectionLabel) {
+          assignment.appendChild(fuText('span', row.connectionLabel, 'fu-tag'));
+          if (row.model) assignment.append(fuText('span', ' · '), fuText('code', row.model));
+        }
+        if (hasOverrides && row.usesDefault) assignment.appendChild(fuText('small', 'Uses default', 'fu-note'));
+        if (row.unchecked) assignment.appendChild(fuText('small', 'Connection will be checked at Start.', 'fu-note'));
+        const rowActions = fuText('div', '', 'fu-row fu-role-actions');
+        const repairStyle = !busy && row.problem && row.problem === teamReason && row.problem === soloReason ? 'fu-button' : secondary;
+        if (row.repair === 'trust') {
+          const trust = fuCommand('Manage Workspace Trust', 'firstUseManageTrust', 'fu-link');
+          trust.title = 'Review trust for this folder in VS Code.';
+          trust.setAttribute('aria-label', 'Manage Workspace Trust for ' + row.label);
+          rowActions.appendChild(trust);
+        } else if (row.repair === 'model') {
+          rowActions.appendChild(firstUseRoleButton(row, 'Choose a model…', 'role-repair', 'Open this role’s model choices.', repairStyle));
+        } else if (row.repair && problem) {
+          rowActions.appendChild(firstUseRoleButton(row, 'Fix connection', 'role-repair', 'Open Connect for this choice.', repairStyle));
+        }
+        const edit = firstUseRoleButton(row, 'Edit', 'edit-role', 'Edit this role here.');
+        edit.setAttribute('aria-expanded', String(firstUse.roleEditor?.roleIndex === row.roleIndex));
+        rowActions.appendChild(edit);
+        focusTargets.set(row.roleIndex, edit);
+        item.append(name, assignment, rowActions);
+        if (firstUse.roleEditor?.roleIndex === row.roleIndex) {
+          const editor = renderFirstUseRoleEditor(row, firstUse.roleEditor, firstUse.plan?.connectionId);
+          focusTargets.set(row.roleIndex, editor.connection);
+          item.appendChild(editor.panel);
+        }
+        plan.appendChild(item);
+      }
+      section.appendChild(plan);
+      const options = fuText('div', '', 'fu-row fu-plan-actions');
+      const sharedReason = teamReason && teamReason === soloReason;
+      const begin = (label, action, hint, blocked, primary) => {
+        const control = fuText('div', '');
+        control.title = blocked || hint;
+        const button = fuButton(label, action, 'fu-button fu-page-action' + (primary ? '' : ' fu-secondary'),
+          { offerId: firstUse.startOfferId });
+        button.title = control.title;
+        button.disabled = !!blocked;
+        if (blocked) button.setAttribute('aria-describedby', sharedReason ? 'fu-start-blocked' : 'fu-' + action + '-blocked');
+        control.appendChild(button);
+        return control;
+      };
+      if (needsConnection) {
+        options.appendChild(fuAction('Connect an AI', 'change-connection', 'Open the default connection setup.', 'fu-button fu-page-action'));
+        section.appendChild(options);
+        section.appendChild(fuText('p', 'Choose a default connection to continue.', 'fu-note fu-plan-note'));
+        return focusTargets;
+      }
+      options.append(begin('Start with a team', 'start-team', 'Start this task with the team shown.', teamReason, !teamReason),
+        begin('Start with one agent', 'start-solo', 'Start this task with Solo.', soloReason, !!teamReason && !soloReason));
+      section.appendChild(options);
+      const showReason = (text, id) => {
+        const note = fuStatus(text);
+        note.classList.add('fu-plan-note');
+        note.id = id;
+        section.appendChild(note);
+      };
+      if (sharedReason) {
+        showReason(teamReason, 'fu-start-blocked');
+      } else {
+        if (teamReason) showReason('Team: ' + teamReason, 'fu-start-team-blocked');
+        if (soloReason) showReason('One agent: ' + soloReason, 'fu-start-solo-blocked');
+      }
+      section.appendChild(fuText('p', 'A team uses more model calls than one agent.', 'fu-note fu-plan-note'));
+      return focusTargets;
+    }
+
     function renderFirstUseBlock(firstUse) {
       if (state.firstUseInWorkbench) {
         if (firstUseBlockKey === 'workbench' && transcript.firstChild?.className === 'first-use-block') return;
         const section = document.createElement('section');
         section.className = 'first-use-block';
-        section.append(fuText('p', 'Setup is open in the Workbench.', 'fu-note'),
+        section.append(fuText('p', 'Setup is open in Workbench.', 'fu-note'),
           fuCommand('Show Workbench', 'firstUseShowWorkbench', 'fu-button fu-secondary'));
         transcript.replaceChildren(section);
         firstUseBlockKey = 'workbench';
         return;
       }
-      const busy = firstUse.starting || firstUse.checking;
-      const key = JSON.stringify([firstUse.phase, firstUse.connection, firstUse.repair, firstUse.error, firstUse.returning,
-        firstUse.suggestions, firstUse.checking, firstUse.starting, firstUse.connections, firstUse.unodeKeyLinks,
-        firstUse.pasteKey, firstUse.installCli, firstUse.workspace, firstUse.startOfferId]);
-      if (key === firstUseBlockKey && transcript.firstChild && transcript.firstChild.className === 'first-use-block') return;
+      const busy = firstUse.starting || firstUse.checking || firstUse.roleBrowsing;
+      const taskReturn = firstUse.connectReturn;
+      const taskChosen = !!firstUse.taskKind && !!firstUse.text.trim()
+        && (firstUse.phase !== 'connect' || taskReturn?.kind !== 'task' || taskReturn.resume === true);
+      const key = JSON.stringify([firstUse.phase, taskChosen, firstUse.taskKind, firstUse.savedOwnTask, firstUse.connectionReady,
+        firstUse.phase === 'task' ? !!firstUse.text.trim() : firstUse.text, firstUse.connection, firstUse.hasUsableConnection,
+        firstUse.repair, firstUse.error, firstUse.returning,
+        firstUse.suggestions, firstUse.checking, firstUse.starting, firstUse.roleBrowsing, firstUse.connections, firstUse.keyPageConnectionId,
+        firstUse.pasteKey, firstUse.openingWebsite, firstUse.installCli, firstUse.keySaveFailed, firstUse.canRetryConnection,
+        firstUse.connectionCheckFailed,
+        firstUse.workspace, firstUse.startOfferId, firstUse.connectReturn, firstUse.roles, firstUse.roleEditor,
+        firstUse.teamBlocked, firstUse.soloBlocked, firstUse.overview]);
+      if (key === firstUseBlockKey && transcript.firstChild?.className.startsWith('first-use-block')) return;
       const active = document.activeElement;
       const focusWasInside = !!active && transcript.contains(active) && active !== transcript;
       const phaseChanged = renderedFirstUsePhase !== firstUse.phase;
@@ -10447,102 +10952,140 @@ ${WEBVIEW_TRANSCRIPT_RENDERER_SOURCE}
       firstUseBlockKey = key;
       const section = document.createElement('section');
       section.className = 'first-use-block';
+      section.className += ' fu-onboarding fu-' + firstUse.phase;
       section.setAttribute('aria-label', 'Your first task');
-      section.appendChild(firstUseHeader(firstUse.phase, busy));
+      section.appendChild(firstUseHeader(firstUse.phase, busy, taskChosen));
       if (firstUse.returning) {
         const back = document.createElement('div');
         back.className = 'fu-card';
-        const load = fuButton(firstUse.returning.label, 'load-team', 'fu-button', { offerId: firstUse.returning.id });
+        const load = fuButton(firstUse.returning.label, 'load-team', firstUse.phase === 'start' ? 'fu-button fu-secondary' : 'fu-button', { offerId: firstUse.returning.id });
         const other = fuButton('Other saved teams…', 'other-teams', 'fu-link');
+        load.title = 'Load ' + firstUse.returning.label.replace(/^Load your team: /, '') + '.';
+        other.title = 'Choose a saved team.';
         load.disabled = other.disabled = !!busy;
-        back.append(load, fuText('p', firstUse.returning.detail, 'fu-note'), other);
+        back.append(fuText('p', 'Use a team you saved before.', 'fu-note'), load, other);
         section.appendChild(back);
       }
       const heading = fuText('h2', firstUse.phase === 'connect' ? 'Choose your AI'
-        : firstUse.phase === 'task' ? 'What should we do first?' : 'Ready to start');
+        : firstUse.phase === 'task' ? 'What should we do first?'
+          : firstUse.teamBlocked && firstUse.soloBlocked && !firstUse.roleEditor ? 'Almost ready' : 'Ready to start');
       heading.id = 'firstUseHeading';
       heading.tabIndex = -1;
-      section.appendChild(heading);
+      if (firstUse.phase === 'task') {
+        const hero = document.createElement('div');
+        hero.className = 'fu-task-hero';
+        hero.append(heading, firstUseBrand());
+        section.appendChild(hero);
+      } else section.appendChild(heading);
       if (firstUse.workspace) {
         const missing = firstUse.workspace === 'folder';
-        const card = fuCard(missing ? 'Open a project folder' : 'Trust this folder',
-          missing ? 'Open the folder where you want the agents to work.' : 'Trust the folder to let agents work in it.');
-        card.classList.add('fu-workspace');
-        card.appendChild(fuCommand(missing ? 'Open Folder' : 'Manage Workspace Trust',
-          missing ? 'firstUseOpenFolder' : 'firstUseManageTrust', 'fu-button'));
+        const card = document.createElement('div');
+        card.className = 'fu-card fu-workspace';
+        card.appendChild(fuText('p', missing ? 'Open a folder for this task.'
+          : 'This folder is in Restricted Mode. You can view the project overview.'));
+        const command = fuCommand(missing ? 'Open Folder' : 'Manage Workspace Trust',
+          missing ? 'firstUseOpenFolder' : 'firstUseManageTrust', firstUse.phase === 'start' ? 'fu-button fu-secondary' : 'fu-button');
+        command.title = missing ? 'Choose a folder in VS Code.' : 'Review trust for this folder in VS Code.';
+        command.addEventListener('click', flushFirstUseDraft, { capture: true });
+        if (missing && firstUse.text.trim()) {
+          const copy = fuText('button', 'Copy task', 'fu-link');
+          copy.type = 'button';
+          copy.title = 'Copy your task to the clipboard.';
+          const status = fuStatus('');
+          copy.addEventListener('click', () => {
+            const text = firstUse.phase === 'task' && firstUse.taskKind === 'own' ? input.value : firstUse.text;
+            void writeChatClipboard(text).then(
+              () => { status.textContent = 'Task copied.'; },
+              () => { status.textContent = 'We couldn’t copy your task. Try again.'; });
+          });
+          card.append(fuText('p', 'Copy task before opening a folder.', 'fu-note'), copy, status);
+        }
+        card.appendChild(command);
         section.appendChild(card);
       }
-      if (firstUse.phase === 'connect') firstUseConnect(section, firstUse);
+      if (firstUse.phase === 'connect') {
+        const toPlan = firstUse.connectReturn && firstUse.connectReturn.kind !== 'task';
+        const back = fuAction(toPlan ? 'Back to team plan' : 'Back to task', 'back', 'Return with your choices saved.', 'fu-link fu-back');
+        section.appendChild(back);
+        if (firstUse.text.trim()) {
+          const taskLabel = firstUseTasks.find(([kind]) => kind === firstUse.taskKind)?.[2] || firstUse.text.trim();
+          const summary = fuText('p', 'Your task · ' + taskLabel, 'fu-task-summary');
+          summary.title = taskLabel;
+          section.appendChild(summary);
+        }
+        if (firstUse.savedOwnTask) section.appendChild(fuText('p', 'Your own task is saved on the Task page.', 'fu-note'));
+        renderProjectOverview(section, firstUse);
+        firstUseConnect(section, firstUse);
+      }
       if (firstUse.phase === 'task') {
-        if (firstUse.connection?.note) section.appendChild(fuText('p', firstUse.connection.note, 'fu-note'));
-        const choices = [
-          ['book', 'Explain this project', 'See how it is organised and where to start.'],
-          ['bug', 'Find and fix a bug', 'Get the fix and how it was checked.'],
-          ['chart', 'Turn a spreadsheet into a slide', 'Get an editable chart from your numbers.'],
-        ];
         const list = document.createElement('ul');
         list.className = 'fu-suggestions fu-grid';
         list.setAttribute('aria-label', 'Suggestions');
-        for (const [index, suggestion] of (firstUse.suggestions || []).slice(0, 3).entries()) {
+        for (const [kind, icon, title, detail] of firstUseTasks.slice(0, firstUse.suggestions?.length ?? 0)) {
           const item = document.createElement('li');
-          const fill = fuText('button', '', 'fu-suggestion fu-choice');
-          fill.type = 'button';
-          fuChoice(fill, ...choices[index]);
-          fill.addEventListener('click', () => {
-            input.value = suggestion;
-            autoGrow();
-            chooseFirstUseTask();
-          });
+          const fill = fuAction('', 'choose-' + kind, detail, 'fu-suggestion');
+          const art = fuText('span', '', 'fu-art fu-art-' + kind);
+          art.setAttribute('aria-hidden', 'true');
+          art.appendChild(fuIcon(icon));
+          const copy = fuText('span', '', 'fu-copy');
+          copy.append(fuText('strong', title), fuText('small', detail, 'fu-note'));
+          fill.append(art, copy);
+          fill.setAttribute('aria-pressed', String(firstUse.taskKind === kind));
           item.appendChild(fill);
           list.appendChild(item);
         }
         section.appendChild(list);
-      }
-      if (firstUse.phase === 'start') {
-        const goal = document.createElement('div');
-        goal.className = 'fu-goal';
-        goal.append(fuText('small', 'Your task', 'fu-note'), fuText('strong', firstUse.text.trim()));
-        section.append(goal, fuText('p', 'Connection: ' + (firstUse.connection ? firstUse.connection.label : ''), 'fu-note'));
-        if (firstUse.connection?.note) section.appendChild(fuText('p', firstUse.connection.note, 'fu-note'));
-        const options = document.createElement('div');
-        options.className = 'fu-row';
-        const team = fuButton('Start with a team', 'start-team', 'fu-button', { offerId: firstUse.startOfferId });
-        const solo = fuButton('Start with one agent', 'start-solo', 'fu-button fu-secondary', { offerId: firstUse.startOfferId });
-        team.disabled = solo.disabled = !!busy;
-        options.append(team, solo);
-        const manager = document.createElement('div');
-        manager.className = 'fu-main-contact fu-choice';
-        fuChoice(manager, 'chat', 'With a team, talk to the Project Manager',
-          'Say what you want. It plans the work, brings in the others and reports back to you.');
-        section.append(options, manager,
-          fuText('p', 'A team uses more model calls than one agent.', 'fu-note'));
-        const edit = fuButton('Change task', 'change-task', 'fu-link');
-        const custom = fuButton('Custom team…', 'custom-team', 'fu-link');
-        edit.disabled = custom.disabled = !!busy;
-        const other = document.createElement('div');
-        other.className = 'fu-row';
-        other.append(edit, custom);
-        section.appendChild(other);
-        if (firstUse.starting) {
-          const starting = fuText('p', 'Creating the agents and sending your task…', 'fu-note');
-          starting.setAttribute('role', 'status');
-          section.appendChild(starting);
+        renderProjectOverview(section, firstUse);
+        if (firstUse.savedOwnTask) {
+          const restore = fuAction('Restore my task', 'restore-own-task', 'Put your saved text back in the task box.', 'fu-link fu-task-link');
+          restore.addEventListener('click', () => input.focus());
+          section.append(fuStatus('Your own task is saved.'), restore);
+        }
+        if (firstUse.checking) section.appendChild(fuStatus('Checking your connections…'));
+        if (firstUse.error) {
+          section.appendChild(fuAction('Choose a connection', 'change-connection', 'Open Connect with this task.', 'fu-link fu-task-link'));
+        } else {
+          if (firstUse.connectionReady) section.appendChild(fuStatus(firstUse.connectionReady + ' is ready.'));
+          else if (!firstUse.hasUsableConnection && !firstUse.checking) {
+            section.appendChild(fuText('p', 'Connect an AI when you’re ready.', 'fu-note'));
+          }
+          section.appendChild(fuAction('Connect your AI first', 'change-connection', 'Open connection setup.', 'fu-link fu-task-link'));
         }
       }
-      if (firstUse.error) {
-        const error = fuText('p', firstUse.error, 'fu-error');
-        error.setAttribute('role', 'alert');
-        section.appendChild(error);
+      const roleFocus = firstUse.phase === 'start' ? renderFirstUseStart(section, firstUse, busy) : undefined;
+      if (firstUse.error && !firstUse.connectionCheckFailed) {
+        section.appendChild(fuStatus(firstUse.error, true));
+        if (firstUse.canRetryConnection) {
+          section.appendChild(fuAction('Try again', 'retry-connection', 'Repeat this connection check.', 'fu-button'));
+        }
       }
       // v0.9.106 (setup guide, the Owner's Q1): the footer opens setup options without advancing a step.
-      const guide = document.createElement('p');
-      guide.className = 'fu-note fu-guide';
+      const guide = document.createElement('div');
+      guide.className = 'fu-note fu-guide fu-row';
       const guideLink = fuCommand('More setup options', 'firstUseSetupGuide');
+      guideLink.title = 'Open the Setup Guide.';
       guideLink.dataset.setupGuide = 'open';
+      guide.appendChild(fuAction('Custom team…', 'custom-team', 'Open the team builder.', 'fu-link'));
       guide.appendChild(guideLink);
       section.appendChild(guide);
+      if (busy) section.querySelectorAll('button, input, select').forEach(control => { control.disabled = true; });
       transcript.replaceChildren(section);
-      if ((phaseChanged && (focusWasInside || active === input)) || focusWasInside) heading.focus();
+      if (overviewFocusTask && firstUse.phase === 'task') {
+        overviewFocusTask = false;
+        updateComposer();
+        input.focus();
+        return;
+      }
+      if (roleFocus && !busy) {
+        const index = firstUse.roleEditor?.roleIndex ?? firstUseRoleFocus;
+        firstUseRoleFocus = undefined;
+        const target = roleFocus.get(index);
+        if (target && (phaseChanged || focusWasInside || index !== undefined)) {
+          target.focus();
+          return;
+        }
+      }
+      if (focusWasInside || (phaseChanged && active === input)) heading.focus();
     }
 
     function repairCard(kind) {
@@ -12429,29 +12972,40 @@ ${WEBVIEW_TRANSCRIPT_RENDERER_SOURCE}
       if (awaitingDraftState) { input.disabled = sendButton.disabled = agentSelect.disabled = true; return; }
       const repair = state.repair;
       const firstUse = typeof firstUseState === 'function' ? firstUseState() : null;
+      const missingKey = repair === 'missing-credential';
+      credentialRepair.hidden = !missingKey || !!firstUse;
+      if (!credentialRepair.hidden) {
+        credentialRepairText.textContent = state.repairCopy.title;
+        credentialRepairAction.title = state.repairCopy.actionTitle;
+      }
       if (firstUse) {
         const canChooseTask = firstUse.phase === 'task' && !state.firstUseInWorkbench;
-        input.disabled = !canChooseTask;
-        sendButton.disabled = !canChooseTask;
+        const keepSuggestion = !input.value && !!firstUse.taskKind && firstUse.taskKind !== 'own';
+        firstUseOwnLabel.hidden = !canChooseTask;
+        input.disabled = !canChooseTask || !!firstUse.checking;
+        sendButton.disabled = input.disabled || (!input.value.trim() && !keepSuggestion);
         sendButton.hidden = !canChooseTask;
         input.hidden = !canChooseTask;
-        sendButton.textContent = '↑';
-        sendButton.title = 'Continue to Start';
-        sendButton.setAttribute('aria-label', 'Continue to Start');
+        sendButton.textContent = 'Continue';
+        sendButton.title = firstUse.checking ? 'Checking your connections…'
+          : keepSuggestion ? 'Continue with the selected task.'
+            : input.value.trim() ? 'Keep this task and continue.' : 'Choose a task or write your own.';
+        sendButton.setAttribute('aria-label', sendButton.textContent);
         stopButton.hidden = true;
         steerHint.hidden = true;
-        input.placeholder = 'Or write your own task and press Enter';
+        input.placeholder = 'Write or edit your task.';
         input.setAttribute('aria-label', 'Your own task');
         return;
       }
+      firstUseOwnLabel.hidden = true;
       if (input.hidden) input.hidden = false;
       if (sendButton.hidden) sendButton.hidden = false;
-      const disabled = !state.selectedAgentId || !!repair;
+      const disabled = !state.selectedAgentId || (!!repair && !missingKey);
       const running = state.runningAgentIds.includes(state.selectedAgentId);
       const agent = state.agents.find((agent) => agent.id === state.selectedAgentId);
       const canSteer = agent?.canSteer !== false;
       input.disabled = disabled;
-      sendButton.disabled = disabled;
+      sendButton.disabled = disabled || missingKey;
       if (typeof attachButton !== 'undefined' && attachButton) attachButton.disabled = disabled || running;
       // Icon only. The word now lives in title + aria-label, so it is a hover away for a mouse and
       // always present for a screen reader. The GLYPH still carries the state change on its own: an
@@ -12489,7 +13043,7 @@ ${WEBVIEW_TRANSCRIPT_RENDERER_SOURCE}
         steerHint.hidden = true;
       }
       const recipient = 'Message ' + (agent?.name || 'the selected agent');
-      const placeholder = repair
+      const placeholder = repair && !missingKey
         ? 'Complete setup to message an agent'
         : state.mode === 'plan'
         ? recipient + ' [PLAN] Discuss, analyze, and plan only — @file to attach'
@@ -13017,11 +13571,17 @@ ${WEBVIEW_TRANSCRIPT_RENDERER_SOURCE}
       if (typeof composerChanged === 'function') composerChanged('send');
       const firstUse = typeof firstUseState === 'function' ? firstUseState() : null;
       if (firstUse) {
-        if (!input.value.trim() || firstUse.phase !== 'task') return;
-        chooseFirstUseTask();
+        updateComposer();
+        if (!sendButton.disabled) chooseFirstUseTask();
         return;
       }
-      if (pendingSend) return;
+      if (state.repair === 'missing-credential') {
+        if (input.value.trim() || pendingAttachments.length > 0) {
+          setSendStatus('Add an API key to send this. Your draft is kept.');
+        }
+        return;
+      }
+      if (state.repair || pendingSend) return;
       if (waitingSend) {
         setSendStatus('Your previous message is still being attached. Send this one after it has gone.');
         return;
@@ -13168,6 +13728,9 @@ ${WEBVIEW_TRANSCRIPT_RENDERER_SOURCE}
       vscode.postMessage({ command: 'setCodexPermissionProfile', agentId, profile: choice });
     });
     sendButton.addEventListener('click', send);
+    credentialRepairAction.addEventListener('click', () => {
+      if (!credentialRepair.hidden) vscode.postMessage({ command: 'repairAction', kind: 'missing-credential' });
+    });
     window.addEventListener('wheel', onTranscriptWheel, { passive: true });
     transcript.addEventListener('scroll', onTranscriptScroll, { passive: true });
     attachButton.addEventListener('click', () => fileInput.click());
@@ -13325,6 +13888,7 @@ ${WEBVIEW_TRANSCRIPT_RENDERER_SOURCE}
       }
       autoGrow();
       if (firstUseState()) {
+        updateComposer();
         scheduleFirstUseDraft();
         return;
       }
@@ -13443,6 +14007,10 @@ ${WEBVIEW_STREAM_PACING_SOURCE}
     const voiceGeneration = ${JSON.stringify(voiceGeneration)};
     const voiceStart = document.getElementById('voiceStart');
     const voiceDescription = document.getElementById('voiceDescription');
+    const voiceKeyRepair = document.getElementById('voiceKeyRepair');
+    const voiceKeyRepairText = document.getElementById('voiceKeyRepairText');
+    const voiceKeySettings = document.getElementById('voiceKeySettings');
+    voiceKeySettings.addEventListener('click', () => voicePost('voiceKeySettings'));
     const voiceSetupDescription = document.getElementById('voiceSetupDescription');
     const voiceStatus = document.getElementById('voiceStatus');
     const voicePreview = document.getElementById('voicePreview');
@@ -13496,7 +14064,8 @@ ${WEBVIEW_STREAM_PACING_SOURCE}
       voiceSetupDescription.textContent = state.repair === 'missing-credential'
         ? 'This connection needs an API key. To complete setup, choose Open Settings.' : '';
       voiceStart.title = [action, voiceSetupDescription.textContent, voiceStatus.textContent, voiceElapsed.textContent, voiceDescription.textContent].filter(Boolean).join(' — ');
-      voiceStart.disabled = !voiceAttempt && (input.disabled || !voiceReadyAgent || voiceReadyAgent !== state.selectedAgentId);
+      voiceStart.disabled = !voiceAttempt && (input.disabled || state.repair === 'missing-credential'
+        || !voiceKeyRepair.hidden || !voiceReadyAgent || voiceReadyAgent !== state.selectedAgentId);
     }
     function voiceReset(invalidate = false) {
       clearInterval(voiceHeartbeat);
@@ -13554,7 +14123,7 @@ ${WEBVIEW_STREAM_PACING_SOURCE}
       }
     });
     document.addEventListener('visibilitychange', () => {
-      if (document.hidden) { voiceReset(true); voiceReadyAgent = ''; voiceStart.disabled = true; }
+      if (document.hidden) { voiceReset(true); voiceReadyAgent = ''; voiceStart.disabled = true; voiceKeyRepair.hidden = true; }
       else voiceRefresh();
     });
     function insertVoiceFinal() {
@@ -13584,6 +14153,8 @@ ${WEBVIEW_STREAM_PACING_SOURCE}
         voiceRevision = message.revision;
         voiceReadyAgent = message.agentId;
         voiceDescription.textContent = message.disclosure || message.reason || '';
+        voiceKeyRepair.hidden = !message.keySettingsConnection;
+        voiceKeyRepairText.textContent = voiceKeyRepair.hidden ? '' : message.reason;
         if (!voiceAttempt) {
           if (message.reason?.startsWith('Microphone')) voiceStatus.textContent = message.reason;
         }
@@ -13642,7 +14213,7 @@ ${WEBVIEW_STREAM_PACING_SOURCE}
       if (event.data.command.startsWith('voice')) { receiveVoice(event.data); return; }
       if (event.data.command === 'transcriptSnapshot' || event.data.command === 'transcriptDelta' || event.data.command === 'transcriptFrame') {
         acceptProjection(event.data);
-        if (voiceReadyAgent !== state.selectedAgentId) { voiceDescription.textContent = ''; voiceRefresh(); }
+        if (voiceReadyAgent !== state.selectedAgentId) { voiceDescription.textContent = ''; voiceKeyRepair.hidden = true; voiceRefresh(); }
         renderVoiceIcon();
         // Another conversation shown: the suggestion of the previous one is not offered here.
         if ((replySuggestion && replySuggestion.agentId !== state.selectedAgentId)
@@ -13794,7 +14365,7 @@ function isChatRepairState(value: unknown): value is ChatRepairState {
   return value === 'no-team' || value === 'missing-connection' || value === 'missing-credential';
 }
 
-function repairCopyFor(kind: ChatRepairState): ChatRepairCopy {
+function repairCopyFor(kind: ChatRepairState, provider = 'this provider'): ChatRepairCopy {
   switch (kind) {
     case 'no-team':
       return {
@@ -13810,9 +14381,10 @@ function repairCopyFor(kind: ChatRepairState): ChatRepairCopy {
       };
     case 'missing-credential':
       return {
-        title: 'This connection needs a credential',
-        detail: 'This connection needs an API key. Choose Open Settings to add it.',
+        title: `Add an API key to send messages with ${provider}.`,
+        detail: '',
         action: 'Open Settings',
+        actionTitle: `Open ${provider} in UnodeAi Settings.`,
       };
   }
 }

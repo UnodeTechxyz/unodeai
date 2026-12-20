@@ -77,8 +77,8 @@ const toolResultsOf = (request: ModelRequest) => {
 };
 
 /** The run ledger as this window stored it, read back by the production persistence path into a new ledger. */
-async function reloadedLedger(): Promise<RunLedger> {
-  await storedStateQuiet();
+async function reloadedLedger(deadlineMs?: number): Promise<RunLedger> {
+  await storedStateQuiet(undefined, deadlineMs);
   const state = new RootScopedWorkspaceState(context.workspaceState as never, workspace);
   const host = { hostInstanceId: 'activated-flows-window', epoch: `reloaded-${Date.now()}` };
   return new RunLedger(await new PersistenceManager(context as never, undefined, () => workspace, host, undefined, state).loadRuns(), { host });
@@ -414,10 +414,17 @@ describe('v0.9.106 R3: one request from a reproducible error to a delivered, rec
   };
   const reviewSections = () => outcomeViews().flatMap((view) => (view.sections ?? []).filter((section: any) => section.title === 'Review'));
 
-  it('A1: Dev writes a bug, Writer finds it, the PM sends a fix as a new task, a recheck of the fixed file closes it, the check passes', async () => {
-    allowActivatedFixtureCommand('npm run test', workspace);
-    fs.writeFileSync(path.join(workspace, 'package.json'), JSON.stringify({ name: 'a1', private: true,
-      scripts: { test: 'node -e "process.exit(require(\'fs\').readFileSync(\'sum1.js\',\'utf8\').includes(\'a + b\')?0:1)"' } }));
+  it.each([
+    { fixFile: 'sum1.js', state: 'closed-by-recheck', label: 'closed by an independent recheck' },
+    { fixFile: 'other.js', state: 'resolved-file-unchanged', label: 'resolved on recheck, file unchanged' },
+  ])('A1: a fix dispatched for F1 writes $fixFile and the independent recheck shows $state', async ({ fixFile, state, label }) => {
+    const sameFile = fixFile === 'sum1.js';
+    const waitOptions = sameFile ? {} : { deadlineMs: 10_000 };
+    if (sameFile) {
+      allowActivatedFixtureCommand('npm run test', workspace);
+      fs.writeFileSync(path.join(workspace, 'package.json'), JSON.stringify({ name: 'a1', private: true,
+        scripts: { test: 'node -e "process.exit(require(\'fs\').readFileSync(\'sum1.js\',\'utf8\').includes(\'a + b\')?0:1)"' } }));
+    }
     let devHandle = '';
     let reviewHandle = '';
     let fixHandle = '';
@@ -426,14 +433,15 @@ describe('v0.9.106 R3: one request from a reproducible error to a delivered, rec
     const said = new Set<string>();
     const once = (key: string) => (said.has(key) ? false : (said.add(key), true));
     const after = async (text: string, running: string) => {
-      await pumpWhile(() => !replies('pm').some((reply) => reply.startsWith(text)) || !screen.strip().some((line) => line.startsWith(`Running: ${running}`)), screen.pump);
+      await pumpWhile(() => !replies('pm').some((reply) => reply.startsWith(text)) || !screen.strip().some((line) => line.startsWith(`Running: ${running}`)),
+        screen.pump, waitOptions);
     };
     scripts.set('dev-model', async (request) => {
       const user = latestUser(request);
       const fixing = user.includes('Fix F1 in sum1.js.');
-      if (toolResultsOf(request)) return { text: fixing ? 'Fixed sum1.js.' : 'Wrote sum1.js.' };
+      if (toolResultsOf(request)) return { text: fixing ? `Wrote the fix in ${fixFile}.` : 'Wrote sum1.js.' };
       await after(fixing ? 'Dev is fixing F1.' : 'Dev is writing sum1.js.', 'Dev');
-      return { calls: [{ name: 'write_file', args: { path: 'sum1.js', content: fixing ? FIXED : BUGGY } }] };
+      return { calls: [{ name: 'write_file', args: { path: fixing ? fixFile : 'sum1.js', content: fixing ? FIXED : BUGGY } }] };
     });
     scripts.set('writer-model', async (request): Promise<ModelAnswer> => {
       const user = latestUser(request);
@@ -456,7 +464,7 @@ describe('v0.9.106 R3: one request from a reproducible error to a delivered, rec
       const user = latestUser(request);
       const tool = lastToolResult(request);
       if (tool) {
-        if (tool.startsWith('[checks')) { checkResult = tool; return { text: 'Delivered sum1.js: fixed, rechecked, and the check passes.' }; }
+        if (tool.startsWith('[checks')) { checkResult = tool; return { text: `Delivered ${fixFile}: the check passes.` }; }
         const handle = handleIn(tool);
         if (handle && !devHandle) { devHandle = handle; return { text: 'Dev is writing sum1.js.' }; }
         if (handle && !reviewHandle) { reviewHandle = handle; return { text: 'Writer is reviewing sum1.js.' }; }
@@ -466,6 +474,7 @@ describe('v0.9.106 R3: one request from a reproducible error to a delivered, rec
       }
       const wakeOf = (handle: string) => !!handle && user.includes(`(${handle}) ===`);
       if (wakeOf(recheckHandle) && once('recheck')) {
+        if (!sameFile) return { text: `Delivered ${fixFile}: Writer reports F1 resolved.` };
         return { calls: [
           { name: 'record_task_disposition', args: { handle: recheckHandle, disposition: 'accepted' } },
           { name: 'run_checks', args: {} },
@@ -477,7 +486,7 @@ describe('v0.9.106 R3: one request from a reproducible error to a delivered, rec
       }
       if (wakeOf(reviewHandle) && once('review')) {
         return { calls: [{ name: 'dispatch_task', args: { agent: 'dev', instruction: 'Fix F1 in sum1.js.',
-          contract: { ...implementContract('sum1.js'), fixes: [`${reviewHandle}#F1`] } } }] };
+          contract: { ...implementContract(fixFile), fixes: [`${reviewHandle}#F1`] } } }] };
       }
       if (wakeOf(devHandle) && once('dev')) {
         return { calls: [{ name: 'dispatch_task', args: { agent: 'writer', instruction: 'Review sum1.js.', contract: reviewContract('sum1.js') } }] };
@@ -489,28 +498,34 @@ describe('v0.9.106 R3: one request from a reproducible error to a delivered, rec
     });
     await screen.select('pm');
     await screen.send('Build sum1.js, have it reviewed, and deliver it fixed.');
-    await pumpWhile(() => !replies('pm').some((reply) => reply.startsWith('Delivered sum1.js')), screen.pump,
-      { deadlineMs: 40_000, detail: () => JSON.stringify(replies('pm')) });
+    if (!sameFile) {
+      const stages = { original: () => devHandle, review: () => reviewHandle, fix: () => fixHandle, recheck: () => recheckHandle };
+      for (const [stage, handle] of Object.entries(stages)) {
+        await pumpWhile(() => !handle(), screen.pump, { deadlineMs: 10_000, detail: () => `Waiting for ${stage}: ${JSON.stringify(replies('pm'))}` });
+      }
+    }
+    await pumpWhile(() => !replies('pm').some((reply) => reply.startsWith(`Delivered ${fixFile}:`)), screen.pump,
+      { deadlineMs: 40_000, ...waitOptions, detail: () => JSON.stringify(replies('pm')) });
 
-    // The delivered file is the fixed one, and the project's check ran and passed on it.
-    expect(fs.readFileSync(path.join(workspace, 'sum1.js'), 'utf8')).toBe(FIXED);
-    expect(checkResult).toMatch(/^\[checks passed\]/);
-    // The finding is closed by the recheck of the fixed file; the fix was dispatched for it.
-    const ledger = await reloadedLedger();
+    expect(fs.readFileSync(path.join(workspace, fixFile), 'utf8')).toBe(FIXED);
+    expect(fs.readFileSync(path.join(workspace, 'sum1.js'), 'utf8')).toBe(sameFile ? FIXED : BUGGY);
+    if (sameFile) expect(checkResult).toMatch(/^\[checks passed\]/);
+    const ledger = await reloadedLedger(waitOptions.deadlineMs);
     const run = ledger.snapshot().find((candidate) => candidate.delegations.some((delegation) => delegation.handle === reviewHandle))!;
     const view = projectReviewLoop(ledger.requestRunsOf(run));
     expect(view.findings).toHaveLength(1);
-    expect(view.findings[0]).toMatchObject({ findingId: 'F1', state: 'closed-by-recheck', recheck: { handle: recheckHandle, reviewerAgentId: 'writer' } });
+    expect(view.findings[0]).toMatchObject({ findingId: 'F1', state, recheck: { handle: recheckHandle, reviewerAgentId: 'writer' } });
     const fix = ledger.snapshot().flatMap((entry) => entry.delegations).find((delegation) => delegation.handle === fixHandle)!;
     expect(fix.fixesFindings).toEqual([{ reviewSetId: view.findings[0].reviewSetId, findingId: 'F1' }]);
     // The request's result says so, in its Review section, with the reviewer's words as text.
     // This request's section (the chat also holds the cards of the requests before it).
-    const ours = (item: string) => item.includes('sum1.js') && item.includes('closed by an independent recheck');
+    const ours = (item: string) => item.includes('sum1.js') && item.includes(label);
     await pumpWhile(() => !reviewSections().some((section) => (section.items ?? []).some(ours)),
-      screen.pump, { detail: () => JSON.stringify(reviewSections()) });
+      screen.pump, { ...waitOptions, detail: () => JSON.stringify(reviewSections()) });
     const section = reviewSections().find((entry) => (entry.items ?? []).some(ours))!;
-    expect(section.rows).toContainEqual({ label: 'Findings', value: '1: 1 closed by an independent recheck' });
-    expect(section.items[0]).toMatch(/^Writer's review F1 \[observed\] add\(\) subtracts its arguments\. — sum1\.js:2-2 · closed by an independent recheck · recheck by Writer of the version at \S+$/);
+    expect(section.rows).toContainEqual({ label: 'Findings', value: `1: 1 ${label}`, ...(sameFile ? {} : { tone: 'caution' }) });
+    expect(section.items[0]).toMatch(/^Writer's review F1 \[observed\] add\(\) subtracts its arguments\. — sum1\.js:2-2 · .* · recheck by Writer of the version at \S+/);
+    if (!sameFile) expect(section.items[0]).toContain('this file did not change');
   });
 
   it('opening the result and Review changes only navigates: no verdict, decision, dispatch or model request', async () => {

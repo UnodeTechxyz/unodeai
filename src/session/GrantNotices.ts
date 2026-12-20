@@ -26,8 +26,10 @@ export type GrantNoticeNotTold =
 export type GrantNoticeReport =
   /** The current state, written at once where the turn cannot be told: no promise of how it ends. */
   | { kind: 'waiting' }
-  /** The turn accepted the notice. */
+  /** The provider responded to the request that carried the notice. */
   | { kind: 'told' }
+  /** The CLI accepted the notice for the turn that just ended. */
+  | { kind: 'accepted' }
   /** A turn of the same request will carry it. */
   | { kind: 'continues' }
   | { kind: 'not-told'; reason: GrantNoticeNotTold };
@@ -42,6 +44,7 @@ export interface GrantNoticeItem {
 
 interface OpenItem extends GrantNoticeItem {
   settled: boolean;
+  accepted?: boolean;
 }
 
 /** The turn owed once a turn has ended: it carries every item of its request that was not told. */
@@ -74,14 +77,18 @@ export class GrantNotices {
   }
 
   /**
-   * The answer of this item's own steer attempt, or that there is none to wait for. Accepted settles it. Otherwise a
-   * delegated turn's item is not told, and a top-level turn's waits for the turn's end. No effect on a settled item.
+   * Queue acceptance keeps the notice open. Only a receipt can confirm its delivery.
    */
   answered(sessionId: string, item: OpenItem, accepted: boolean): void {
     if (item.settled) return;
-    if (accepted) { this.settle(sessionId, item, { kind: 'told' }); return; }
-    if (!item.topLevel) { this.settle(sessionId, item, { kind: 'not-told', reason: 'worker' }); return; }
+    if (!accepted && !item.topLevel) { this.settle(sessionId, item, { kind: 'not-told', reason: 'worker' }); return; }
     say(item, { kind: 'waiting' });
+  }
+
+  receipt(sessionId: string, item: OpenItem, status: 'delivered' | 'accepted'): void {
+    if (item.settled) return;
+    if (status === 'delivered') this.settle(sessionId, item, { kind: 'told' });
+    else item.accepted = true;
   }
 
   private settle(sessionId: string, item: OpenItem, report: GrantNoticeReport): void {
@@ -95,12 +102,17 @@ export class GrantNotices {
    * The turn has ended. Every item without a result gets its one result now, and a later receipt finds it settled.
    * Delegated items are not told. The caller decides for the top-level items, all alike.
    */
-  endTurn(sessionId: string, decide: (items: readonly GrantNoticeItem[]) => GrantNoticeReport): void {
+  endTurn(sessionId: string, decide: (items: readonly GrantNoticeItem[]) => GrantNoticeReport, failed = false): void {
     const items = this.open.get(sessionId) ?? [];
     this.open.delete(sessionId);
-    const topLevel = items.filter((item) => item.topLevel);
+    const topLevel = items.filter(item => item.topLevel && !item.accepted);
     for (const item of items) item.settled = true;
-    for (const item of items) if (!item.topLevel) say(item, { kind: 'not-told', reason: 'worker' });
+    for (const item of items) {
+      if (failed) say(item, { kind: 'not-told', reason: 'turn-failed' });
+      else if (item.accepted) say(item, { kind: 'accepted' });
+      else if (!item.topLevel) say(item, { kind: 'not-told', reason: 'worker' });
+    }
+    if (failed) return;
     if (!topLevel.length) return;
     const report = decide(topLevel);
     for (const item of topLevel) say(item, report);

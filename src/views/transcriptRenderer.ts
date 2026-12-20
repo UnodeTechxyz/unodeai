@@ -18,7 +18,7 @@ export const WEBVIEW_TRANSCRIPT_RENDERER_SOURCE = String.raw`
     }
 
     function observeMountedTranscript(snapshot) {
-      if (!snapshot || state.repair || firstUseState() || !state.selectedAgentId) return;
+      if (!snapshot || (state.repair && state.repair !== 'missing-credential') || firstUseState() || !state.selectedAgentId) return;
       const expected = snapshot.orderedItems.filter(item => !item.row.beforeOldest && (!item.row.notice || !item.row.notice.hidden));
       const mounted = new Set();
       const walk = (node) => {
@@ -36,7 +36,7 @@ export const WEBVIEW_TRANSCRIPT_RENDERER_SOURCE = String.raw`
 
     // A validated frame changes exactly one trailing live row, not the dock or committed DOM.
     function renderTranscriptFrame(item, patch) {
-      if (state.repair || firstUseState() || !state.selectedAgentId) return;
+      if ((state.repair && state.repair !== 'missing-credential') || firstUseState() || !state.selectedAgentId) return;
       const stick = shouldAutoScroll(isNearBottom());
       const key = item.id + ':live';
       let node = nodeByKey.get(key);
@@ -75,7 +75,7 @@ export const WEBVIEW_TRANSCRIPT_RENDERER_SOURCE = String.raw`
         return;
       }
       if (typeof firstUseState === 'function') firstUseBlockKey = '';
-      if (state.repair) {
+      if (state.repair && state.repair !== 'missing-credential') {
         transcript.replaceChildren(repairCard(state.repair));
         nodeByKey.clear();
         clearLivenessClock();

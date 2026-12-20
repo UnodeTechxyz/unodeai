@@ -9,8 +9,13 @@ import {
 import { classifyInstall, isReturningUser, revealDecision } from '../installCohort';
 import { returningTeamChoice } from '../returningTeam';
 import { CodexPreflightError } from '../../backend/CodexCliPreflight';
+import { CliProbeTimeoutError } from '../../backend/CodexCliProbe';
 import { BUILTIN_CONNECTION_REGISTRY, connectionProfile } from '../../routes/ConnectionRegistry';
 import type { ConnectionProfile } from '../../routes/RouteContracts';
+import type { TeamRoleConnectionChoice } from '../../roles/TeamConnectionPlan';
+import { createReadinessService } from '../readinessService';
+import { FIRST_USE_ROLES } from '../firstUseRecord';
+import { FIRST_USE_SUGGESTIONS } from '../FirstUseController';
 
 /*
  * v0.9.106 (first use, design §3.2–§3.8): the first goal's record, its connection check, the install cohort and the
@@ -41,15 +46,24 @@ function harness(options: { state?: ReturnType<typeof memento>; agents?: Agent[]
   let release: (() => void) | undefined;
   const deps: FirstUseControllerDeps = {
     state,
+    isCurrent: () => true,
     listAgents: () => agents,
     defaultConnectionId: () => 'unode',
     defaultExplicit: () => false,
     connectionLabel: (id) => connectionProfile(id, BUILTIN_CONNECTION_REGISTRY)?.presentation.displayName,
+    teamForm: (plan) => ({
+      initial: plan,
+      roles: FIRST_USE_ROLES.map(roleKey => ({ roleKey, label: roleKey === 'solo' ? 'Solo' : roleKey })),
+      connections: ['unode', 'roam', 'openai', 'claude-cli', 'custom:abc'].map(id => ({
+        id, label: id, models: ['pm-model', 'developer-model', 'review-model', 'solo-model'],
+      })),
+    }),
+    connectionFacts: (id) => ['unode', 'roam', 'openai', 'claude-cli', 'custom:abc'].includes(id)
+      ? { revision: '1', coordinator: true, cli: id === 'claude-cli' } : undefined,
     readiness: vi.fn(async () => (options.ready === false
       ? { ready: false as const, repair: { title: 'Unode needs an API key', detail: 'd', action: { kind: 'set-api-key' as const, label: 'Set the API key', secretName: 'UNODE_API_KEY' } } }
       : { ready: true as const })),
     connectionOptions: async () => ['unode', 'openai', 'claude-cli'].map(id => ({ id, label: id })),
-    addGateway: vi.fn(async () => undefined),
     openProviderPage: vi.fn(async () => {}),
     chooseConnection: vi.fn(async () => 'openai'),
     chooseModel: vi.fn(async () => undefined),
@@ -89,11 +103,11 @@ describe('the first goal record', () => {
   it('reads only well-formed parts of a stored record', () => {
     expect(parseFirstUseRecord(undefined)).toEqual({ text: '', revision: 0 });
     expect(parseFirstUseRecord({ text: 'goal', revision: 3, step: 'task', sidebarOffered: true }))
-      .toEqual({ text: 'goal', revision: 3, step: 'task' });
+      .toEqual({ text: 'goal', revision: 3, step: 'task', taskKind: 'own' });
     expect(parseFirstUseRecord({ text: 'goal', revision: 3, step: 'connect', sidebarOffered: false }))
-      .toEqual({ text: 'goal', revision: 3 });
+      .toEqual({ text: 'goal', revision: 3, step: 'connect', taskKind: 'own' });
     expect(parseFirstUseRecord({ text: 'goal', revision: 3, connectionId: 'openai', start: { startId: 'x' } }))
-      .toEqual({ text: 'goal', revision: 3, connectionId: 'openai' });
+      .toEqual({ text: 'goal', revision: 3, connectionId: 'openai', taskKind: 'own' });
   });
 
   it('a reload never resends: admitted means accepted; a receiver without the request takes the goal into its box; no receiver keeps the draft', () => {
@@ -282,12 +296,415 @@ describe('the returning team offered in one click', () => {
 });
 
 describe('FirstUseController', () => {
+  it('reads each connection once per Start projection, including a missing connection', async () => {
+    const { controller, deps } = harness({ state: memento({ [FIRST_USE_RECORD_KEY]: {
+      text: 'Ship it', revision: 1, step: 'start', plan: { connectionId: 'claude-cli', roleConnections: [
+        { roleIndex: 1, roleKey: FIRST_USE_ROLES[1], connectionId: 'missing' }, { roleIndex: 2, roleKey: FIRST_USE_ROLES[2], connectionId: 'missing' },
+      ] },
+    } }) });
+    const facts = vi.spyOn(deps, 'connectionFacts');
+    await controller.rosterLoaded();
+    facts.mockClear();
+
+    const first = controller.view();
+    expect(first?.roles?.map(role => role.issue)).toEqual([undefined, 'connection', 'connection', undefined]);
+    expect(facts.mock.calls).toEqual([['claude-cli'], ['missing']]);
+
+    facts.mockClear();
+    facts.mockImplementation(id => id === 'claude-cli' ? { revision: '2', coordinator: true, cli: true } : undefined);
+    expect(controller.view()?.startOfferId).not.toBe(first?.startOfferId);
+    expect(facts.mock.calls).toEqual([['claude-cli'], ['missing']]);
+  });
+
   async function ready(h: ReturnType<typeof harness>, text = 'Fix the login bug') {
     await h.controller.rosterLoaded();
     await h.controller.draft(text);
+    await h.controller.showConnect();
     await h.controller.action('connect', undefined, 'unode');
     await h.controller.action('continue');
   }
+
+  function mixing(ids: string[], roleConnections: TeamRoleConnectionChoice[] = []) {
+    const h = harness({ state: memento({ [FIRST_USE_RECORD_KEY]: {
+      text: 'Review the project', revision: 1, step: 'start', plan: { connectionId: 'unode', roleConnections },
+    } }) });
+    vi.spyOn(h.deps, 'connectionOptions').mockResolvedValue([
+      ...ids.map(id => ({ id, label: id, status: 'saved' as const })),
+      { id: 'claude-cli', label: 'Claude Code', status: 'found', installCommand: 'fixture' },
+    ]);
+    return h;
+  }
+
+  it.each([
+    [['unode'], []],
+    [['unode', 'roam'], FIRST_USE_ROLES.slice(0, -1).map((roleKey, roleIndex) => ({ roleIndex, roleKey, connectionId: 'unode' }))],
+    [['unode', 'roam'], FIRST_USE_ROLES.slice(1, -1).map((roleKey, index) => ({ roleIndex: index + 1, roleKey, connectionId: 'unode' }))],
+  ] as const)('A4 mix is unavailable when no eligible row can take another ready connection (%#)', async (ids, rows) => {
+    const h = mixing([...ids], [...rows]);
+    const facts = h.deps.connectionFacts;
+    h.deps.connectionFacts = id => id === 'roam' ? { revision: '1', coordinator: false } : facts(id);
+    await h.controller.rosterLoaded();
+    const before = h.controller.snapshot();
+    expect(h.controller.view()?.canMixConnections).toBeUndefined();
+    await h.controller.action('mix-connections');
+    expect(h.controller.snapshot()).toEqual(before);
+  });
+
+  it('A4 mix does not count a saved gateway that still needs a model as a second ready connection', async () => {
+    const h = mixing(['roam', 'custom:abc']);
+    const form = h.deps.teamForm;
+    h.deps.teamForm = plan => {
+      const result = form(plan);
+      result.connections.find(connection => connection.id === 'custom:abc')!.models.fill('');
+      return result;
+    };
+    await h.controller.rosterLoaded();
+    expect(h.controller.view()?.canMixConnections).toBeUndefined();
+  });
+
+  it.each([
+    [['unode', 'roam'], ['unode', 'roam', 'unode', 'unode']],
+    [['unode', 'roam', 'openai'], ['unode', 'roam', 'openai', 'unode']],
+    [['openai', 'unode', 'roam'], ['unode', 'roam', 'openai', 'unode']],
+  ])('A4 mix rotates ready connections from the default (%#)', async (ids, expected) => {
+    const h = mixing(ids);
+    await h.controller.rosterLoaded();
+    expect(h.controller.view()?.canMixConnections).toBe(true);
+    const optionsReads = vi.mocked(h.deps.connectionOptions).mock.calls.length;
+    await h.controller.action('mix-connections');
+    expect(h.controller.view()?.roles?.map(row => row.connectionId)).toEqual(expected);
+    expect(h.controller.view()?.canMixConnections).toBeUndefined();
+    expect(stored(h.state).modelPreferences).toBeUndefined();
+    expect(h.deps.connectionOptions).toHaveBeenCalledTimes(optionsReads);
+    for (const operation of [h.deps.readiness, h.deps.chooseConnection, h.deps.chooseModel, h.deps.createTeam, h.deps.createSolo, h.deps.admit]) {
+      expect(operation).not.toHaveBeenCalled();
+    }
+  });
+
+  it('A4 mix preserves explicit rows and prefers a Reviewer with a different connection and model', async () => {
+    const generalist = { roleIndex: 1, roleKey: FIRST_USE_ROLES[1], connectionId: 'roam', model: 'review-model' };
+    const solo = { roleIndex: 3, roleKey: 'solo', connectionId: 'roam', model: 'solo-choice' };
+    const h = mixing(['unode', 'openai', 'roam', 'custom:abc'], [generalist, solo]);
+    const form = h.deps.teamForm;
+    h.deps.teamForm = plan => {
+      const result = form(plan);
+      result.connections.find(connection => connection.id === 'custom:abc')!.models[2] = 'different-review-model';
+      return result;
+    };
+    await h.controller.rosterLoaded();
+    await h.controller.action('edit-role', undefined, undefined, undefined, 2);
+    expect(h.controller.view()?.canMixConnections).toBeUndefined();
+    await h.controller.action('mix-connections');
+    expect(stored(h.state).plan?.roleConnections).toEqual([generalist, solo]);
+    await h.controller.action('role-cancel', undefined, undefined, undefined, 2);
+    await h.controller.action('mix-connections');
+    const view = h.controller.view();
+    expect(view?.plan?.connectionId).toBe('unode');
+    expect(view?.plan?.roleConnections).toEqual([
+      { roleIndex: 0, roleKey: 'pm', connectionId: 'unode', model: 'pm-model' }, generalist,
+      { roleIndex: 2, roleKey: 'reviewer', connectionId: 'custom:abc', model: 'different-review-model' }, solo,
+    ]);
+    await h.controller.action('edit-role', undefined, undefined, undefined, 2);
+    await h.controller.action('role-apply', undefined, '', undefined, 2, 'review-model');
+    expect(h.controller.view()?.roles?.[2]).toMatchObject({ connectionId: 'unode', model: 'review-model', usesDefault: true });
+    expect(stored(h.state).modelPreferences).toBeUndefined();
+  });
+
+  it('A4 mix skips a non-delegating connection for the Project Manager', async () => {
+    const h = mixing(['unode', 'roam']);
+    const facts = h.deps.connectionFacts;
+    h.deps.connectionFacts = id => id === 'unode' ? { revision: '1', coordinator: false } : facts(id);
+    await h.controller.rosterLoaded();
+    await h.controller.action('mix-connections');
+    expect(h.controller.view()?.roles?.[0]).toMatchObject({ connectionId: 'roam', model: 'pm-model' });
+    expect(h.controller.view()?.teamBlocked).toBeUndefined();
+  });
+
+  it('A4 mix gives a lone open row a different connection and stays unavailable while checking or starting', async () => {
+    const h = mixing(['unode', 'roam'], [
+      { roleIndex: 1, roleKey: FIRST_USE_ROLES[1], connectionId: 'unode' },
+      { roleIndex: 2, roleKey: FIRST_USE_ROLES[2], connectionId: 'unode' },
+    ]);
+    await h.controller.rosterLoaded();
+    expect(h.controller.view()?.canMixConnections).toBe(true);
+    let finishCheck!: () => void;
+    const options = await h.deps.connectionOptions();
+    vi.mocked(h.deps.connectionOptions).mockImplementationOnce(async () => {
+      await new Promise<void>(resolve => { finishCheck = resolve; });
+      return options;
+    });
+    const checking = h.controller.refreshConnectionOptions();
+    expect(h.controller.view()?.canMixConnections).toBeUndefined();
+    await h.controller.action('mix-connections');
+    expect(stored(h.state).plan?.roleConnections).toHaveLength(2);
+    finishCheck();
+    await checking;
+    const start = h.controller.action('start-team', h.controller.view()?.startOfferId);
+    expect(h.controller.view()?.canMixConnections).toBeUndefined();
+    await h.controller.action('mix-connections');
+    expect(stored(h.state).plan?.roleConnections).toHaveLength(2);
+    await vi.waitFor(() => expect(h.deps.createTeam).toHaveBeenCalledOnce());
+    h.release();
+    await start;
+
+    const open = mixing(['unode', 'roam'], stored(h.state).plan?.roleConnections);
+    await open.controller.rosterLoaded();
+    await open.controller.action('mix-connections');
+    expect(open.controller.view()?.roles?.[0].connectionId).toBe('roam');
+  });
+
+  it.each([false, true])('A4 model memory restores an applied model unless it was removed (%s)', async obsolete => {
+    const h = mixing(['unode', 'roam', 'openai']);
+    const catalog = ['old-model', 'new-model'];
+    const facts = h.deps.connectionFacts;
+    h.deps.connectionFacts = id => id === 'roam' ? { revision: '1', coordinator: true, catalogModels: catalog } : facts(id);
+    await h.controller.rosterLoaded();
+    const apply = async (id: string, model: string) => {
+      await h.controller.action('edit-role', undefined, undefined, undefined, 2);
+      await h.controller.action('role-apply', undefined, id, undefined, 2, model);
+    };
+    await apply('roam', 'old-model');
+    await apply('openai', 'manual-model');
+    await apply('', 'review-model');
+    const preferences = stored(h.state).modelPreferences;
+    expect(preferences?.map(row => row.connectionId)).toEqual(['roam', 'openai']);
+    if (obsolete) catalog.shift();
+
+    const resumed = harness({ state: h.state });
+    resumed.deps.connectionFacts = h.deps.connectionFacts;
+    resumed.deps.connectionOptions = h.deps.connectionOptions;
+    await resumed.controller.rosterLoaded();
+    await resumed.controller.action('edit-role', undefined, undefined, undefined, 2);
+    const options = resumed.controller.view()?.roleEditor?.connections;
+    expect(options?.find(option => option.id === 'roam')?.model).toBe(obsolete ? 'review-model' : 'old-model');
+    expect(options?.find(option => option.id === 'openai')?.model).toBe('manual-model');
+    expect(options?.find(option => !option.id)?.model).toBe('review-model');
+  });
+
+  it('Legacy goals and interrupted starts survive reload', async () => {
+    const attempt = { startId: 'old', kind: 'team', connectionId: 'roam', textRevision: 8, startedAt: '2026-12-19',
+      receiverAgentId: 'pm', requestId: 'first-use:old' };
+    for (const step of [undefined, 'task', 'start']) {
+      const h = harness({ state: memento({ [FIRST_USE_RECORD_KEY]: { text: '  Old task  ', revision: 8,
+        connectionId: 'roam', model: 'my-model', step, start: { ...attempt, phase: 'creating' } } }) });
+      await h.controller.rosterLoaded();
+      expect(h.controller.view()).toMatchObject({ phase: step ?? 'task', text: '  Old task  ', taskKind: 'own' });
+      expect(stored(h.state)).toMatchObject({ connectionId: 'roam', model: 'my-model', revision: 8 });
+      expect(stored(h.state).start).toBeUndefined();
+      expect(h.deps.admit).not.toHaveBeenCalled();
+    }
+    const h = harness({ agents: [{ id: 'pm', role: 'pm' }], state: memento({ [FIRST_USE_RECORD_KEY]: {
+      text: 'Already admitted', revision: 8, start: { ...attempt, phase: 'accepted', readyStripEligible: true },
+    } }) });
+    await h.controller.rosterLoaded();
+    expect(stored(h.state)).toMatchObject({ text: '', revision: 9, start: { phase: 'accepted' } });
+    expect(h.controller.view()?.readyStrip).toBe('team');
+    expect(h.deps.admit).not.toHaveBeenCalled();
+  });
+
+  it('Navigation never starts or resends', async () => {
+    let h = harness();
+    h.deps.connectionOptions = async () => [{ id: 'claude-cli', label: 'Claude', status: 'found' },
+      { id: 'roam', label: 'Roam', status: 'environment' }, { id: 'unode', label: 'Unode', status: 'saved' }];
+    await h.controller.rosterLoaded();
+    await h.controller.action('choose-project');
+    expect(h.controller.view()).toMatchObject({ phase: 'start', taskKind: 'project', plan: { connectionId: 'unode' } });
+    const revision = h.controller.view()?.revision;
+    await h.controller.applyRole(0, { roleIndex: 0, roleKey: 'pm', connectionId: 'unode', model: 'pm-choice' });
+    await h.controller.connectForRole(2);
+    h = harness({ state: h.state });
+    await h.controller.rosterLoaded();
+    expect(h.controller.view()).toMatchObject({ phase: 'connect', revision, connectReturn: { kind: 'role', roleIndex: 2, roleKey: 'reviewer' } });
+    vi.mocked(h.deps.chooseConnection).mockResolvedValueOnce(undefined);
+    await h.controller.action('other-service');
+    expect(h.controller.view()?.phase).toBe('connect');
+    await h.controller.action('connect', undefined, 'openai');
+    expect(h.controller.view()).toMatchObject({ phase: 'start', revision, plan: { connectionId: 'unode' },
+      connectReturn: { kind: 'role', roleIndex: 2, choice: { connectionId: 'openai' } } });
+    expect(h.controller.view()?.roleEditor).toMatchObject({ roleIndex: 2, connectionId: 'openai' });
+    h.deps.browseRoleModel = vi.fn(async () => 'review-choice');
+    await h.controller.action('role-browse', undefined, 'openai', undefined, 2, '');
+    expect(h.deps.browseRoleModel).toHaveBeenCalledExactlyOnceWith('openai');
+    expect(h.controller.view()?.roleEditor).toMatchObject({ roleIndex: 2, model: 'review-choice' });
+    await h.controller.action('role-apply', undefined, 'openai', undefined, 2, 'review-choice');
+    await h.controller.action('change-connection');
+    await h.controller.action('back');
+    expect(h.controller.view()).toMatchObject({ phase: 'start', revision, text: FIRST_USE_SUGGESTIONS[0],
+      plan: { roleConnections: [{ roleIndex: 0, model: 'pm-choice' }, { roleIndex: 2, model: 'review-choice' }] } });
+    expect(h.deps.createTeam).not.toHaveBeenCalled();
+    expect(h.deps.createSolo).not.toHaveBeenCalled();
+    expect(h.deps.admit).not.toHaveBeenCalled();
+    await h.controller.action('change-task');
+    await h.controller.action('continue', undefined, undefined, FIRST_USE_SUGGESTIONS[0]);
+    expect(h.controller.view()?.taskKind).toBe('own');
+    const form = h.deps.teamForm;
+    h.deps.teamForm = (plan) => {
+      const value = form(plan);
+      value.connections.find(item => item.id === 'custom:abc')!.models[2] = '';
+      return value;
+    };
+    await h.controller.applyRole(2, { roleIndex: 2, roleKey: 'reviewer', connectionId: 'custom:abc' });
+    expect(h.controller.view()?.roles?.[2]).toMatchObject({ repair: 'model' });
+    await h.controller.action('role-repair', undefined, undefined, undefined, 2);
+    expect(h.deps.browseRoleModel).toHaveBeenLastCalledWith('custom:abc');
+    expect(h.controller.view()?.roleEditor).toMatchObject({ roleIndex: 2, connectionId: 'custom:abc', model: 'review-choice' });
+    expect(h.deps.admit).not.toHaveBeenCalled();
+  }, 30_000);
+
+  it('Stale and repeated Start admits once', async () => {
+    const h = harness();
+    await ready(h);
+    let resolve!: (result: Awaited<ReturnType<FirstUseControllerDeps['readiness']>>) => void;
+    vi.mocked(h.deps.readiness).mockImplementationOnce(() => new Promise(done => { resolve = done; }));
+    const first = h.controller.view()?.startOfferId;
+    const starting = h.controller.action('start-solo', first);
+    const originalFacts = h.deps.connectionFacts;
+    h.deps.connectionFacts = (id) => ({ ...originalFacts(id)!, revision: '2' });
+    resolve({ ready: true });
+    await starting;
+    expect(h.deps.createSolo).not.toHaveBeenCalled();
+    await h.controller.action('start-solo', first);
+    expect(h.deps.createSolo).not.toHaveBeenCalled();
+    expect(h.controller.view()?.error).toBe('Your choices changed. Review the plan and start again.');
+    const admit = h.deps.admit;
+    h.deps.admit = vi.fn((...args: Parameters<typeof admit>) => {
+      admit(...args);
+      throw Error('Result was lost after admission');
+    });
+    const fresh = h.controller.view()?.startOfferId;
+    await Promise.all([h.controller.action('start-solo', fresh), h.controller.action('start-team', fresh)]);
+    expect(h.deps.createSolo).toHaveBeenCalledOnce();
+    expect(h.deps.createTeam).not.toHaveBeenCalled();
+    expect(h.deps.admit).toHaveBeenCalledOnce();
+    expect(stored(h.state)).toMatchObject({ text: '', start: { phase: 'accepted' } });
+    const reload = harness({ state: h.state, agents: h.agents, history: h.history });
+    await reload.controller.rosterLoaded();
+    expect(reload.deps.admit).not.toHaveBeenCalled();
+  }, 30_000);
+
+  it('Team starts with ready crew and repairable Solo', async () => {
+    const rows = FIRST_USE_ROLES.slice(0, -1).map((roleKey, roleIndex) => ({ roleKey, roleIndex, connectionId: 'roam', model: `role-${roleIndex}` }));
+    const make = (connectionId: string, roleConnections = rows) => {
+      const h = harness({ state: memento({
+        [FIRST_USE_RECORD_KEY]: { text: 'Do the task', revision: 1, step: 'start', plan: { connectionId, roleConnections } },
+      }) });
+      h.deps.connectionOptions = async () => [{ id: 'unode', label: 'Unode', status: 'saved' }, { id: 'roam', label: 'Roam', status: 'saved' }];
+      return h;
+    };
+    const deleted = make('deleted');
+    vi.mocked(deleted.deps.createTeam).mockResolvedValueOnce(undefined);
+    await deleted.controller.rosterLoaded();
+    expect(deleted.controller.view()).toMatchObject({ teamBlocked: undefined,
+      soloBlocked: 'Choose a default connection to continue.' });
+    expect(deleted.controller.view()?.roles?.at(-1)?.problemSummary).toBe('Needs a connection.');
+    await deleted.controller.action('start-team', deleted.controller.view()?.startOfferId);
+    expect(deleted.deps.createTeam).toHaveBeenCalledExactlyOnceWith({ connectionId: 'deleted', roleConnections: rows }, expect.any(Function), false);
+    const badCrew = make('unode', [{ ...rows[0], connectionId: 'deleted' }, ...rows.slice(1)]);
+    await badCrew.controller.rosterLoaded();
+    expect(badCrew.controller.view()).toMatchObject({ teamBlocked: 'pm needs a connection.', soloBlocked: undefined });
+    await badCrew.controller.action('start-team', badCrew.controller.view()?.startOfferId);
+    expect(badCrew.deps.createTeam).not.toHaveBeenCalled();
+    await badCrew.controller.action('start-solo', badCrew.controller.view()?.startOfferId);
+    expect(badCrew.deps.createSolo).toHaveBeenCalledOnce();
+    const team = make('unode');
+    const noKey = { ready: false, repair: { title: 'Missing key', detail: '', action: {
+      kind: 'set-api-key', label: 'Paste your key', secretName: 'test-key-slot',
+    } } } as const;
+    vi.mocked(team.deps.readiness).mockImplementation(async ({ connectionId }) => connectionId === 'unode' ? noKey : { ready: true });
+    await team.controller.rosterLoaded();
+    await team.controller.action('start-solo', team.controller.view()?.startOfferId);
+    expect(team.deps.createSolo).not.toHaveBeenCalled();
+    expect(team.controller.view()).toMatchObject({ phase: 'start', teamBlocked: undefined, soloBlocked: expect.stringContaining('Fix it') });
+    expect(team.controller.view()?.roles?.at(-1)?.problemSummary).toBe('Needs an API key.');
+    vi.mocked(team.deps.readiness).mockClear();
+    vi.mocked(team.deps.createTeam).mockImplementationOnce(async () => {
+      team.agents.push({ id: 'pm', role: 'pm' });
+      return 'pm';
+    });
+    await team.controller.action('start-team', team.controller.view()?.startOfferId);
+    expect(vi.mocked(team.deps.readiness).mock.calls.map(([input]) => input.connectionId)).toEqual(['roam', 'unode']);
+    expect(team.deps.createTeam).toHaveBeenCalledExactlyOnceWith({ connectionId: 'unode', roleConnections: rows }, expect.any(Function), true);
+    expect(team.deps.admit).toHaveBeenCalledOnce();
+    expect(stored(team.state).start?.plan).toEqual({ connectionId: 'unode', roleConnections: rows });
+  }, 30_000);
+
+  it('checks and creates Solo on its own model when the default is gone', async () => {
+    const solo = { roleIndex: 3, roleKey: 'solo', connectionId: 'roam', model: 'my-solo-model' };
+    const plan = { connectionId: 'deleted', roleConnections: [solo] };
+    const h = harness({ state: memento({ [FIRST_USE_RECORD_KEY]: { text: 'Do the task', revision: 1, step: 'start', plan } }) });
+    await h.controller.rosterLoaded();
+    expect(h.controller.view()).toMatchObject({
+      plan, teamBlocked: 'Choose a default connection to continue.', soloBlocked: undefined,
+    });
+    await h.controller.action('start-team', h.controller.view()?.startOfferId);
+    expect(h.deps.createTeam).not.toHaveBeenCalled();
+    await h.controller.action('start-solo', h.controller.view()?.startOfferId);
+    const choice = { connectionId: solo.connectionId, model: solo.model };
+    expect(h.deps.readiness).toHaveBeenCalledExactlyOnceWith({
+      ...choice, implicitDefault: false, localOnly: true, cliCheck: 'start',
+    });
+    expect(h.deps.createSolo).toHaveBeenCalledExactlyOnceWith(choice, expect.any(Function));
+    expect(stored(h.state)).toMatchObject({ plan, start: { plan: choice } });
+  });
+
+  it('uses short model copy in the row and names the role in the Start reason', async () => {
+    const h = harness({ state: memento({ [FIRST_USE_RECORD_KEY]: {
+      text: 'Do the task', revision: 1, step: 'start', plan: { connectionId: 'unode' },
+    } }) });
+    h.deps.connectionOptions = async () => [{ id: 'unode', label: 'Unode', status: 'saved' }];
+    const teamForm = h.deps.teamForm;
+    h.deps.teamForm = plan => {
+      const form = teamForm(plan);
+      return { ...form, connections: form.connections.map(option => option.id === 'unode'
+        ? { ...option, models: [...option.models.slice(0, 3), ''] } : option) };
+    };
+    await h.controller.rosterLoaded();
+    const view = h.controller.view();
+    expect(view?.roles?.at(-1)?.problemSummary).toBe('Choose an available model.');
+    expect(view?.teamBlocked).toBeUndefined();
+    expect(view?.soloBlocked).toBe('Choose an available model for Solo.');
+  });
+
+  it('Start checks an explicitly chosen CLI once per program and session', async () => {
+    let identity = 'program-a';
+    const claudeCheck = vi.fn(async () => ({ loggedIn: false, loginCommand: 'claude auth login' }));
+    const service = createReadinessService({
+      probes: () => ({ profile: id => connectionProfile(id, BUILTIN_CONNECTION_REGISTRY), cliIdentity: () => identity,
+        claudeCheck, codexPreflight: async () => {}, detectedClis: () => ['claude-cli'], keySource: async () => undefined }),
+      storeKey: async () => false, storeFirstUseKey: async () => false, unodeOnboarding: async () => 'cancelled',
+      chooseCli: async () => 'unchanged', openLoginTerminal: () => {}, openProviders: async () => {},
+    });
+    const h = harness();
+    h.deps.defaultConnectionId = () => 'claude-cli';
+    h.deps.connectionOptions = async () => [{ id: 'claude-cli', label: 'Claude', status: 'found' }];
+    h.deps.readiness = service.check;
+    await h.controller.rosterLoaded();
+    await h.controller.action('continue', undefined, undefined, 'Use Claude');
+    expect(h.controller.view()?.phase).toBe('connect');
+    expect(claudeCheck).not.toHaveBeenCalled();
+    await h.controller.action('change-task');
+    h.deps.defaultExplicit = () => true;
+    await h.controller.action('continue');
+    expect(h.controller.view()?.phase).toBe('start');
+    expect(claudeCheck).not.toHaveBeenCalled();
+    await h.controller.action('start-solo', h.controller.view()?.startOfferId);
+    expect(claudeCheck).toHaveBeenCalledOnce();
+    expect(h.controller.view()).toMatchObject({ phase: 'start', soloBlocked: expect.stringContaining('Fix it') });
+    expect(h.controller.view()?.roles?.at(-1)?.problemSummary).toBe('Needs a connection.');
+    await h.controller.action('role-repair', undefined, undefined, undefined, 3);
+    expect(h.controller.view()).toMatchObject({ phase: 'connect', repair: { actionLabel: 'Open a terminal' } });
+    expect(h.deps.createSolo).not.toHaveBeenCalled();
+    claudeCheck.mockResolvedValue({ loggedIn: true, loginCommand: 'claude auth login' });
+    await h.controller.action('connect', undefined, 'claude-cli');
+    const start = { connectionId: 'claude-cli', implicitDefault: false, localOnly: true, cliCheck: 'start' } as const;
+    await expect(service.check(start)).resolves.toMatchObject({ ready: true });
+    expect(claudeCheck).toHaveBeenCalledTimes(2);
+    identity = 'program-b';
+    await expect(service.check({ ...start, cliCheck: 'connect' })).resolves.toMatchObject({ ready: false });
+    expect(claudeCheck).toHaveBeenCalledTimes(2);
+    await expect(service.check(start)).resolves.toMatchObject({ ready: true });
+    expect(claudeCheck).toHaveBeenCalledTimes(3);
+  });
 
   it('Connect checks the selected connection and choosing a task creates and sends nothing', async () => {
     const h = harness();
@@ -326,12 +743,13 @@ describe('FirstUseController', () => {
     const login = { kind: 'cli-login', cli: 'claude-cli', label: 'Open a terminal' } as const;
     vi.mocked(h.deps.readiness).mockResolvedValueOnce({ ready: false, repair: { title: 'Sign in', detail: '', action: login } });
     vi.mocked(h.deps.runRepair).mockResolvedValueOnce('cancelled');
-    vi.mocked(h.deps.addGateway).mockResolvedValueOnce('custom:fixture');
+    vi.mocked(h.deps.chooseConnection).mockResolvedValueOnce('custom:fixture');
     vi.mocked(h.deps.readiness).mockResolvedValueOnce({ ready: false, repair: {
       title: 'Choose a model', detail: '', action: { kind: 'choose-model', connectionId: 'custom:fixture', label: 'Choose a model' },
     } });
     await h.controller.rosterLoaded();
     await h.controller.draft('Keep this goal');
+    await h.controller.showConnect();
     await h.controller.action('provider-website', undefined, 'unode');
     expect(h.controller.view()?.pasteKey?.id).toBe('unode');
     await h.controller.action('connect', undefined, 'claude-cli');
@@ -344,6 +762,12 @@ describe('FirstUseController', () => {
     await h.controller.action('other-service');
     expect(h.controller.view()?.installCli).toBeUndefined();
     expect(h.controller.view()).toMatchObject({ phase: 'connect', text: 'Keep this goal', repair: { title: 'Choose a model' } });
+    vi.mocked(h.deps.readiness).mockRejectedValueOnce(new Error('fixture connection failure'));
+    await h.controller.action('connect', undefined, 'unode');
+    expect(h.controller.view()?.connectionCheckFailed).toBe(true);
+    await h.controller.action('connect', undefined, 'codex-cli');
+    expect(h.controller.view()?.installCli).toBe('codex-cli');
+    expect(h.controller.view()?.connectionCheckFailed).toBeUndefined();
     await h.controller.action('connect', undefined, 'unode');
     expect(h.controller.view()).toMatchObject({ phase: 'task', text: 'Keep this goal' });
     expect(h.admittedGoals).toEqual([]);
@@ -373,10 +797,12 @@ describe('FirstUseController', () => {
     await ready(h);
     await h.controller.action('start-team', 'expired-offer');
     expect(h.deps.createTeam).not.toHaveBeenCalled();
+    vi.mocked(h.deps.readiness).mockClear();
     const first = h.controller.action('start-team', h.controller.view()?.startOfferId);
     const second = h.controller.action('start-team', h.controller.view()?.startOfferId);
     const solo = h.controller.action('start-solo', h.controller.view()?.startOfferId);
     await flush();
+    expect(h.deps.readiness, 'one readiness check starts across repeated clicks').toHaveBeenCalledTimes(1);
     expect(h.deps.createTeam, 'one creation starts across repeated clicks').toHaveBeenCalledTimes(1);
     expect(stored(h.state).start?.phase).toBe('creating');
     expect(h.controller.view()?.starting).toBe(true);
@@ -384,21 +810,21 @@ describe('FirstUseController', () => {
     await Promise.all([first, second, solo]);
     expect(h.created()).toBe(1);
     expect(h.deps.createSolo).not.toHaveBeenCalled();
-    expect(h.admittedGoals).toEqual([{ agentId: 'pm', text: 'Fix the login bug', requestId: 'first-use:start-2' }]);
     const record = stored(h.state);
-    expect(record.start).toMatchObject({ phase: 'accepted', receiverAgentId: 'pm', requestId: 'first-use:start-2', connectionId: 'unode' });
+    expect(h.admittedGoals).toEqual([{ agentId: 'pm', text: 'Fix the login bug', requestId: `first-use:${record.start?.startId}` }]);
+    expect(record.start).toMatchObject({ phase: 'accepted', receiverAgentId: 'pm', requestId: h.admittedGoals[0].requestId, connectionId: 'unode' });
     expect(record.text).toBe('');
-  });
+  }, 30_000);
 
   it('the chosen connection goes to creation explicitly and is never written as the default', async () => {
     const h = harness();
     await ready(h);
     await h.controller.action('change-connection');
-    await h.controller.action('more-connections');
+    await h.controller.action('other-service');
     await h.controller.action('continue');
-    expect(h.controller.view()?.connection?.label).toBe('OpenAI Compatible API');
+    expect(h.controller.view()?.connection?.label).toBe('OpenAI');
     await h.controller.action('start-solo', h.controller.view()?.startOfferId);
-    expect(h.deps.createSolo).toHaveBeenCalledWith({ connectionId: 'openai' });
+    expect(h.deps.createSolo).toHaveBeenCalledWith({ connectionId: 'openai', model: 'solo-model' }, expect.any(Function));
     expect(stored(h.state).start?.connectionId).toBe('openai');
   });
 
@@ -416,23 +842,25 @@ describe('FirstUseController', () => {
     await h.controller.rosterLoaded();
     const readiness = vi.mocked(h.deps.readiness);
     expect(readiness).not.toHaveBeenCalled();
-    expect(h.controller.view()).toMatchObject({ phase: 'connect', text: 'Keep this goal' });
+    expect(h.controller.view()).toMatchObject({ phase: 'task', text: 'Keep this goal' });
+    await h.controller.showConnect();
     let resolve!: (result: Awaited<ReturnType<FirstUseControllerDeps['readiness']>>) => void;
     readiness.mockImplementationOnce(() => new Promise((done) => { resolve = done; }));
     const oldCheck = h.controller.action('connect', undefined, 'claude-cli');
     await flush();
     expect(h.controller.view()).toMatchObject({ phase: 'connect', checking: true });
     vi.mocked(h.deps.chooseConnection).mockResolvedValueOnce(undefined);
-    await h.controller.action('more-connections');
+    await h.controller.action('other-service');
     resolve({ ready: true });
     await oldCheck;
     expect(h.controller.view()?.phase, 'stale readiness cannot leave Connect').toBe('connect');
-    expect(stored(h.state)).toEqual({ text: 'Keep this goal', revision: 4, connectionId: 'openai' });
+    expect(stored(h.state)).toMatchObject({ text: 'Keep this goal', revision: 4, connectionId: 'openai' });
   });
 
   it('keeps the exact goal when the key disappears before Start and throughout reconnect', async () => {
     const h = harness();
     await h.controller.rosterLoaded();
+    await h.controller.showConnect();
     await h.controller.action('connect', undefined, 'unode');
     await h.controller.draft('An earlier draft');
     await h.controller.action('continue', undefined, undefined, '  Keep these spaces.  ');
@@ -442,11 +870,13 @@ describe('FirstUseController', () => {
     } });
     await h.controller.action('start-solo', h.controller.view()?.startOfferId);
     expect(h.deps.readiness).toHaveBeenLastCalledWith(expect.objectContaining({ localOnly: true }));
-    expect(h.controller.view(), 'Start repair keeps the goal').toMatchObject({ phase: 'connect', text: '  Keep these spaces.  ' });
+    expect(h.controller.view(), 'Start repair keeps the goal').toMatchObject({ phase: 'start', text: '  Keep these spaces.  ' });
+    await h.controller.action('role-repair', undefined, undefined, undefined, 3);
+    expect(h.controller.view(), 'The connection repair keeps the goal').toMatchObject({ phase: 'connect', text: '  Keep these spaces.  ' });
     expect(h.deps.createSolo).not.toHaveBeenCalled();
     expect(h.admittedGoals).toEqual([]);
     await h.controller.action('repair');
-    expect(h.controller.view()).toMatchObject({ phase: 'task', text: '  Keep these spaces.  ' });
+    expect(h.controller.view()).toMatchObject({ phase: 'start', text: '  Keep these spaces.  ' });
     await h.controller.action('continue');
     await h.controller.action('change-task');
     expect(h.controller.view()).toMatchObject({ phase: 'task', text: '  Keep these spaces.  ' });
@@ -462,31 +892,84 @@ describe('FirstUseController', () => {
     expect(h.created()).toBe(0);
   });
 
+  it('ends an unanswered connection check and lets Try again recover', async () => {
+    const h = harness();
+    await h.controller.rosterLoaded();
+    await h.controller.showConnect();
+    vi.useFakeTimers();
+    let lateAnswer!: (value: { ready: true }) => void;
+    vi.mocked(h.deps.readiness).mockReturnValueOnce(new Promise(resolve => { lateAnswer = resolve; }));
+    try {
+      const attempt = h.controller.action('connect', undefined, 'openai');
+      await vi.advanceTimersByTimeAsync(34_999);
+      expect(h.controller.view()?.checking).toBe(true);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(h.controller.view()).toMatchObject({
+        phase: 'connect', canRetryConnection: true, connectionCheckFailed: true, error: 'We couldn’t connect. Try again.',
+      });
+      expect(h.controller.view()?.checking).toBeFalsy();
+      await attempt;
+      lateAnswer({ ready: true });
+      await Promise.resolve();
+      expect(h.controller.view()?.phase).toBe('connect');
+      await h.controller.action('retry-connection');
+      expect(h.controller.view()).toMatchObject({ phase: 'task', connectionReady: 'OpenAI' });
+
+      const options = h.deps.connectionOptions;
+      h.deps.connectionOptions = () => new Promise(() => {});
+      const taskCheck = h.controller.action('choose-bug');
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(h.controller.view()).toMatchObject({
+        phase: 'task', canRetryConnection: true, error: 'We couldn’t check your connections. Your task is saved.',
+      });
+      await taskCheck;
+      h.deps.connectionOptions = options;
+      await h.controller.action('retry-connection');
+      expect(h.controller.view()).toMatchObject({ phase: 'start', taskKind: 'bug' });
+
+      const timeout = new CliProbeTimeoutError('The fixture CLI did not answer.');
+      const cliProbes: FirstUseReadinessProbes = {
+        profile: id => connectionProfile(id, BUILTIN_CONNECTION_REGISTRY),
+        keySource: async () => undefined,
+        claudeCheck: async () => { throw timeout; },
+        codexPreflight: async () => { throw new CodexPreflightError('did-not-run', timeout.message, timeout); },
+        detectedClis: () => [],
+      };
+      for (const connectionId of ['claude-cli', 'codex-cli']) {
+        await expect(firstUseReadiness({ connectionId, implicitDefault: false, cliCheck: 'connect' }, cliProbes))
+          .rejects.toThrow(timeout.message);
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  }, 30_000);
+
   it('a saved gateway remains available after cancelling its first model choice', async () => {
     const h = harness();
     await h.controller.rosterLoaded();
     await h.controller.draft('Use my gateway');
-    vi.mocked(h.deps.addGateway).mockResolvedValue('custom:abc');
+    await h.controller.showConnect();
+    vi.mocked(h.deps.chooseConnection).mockResolvedValue('custom:abc');
     const missingModel = { ready: false, repair: {
       title: 'Choose a model', detail: 'Select a model', action: { kind: 'choose-model', label: 'Choose a model' },
     } } as const;
     vi.mocked(h.deps.readiness).mockResolvedValueOnce(missingModel);
     await h.controller.action('other-service');
     expect(h.deps.chooseModel).toHaveBeenCalledWith('custom:abc');
-    expect(stored(h.state)).toEqual({ text: 'Use my gateway', revision: 1 });
+    expect(stored(h.state)).toMatchObject({ text: 'Use my gateway', revision: 1 });
     vi.mocked(h.deps.readiness).mockResolvedValueOnce(missingModel);
     vi.mocked(h.deps.chooseModel).mockResolvedValueOnce('model-a');
     await h.controller.action('repair');
     expect(stored(h.state)).toMatchObject({ text: 'Use my gateway', step: 'task', connectionId: 'custom:abc', model: 'model-a' });
-    expect(h.deps.addGateway).toHaveBeenCalledTimes(1);
+    expect(h.deps.chooseConnection).toHaveBeenCalledTimes(1);
   });
 
-  it('nothing created: the draft stays, with the real reason', async () => {
+  it('nothing created: the draft stays with a short status', async () => {
     const h = harness();
     (h.deps.createSolo as ReturnType<typeof vi.fn>).mockRejectedValue(new Error('The selected connection cannot run a Project Manager.'));
     await ready(h);
     await h.controller.action('start-solo', h.controller.view()?.startOfferId);
-    expect(h.controller.view()).toMatchObject({ phase: 'start', text: 'Fix the login bug', error: 'The selected connection cannot run a Project Manager.' });
+    expect(h.controller.view()).toMatchObject({ phase: 'start', text: 'Fix the login bug', error: 'We couldn’t start your task. Your task is saved.' });
     expect(stored(h.state).start).toBeUndefined();
   });
 
@@ -608,7 +1091,7 @@ describe('FirstUseController', () => {
     expect(h.deps.createTeam).not.toHaveBeenCalled();
     expect(h.admittedGoals).toEqual([]);
     expect(h.controller.view()).toMatchObject({ phase: 'start', text: 'Fix the login bug',
-      error: expect.stringContaining('The task was not started: UnodeAi could not save its start (disk full)') });
+      error: 'We couldn’t save the start. Your task is still here.' });
     expect(stored(state)).toMatchObject({ text: 'Fix the login bug' });
     expect(stored(state).start).toBeUndefined();
     await h.controller.draft('Fix the logout bug');

@@ -377,7 +377,8 @@ function productionKeyChange(h: ReturnType<typeof setup>, dismissed: string[]) {
     refreshDefaultKeys,
     firstUseController: undefined,
     SetupGuidePanel: { refreshCurrent() {} },
-    replySuggestions: h.service, chatViewProvider: { dismissReplySuggestions: () => dismissed.push('dismissed') },
+    replySuggestions: h.service,
+    chatViewProvider: { refresh: vi.fn(), refreshVoiceAvailability: vi.fn(), dismissReplySuggestions: () => dismissed.push('dismissed') },
   }) as (event: { key: string }) => void;
   return { changed, finishRefresh, refreshDefaultKeys };
 }

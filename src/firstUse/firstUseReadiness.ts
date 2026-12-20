@@ -7,6 +7,7 @@
  */
 import type { ConnectionProfile } from '../routes/RouteContracts';
 import { CodexPreflightError } from '../backend/CodexCliPreflight';
+import { CliProbeTimeoutError } from '../backend/CodexCliProbe';
 
 export type FirstUseCli = 'claude-cli' | 'codex-cli';
 
@@ -15,12 +16,13 @@ export type FirstUseRepairAction =
   /** v0.9.115 (A1a): the guided "Get a Unode key" steps, ending in the same key prompt as set-api-key. */
   | { kind: 'unode-onboarding'; label: string; secretName: string }
   | { kind: 'choose-model'; label: string }
-  | { kind: 'open-providers'; label: string }
+  | { kind: 'open-providers'; label: string; connectionId?: string; missingKey?: true }
   | { kind: 'choose-cli'; label: string; cli: FirstUseCli }
   | { kind: 'cli-login'; label: string; cli: FirstUseCli; command: string }
   | { kind: 'use-connection'; label: string; connectionId: string };
 
 export interface FirstUseRepair {
+  cliIssue?: 'missing' | 'version' | 'failed';
   title: string;
   detail: string;
   /** Numbered steps, when the repair has more than one. */
@@ -64,10 +66,11 @@ export interface FirstUseReadinessProbes {
    */
   codexPreflight: () => Promise<string | void>;
   /** Throws ClaudeCliCheckError when the program is not found or reports no version. */
-  claudeCheck: () => Promise<ClaudeCliCheck>;
+  claudeCheck: (reportTimeout: boolean) => Promise<ClaudeCliCheck>;
   /** CLIs found on this computer without starting them, most useful first. */
   detectedClis: () => FirstUseCli[];
   cliAvailable?: (cli: FirstUseCli) => boolean;
+  cliIdentity?: (cli: FirstUseCli) => string | undefined;
   /**
    * Available API-key connections with a stored or environment key, in registry order. Absent means none are known.
    */
@@ -81,6 +84,8 @@ export interface FirstUseReadinessInput {
   /** True when nobody chose this connection: neither the first-use record nor an explicit default setting names it. */
   implicitDefault: boolean;
   localOnly?: boolean;
+  /** First-use session checks can reuse a successful Connect check for the same program. */
+  cliCheck?: 'connect' | 'start';
 }
 
 const CLI_NAME: Record<FirstUseCli, string> = { 'claude-cli': 'Claude CLI', 'codex-cli': 'Codex CLI' };
@@ -98,8 +103,16 @@ function loginRepair(cli: FirstUseCli, command: string): FirstUseRepair {
   };
 }
 
-function chooseCliRepair(cli: FirstUseCli, title: string, detail: string): FirstUseRepair {
-  return { title, detail, action: { kind: 'choose-cli', label: `Choose the ${CLI_NAME[cli]}…`, cli } };
+function chooseCliRepair(cli: FirstUseCli, title: string, detail: string, cliIssue: FirstUseRepair['cliIssue'] = 'failed'): FirstUseRepair {
+  return { title, detail, cliIssue, action: { kind: 'choose-cli', label: `Choose the ${CLI_NAME[cli]}…`, cli } };
+}
+
+export function uncheckedFirstUseCli(cli: FirstUseCli): FirstUseReadiness {
+  return { ready: false, repair: {
+    title: `Check ${CLI_NAME[cli]} before starting`,
+    detail: 'Your task is saved.',
+    action: { kind: 'use-connection', connectionId: cli, label: 'Check connection' },
+  } };
 }
 
 /** The card shown when nobody chose a connection and the default one cannot run yet: detected CLIs come first. */
@@ -118,7 +131,7 @@ function unconfiguredRepair(profile: ConnectionProfile | undefined, detected: Fi
 export async function firstUseReadiness(input: FirstUseReadinessInput, probes: FirstUseReadinessProbes): Promise<FirstUseReadiness> {
   const profile = probes.profile(input.connectionId);
   if (!profile || profile.availability !== 'available') {
-    const unconfigured = unconfiguredRepair(undefined, probes.detectedClis());
+    const unconfigured = input.implicitDefault ? unconfiguredRepair(undefined, probes.detectedClis()) : undefined;
     if (unconfigured) return { ready: false, repair: unconfigured };
     return {
       ready: false,
@@ -140,20 +153,22 @@ export async function firstUseReadiness(input: FirstUseReadinessInput, probes: F
       const version = await probes.codexPreflight();
       return { ready: true, ...(version ? { version } : {}) };
     } catch (error) {
+      if (input.cliCheck && (error instanceof CliProbeTimeoutError
+        || (error instanceof CodexPreflightError && error.cause instanceof CliProbeTimeoutError))) throw error;
       const message = error instanceof Error ? error.message : String(error);
       const kind = error instanceof CodexPreflightError ? error.kind : 'did-not-run';
       if (kind === 'login') return { ready: false, repair: loginRepair('codex-cli', 'codex login') };
       if (kind === 'not-configured') {
         return { ready: false, repair: chooseCliRepair('codex-cli', 'UnodeAi does not know where the Codex CLI is',
-          'Choose the Codex CLI program on this computer. Install it first with npm install -g @openai/codex if it is not there.') };
+          'Choose the Codex CLI program on this computer. Install it first with npm install -g @openai/codex if it is not there.', 'missing') };
       }
-      if (kind === 'version') return { ready: false, repair: chooseCliRepair('codex-cli', 'This Codex CLI version is not supported', message) };
+      if (kind === 'version') return { ready: false, repair: chooseCliRepair('codex-cli', 'This Codex CLI version is not supported', message, 'version') };
       return { ready: false, repair: chooseCliRepair('codex-cli', 'The Codex CLI did not run', message) };
     }
   }
   if (profile.authKind === 'claude-cli') {
     try {
-      const check = await probes.claudeCheck();
+      const check = await probes.claudeCheck(!!input.cliCheck);
       const version = check.version ? { version: check.version } : {};
       // A Claude task inherits the credential set in its environment; `auth status` is asked without it, so its
       // "signed out" does not decide for that person.
@@ -163,10 +178,11 @@ export async function firstUseReadiness(input: FirstUseReadinessInput, probes: F
       if (check.loggedIn === false) return { ready: false, repair: loginRepair('claude-cli', check.loginCommand) };
       return check.loggedIn === true ? { ready: true, ...version } : { ready: true, ...version, note: 'Your Claude sign-in is confirmed when the first task starts.' };
     } catch (error) {
+      if (input.cliCheck && error instanceof CliProbeTimeoutError) throw error;
       const message = error instanceof Error ? error.message : String(error);
       if (error instanceof ClaudeCliCheckError && error.kind === 'not-found') {
         return { ready: false, repair: chooseCliRepair('claude-cli', 'UnodeAi did not find the Claude CLI',
-          'Choose the Claude CLI program on this computer. Install it first with npm install -g @anthropic-ai/claude-code if it is not there.') };
+          'Choose the Claude CLI program on this computer. Install it first with npm install -g @anthropic-ai/claude-code if it is not there.', 'missing') };
       }
       return { ready: false, repair: chooseCliRepair('claude-cli', 'The Claude CLI did not report its version', message) };
     }
@@ -182,7 +198,7 @@ export async function firstUseReadiness(input: FirstUseReadinessInput, probes: F
         repair: {
           title: `${profile.presentation.displayName} has no API key`,
           detail: `Add the key of this ${custom ? 'gateway' : 'connection'} in Settings → Providers, then press Check again.`,
-          action: { kind: 'open-providers', label: 'Open Settings → Providers' },
+          action: { kind: 'open-providers', label: 'Open Settings → Providers', connectionId: profile.id, missingKey: true },
         },
       };
     }

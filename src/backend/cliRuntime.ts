@@ -338,7 +338,7 @@ export interface CliUpdateInstructions {
 }
 
 export const CLAUDE_SETUP_DOCS_URL = 'https://code.claude.com/docs/en/setup';
-export const CODEX_CLI_DOCS_URL = 'https://learn.chatgpt.com/docs/cli/reference';
+export const CODEX_CLI_DOCS_URL = 'https://learn.chatgpt.com/docs/cli';
 
 /** How to update the very installation UnodeAi starts. Copyable text only; nothing here is executed. */
 export function cliUpdateInstructions(

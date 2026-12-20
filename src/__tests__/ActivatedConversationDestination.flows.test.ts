@@ -78,7 +78,7 @@ const storage = () => new PersistenceManager(context as never, undefined, () => 
   new RootScopedWorkspaceState(context.workspaceState as never, workspace));
 
 const openRouterQuestion = 'Send the earlier conversation to OpenRouter?';
-const openAIQuestion = 'Send the earlier conversation to OpenAI Compatible API?';
+const openAIQuestion = 'Send the earlier conversation to OpenAI?';
 const roamQuestion = 'Send the earlier conversation to Roam?';
 const editChoices = ['Keep current settings', 'Send earlier conversation', 'Start fresh'];
 const reviewChoices = ['Close', 'Send earlier conversation', 'Start fresh'];
@@ -130,7 +130,7 @@ async function editDestination(providerId = 'openrouter', id = 'dev') {
   const token = () => builder()?.webview.html.match(/let formToken = "([^"]+)"/)?.[1];
   const previous = token();
   await host.commands.get('unode.openAgentBuilder')?.(id);
-  await pumpWhile(() => !token() || token() === previous, flush);
+  await pumpWhile(() => !token() || token() === previous, flush, { deadlineMs: 10_000 });
   const panel = builder()!;
   const formToken = token();
   return { panel, save: () => panel.receive?.({ command: 'save', formToken, payload: {
@@ -377,7 +377,7 @@ it.each(['the tab closes while opening', 'the choice rejects'])(
     scripts.set('dev-model', () => ({ text: reply }));
     await screen.select('dev');
     await screen.send(`Keep this conversation before ${event}.`);
-    await pumpWhile(() => !replies('dev').includes(reply), screen.pump);
+    await pumpWhile(() => !replies('dev').includes(reply), screen.pump, { deadlineMs: 10_000 });
     const before = storage().loadAgents().find(agent => agent.id === 'dev')!;
     const count = requests.length;
     const warning = vi.fn(async (message: string) => message === openRouterQuestion ? 'Show conversation' : undefined);
@@ -392,7 +392,8 @@ it.each(['the tab closes while opening', 'the choice rejects'])(
     await edited.save();
     expect(editor.show).toHaveBeenCalledOnce();
     expect(error.mock.calls.map(([message]) => message)).toEqual([]);
-    expect(warning.mock.calls.map(([message]) => message)).toContain('UnodeAi Agent Builder: No changes were saved. No request was sent.');
+    expect(warning.mock.calls.map(([message]) => message)).toEqual([openRouterQuestion]);
+    expect(edited.panel.posted).toContainEqual({ command: 'saveProblem', text: 'No changes were saved. No request was sent.' });
     expect(editor.pick).toHaveBeenCalledTimes(closesDuringOpen ? 0 : 1);
     if (!closesDuringOpen) editor.close();
     expect(editor.disposeProvider).toHaveBeenCalledOnce();

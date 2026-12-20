@@ -194,7 +194,7 @@ export function windowsNameProblem(target: string, platform: NodeJS.Platform = p
 const WINDOWS_DEVICE_NAME = /^(?:con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³]|conin\$|conout\$)$/i;
 
 export type RegularFileRead =
-  | { status: 'read'; bytes: Buffer; physicalPath: string }
+  | { status: 'read'; bytes: Buffer; physicalPath: string; truncated?: true }
   | { status: 'refused'; reason: 'scope' | 'changed' }
   | { status: 'failed'; reason: 'missing' | 'not-regular' | 'unreadable' | 'too-large' };
 
@@ -202,6 +202,8 @@ export type RegularFileRead =
 export interface RegularFileReadHooks {
   afterResolve?: () => Promise<void>;
   afterRead?: () => Promise<void>;
+  /** The caller already inspected this ordinary top-level file and its ordinary root. */
+  topLevelSnapshot?: { root: BigIntStats; file: BigIntStats; readPrefix?: true };
 }
 
 /**
@@ -212,7 +214,7 @@ export interface RegularFileReadHooks {
  * - Only a regular file is read; a folder, device or pipe is refused before it is opened.
  * - The resolved path is opened, never the link it was reached through (POSIX also refuses a final link at open),
  *   and the open handle must be the file that was resolved. The size bound holds while reading, so a file that grows
- *   is refused rather than read whole.
+ *   is refused rather than read whole, unless the top-level snapshot caller requests a prefix.
  * - After the read, the root and the target are resolved again. The root must be the same folder (real path and
  *   identity) it was at the start, the target the same file (real path and identity), and the target still below
  *   the root as it is now. Re-reaching the same file is not enough: a root re-bound to another folder that links
@@ -237,8 +239,20 @@ export async function readRegularFileInsideRoot(
   let real: string;
   let resolved: BigIntStats;
   try {
+    const snapshot = hooks.topLevelSnapshot;
+    if (snapshot) {
+      const rootNow = await fs.lstat(lexicalRoot, { bigint: true });
+      const fileNow = await fs.lstat(lexical, { bigint: true });
+      if (path.relative(lexicalRoot, path.dirname(lexical)) || !rootNow.isDirectory() || !fileNow.isFile()
+        || !sameFile(rootNow, snapshot.root) || !sameFile(fileNow, snapshot.file)) {
+        return { status: 'refused', reason: 'changed' };
+      }
+    }
     realRoot = await fs.realpath(lexicalRoot);
     rootIdentity = await fs.stat(realRoot, { bigint: true });
+    if (snapshot && (path.relative(lexicalRoot, realRoot) || !sameFile(rootIdentity, snapshot.root))) {
+      return { status: 'refused', reason: 'changed' };
+    }
   } catch {
     return { status: 'failed', reason: 'unreadable' };
   }
@@ -258,7 +272,11 @@ export async function readRegularFileInsideRoot(
   if (!resolved.isFile()) {
     return { status: 'failed', reason: 'not-regular' };
   }
-  if (resolved.size > BigInt(maxBytes)) {
+  const snapshot = hooks.topLevelSnapshot;
+  if (snapshot && (path.relative(lexical, real) || !sameFile(resolved, snapshot.file))) {
+    return { status: 'refused', reason: 'changed' };
+  }
+  if (!snapshot?.readPrefix && resolved.size > BigInt(maxBytes)) {
     return { status: 'failed', reason: 'too-large' };
   }
   await hooks.afterResolve?.();
@@ -275,8 +293,16 @@ export async function readRegularFileInsideRoot(
     }
     const chunks: Buffer[] = [];
     let total = 0;
+    let truncated: true | undefined;
     for (;;) {
-      const chunk = Buffer.alloc(Math.min(64 * 1024, maxBytes + 1 - total));
+      if (snapshot && total === maxBytes) {
+        if ((await handle.stat({ bigint: true })).size > BigInt(maxBytes)) {
+          if (!snapshot.readPrefix) return { status: 'failed', reason: 'too-large' };
+          truncated = true;
+        }
+        break;
+      }
+      const chunk = Buffer.alloc(Math.min(64 * 1024, maxBytes + (snapshot ? 0 : 1) - total));
       const { bytesRead } = await handle.read(chunk, 0, chunk.length, null);
       if (bytesRead === 0) break;
       chunks.push(chunk.subarray(0, bytesRead));
@@ -291,6 +317,13 @@ export async function readRegularFileInsideRoot(
       const rootAfterIdentity = await fs.stat(rootAfter, { bigint: true });
       const realAfter = await fs.realpath(lexical);
       const after = await fs.stat(realAfter, { bigint: true });
+      if (snapshot) {
+        const [rootNow, fileNow] = await Promise.all([
+          fs.lstat(lexicalRoot, { bigint: true }), fs.lstat(lexical, { bigint: true }),
+        ]);
+        if (!rootNow.isDirectory() || !fileNow.isFile() || !sameFile(rootNow, snapshot.root)
+          || !sameFile(fileNow, snapshot.file)) return { status: 'refused', reason: 'changed' };
+      }
       // With both real paths unchanged, the target is still below the root: that was checked before the open.
       if (rootAfter !== realRoot || !sameFile(rootAfterIdentity, rootIdentity) || realAfter !== real || !sameFile(after, opened)) {
         return { status: 'refused', reason: 'changed' };
@@ -298,7 +331,7 @@ export async function readRegularFileInsideRoot(
     } catch {
       return { status: 'refused', reason: 'changed' };
     }
-    return { status: 'read', bytes: Buffer.concat(chunks, total), physicalPath: real };
+    return { status: 'read', bytes: Buffer.concat(chunks, total), physicalPath: real, ...(truncated && { truncated }) };
   } finally {
     await handle.close().catch(() => undefined);
   }

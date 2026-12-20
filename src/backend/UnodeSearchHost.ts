@@ -35,13 +35,14 @@ export interface SearchOperation {
 
 type SearchDetails = Omit<SearchResponse, 'state'> & ReturnType<typeof unodeSearchCost>;
 export type UnodeSearchOutcome =
-  | { state: 'refused'; message: string; reason?: 'limit' | 'missing-key' | 'consent' | 'request-limit' | 'stopped' }
+  | { state: 'refused'; message: string; reason?: 'limit' | 'missing-key' | 'environment-key' | 'consent' | 'request-limit' | 'stopped' }
   | { state: 'outcome-unknown'; operationId: string; may_have_cost: true; message: string }
   | { state: SearchResponse['state']; operationId: string; may_have_cost: true; details: SearchDetails };
 
 export interface UnodeSearchPorts {
   connection(): UnodeSearchConnection | undefined;
   secret(name: string): Promise<string | undefined>;
+  environmentKeyAvailable?(name: string, agentId: string): boolean;
   policy(agentId: string): unknown;
   approve(turn: SearchTurn, query: string, price: string): Promise<WebAccessDecision>;
   egress(agentId: string, route: UnodeSearchConnection, signal: AbortSignal): Promise<boolean>;
@@ -66,7 +67,7 @@ export class UnodeSearchHost {
   }
 
   async search(args: Record<string, unknown>, turn: SearchTurn): Promise<UnodeSearchOutcome> {
-    const refuse = (message: string, reason?: 'limit' | 'missing-key' | 'consent' | 'request-limit' | 'stopped'): UnodeSearchOutcome =>
+    const refuse = (message: string, reason?: 'limit' | 'missing-key' | 'environment-key' | 'consent' | 'request-limit' | 'stopped'): UnodeSearchOutcome =>
       ({ state: 'refused', message, ...(reason ? { reason } : {}) });
     if (adminPolicyInstalled()) await refreshAdminPolicy();
     const { query } = args;
@@ -82,6 +83,9 @@ export class UnodeSearchHost {
     const route = this.ports.connection();
     const secret = route && await this.ports.secret(route.secretName);
     if (!live()) return refuse(STALE_MESSAGE);
+    if (route && !secret?.trim() && this.ports.environmentKeyAvailable?.(route.secretName, turn.agentId)) {
+      return refuse('Paid web search needs a Unode API key saved in UnodeAi. Open Settings > Providers > Unode.', 'environment-key');
+    }
     if (!route || !secret?.trim()) return refuse('Configure the Unode API key in UnodeAi Settings → Providers → Unode to use public web search.', 'missing-key');
     const unitPrice = unodeSearchUnitPrice();
     const boundaryDetail = { tool: 'web_search', signal: turn.signal };

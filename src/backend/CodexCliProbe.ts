@@ -7,6 +7,8 @@ export interface CodexCliProbeResult {
   output: string;
 }
 
+export class CliProbeTimeoutError extends Error {}
+
 export interface CliProbeOptions {
   /** The program's name in messages. */
   label: string;
@@ -79,7 +81,7 @@ export function runCliProbe(
       settled = true;
       // A process can exit before its output pipes close. Never signal its potentially reused PID.
       if (!exited) stop(proc);
-      reject(new Error(`${options.label} did not finish within ${timeoutMs / 1000} seconds.`));
+      reject(new CliProbeTimeoutError(`${options.label} did not finish within ${timeoutMs / 1000} seconds.`));
     }, timeoutMs);
     const appendOutput = (chunk: string): void => {
       if (output.length < outputLimit) output += chunk.slice(0, outputLimit - output.length);

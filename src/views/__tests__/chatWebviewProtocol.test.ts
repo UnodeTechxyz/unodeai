@@ -42,6 +42,9 @@ describe('chat webview protocol boundary', () => {
     expect(parse({ action: 'connect', connectionId: 'claude-cli' }).ok).toBe(true);
     expect(parse({ action: 'connect', connectionId: 'claude-cli', page: undefined }).ok).toBe(false);
     expect(parse({ action: 'provider-website', connectionId: 'unode', url: 'https://example.test' }).ok).toBe(false);
+    expect(parse({ action: 'create-key-page', connectionId: 'openai' }).ok).toBe(true);
+    expect(parse({ action: 'create-key-page', connectionId: 'openai', url: 'https://example.test' }).ok).toBe(false);
+    expect(parse({ action: 'add-funds-page', connectionId: 'unode' }).ok).toBe(true);
     expect(parse({ action: 'connect', connectionId: 'x'.repeat(401) }).ok).toBe(false);
     expect(parse({ action: 'continue', text: '  Preserve this text.  ' }).ok).toBe(true);
     expect(parse({ action: 'continue' }).ok).toBe(false);

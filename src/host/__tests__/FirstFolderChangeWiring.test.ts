@@ -34,6 +34,7 @@ function host(choice: string | undefined) {
     currentFileNavigationLocation: () => location,
     fileNavigationLocationAtRefresh: location as FileNavigationLocation,
     chatViewProvider: { refresh: vi.fn() },
+    firstUseController: { view: vi.fn((): { taskKind?: string } | undefined => undefined) },
     workspaceBinding,
     editorFirstWorkspaceRoot: () => editorFirst,
     firstWorkspaceRoot: () => workspaceBinding.root(),
@@ -96,6 +97,16 @@ describe('a change of the first workspace folder (v0.9.99)', () => {
     expect(h.chatViewProvider.refresh).toHaveBeenCalledTimes(1);
     expect(h.workspaceBinding.root()).toBe(first);
     expect(h.vscode.window.showInformationMessage).not.toHaveBeenCalled();
+    handler(); await flush();
+    expect(h.chatViewProvider.refresh).toHaveBeenCalledTimes(1);
+  });
+
+  it('refreshes the project overview of the first task when the folders change', async () => {
+    const { h, handler } = host(undefined);
+    h.firstUseController.view.mockReturnValue({ taskKind: 'bug' });
+    handler(); await flush();
+    expect(h.chatViewProvider.refresh).not.toHaveBeenCalled();
+    h.firstUseController.view.mockReturnValue({ taskKind: 'project' });
     handler(); await flush();
     expect(h.chatViewProvider.refresh).toHaveBeenCalledTimes(1);
   });

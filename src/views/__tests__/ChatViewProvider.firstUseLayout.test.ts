@@ -35,6 +35,10 @@ function chat(agents: boolean) {
   return { provider, html };
 }
 
+it('gives the overview 14 px of spacing from neighbouring cards', () => {
+  expect(chat(false).html).toMatch(/\.fu-overview \{[^}]*margin-block: 14px;/);
+});
+
 describe('v0.9.106 the first-use goal box in a short or narrow Chat', () => {
   afterEach(() => { vi.unstubAllGlobals(); });
 

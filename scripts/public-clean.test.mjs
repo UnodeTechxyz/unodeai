@@ -5,9 +5,10 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import yaml from 'js-yaml';
 import { describe, expect, it, vi } from 'vitest';
-import { offlinePolicy, publicEntries, verifyDrop, writeDrop } from './build-public-drop.mjs';
+import { offlinePolicy, preparePublicBlobs, publicEntries, verifyDrop, writeDrop } from './build-public-drop.mjs';
 import { publicChangeScope } from './change-scope.mjs';
-import { checkPullRequest, checksum, classifyPaths, git, scanFile, verifyPaths } from './check-public-clean.mjs';
+import { PROOF_COSTS_PATH, checkFiles, checkPullRequest, checksum, classifyPaths, git, scanFile, verifyPaths } from './check-public-clean.mjs';
+import { PROOF_COSTS_SCHEMA, validateProofCosts } from './mutation-partition.mjs';
 
 function withGitObjects(run) {
   const root = mkdtempSync(join(tmpdir(), 'unode-clean-git-'));
@@ -97,6 +98,30 @@ describe('public source boundary', () => {
     } finally {
       rmSync(out, { recursive: true, force: true });
     }
+  });
+
+  it('exports usable mutation costs without private provenance or absent tests', () => {
+    const included = 'src/retained.test.ts';
+    const absent = 'src/omitted.test.ts';
+    const table = {
+      schema: PROOF_COSTS_SCHEMA, source: { run: 123456, commit: 'f'.repeat(40), platform: 'win32/x64' },
+      auxiliaryMs: { sensors: 15 }, perCaseMs: { [included]: 7, [absent]: 9 },
+      baselineMs: { [included]: 30, [absent]: 40 },
+    };
+    const entries = [PROOF_COSTS_PATH, included].map((path) => ({ path, mode: '100644', oid: path }));
+    const originals = Buffer.from(JSON.stringify(table));
+    const blobs = new Map([[PROOF_COSTS_PATH, originals], [included, Buffer.alloc(0)]]);
+    expect(() => checkFiles(entries, blobs)).toThrow('private metadata');
+
+    const prepared = preparePublicBlobs(entries, blobs);
+    const output = JSON.parse(blobs.get(prepared[0].oid));
+    expect(output).toEqual({
+      schema: PROOF_COSTS_SCHEMA, auxiliaryMs: { sensors: 15 }, perCaseMs: { [included]: 7 }, baselineMs: { [included]: 30 },
+    });
+    expect(validateProofCosts(output).medianPerCaseMs).toBe(7);
+    expect(blobs.get(PROOF_COSTS_PATH)).toBe(originals);
+    expect(checkFiles(prepared, blobs)).toEqual([]);
+    expect(() => checkFiles(prepared.slice(0, 1), blobs)).toThrow('missing from the public tree');
   });
 
   it('reports each missing build input in an exported tree', () => {

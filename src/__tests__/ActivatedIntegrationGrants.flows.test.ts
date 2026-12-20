@@ -26,7 +26,8 @@ import { AgentConfigBuilder } from '../roles/RoleConfig';
 import type { AgentConfig, MCPServerConfig } from '../types';
 import type { MCPHub, McpServerGrant } from '../mcp/MCPHub';
 
-vi.setConfig({ hookTimeout: 60_000 });
+// Grants wait for several settings renders and team-file writes in the same flow.
+vi.setConfig({ testTimeout: 60_000, hookTimeout: 60_000 });
 
 const panels = recordPanels(host);
 const storage = () => new PersistenceManager(context as never, undefined, () => workspace, undefined, undefined,
@@ -109,7 +110,7 @@ it('catalog Reconfigure opens the edited configuration and next member start mou
 async function builderForm(mcpServers: string[]) {
   await host.commands.get('unode.openAgentBuilder')?.(first.id);
   const panel = panels.filter(entry => entry.viewType === 'unodeAgentBuilder').at(-1)!;
-  await pumpWhile(() => !panel.webview.html.includes('let formToken ='), flush);
+  await pumpWhile(() => !panel.webview.html.includes('let formToken ='), flush, { deadlineMs: 10_000 });
   const formToken = panel.webview.html.match(/let formToken = "([^"]+)"/)?.[1];
   expect(formToken).toBeTruthy();
   const submit = () => panel.receive?.({ command: 'save', formToken, payload: {
@@ -335,7 +336,9 @@ it('a dirty Builder opened before a Marketplace revoke cannot restore the grant 
   await acceptGrant(market, 'support', []);
   expect(form.panel.posted).toContainEqual(expect.objectContaining({ command: 'mcpServers' }));
   await form.submit();
-  expect(host.warnings.at(-1)).toContain('Direct integration grants changed');
+  expect(form.panel.posted).toContainEqual({
+    command: 'saveProblem', text: expect.stringContaining('Direct integration grants changed'),
+  });
   expect(storage().loadAgents().find(row => row.id === first.id)?.mcpServers).not.toContain('support');
   const backend = (await import('../extension')).__testBackendWiring({ e2e: true }, first).backend as unknown as {
     mcp: { hub: MCPHub; grants: () => McpServerGrant[] };

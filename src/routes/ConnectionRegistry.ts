@@ -173,7 +173,7 @@ export const CONNECTION_PROFILES: readonly ConnectionProfile[] = Object.freeze([
   profile({ id: 'unode', revision: UNODE_PROFILE_REVISION, kind: 'openai-compatible', availability: 'available', backendKind: 'openai-compat', billingKind: 'gateway-balance', authKind: 'api-key', catalogKind: 'openai-models', catalogModels: ROAM_GATEWAY_MODELS, capabilities: OPENAI_COMPAT_CAPABILITIES, apiKeySecretName: 'UNODE_API_KEY', presentation: gatewayPresentation(unodeTestServer ? 'Unode (test server)' : 'Unode', unodeTestServer ? 'Your Unode test-server connection' : 'Your Unode connection', BUILTIN_UNODE_ENDPOINT.base, { signupUrl: UNODE_BUILD_ORIGIN + "/login", pricingUrl: UNODE_BUILD_ORIGIN + "/pricing", balanceAvailable: true }) }),
   profile({ id: 'roam', revision: 1, kind: 'openai-compatible', availability: 'available', backendKind: 'openai-compat', billingKind: 'gateway-balance', authKind: 'api-key', catalogKind: 'openai-models', catalogModels: ROAM_GATEWAY_MODELS, capabilities: OPENAI_COMPAT_CAPABILITIES, apiKeySecretName: 'ROAM_API_KEY', presentation: gatewayPresentation(ROAM_DISPLAY_NAME, `Your ${ROAM_DISPLAY_NAME} connection`, 'https://ai.weroam.xyz/v1', { signupUrl: 'https://ai.weroam.xyz/login?lang=en', pricingUrl: 'https://ai.weroam.xyz/pricing', balanceAvailable: true }) }),
   profile({ id: 'openrouter', revision: 1, kind: 'openai-compatible', availability: 'available', backendKind: 'openai-compat', billingKind: 'gateway-balance', authKind: 'api-key', catalogKind: 'openai-models', catalogModels: OPENROUTER_MODELS, capabilities: OPENAI_COMPAT_CAPABILITIES, apiKeySecretName: 'OPENROUTER_API_KEY', presentation: gatewayPresentation('OpenRouter', 'Your OpenRouter connection', 'https://openrouter.ai/api/v1', { signupUrl: 'https://openrouter.ai/keys', pricingUrl: 'https://openrouter.ai/models' }) }),
-  profile({ id: 'openai', revision: 1, kind: 'openai-compatible', availability: 'available', backendKind: 'openai-compat', billingKind: 'api-account', authKind: 'api-key', catalogKind: 'openai-models', catalogModels: OPENAI_MODELS, capabilities: OPENAI_COMPAT_CAPABILITIES, apiKeySecretName: 'OPENAI_API_KEY', presentation: gatewayPresentation('OpenAI Compatible API', 'Your OpenAI API account', 'https://api.openai.com/v1', { signupUrl: 'https://platform.openai.com/api-keys', pricingUrl: 'https://openai.com/api/pricing/' }) }),
+  profile({ id: 'openai', revision: 1, kind: 'openai-compatible', availability: 'available', backendKind: 'openai-compat', billingKind: 'api-account', authKind: 'api-key', catalogKind: 'openai-models', catalogModels: OPENAI_MODELS, capabilities: OPENAI_COMPAT_CAPABILITIES, apiKeySecretName: 'OPENAI_API_KEY', presentation: gatewayPresentation('OpenAI', 'Your OpenAI API account', 'https://api.openai.com/v1', { signupUrl: 'https://platform.openai.com/api-keys', pricingUrl: 'https://openai.com/api/pricing/' }) }),
   profile({ id: 'claude-cli', revision: 1, kind: 'claude-headless', availability: 'available', backendKind: 'claude', billingKind: 'cli-account', authKind: 'claude-cli', catalogKind: 'claude-cli', catalogModels: CLAUDE_MODELS, capabilities: CLAUDE_CAPABILITIES, presentation: cliPresentation({ displayName: 'Claude CLI', runtimeLabel: 'Claude CLI', billingLabel: 'Your Claude account (as configured in the CLI)', installCommand: 'npm install -g @anthropic-ai/claude-code', loginCommand: 'claude auth login', terminalName: 'UnodeAi — Claude CLI', privacySummary: 'Prompts and any included workspace content are sent through your logged-in Claude CLI.' }) }),
   profile({ id: 'codex-cli', revision: 2, kind: 'codex-headless', availability: 'available', backendKind: 'codex', billingKind: 'cli-account', authKind: 'codex-cli', catalogKind: 'codex-cli', catalogModels: CODEX_MODELS, capabilities: CODEX_APP_SERVER_CAPABILITIES, presentation: cliPresentation({ displayName: 'Codex CLI', runtimeLabel: 'Codex CLI', billingLabel: 'Your OpenAI account (as configured in the CLI)', installCommand: 'npm install -g @openai/codex', loginCommand: 'codex login', terminalName: 'UnodeAi — Codex CLI', requiredSetting: 'unode.codexCliPath', privacySummary: 'Runs your logged-in Codex CLI. Codex connects to OpenAI itself; UnodeAi does not control its network behaviour. Routine work follows the selected native Codex permission profile; only escalations Codex routes to the user receive a UnodeAi approval card.' }) }),
 ]);
@@ -235,6 +235,10 @@ export class EffectiveConnectionRegistry implements ConnectionResolver {
   private readonly profilesById: ReadonlyMap<string, ConnectionProfile>;
 
   constructor(customSnapshot?: Pick<CustomGatewayRegistrySnapshot, 'registryRevision' | 'profiles'>) {
+    const names = new Set([
+      ...CONNECTION_PROFILES.map(item => item.presentation.displayName),
+      ...(customSnapshot?.profiles ?? []).map(item => item.displayName),
+    ].map(customGatewayDisplayNameKey));
     const customProfiles = (customSnapshot?.profiles ?? []).map((item) => profile({
       id: item.connectionId,
       revision: item.revision,
@@ -248,7 +252,9 @@ export class EffectiveConnectionRegistry implements ConnectionResolver {
       capabilities: OPENAI_COMPAT_CAPABILITIES,
       ...(item.secretRef === undefined ? {} : { apiKeySecretName: item.secretRef }),
       presentation: gatewayPresentation(
-        item.displayName,
+        customGatewayDisplayNameKey(item.displayName) === customGatewayDisplayNameKey('OpenAI')
+          ? disambiguateOpenAIGateway(item.displayName, names)
+          : item.displayName,
         'This user-configured connection',
         item.endpointBase,
       ),
@@ -289,6 +295,16 @@ export class EffectiveConnectionRegistry implements ConnectionResolver {
     }
     return CONNECTION_TO_LEGACY_PROVIDER[connectionId] ?? connectionId;
   }
+}
+
+function disambiguateOpenAIGateway(name: string, names: ReadonlySet<string>): string {
+  // An existing user gateway could use this name before the built-in connection was renamed.
+  const label = `${name} (custom gateway)`;
+  let candidate = label;
+  for (let suffix = 2; names.has(customGatewayDisplayNameKey(candidate)); suffix++) {
+    candidate = `${label} ${suffix}`;
+  }
+  return candidate;
 }
 
 /** Built-in fallback for legacy call sites. C2 consumers receive a current EffectiveConnectionRegistry. */

@@ -4552,6 +4552,8 @@ export class WorkspaceTools {
       return failed(output + '\nImage generation did not return a usable image. It may have cost money if may_have_cost is true. Do not automatically retry an outcome-unknown request. '
         + (receipt.gateway_guidance ?? (receipt.error_code === 'image-native-unavailable'
           ? 'This agent uses Codex native image generation, which is not available to it now, so it generates no images. No API is used instead. To generate images, turn native image generation on in Agent Builder → Media models, or choose an API image model there.'
+          : receipt.error_code === 'image-key-environment-only'
+          ? 'This image model needs an API key saved in UnodeAi. Open Settings > Providers and choose the image model’s provider.'
           : receipt.error_code?.startsWith('image-connection') || receipt.error_code === 'image-key-not-configured' || receipt.error_code === 'image-endpoint-not-implemented'
           ? 'Check Image generation in Agent Builder → Media models. For an inherited choice, check UnodeAi Settings → Providers → Defaults.'
           : receipt.error_code === 'image-http-401' ? '1. Open UnodeAi Settings > Providers. 2. Update the API key on the selected image connection card. Then request generation again if desired.'
@@ -8397,6 +8399,8 @@ export class WorkspaceTools {
       if (result.reason === 'stopped') return failed('Public web search stopped before sending.', { failureKind: 'cancelled' });
       const detail = result.reason === 'limit'
         ? hostToolRefusalDetail('This member has used all 10 public web search calls for the turn. It can continue next turn.')
+        : result.reason === 'environment-key'
+          ? hostToolRefusalDetail('Paid web search needs a Unode API key saved in UnodeAi. Open Settings > Providers > Unode.')
         : result.reason === 'missing-key'
           ? hostToolRefusalDetail('Open UnodeAi Settings > Providers > Unode and add the API key to use public web search.') : undefined;
       return refused(result.message, result.reason === 'consent' ? 'consent' : 'capability', detail);

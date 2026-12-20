@@ -1,10 +1,11 @@
 import { expect, it, vi } from 'vitest';
+import { EventEmitter } from 'vscode';
 
 const host = await vi.hoisted(async () => (await import('./support/activatedVscode')).createActivatedHost());
 vi.mock('vscode', async () => (await import('./support/activatedVscode')).activatedVscodeModule(host));
 vi.mock('../host/postWriteDiagnosticsSettle', () => ({ POST_WRITE_DIAGNOSTICS_SETTLE_MS: 0 }));
 
-import { agent, chatScreen, context, fakeFetch, installActivatedExtension, scripts, workspace } from './support/activatedHarness';
+import { agent, chatScreen, context, fakeFetch, installActivatedExtension, latestUser, requests, scripts, workspace } from './support/activatedHarness';
 import { recordPanels } from './support/setupGuidePage';
 import { secretStorageKey } from '../secrets/secretStorageKey';
 import { SettingsPanel } from '../views/SettingsPanel';
@@ -20,10 +21,16 @@ const inherited = 'invented-inherited-key-for-audit';
 const first = 'invented-prior-key-for-audit';
 const second = 'invented-current-key-for-audit';
 let key: string | undefined = first;
+const secretChanged = new EventEmitter<{ key: string }>();
 Object.assign(context.secrets, {
   get: async (id: string) => id === ref ? key : undefined,
-  store: async (id: string, value: string) => { if (id === ref) key = value; },
+  store: async (id: string, value: string) => {
+    if (id !== ref) return;
+    key = value;
+    secretChanged.fire({ key: id });
+  },
   delete: async (id: string) => { if (id === ref) key = undefined; },
+  onDidChange: secretChanged.event,
 });
 const member = agent('senior-dev', 'fixture', 'Fixture member', 'audit-model');
 member.provider = { providerId: 'unode', apiKeySecretName: name };
@@ -58,9 +65,18 @@ async function startMember(id = 'fixture') {
   }
 }
 
+/** The member is idle before its turn starts too, so wait for the turn's model request first, then for its end. */
+async function turnEnded(manager: SessionManager, requestsBefore: number, id = 'fixture') {
+  await vi.waitFor(() => {
+    expect(requests.length).toBeGreaterThan(requestsBefore);
+    expect(['idle', 'error']).toContain(manager.get(id)?.status);
+  }, { timeout: 15_000 });
+}
+
 async function send(manager: SessionManager, text: string, id = 'fixture') {
+  const requestsBefore = requests.length;
   await screen.send(text);
-  await vi.waitFor(() => expect(['idle', 'error']).toContain(manager.get(id)?.status), { timeout: 15_000 });
+  await turnEnded(manager, requestsBefore, id);
 }
 
 async function reloadFixture() {
@@ -109,6 +125,8 @@ it('announces and uses the environment key after Settings removal and after relo
   vi.stubEnv(name, inherited);
   const calls = modelFetch();
   const warning = host.overrides['vscode.window.showWarningMessage'];
+  const inputBox = host.overrides['vscode.window.showInputBox'];
+  const execute = host.overrides['vscode.commands.executeCommand'];
   try {
     let manager = await startMember();
     await send(manager, 'Environment-only connection.');
@@ -131,29 +149,64 @@ it('announces and uses the environment key after Settings removal and after relo
     await send(manager, 'Use the environment key immediately after removal.');
     expect(calls.map(call => call.authorization)).toEqual([`Bearer ${inherited}`, `Bearer ${first}`, `Bearer ${inherited}`]);
 
-    await reloadFixture();
-    manager = await startMember();
-    await send(manager, 'Use the same environment key after reload.');
-    expect(calls).toHaveLength(4);
-    expect(calls.at(-1)?.authorization).toBe(`Bearer ${inherited}`);
-
     vi.stubEnv(name, undefined);
+    const page = screen.page();
+    const input = page.elements.get('input')!;
+    const sendButton = page.elements.get('send')!;
+    const repair = page.elements.get('credentialRepair')!;
+    const draft = 'Refuse when neither source has a key.';
     const beforeRefusal = calls.length;
-    await send(manager, 'Refuse when neither source has a key.');
-    expect(calls).toHaveLength(beforeRefusal);
-    expect(JSON.stringify(chat.loadHistory('fixture'))).toContain('No API key for UNODE_API_KEY');
-
-    await host.commands.get('unode.openSettings')!('providers', 'unode');
-    const reopened = panels.findLast(p => p.viewType === 'unodeSettings')!;
+    await screen.send(draft);
     await vi.waitFor(() => {
-      expect(reopened.webview.html).toMatch(/data-provider-section="provider:unode"(?:(?!data-provider-section)[\s\S])*?<p class="meta">Key: not set/);
+      expect(page.elements.get('sendStatus')?.textContent).toBe('Add an API key to send this. Your draft is kept.');
+      expect(sendButton.disabled).toBe(true);
+    });
+    expect(calls).toHaveLength(beforeRefusal);
+    expect(input.value).toBe(draft);
+    expect(repair.hidden).toBe(false);
+    expect(page.elements.get('credentialRepairText')?.textContent).toBe('Add an API key to send messages with Unode.');
+
+    SettingsPanel.current?.dispose();
+    const beforeOpen = panels.length;
+    host.overrides['vscode.commands.executeCommand'] = (name: string, ...args: unknown[]) =>
+      name === 'unode.openSettings' ? host.commands.get(name)?.(...args) : undefined;
+    page.dispatchElementEvent(page.elements.get('credentialRepairAction')!, 'click');
+    await screen.pump();
+    const reopened = panels.slice(beforeOpen).find(p => p.viewType === 'unodeSettings')!;
+    await reopened.receive?.({ command: 'credentialDisplayReady' });
+    expect(reopened.posted).toContainEqual({ command: 'focusProvider', providerId: 'unode' });
+    await vi.waitFor(() => {
+      expect(reopened.webview.html).toMatch(/data-provider-section="provider:unode"(?:(?!data-provider-section)[\s\S])*?<span data-provider-key-status="unode">Key: not set/);
       expect(reopened.posted).toContainEqual(expect.objectContaining({ command: 'credentialDisplays',
         providers: expect.arrayContaining([expect.objectContaining({
           providerId: 'unode', rows: [expect.objectContaining({ nextStart: { kind: 'not-configured' } })],
         })]) }));
     });
+    host.overrides['vscode.window.showInputBox'] = async () => second;
+    await reopened.receive?.({ command: 'providerAction', cardId: 'provider:unode', action: 'saveProviderKey',
+      revision: 1, clickId: 'restore-key' });
+    await vi.waitFor(() => expect(sendButton.disabled).toBe(false));
+    expect(calls).toHaveLength(beforeRefusal);
+    const requestsBefore = requests.length;
+    await screen.sendBox();
+    await turnEnded(manager, requestsBefore);
+    expect(manager.get('fixture')?.status).toBe('idle');
+    expect(calls.slice(beforeRefusal)).toEqual([{ authorization: `Bearer ${second}`, summary: false }]);
+    expect(latestUser(requests.at(-1)!)).toBe(draft);
+
+    key = undefined;
+    vi.stubEnv(name, inherited);
+    await reloadFixture();
+    manager = await startMember();
+    await send(manager, 'Use the same environment key after reload.');
+    expect(calls).toHaveLength(5);
+    expect(calls.at(-1)?.authorization).toBe(`Bearer ${inherited}`);
   } finally {
     host.overrides['vscode.window.showWarningMessage'] = warning;
+    if (inputBox === undefined) delete host.overrides['vscode.window.showInputBox'];
+    else host.overrides['vscode.window.showInputBox'] = inputBox;
+    if (execute === undefined) delete host.overrides['vscode.commands.executeCommand'];
+    else host.overrides['vscode.commands.executeCommand'] = execute;
     SettingsPanel.current?.dispose();
     await host.commands.get('unode.stopAllAgents')!();
     vi.unstubAllEnvs();

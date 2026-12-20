@@ -36,11 +36,30 @@ export function chooseTeamConnections(form: TeamConnectionForm, submitLabel: str
 export function teamConnectionsHtml(webview: vscode.Webview, form: TeamConnectionForm, submitLabel: string, browse = false): string {
   const scriptNonce = nonce(); const data = JSON.stringify(form).replace(/</g, '\\u003c');
   return `<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"><meta http-equiv="Content-Security-Policy" content="${csp(webview, scriptNonce)}"><meta name="viewport" content="width=device-width,initial-scale=1">
-<style>body{font-family:var(--vscode-font-family);color:var(--vscode-foreground);background:var(--vscode-editor-background);padding:16px}select,input{box-sizing:border-box;width:100%;min-width:0;padding:6px;color:var(--vscode-input-foreground);background:var(--vscode-input-background);border:1px solid var(--vscode-input-border)}.role{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,2fr) minmax(0,2fr) auto;gap:8px;align-items:center;margin:10px 0}label{display:block;margin:10px 0 4px}.actions{display:flex;gap:8px;margin-top:16px}button{padding:6px 12px}p{line-height:1.5}#error{color:var(--vscode-errorForeground)}@media(max-width:480px){.role{grid-template-columns:minmax(0,1fr)}}</style></head><body>
-<h2>Team connections & models</h2><p>Choose connections for the new team. Roles use the default unless you change their row.</p>
+<style>
+html{scroll-padding-top:5rem}
+body{font-family:var(--vscode-font-family);color:var(--vscode-foreground);background:var(--vscode-editor-background);padding:0 16px 16px}
+.save-bar{position:sticky;top:0;z-index:1;background:var(--vscode-editor-background);border-bottom:1px solid var(--vscode-contrastBorder,var(--vscode-panel-border));padding:8px 0}
+.save-bar h2{margin:0;flex:1 1 210px;font-size:18px}
+.actions{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+button{padding:6px 12px;color:var(--vscode-button-secondaryForeground);background:var(--vscode-button-secondaryBackground);border:1px solid var(--vscode-contrastBorder,var(--vscode-panel-border))}
+#save{color:var(--vscode-button-foreground);background:var(--vscode-button-background)}
+button:focus-visible{outline:2px solid var(--vscode-focusBorder);outline-offset:2px}
+#error{color:var(--vscode-errorForeground);margin:4px 0 0;overflow-wrap:anywhere}
+#error:empty{margin:0}
+select,input{box-sizing:border-box;width:100%;min-width:0;padding:6px;color:var(--vscode-input-foreground);background:var(--vscode-input-background);border:1px solid var(--vscode-input-border)}
+.role{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,2fr) minmax(0,2fr) auto;gap:8px;align-items:center;margin:10px 0}
+label{display:block;margin:10px 0 4px}
+p{line-height:1.5}
+@media(max-width:480px){.role{grid-template-columns:minmax(0,1fr)}}
+</style></head><body>
+<header class="save-bar">
+  <div class="actions"><h2>Team connections & models</h2><button id="cancel">Cancel</button><button id="save">${esc(submitLabel)}</button></div>
+  <p id="error" role="alert"></p>
+</header>
+<p>Choose connections for the new team. Roles use the default unless you change their row.</p>
 <label for="defaultConnection">Default connection</label><select id="defaultConnection"></select>
-<label for="defaultModel">Default model override (optional)</label><input id="defaultModel" placeholder="Use each role’s default model">${browse ? '<button id="browseDefault">Browse default model</button><p>Browse models uses local CLI choices, or this connection’s model metadata with its existing consent.</p>' : ''}<div id="roles"></div><p id="error" role="alert"></p>
-<div class="actions"><button id="save">${esc(submitLabel)}</button><button id="cancel">Cancel</button></div>
+<label for="defaultModel">Default model override (optional)</label><input id="defaultModel" placeholder="Use each role’s default model">${browse ? '<button id="browseDefault">Browse default model</button><p>Browse models uses local CLI choices, or this connection’s model metadata with its existing consent.</p>' : ''}<div id="roles"></div>
 <script nonce="${scriptNonce}">
 const vscode=acquireVsCodeApi(); const form=${data}; const byId=id=>document.getElementById(id); const rows=[];const pending=new Map();let nextRequest=0;
 function browseModel(index){const connectionId=index<0?byId('defaultConnection').value:rows[index].connection.value||byId('defaultConnection').value;const requestId=++nextRequest;pending.set(index,requestId);vscode.postMessage({command:'choose-model',roleIndex:index,connectionId,requestId});}

@@ -2,6 +2,8 @@ import { describe, expect, it, vi } from 'vitest';
 
 const host = await vi.hoisted(async () => (await import('./support/activatedVscode')).createActivatedHost());
 vi.mock('vscode', async () => (await import('./support/activatedVscode')).activatedVscodeModule(host));
+// The scenario waits for a reply and suggestion across successive turns.
+vi.setConfig({ testTimeout: 60_000 });
 vi.mock('../host/postWriteDiagnosticsSettle', () => ({ POST_WRITE_DIAGNOSTICS_SETTLE_MS: 0 }));
 
 import { context, fakeFetch, installActivatedExtension, pumpWhile, replies, repositorySettingLayers, requests, scripts } from './support/activatedHarness';

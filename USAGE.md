@@ -4,11 +4,11 @@
 
 # UnodeAi User Manual
 
-Version covered: UnodeAi 1.0.1
+Version covered: UnodeAi 1.0.2
 
-**Accountable AI teams for office work.**
+**Accountable AI teams for office work and coding.**
 
-Use UnodeAi to analyze spreadsheets, draft and review Word documents, prepare PDF reports, and build editable PowerPoint presentations. Team presets cover finance, marketing, sales, procurement, contracts and compliance, and business operations.
+Use UnodeAi to analyze spreadsheets, draft and review Word documents, prepare PDF reports, and build editable PowerPoint presentations. For coding, agents can fix bugs, build features and run your project’s tests, with a second agent reviewing the diff. Team presets cover finance, marketing, sales, procurement, contracts and compliance, business operations, and software engineering.
 
 Work with one agent directly, delegate to a project manager who coordinates specialists, or save workflows for repeatable tasks. Each agent has its own role, model, tools, chat history, and safety policy. The Workbench records changes and checks separately from the agent's own conclusions.
 
@@ -21,6 +21,8 @@ For questions or private help, email [support@unodetech.xyz](mailto:support@unod
 Open **UnodeAi: Report a Problem** from the Command Palette or choose **Report a problem** in **Settings > More**. **Copy report** copies the subject and visible report fields, including the versions and system details shown in the draft and anything you enter. Failed connection tests and some live provider errors in Chat can also offer a draft with details about that failure. Review the draft before sharing. Nothing is sent automatically.
 
 ## 1. Install UnodeAi
+
+For Cursor or Devin Desktop, install from [Open VSX](https://open-vsx.org/extension/unode/unodeai) or use a VSIX from [our GitHub releases](https://github.com/UnodeTechxyz/unodeai/releases). The VS Code Marketplace copy is for VS Code.
 
 ### Visual Studio Marketplace (VS Code)
 
@@ -85,41 +87,51 @@ range was validated individually.
 ### Start your first task
 
 Run **UnodeAi: Get Started** to open the **Workbench**, the UnodeAi tab in the editor area.
-While setup is visible there, sidebar **Chat** says **Setup is open in the Workbench.** and offers **Show Workbench**.
+While setup is visible there, sidebar **Chat** says **Setup is open in Workbench.** and offers **Show Workbench**.
 Hide or close the Workbench to continue setup in sidebar **Chat** with the same draft.
 
-With no project folder, the **Open a project folder** card offers **Open Folder**. Copy any task you’ve typed
-before opening a folder, because the window reloads. In an untrusted folder, the **Trust this folder** card offers
-**Manage Workspace Trust** to open VS Code’s trust controls. You can connect and choose a task before opening or trusting a folder.
+With no project folder, choose **Copy task** before **Open Folder** because the window reloads. In an untrusted
+folder, **Manage Workspace Trust** opens VS Code’s trust controls. You can connect and choose a task before opening
+or trusting a folder.
 
-1. **Connect.** Under **Choose your AI**, choose how UnodeAi will reach a model.
-   - **Use Claude Code** and **Use Codex** use your own sign-in and billing. **Found** means UnodeAi detected the
-     program. If the program is missing, the card shows an install command and offers **Choose program…** and
-     **Check again**. If asked to sign in, choose **Open a terminal**, run the login command it fills in, and
-     choose **Check again** after signing in. Claude Code checks sign-in with `claude auth status` where supported.
+1. **Task.** Pick **Turn a spreadsheet into a slide**, **Explain this project**, or **Find and fix a bug**. To
+   write your own, enter it under **Your own task** and choose **Continue**. If you return to the Task page
+   with a suggestion selected, choose **Continue** to keep it. If you later pick a suggestion,
+   **Restore my task** on the Task page brings back your typed text. A ready connection takes you to **Start**.
+   To set up a connection before choosing a task, select **Connect your AI first**.
+   **Explain this project** shows a local overview even without an AI connection or workspace trust.
+   It shows the available description, folders, start commands and Office file counts for the selected workspace folder.
+   Folders opened from a remote host or a network address have no overview.
+   With a ready connection, the overview appears on **Start**. After reload, choose **Show project overview** to read it again.
+2. **Connect.** Under **Choose your AI**, pick a connection or set one up. **Back to task** keeps your choices.
+   - **Claude Code** and **Codex** use your own sign-in and billing. **Found** means UnodeAi detected the program.
+     If it is missing, choose **Install Claude Code**, **Install Codex**, or **Choose program…**. If asked to sign
+     in, choose **Sign in**, run the login command in the terminal and choose **Check again**. Claude Code checks
+     sign-in with `claude auth status` where supported.
      If the task’s environment holds `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN` or `CLAUDE_CODE_OAUTH_TOKEN`,
      the check looks only for its presence. The first task confirms sign-in in that case or if the CLI cannot report it.
-   - Choose a connection marked **Key saved** or **Key found**, or paste a key for **Unode**, **Roam** or **OpenRouter** under **I have a key**. UnodeAi saves pasted built-in keys without testing them. **Key found** means UnodeAi detected a key in its environment. You can use that key in Chat. First-task setup says “Using the key from your environment.”
-   - To sign up, choose **Unode** or **Roam** under **New here? Set up a provider**. Add funds if needed and copy your key. Back in the Workbench, choose **Paste your Unode key** or **Paste your Roam key**. The Unode card also offers **Create a key** and **Add funds**.
-   - For a custom gateway, choose **Other service…**. After you confirm **Create gateway**, the model picker can send the key to load the list if you’ve allowed access for model details. This can happen before you select a model or start the task. **More setup options** opens the connection picker or setup guide.
+   - **Use an existing connection** shows available options, including **Saved key** or **Key from your environment**. Under **I have a key**, choose **Unode**, **Roam** or **OpenRouter** and paste your key. UnodeAi saves pasted built-in keys without testing them.
+   - To sign up, choose **Unode** or **Roam** under **New here? Sign up**. Add funds if needed and copy your key. Back in the Workbench, choose **Paste Unode key** or **Paste Roam key**. The Unode card also offers **Create a key** and **Add funds**.
+   - Choose **Add my own provider** under **I have a key** for OpenAI and saved OpenAI-compatible gateways. Select a service to use it or set up its key. If you need a key for OpenAI or OpenRouter, choose **Create a key** on its setup row to open the provider’s key page. To create a gateway, choose **Add custom gateway…** at the end of the list. After you confirm **Create gateway**, the model picker can send the key to load the list if you’ve allowed access for model details. This can happen before you select a model or start the task. **More setup options** opens the Setup Guide.
    - To change connections for this task, return to **Connect**. This keeps any explicit **New agents use** choice. Saving a new key can change the automatic choice.
-2. **Choose a task.** Under **What should we do first?**, pick **Explain this project**, **Find and fix a bug**,
-   or **Turn a spreadsheet into a slide**. The suggestion goes straight to **Start**. To write your own task,
-   type it in the message box and press Enter or choose the up-arrow labelled **Continue to Start**.
-3. **Start.** Review the task and connection under **Ready to start**.
+3. **Start.** Review the task, default connection and every role’s connection and model.
+   - **Use my other connections too** fills unset crew roles with ready connections. To undo a row, choose **Edit**, **Use default**, then **Apply**.
    - **Start with a team** creates a Project Manager, a Generalist, an independent Reviewer, and a Solo agent for
      small tasks. Talk to the Project Manager to give the team work and get results. You can also message any
-     agent directly. A team can make several model calls on your connection.
-   - **Start with one agent** creates Solo and sends the task to it directly.
-   - **Change task** takes you back to edit the task. **Custom team…** opens the full team picker.
-   - If you removed the selected gateway’s key, add it in **Settings > Providers** before you can start.
+     agent directly. A team can make calls on several connections.
+   - **Start with one agent** creates Solo on the connection and model shown on its row and sends the task to it directly.
+   - Use **Edit** on any role, including Solo, to reuse a connection with a different model or choose **Connect another…**.
+     **Apply** saves that role, **Cancel** keeps its previous choices, and **Use default** returns it to the default connection.
+   - Use **Change task** to edit your request or **Change** to choose the default connection. If a role needs attention,
+     use its repair action. You can start with ready crew while Solo needs repair, or start Solo while a crew role needs repair.
 
 Pressing a start button twice starts the task once. Opening the same project after a reload can restore a saved
 draft, and a reload during creation never resends the task by itself. If you create or load a team another way,
 the task moves into the Project Manager’s message box, or the first agent’s message box, unsent. If that agent
 already has a draft, the task stays aside as **Unsent goal from your first task**, with **Move to message box**.
 
-By default, the first Workbench opening in a project shows the UnodeAi sidebar if it’s hidden.
+By default, the Workbench shows the UnodeAi sidebar if it’s hidden once per folder in your editor profile,
+whether you open the folder directly or through a saved workspace.
 It opens to **Team** without taking focus. This also applies after an upgrade, with or without agents, and when
 VS Code restores the Workbench. With no folder open, this happens once per window.
 After that, you can close the sidebar or switch to Explorer and it stays that way.
@@ -146,8 +158,7 @@ restore a Workbench you left open.
 
 The setup guide goes through the basic setup in one editor tab. Open it with `UnodeAi: Setup Guide`, **Team
 Actions… → Setup guide…**, **Settings → Providers → Setup guide**, or **More setup options** on the first-task
-screen. On **Connect**, choose **Open the setup guide** from that menu. The guide opens on request, and closing
-it records nothing.
+screen. The guide opens on request, and closing it records nothing.
 
 It has six steps. Each shows what is set now and opens the place where it is changed. Open any step from the list on
 the left, or with **Back** and **Next**:
@@ -480,7 +491,7 @@ that exact action.
 
 Every command still goes through Workspace Trust, the command policy and your approval. A team saved by an earlier
 version keeps the tools it was saved with. An agent that lacks Run commands says so instead of working around it.
-Agent Builder shows, beside **Save**, what a save would add.
+Agent Builder shows what a save would add in the same top bar as **Save**.
 
 **How every agent is told to work.** Each built-in role's instructions say what it delivers, how it checks that
 work and what it hands over. After the instructions, every agent, built-in or your own, gets one short shared
@@ -688,6 +699,8 @@ These teams get analysis-oriented Team Rules (cite sources, separate facts from 
 
 Run `UnodeAi: Build an Agent` (or use the Team panel) to open the **Agent Builder** — a form where you create or edit a custom agent without touching JSON.
 
+**Cancel** and **Save** stay in the top bar while you scroll. With focus in Agent Builder, press **Ctrl+S** (**Cmd+S** on macOS) to save.
+
 A new agent opens blank, with **Select a role…** in the Role dropdown. Picking a role fills in the form: the name, instructions, icon, color, model, and the role's default skills. You can then change anything you like. If a role switch replaces instructions you wrote yourself, the panel offers **Restore my previous Instructions**. If you save without restoring, the replaced text is kept as the agent's undo record. Reopen the agent, and **Undo template reset** brings it back. A role change never leaves your text unrecoverable.
 
 - **Identity** — name, role (a built-in template or a custom one like *CEO*), and an icon (preset or any `$(codicon)`).
@@ -785,16 +798,16 @@ therefore visibly starts a fresh Codex conversation. The earlier App Server thre
 UnodeAi transcript remains. The new model conversation does not inherit the earlier thread's model context.
 
 **How the form is laid out.** Every section has its own **Advanced** fold, and folds start closed. The settings
-people usually leave alone are one click away instead of in your way. **No fold opens itself** — a closed
-section stays closed until you open it. **Skills** and **Tools** show what is currently selected and fold the
+people usually leave alone are one click away instead of in your way. A closed section opens when you open it
+or when **Save** takes you to a field that needs attention. **Skills** and **Tools** show what is currently selected and fold the
 rest into a full list. A long catalog therefore does not bury the handful you actually use. Model fine-tuning
 appears before Skills and Tools.
 
 **A save never widens an agent without saying so.** Saving a saved agent again, for example after a new name or
 model, keeps the tools it holds. A capability it already has does not add a tool it lacks, even when that
 capability has gained a tool in a newer version. A capability you tick in this save brings its tools: before you
-save, the form shows, for example, `Saving adds to this agent: Write files` beside **Save**. Untick that capability
-to keep the agent as it is. Unticking a capability takes away only the tools no remaining capability gives; a tool
+save, the form can show `Saving also lets this agent write files. To prevent this, untick “Documentation”.` beside
+**Save**. Unticking a capability takes away only the tools no remaining capability gives; a tool
 the agent holds on its own stays.
 
 **Double-clicking a team member** in the Team panel opens that agent's Workbench conversation.
@@ -1556,13 +1569,15 @@ The grant reaches a running agent's next matching file call. It changes no comma
 no process and does not replay the refused call. The notice to the agent is not a message from you: it starts no
 request and resumes nothing. The chat says what became of each grant:
 
-- **A turn that can take it now**, such as an OpenAI-compatible or Codex route, reads it in that turn, and the chat
-  says the agent was told.
-- **A route that cannot**, such as Claude, shows at once that access is granted and the agent has not been told yet.
-  When the turn ends, UnodeAi continues the same request in one more turn, so access chosen **For this request** still
-  applies. That extra turn is paid and may turn out not to be needed. Its cost counts in the same task.
-- **The turn ends in an error, your next message is already waiting, or another request's result or extra turn is
-  due:** no extra turn runs for this grant, and the chat says the agent was not told. A later message from you takes a
+- **While the notice is pending**, Chat can show **Waiting to notify the agent.** Access works as soon as it is granted.
+  Chat confirms delivery after an OpenAI-compatible service responds successfully to the request carrying the notice, or
+  after Codex accepts it and the turn succeeds.
+- **If your own turn succeeds with a notice still pending**, UnodeAi can continue the same request for one more turn.
+  Access chosen **For this request** still applies. The extra turn is paid and counts in the same task.
+- **The turn ends in an error before the notice is confirmed as sent:** no extra turn runs for this grant, and the chat says the
+  agent may not have seen it.
+- **The notice is still waiting, and your next message, another request's result or another extra turn goes first:** no
+  extra turn runs for this grant, and the chat says the agent was not told. A later message from you takes a
   moment longer if it arrives just after UnodeAi decided to continue: it usually runs after that one turn. If it goes
   first, the extra turn still runs afterwards.
 - **A delegated teammate** is not continued, because its result has already gone back. The coordinator can use the
@@ -3692,15 +3707,18 @@ A review's findings are numbered and followed to the end of the request.
    of the fixed file, which names the findings it rechecks, says for each one whether it is resolved. A resolved
    recheck must cite lines of the file under review.
 
-A finding counts as closed only when a new review covers the fixed version of the same file. That review must be by
-someone other than whoever made the fix, and nothing may change the file while it is being rechecked. Sending the old
-review back for rework does not count. If the coordinator fixed the file itself, UnodeAi compares the bytes the recheck
-saw with the bytes the fix wrote. A recheck of the old version therefore closes nothing.
+A finding counts as closed only when a new independent review reports it resolved on a version of the same file
+whose bytes differ from the first review. The reviewer must be someone other than the fixer, and the file must stay
+unchanged during the recheck. When UnodeAi recorded a version written by the fix, the recheck must cover a recorded fix
+version. For a teammate's fix without a recorded target write, the recheck must start after the fix result settled.
+Sending the old review back for rework does not count. An unchanged file can still be reported resolved by the
+reviewer, and the card shows that outcome separately. If either version is missing, the card says the versions could
+not be compared.
 
 The **Review** section of the Job outcome lists each finding:
 
 - `not decided yet`, `fix requested`, `fixed, awaiting a recheck`, `closed by an independent recheck`,
-  `fixed, not independently rechecked`, `not adopted` (with the reason) or `still unresolved`;
+  `resolved on recheck, file unchanged`, `fixed, not independently rechecked`, `not adopted` (with the reason) or `still unresolved`;
 - what UnodeAi could not establish, for example `a recheck reviewed another version`;
 - files the coordinator wrote that no review covered, as `not independently reviewed`.
 

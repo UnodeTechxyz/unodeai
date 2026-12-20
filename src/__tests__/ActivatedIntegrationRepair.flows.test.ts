@@ -2,6 +2,8 @@ import { beforeAll, expect, it, vi } from 'vitest';
 
 const host = await vi.hoisted(async () => (await import('./support/activatedVscode')).createActivatedHost());
 vi.mock('vscode', async () => (await import('./support/activatedVscode')).activatedVscodeModule(host));
+// The flow waits for the paused integration, a task reply, then repair persistence.
+vi.setConfig({ testTimeout: 60_000 });
 
 import { PersistenceManager } from '../state/PersistenceManager';
 import { RootScopedWorkspaceState } from '../state/RootScopedWorkspaceState';

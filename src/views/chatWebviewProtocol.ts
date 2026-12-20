@@ -10,9 +10,12 @@ import type { FirstUseAction } from '../firstUse/FirstUseController';
 
 /** v0.9.106 (first use): every action the goal box can name. */
 const FIRST_USE_ACTIONS: readonly FirstUseAction[] = [
-  'continue', 'start-team', 'start-solo', 'custom-team', 'repair', 'change-connection', 'load-team', 'other-teams', 'move-unsent',
-  'connect', 'more-connections', 'other-service', 'change-task', 'provider-website', 'create-key-page', 'add-funds-page',
-  'paste-key', 'choose-program', 'check-program', 'dismiss-ready',
+  'continue', 'choose-project', 'choose-bug', 'choose-spreadsheet',
+  'overview-show', 'overview-choose',
+  'start-team', 'start-solo', 'custom-team', 'repair', 'change-connection', 'load-team', 'other-teams', 'move-unsent',
+  'connect', 'other-service', 'change-task', 'back', 'provider-website', 'create-key-page', 'add-funds-page',
+  'paste-key', 'choose-program', 'check-program', 'dismiss-ready', 'restore-own-task', 'retry-connection', 'cli-instructions',
+  'mix-connections', 'edit-role', 'role-connect', 'role-repair', 'role-browse', 'role-apply', 'role-cancel',
 ];
 
 /**
@@ -27,6 +30,7 @@ export type ChatWebviewInboundMessage =
   | { command: 'firstUseShowSidebar' | 'firstUseShowWorkbench' | 'firstUseOpenSettings' | 'firstUseOpenFolder' | 'firstUseManageTrust' | 'firstUseSetupGuide'; page: string }
   | { command: 'voiceStart'; generation: string; attempt: number; agentId: string }
   | { command: 'voiceVisible'; generation: string; sessionId?: string }
+  | { command: 'voiceKeySettings'; generation: string }
   | { command: 'voiceHeartbeat'; generation: string; sessionId: string }
   | { command: 'voiceStop'; generation: string; sessionId: string }
   | { command: 'voiceTranscribe'; generation: string; sessionId: string }
@@ -153,7 +157,7 @@ export type ChatWebviewInboundMessage =
   /** v0.9.106 (first use): the goal box's text, while no agent exists. Bounded like a draft; never a send. */
   | { command: 'firstUseDraft'; text: string }
   /** v0.9.106 (first use): one action of the goal box. The host decides what it means and whether it applies. */
-  | { command: 'firstUseAction'; page: string; action: FirstUseAction; offerId?: string; connectionId?: string; text?: string }
+  | { command: 'firstUseAction'; page: string; action: FirstUseAction; offerId?: string; connectionId?: string; text?: string; roleIndex?: number; model?: string }
   /** v0.9.106 (first use): what the page did with an unsent goal handed to an agent's message box. */
   | { command: 'firstUseHandover'; revision: number; applied: boolean }
   /** v0.9.106 (setup guide, the Owner's Q1): the one-line link under the first-task screen. It only opens the guide. */
@@ -217,7 +221,7 @@ export const REPLY_SUGGESTION_TEXT_MAX = 600;
 /** Outbound names are declared here too, so host send sites cannot invent a receiver-only command. */
 export type ChatWebviewOutboundMessage =
   | { command: 'copyChatTextResult'; page: string; id: number; ok: boolean }
-  | { command: 'voiceAvailability'; generation: string; revision: number; agentId: string; reason?: string; disclosure?: string }
+  | { command: 'voiceAvailability'; generation: string; revision: number; agentId: string; reason?: string; disclosure?: string; keySettingsConnection?: string }
   | { command: 'voiceGuide'; generation: string; agentId: string; attempt: number; status: string; focus: boolean }
   | { command: 'voicePreview'; generation: string; agentId: string; attempt: number; sessionId: string; text: string }
   | ({ command: 'voiceState'; agentId: string; attempt: number } & Omit<VoiceUpdate, 'text'>)
@@ -342,6 +346,7 @@ const INBOUND_FIELDS: Record<string, readonly string[]> = {
   firstUseManageTrust: ['command', 'page'],
   voiceStart: ['command', 'generation', 'attempt', 'agentId'],
   voiceVisible: ['command', 'generation', 'sessionId'],
+  voiceKeySettings: ['command', 'generation'],
   voiceHeartbeat: ['command', 'generation', 'sessionId'],
   voiceStop: ['command', 'generation', 'sessionId'],
   voiceTranscribe: ['command', 'generation', 'sessionId'],
@@ -390,7 +395,7 @@ const INBOUND_FIELDS: Record<string, readonly string[]> = {
   replySuggestionAccepted: ['command', 'opId', 'composerRevision'],
   replySuggestionDismiss: ['command', 'reason'],
   firstUseDraft: ['command', 'text'],
-  firstUseAction: ['command', 'page', 'action', 'offerId', 'connectionId', 'text'],
+  firstUseAction: ['command', 'page', 'action', 'offerId', 'connectionId', 'text', 'roleIndex', 'model'],
   firstUseHandover: ['command', 'revision', 'applied'],
   firstUseSetupGuide: ['command', 'page'],
   accessibilityFocus: ['command', 'focused'],
@@ -444,9 +449,10 @@ export function parseChatWebviewInboundMessage(value: unknown): ChatWebviewInbou
       if (!agentId.ok) return agentId;
       return accept({ command, generation: value.generation, attempt: value.attempt, agentId: agentId.value });
     }
+    case 'voiceKeySettings':
     case 'voiceVisible': {
       if (typeof value.generation !== 'string' || !/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(value.generation)) return reject('Invalid voice generation');
-      if (value.sessionId === undefined) return accept({ command, generation: value.generation });
+      if (command === 'voiceKeySettings' || value.sessionId === undefined) return accept({ command, generation: value.generation });
       if (typeof value.sessionId !== 'string' || !/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(value.sessionId)) return reject('Invalid voice session');
       return accept({ command, generation: value.generation, sessionId: value.sessionId });
     }
@@ -707,6 +713,18 @@ export function parseChatWebviewInboundMessage(value: unknown): ChatWebviewInbou
       const action = FIRST_USE_ACTIONS.find((candidate) => candidate === value.action);
       if (!action) return reject('action is not a first-use action');
       const request = { command, page: page.value, action } as const;
+      if (action === 'edit-role' || action.startsWith('role-')) {
+        if (value.offerId !== undefined || value.text !== undefined || typeof value.roleIndex !== 'number'
+          || !Number.isSafeInteger(value.roleIndex) || value.roleIndex < 0 || value.roleIndex > 3) return reject('invalid first-use role');
+        if (action === 'role-apply' || action === 'role-browse' || action === 'role-connect') {
+          if (typeof value.connectionId !== 'string' || value.connectionId.length > 400 || typeof value.model !== 'string'
+            || value.model.length > 512 || /[\r\n]/.test(value.model)) return reject('invalid first-use role choice');
+          return accept({ ...request, roleIndex: value.roleIndex, connectionId: value.connectionId, model: value.model });
+        }
+        if (value.connectionId !== undefined || value.model !== undefined) return reject('unexpected first-use role choice');
+        return accept({ ...request, roleIndex: value.roleIndex });
+      }
+      if (value.roleIndex !== undefined || value.model !== undefined) return reject('unexpected first-use role');
       if (action === 'start-team' || action === 'start-solo' || action === 'load-team') {
         if (value.connectionId !== undefined || value.text !== undefined) return reject('unexpected first-use fields');
         const offerId = stringField(value.offerId, CHAT_WEBVIEW_PROTOCOL_LIMITS.opaqueId, 'offerId');
@@ -720,7 +738,8 @@ export function parseChatWebviewInboundMessage(value: unknown): ChatWebviewInbou
           : reject('invalid first-use goal');
       }
       if (value.text !== undefined) return reject('unexpected first-use goal');
-      if (action === 'connect' || action === 'provider-website' || action === 'paste-key') {
+      if (action === 'connect' || action === 'provider-website' || action === 'paste-key'
+        || action === 'create-key-page' || action === 'add-funds-page') {
         if (typeof value.connectionId !== 'string'
           || value.connectionId.length === 0 || value.connectionId.length > 400) return reject('invalid connection choice');
         return accept({ ...request, connectionId: value.connectionId });

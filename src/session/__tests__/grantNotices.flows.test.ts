@@ -43,9 +43,12 @@ class ScriptedBackend implements AgentBackend {
 
 /** A route with confirmed steering. Each notice has its own receipt, answered when and how the test says. */
 class SteeredBackend extends ScriptedBackend {
-  receipts: Array<{ text: string; answer: (accepted: boolean) => void }> = [];
-  steerNotice(text: string): Promise<boolean> {
-    return new Promise((resolve) => { this.receipts.push({ text, answer: resolve }); });
+  receipts: Array<{ text: string; answer: (accepted: boolean, status?: 'delivered' | 'accepted' | 'queued') => void }> = [];
+  steerNotice(text: string, receipt?: (status: 'delivered' | 'accepted') => void): Promise<boolean> {
+    return new Promise(resolve => this.receipts.push({ text, answer: (accepted, status = 'delivered') => {
+      if (accepted && status !== 'queued') receipt?.(status);
+      resolve(accepted);
+    } }));
   }
 }
 
@@ -413,6 +416,33 @@ describe('each grant settles once (Codex receipts, in any order)', () => {
     }
   });
 
+  it('Notice queued before failed turn never says told', async () => {
+    const { h, dev, a, b } = await steering();
+    dev.receipts[0].answer(true, 'queued');
+    dev.receipts[1].answer(true, 'accepted');
+    await tick();
+    h.finish(dev, 'failed', { isError: true });
+    for (const reports of [a, b]) {
+      expect(reports).toEqual([{ kind: 'waiting' }, { kind: 'not-told', reason: 'turn-failed' }]);
+      expect(grantNoticeLine(reports[1], 'request')).toBe('The agent may not have seen this. Its turn ended first.');
+    }
+    dev.receipts[0].answer(true);
+    expect(a).toHaveLength(2);
+    expect(dev.turns).toEqual(['work']);
+  });
+
+  it('reports only Codex acceptance after the turn succeeds', async () => {
+    const { h, dev, a, b } = await steering();
+    dev.receipts.forEach(receipt => receipt.answer(true, 'accepted'));
+    await tick();
+    h.finish(dev);
+    expect([a, b]).toEqual([
+      [{ kind: 'waiting' }, { kind: 'accepted' }],
+      [{ kind: 'waiting' }, { kind: 'accepted' }],
+    ]);
+    expect(dev.turns).toEqual(['work']);
+  });
+
   it('both accepted: no continuation', async () => {
     const { h, dev, a, b } = await steering();
     dev.receipts.forEach((receipt) => receipt.answer(true));
@@ -460,6 +490,17 @@ describe('each grant settles once (Codex receipts, in any order)', () => {
     const reports = h.tell('dev', h.mgr.currentRequestId('dev')!, 'Grant');
     await tick();
     expect(reports).toEqual([{ kind: 'waiting' }]);
+
+    // Only a delegated worker's notice shows a refusal before the turn ends.
+    const worker = harness();
+    await worker.agent('pm', 'project-manager');
+    const delegated = await worker.agent('dev');
+    (delegated as unknown as { steerNotice: () => Promise<boolean> }).steerNotice = () => Promise.reject(new Error('gone'));
+    worker.bus.send('user', 'pm', 'ask.question', { instruction: 'plan' });
+    worker.bus.send('pm', 'dev', 'task.assign', { instruction: 'do it' });
+    const refused = worker.tell('dev', worker.mgr.currentRequestId('dev')!, 'Grant');
+    await tick();
+    expect(refused).toEqual([{ kind: 'not-told', reason: 'worker' }]);
   });
 });
 
@@ -1547,16 +1588,16 @@ describe('the host wiring', () => {
 describe('what the person reads', () => {
   it('the current state promises no outcome, and each ending says what happened', () => {
     const waiting = grantNoticeLine({ kind: 'waiting' }, 'request')!;
-    expect(waiting).toContain('has not been told yet');
-    expect(waiting).toContain('will check whether');
-    expect(grantNoticeLine({ kind: 'told' }, 'request')).toContain('The next matching file call can use it.');
-    expect(grantNoticeLine({ kind: 'continues' }, 'request')).toContain('continue this request');
+    expect(waiting).toBe('Waiting to notify the agent.');
+    expect(grantNoticeLine({ kind: 'told' }, 'request')).toBe('The notice was sent to the agent.');
+    expect(grantNoticeLine({ kind: 'accepted' }, 'request')).toBe('The notice was sent to the agent.');
+    expect(grantNoticeLine({ kind: 'continues' }, 'request')).toBe('The agent will be told when it continues this request.');
     expect(grantNoticeLine({ kind: 'not-told', reason: 'worker' }, 'request')).toContain('Its coordinator can use the access');
     expect(grantNoticeLine({ kind: 'not-told', reason: 'stopped' }, 'request')).toBeUndefined();
   });
 
   it('not told: it says what the lifetime means for sending the request again', () => {
-    for (const reason of ['other-request', 'turn-failed', 'queued-message', 'held', 'no-turn'] as const) {
+    for (const reason of ['other-request', 'queued-message', 'held', 'no-turn'] as const) {
       expect(grantNoticeLine({ kind: 'not-told', reason }, 'request')).toContain('only while the original request runs');
       expect(grantNoticeLine({ kind: 'not-told', reason }, 'session')).toContain('stays for this session');
     }

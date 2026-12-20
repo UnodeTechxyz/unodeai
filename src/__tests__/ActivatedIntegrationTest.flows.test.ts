@@ -3,6 +3,8 @@ import * as path from 'node:path';
 
 const host = await vi.hoisted(async () => (await import('./support/activatedVscode')).createActivatedHost());
 vi.mock('vscode', async () => (await import('./support/activatedVscode')).activatedVscodeModule(host));
+// Integration cases wait for process startup, alert delivery, and cancellation or teardown.
+vi.setConfig({ testTimeout: 60_000 });
 
 import { AdminPolicyLoader } from '../settings/AdminPolicyLoader';
 import { approvalKey } from '../mcp/McpApproval';

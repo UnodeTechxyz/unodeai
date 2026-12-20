@@ -11,7 +11,7 @@ vi.mock('vscode', () => ({ QuickPickItemKind: { Separator: -1 }, ViewColumn: { A
   } }));
 vi.mock('./backend/CommandApprovalPrompter', () => ({ promptCommandApproval: vi.fn().mockResolvedValue(false) }));
 
-import { instantiateTeam, teamConnectionForm, createTeamFromPreset, teamActionItems, type DialogDeps } from './dialogs';
+import { instantiateTeam, teamConnectionForm, createTeamFromPreset, createSoloAgent, teamActionItems, type DialogDeps } from './dialogs';
 import { chooseTeamConnections } from './views/TeamConnectionsPanel';
 import { bootWebviewScript, type WebviewElement } from './views/__tests__/support/webviewBoot';
 import { customGatewayResolver, CUSTOM_GATEWAY_ID } from './routes/__tests__/customGatewayFixture';
@@ -19,12 +19,16 @@ import { parseTeamConnectionPlan } from './roles/TeamConnectionPlan';
 import { MessageBus } from './bus/MessageBus';
 import { SessionManager } from './session/SessionManager';
 import { BUILTIN_CONNECTION_REGISTRY } from './routes/ConnectionRegistry';
+import { FIRST_USE_RECORD_KEY, FIRST_USE_ROLES } from './firstUse/firstUseRecord';
+import { FirstUseController } from './firstUse/FirstUseController';
+import type { AgentConfig } from './types';
 
 const cleanups: Array<() => unknown> = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); ui.panels.length = 0; });
 
 function host() {
-  const resolver = customGatewayResolver(); const bus = new MessageBus(); const backend = vi.fn(() => { throw Error('Configuration must not start a backend'); });
+  const resolver = customGatewayResolver(); const bus = new MessageBus();
+  const backend = vi.fn((_config: AgentConfig) => { throw Error('Configuration must not start a backend'); });
   const manager = new SessionManager(4, bus, { createBackend: backend, connectionResolver: () => resolver });
   cleanups.push(() => bus.dispose(), () => manager.stopAll());
   const network = { list: vi.fn(), consent: vi.fn(), prices: vi.fn(), secret: vi.fn() };
@@ -34,6 +38,84 @@ function host() {
     ensureModelPickerConsent: network.consent, refreshPrices: network.prices } as unknown as DialogDeps;
   return { d, manager, backend, network, resolver };
 }
+
+it('Plan assignments reach the Team roster and runtime', async () => {
+  const h = host();
+  const form = teamConnectionForm(FIRST_USE_ROLES, 'unode', h.resolver);
+  const inherited = form.connections.find(connection => connection.id === 'unode')!.models;
+  const lineup = (config: AgentConfig) => [config.route?.connectionId, config.model];
+  const onboarding = async (run: ReturnType<typeof host>, plan: unknown) => {
+    const state = new Map<string, unknown>([[FIRST_USE_RECORD_KEY, { text: 'Make a slide', revision: 1, step: 'start', plan }]]);
+    let id = 0;
+    const controller = new FirstUseController({
+      state: { get: <T>(key: string) => state.get(key) as T | undefined,
+        update: async (key, value) => { state.set(key, value); } },
+      isCurrent: () => true, listAgents: () => run.manager.getAll().map(agent => agent.config),
+      defaultConnectionId: () => 'unode', defaultExplicit: () => false,
+      connectionOptions: async () => [], connectionLabel: id => run.resolver.connectionProfile(id)?.presentation.displayName,
+      connectionFacts: id => run.resolver.connectionProfile(id) ? { revision: 'fixture', coordinator: true } : undefined,
+      teamForm: initial => teamConnectionForm(FIRST_USE_ROLES, 'unode', run.resolver, initial),
+      readiness: async () => ({ ready: true }), chooseConnection: async () => undefined, chooseModel: async () => undefined,
+      openProviderPage: async () => {}, runRepair: async () => 'cancelled',
+      createTeam: async choice => (await instantiateTeam({ ...run.d,
+        explicitConnection: { providerKey: choice.connectionId, model: choice.model },
+        roleConnections: choice.roleConnections }, FIRST_USE_ROLES, 'Starter Team'))[0]?.id,
+      createSolo: async choice => (await createSoloAgent({ ...run.d,
+        explicitConnection: { providerKey: choice.connectionId, model: choice.model } }))?.id,
+      admit: () => true, admitted: () => false, selectAgent() {}, insertIntoComposer() {}, handoverContainer: () => undefined,
+      returningOffer: async () => undefined, loadReturningTeam: async () => 'changed',
+      openOtherSavedTeams: async () => {}, openCustomTeam: async () => {},
+      now: () => new Date(), newId: () => String(++id), changed() {},
+    });
+    await controller.rosterLoaded();
+    return controller;
+  };
+  for (const [rows, expected] of [
+    [[], inherited.map(model => ['unode', model])],
+    [[{ roleIndex: 0, roleKey: 'pm', connectionId: 'unode', model: 'pm-own' },
+      { roleIndex: 2, roleKey: 'reviewer', connectionId: 'unode', model: 'review-own' }],
+    [['unode', 'pm-own'], ['unode', inherited[1]], ['unode', 'review-own'], ['unode', inherited[3]]]],
+    [[{ roleIndex: 0, roleKey: 'pm', connectionId: 'claude-cli', model: 'pm-cli' },
+      { roleIndex: 2, roleKey: 'reviewer', connectionId: CUSTOM_GATEWAY_ID, model: 'review-gateway' }],
+    [['claude-cli', 'pm-cli'], ['unode', inherited[1]], [CUSTOM_GATEWAY_ID, 'review-gateway'], ['unode', inherited[3]]]],
+  ] as const) {
+    const run = host();
+    const firstUse = await onboarding(run, { connectionId: 'unode', roleConnections: rows });
+    const offer = firstUse.view()!;
+    expect(offer.roles?.map(row => [row.connectionId, row.model])).toEqual(expected);
+    await firstUse.action('start-team', offer.startOfferId);
+    const members = run.manager.getAll().map(agent => agent.config);
+    expect(run.manager.getAll().map(session => lineup(session.config))).toEqual(expected);
+    expect(run.backend).not.toHaveBeenCalled();
+    for (const member of members) await expect(run.manager.start(member.id)).rejects.toThrow('Configuration must not start a backend');
+    expect(run.backend.mock.calls.map(([config]) => lineup(config))).toEqual(expected);
+    for (const spy of Object.values(run.network)) expect(spy).not.toHaveBeenCalled();
+  }
+  const firstUse = await onboarding(h, { connectionId: 'unode', model: 'solo-own' });
+  const offer = firstUse.view()!;
+  expect(offer.roles?.at(-1)).toMatchObject({ roleKey: 'solo', connectionId: 'unode', model: 'solo-own' });
+  await firstUse.action('start-solo', offer.startOfferId);
+  const solo = h.manager.getAll()[0]?.config;
+  expect(h.manager.getAll().map(session => lineup(session.config))).toEqual([['unode', 'solo-own']]);
+  expect(h.backend).not.toHaveBeenCalled();
+  await expect(h.manager.start(solo!.id)).rejects.toThrow('Configuration must not start a backend');
+  expect(h.backend.mock.calls.map(([config]) => lineup(config))).toEqual([['unode', 'solo-own']]);
+}, 30_000);
+
+it('keeps the team connection submit, cancel and alert above a long roster', async () => {
+  const h = host();
+  const form = teamConnectionForm([...FIRST_USE_ROLES], 'unode', h.resolver);
+  form.roles = Array.from({ length: 16 }, (_, index) => form.roles[index % form.roles.length]);
+  const result = chooseTeamConnections(form, 'Create team', () => true);
+  const panel = ui.panels.at(-1);
+  const html = panel.webview.html as string;
+  expect(html).toMatch(/\.save-bar\s*\{[^}]*position:\s*sticky;[^}]*top:\s*0;[^}]*background:\s*var\(--vscode-editor-background\)/);
+  const header = html.match(/<header class="save-bar">[\s\S]*?<\/header>/)?.[0];
+  expect(header).toMatch(/id="cancel"[\s\S]*id="save">Create team[\s\S]*id="error" role="alert"/);
+  expect(html.indexOf('</header>')).toBeLessThan(html.indexOf('id="roles"'));
+  await panel.receive({ command: 'cancel' });
+  await expect(result).resolves.toBeUndefined();
+});
 
 it('creates a genuinely mixed stopped roster through the real shared form script and full candidate validation, without discovery or starting a backend', async () => {
   const h = host(); const roles = ['pm', 'senior-dev', 'reviewer'] as const;

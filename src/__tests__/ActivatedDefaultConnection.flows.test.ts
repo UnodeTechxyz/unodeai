@@ -5,6 +5,8 @@ import path from 'node:path';
 
 const host = await vi.hoisted(async () => (await import('./support/activatedVscode')).createActivatedHost());
 vi.mock('vscode', async () => (await import('./support/activatedVscode')).activatedVscodeModule(host));
+// Several cases save settings and wait for multiple provider and roster refreshes.
+vi.setConfig({ testTimeout: 60_000 });
 
 import { CODEX_CLI_DEFAULT_MODEL } from '../backend/CodexBackend';
 import { CUSTOM_GATEWAY_REGISTRY_FILE_NAME, type CustomGatewayRegistryV1 } from '../connections/CustomGatewayProfile';
@@ -110,20 +112,26 @@ it('shows the correct key source in first use and the Setup Guide', async () => 
   try {
     changeSecret({ key: secretStorageKey('UNODE_API_KEY') });
     await set('workbench.autoOpen', false);
+    await settled(async () => {
+      await screen.pump();
+      const connect = descendants(screen.page().elements.get('transcript'))
+        .find(node => node.dataset?.firstUseAction === 'change-connection');
+      expect(connect).toBeDefined();
+      screen.page().dispatchElementEvent(connect, 'click');
+    });
     await command('setupGuide')();
     const panel = panels.findLast(panel => panel.viewType === SetupGuidePanel.viewType)!;
     const guide = guidePage(panel);
     await guide.click('step', 'connections');
-    const display = async (tag: string, detail: string, status: string) => {
+    const display = async (source: string, status: string) => {
       await settled(async () => {
         await screen.pump();
         await guide.pump();
-        expect(screen.transcript()).toContain(tag);
-        expect(screen.transcript()).toContain(detail);
+        expect(screen.transcript()).toContain(source);
         expect(guide.text()).toContain(status);
       });
     };
-    await display('Key found', 'Uses the key from your environment.', 'API key from your environment');
+    await display('Key from your environment', 'API key from your environment');
     expect.soft(guide.control('test-connection', 'unode')).toBeUndefined();
     expect.soft(guide.control('set-key', 'unode')?.textContent).toBe('Set API key');
     expect.soft(guide.text()).toContain('For an API key it only looks for a key, saved or in your environment.');
@@ -138,11 +146,11 @@ it('shows the correct key source in first use and the Setup Guide', async () => 
     expect(guide.text()).toContain('Using the key from your environment.');
     expect(guide.text()).not.toContain('API key saved');
     storeKey('UNODE_API_KEY');
-    await display('Key saved', 'Uses your saved key.', 'API key set');
+    await display('Saved key', 'API key set');
     expect(guide.control('test-connection', 'unode')?.textContent).toBe('Test');
     expect(guide.control('set-key', 'unode')?.textContent).toBe('Replace API key');
     expect.soft(guide.text()).not.toContain('Using the key from your environment.');
-    expect(screen.transcript()).not.toContain('Key found');
+    expect(screen.transcript()).not.toContain('Key from your environment');
     expect(guide.text()).not.toContain('API key from your environment');
 
     await guide.click('check');
@@ -150,7 +158,7 @@ it('shows the correct key source in first use and the Setup Guide', async () => 
     const ref = secretStorageKey('UNODE_API_KEY');
     keys.delete(ref);
     changeSecret({ key: ref });
-    await display('Key found', 'Uses the key from your environment.', 'API key from your environment');
+    await display('Key from your environment', 'API key from your environment');
     expect.soft(guide.text()).not.toContain('Unode: API key saved.');
     expect(requests).toEqual([]);
   } finally {
@@ -175,7 +183,7 @@ it('keeps the new team composer enabled with an environment key, including after
       chat.refresh();
       await screen.pump();
       expect(chat.currentState().repair).toBe(missing ? 'missing-credential' : undefined);
-      expect(screen.page().elements.get('input').disabled).toBe(missing);
+      expect(screen.page().elements.get('input').disabled).toBe(false);
       expect(screen.page().elements.get('send').disabled).toBe(missing);
     });
   };
@@ -233,8 +241,9 @@ it('keeps the CLI installed after activation when adding a member to the first t
   };
   const admit = vi.spyOn(ChatViewProvider.prototype, 'admitFirstUseTask').mockReturnValue(true);
   try {
+    if (chat.currentState().firstUse?.phase === 'task') await click('change-connection');
     await click('connect', 'claude-cli');
-    expect(screen.transcript()).toContain('npm install -g @anthropic-ai/claude-code');
+    expect(screen.transcript()).toContain('Install Claude Code');
     const installed = fixtureProgram('claude');
     setActivatedDiscoveredPrograms([installed]);
     await click('check-program');

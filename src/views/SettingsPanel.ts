@@ -313,6 +313,7 @@ export interface NewWorkDefaultRow {
   options: readonly { value: string; label: string; disabled?: boolean; revision?: number; help?: string }[];
   hint?: string;
   note?: string;
+  keySettingsProvider?: string;
 }
 
 const DEFAULT_ROW_HELP: Partial<Record<NewWorkDefaultId, string>> = {
@@ -1160,6 +1161,7 @@ export class SettingsPanel {
           </select>
           <p class="meta" id="${id}-hint" data-default-hint${hint ? '' : ' hidden'}>${esc(hint)}</p>
           ${row.note ? `<p class="meta" id="${id}-note">${esc(row.note)}</p>` : ''}
+          ${row.keySettingsProvider ? `<button type="button" class="btn" data-key-settings-provider="${escAttr(row.keySettingsProvider)}" title="Open this provider to save a key.">Open Settings</button>` : ''}
         </div>` };
       }),
       { key: 'defaults-unode', html: this.offersUnodeDefaults
@@ -1492,6 +1494,15 @@ export class SettingsPanel {
 
   <script nonce="${scriptNonce}">
     const vscode = acquireVsCodeApi();
+    function focusProviderCard(providerId) {
+      const card = Array.from(document.querySelectorAll('[data-provider-section]'))
+        .find(node => node.dataset.providerSection === 'provider:' + providerId);
+      if (card) { card.focus(); card.scrollIntoView({ block: 'nearest' }); }
+    }
+    document.addEventListener('click', event => {
+      const providerId = event.target.closest?.('[data-key-settings-provider]')?.dataset.keySettingsProvider;
+      if (providerId) focusProviderCard(providerId);
+    });
     const settingsTabs = new Set(['providers', 'account', 'tuning', 'smart', 'team', 'mcp', 'spend', 'more']);
     const savedProviders = vscode.getState()?.providers;
     const pendingProviderActions = new Map(savedProviders?.pending ?? []);
@@ -1997,11 +2008,7 @@ export class SettingsPanel {
         }
       }
       if (msg && msg.command === 'focusVoiceInput') document.getElementById('voiceInputSettings')?.focus();
-      if (msg && msg.command === 'focusProvider') {
-        const card = Array.from(document.querySelectorAll('[data-provider-section]'))
-          .find(node => node.dataset.providerSection === 'provider:' + msg.providerId);
-        if (card) { card.focus(); card.scrollIntoView({ block: 'nearest' }); }
-      }
+      if (msg && msg.command === 'focusProvider') focusProviderCard(msg.providerId);
       if (msg?.command === 'selectTab' && msg.tabRevision >= tabRevision) {
         tabRevision = msg.tabRevision;
         activateTab(msg.tab);
@@ -2017,6 +2024,9 @@ export class SettingsPanel {
         const label = d => d.kind === 'masked' ? d.label : d.kind === 'not-configured' ? 'Not configured'
           : d.kind === 'cli-managed-sign-in' ? 'CLI-managed sign-in' : 'Credential identity unavailable';
         for (const provider of msg.providers) {
+          const status = Array.from(document.querySelectorAll('[data-provider-key-status]'))
+            .find(el => el.dataset.providerKeyStatus === provider.providerId);
+          if (status && provider.keyStatus !== undefined) status.textContent = provider.keyStatus;
           const slot = Array.from(document.querySelectorAll('[data-credential-display]'))
             .find(el => el.dataset.credentialDisplay === provider.providerId);
           if (!slot) continue;
@@ -2131,7 +2141,15 @@ export class SettingsPanel {
         let rows: CredentialDisplayRow[];
         try { rows = await this.deps.getCredentialDisplays!(p); }
         catch { rows = [{ nextStart: { kind: 'identity-unavailable' } }]; }
-        return { providerId: p.providerId, rows };
+        let keyStatus: string | undefined;
+        if (!p.hasApiKey && !this.deps.environmentKeyAvailable?.(p.providerId)) {
+          const members = rows.filter(row => row.agentName && row.nextStart.kind === 'masked');
+          keyStatus = rows.some(row => row.nextStart.kind === 'identity-unavailable') ? 'Could not check keys.'
+            : members.length === 1 ? `Set for ${members[0].agentName} only.`
+            : members.length > 1 ? 'Set for some team members only.'
+            : 'Key: not set';
+        }
+        return { providerId: p.providerId, rows, keyStatus };
       }));
     if (this.disposed || generation !== this.credentialGeneration || this.activeTab !== 'providers') return;
     void this.panel.webview.postMessage({ command: 'credentialDisplays', generation, providers });
@@ -2179,8 +2197,8 @@ export class SettingsPanel {
         return `<div class="${cardCls}">${title}${managed.main}
           <details><summary>Details</summary>${meta}${cliUpdateRowLines(row)}${check}${managed.details}</details></div>`;
       }
-      const button = (action: ExternalCliAction, label: string, busy: string) => row && this.deps.externalCliAction
-        ? this.providerActionButton(action, label, p.revision ?? 0, '', busy, undefined, row.generation) : '';
+      const button = (action: ExternalCliAction, label: string, busy: string, title?: string) => row && this.deps.externalCliAction
+        ? this.providerActionButton(action, label, p.revision ?? 0, '', busy, title, row.generation) : '';
       const updateAvailable = row?.state === 'available' && !row.checkProblem;
       const update = row?.canUpdate && (updateAvailable || row.state !== 'current' || row.checkProblem)
         ? button('updateExternalCli', updateAvailable ? 'Update…' : 'How to update…', 'Opening…') : '';
@@ -2192,7 +2210,7 @@ export class SettingsPanel {
           ${title}
           ${externalCliSummary(row)}
           <p class="meta">${billing}</p>
-          <div class="actions">${button('checkExternalCli', 'Check', 'Checking…')}${button('chooseExternalCli', 'Choose program…', 'Choosing…')}${updateAvailable ? update : ''}${setup.loginCommand ? button('signInExternalCli', 'Sign in…', 'Opening…') : ''}</div>
+          <div class="actions">${button('checkExternalCli', 'Check', 'Checking…')}${button('chooseExternalCli', 'Choose program…', 'Choosing…', 'Choose from the programs on this computer.')}${updateAvailable ? update : ''}${setup.loginCommand ? button('signInExternalCli', 'Sign in…', 'Opening…') : ''}</div>
           ${managed.main}
           <details><summary>Details</summary>${meta}${row ? cliUpdateRowLines(row) : ''}${detailsAction}${managed.details}</details>
       </div>`;
@@ -2223,7 +2241,7 @@ export class SettingsPanel {
     return `
       <div class="${cardCls}">
         <div class="row"><span class="name">${esc(p.name)}</span>${inUsePill}</div>
-        <p class="meta">Key: ${keyStatus}${isDefault ? ' · ★ Default for new agents' : ''}${prices}</p>
+        <p class="meta"><span data-provider-key-status="${escAttr(p.providerId)}">Key: ${keyStatus}</span>${isDefault ? ' · ★ Default for new agents' : ''}${prices}</p>
         ${balanceSlot}
         ${redirectSlot}
         <details data-settings-detail="credentials"><summary>Details</summary>

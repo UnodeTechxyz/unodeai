@@ -186,7 +186,8 @@ export const lastToolResult = (request: ModelRequest): string | undefined => {
  * The chat on screen: the real ChatViewProvider activation registered, resolved in a sidebar view, its page booted
  * from the HTML it serves, every post delivered both ways.
  * ------------------------------------------------------------------------------------------------------------------- */
-export function chatScreen(provider: { resolveWebviewView(view: unknown, ...rest: unknown[]): void }, options: { readable?: boolean; visible?: boolean } = {}) {
+export function chatScreen(provider: { resolveWebviewView(view: unknown, ...rest: unknown[]): void },
+  options: { readable?: boolean; visible?: boolean; focus?: boolean } = {}) {
   let page: WebviewBootResult | undefined;
   const queued: unknown[] = [];
   let fromPage: ((message: unknown) => void) | undefined;
@@ -212,6 +213,7 @@ export function chatScreen(provider: { resolveWebviewView(view: unknown, ...rest
   // script builds (`liveRows`), and it is shown with reduced motion, so streamed text appears at once: the stub runs no
   // animation frames.
   page = bootWebviewScript(view.webview.html, { mutations: options.readable === true, liveRows: true,
+    focusModel: options.focus ? {} : undefined,
     window: { matchMedia: () => ({ matches: true, addEventListener() {}, removeEventListener() {} }) } });
   let sent = 0;
   const pump = async () => {

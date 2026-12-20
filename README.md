@@ -13,9 +13,11 @@ UnodeAi has team presets for finance, marketing, sales, contracts and compliance
 
 Start with one agent or have a project manager hand work to specialists. The Workbench shows recorded changes, checks, and open findings. UnodeAi runs in VS Code, Cursor, and Devin Desktop and connects through your API key or an existing Claude Code or Codex CLI login. UnodeAi sends no telemetry; see the [privacy policy](PRIVACY.md).
 
-After a new installation, UnodeAi opens its Workbench once. The first time the Workbench opens in a project, or in a window without a folder, it also shows the UnodeAi sidebar. To turn both off, set `unode.workbench.autoOpen` to `false`.
+After a new installation, UnodeAi opens its Workbench once. The Workbench shows the UnodeAi sidebar once per folder in your editor profile, whether you open the folder directly or through a saved workspace. With no folder open, it shows the sidebar once per window. To turn both off, set `unode.workbench.autoOpen` to `false`.
 
 [![Install for VS Code](https://img.shields.io/badge/Install_for_VS_Code-007ACC?style=for-the-badge)](https://marketplace.visualstudio.com/items?itemName=unode.unodeai)
+
+For Cursor or Devin Desktop, install from [Open VSX](https://open-vsx.org/extension/unode/unodeai) or use a VSIX from [our GitHub releases](https://github.com/UnodeTechxyz/unodeai/releases). The VS Code Marketplace copy is for VS Code.
 
 [Open VSX](https://open-vsx.org/extension/unode/unodeai) · [Quick start](#quick-start) · [Wiki](https://github.com/UnodeTechxyz/unodeai/blob/HEAD/docs/wiki/README.md) · [User guide](USAGE.md)
 
@@ -23,18 +25,19 @@ After a new installation, UnodeAi opens its Workbench once. The first time the W
 
 Install UnodeAi from **Extensions** in VS Code. Look for publisher `unode` and extension ID `unode.unodeai`. Open your project folder and run **UnodeAi: Get Started** from the Command Palette. For Open VSX or a VSIX file, see the [installation guide](USAGE.md#1-install-unodeai).
 
-You can connect before opening a project folder. To start a task, open a folder. Copy any task you typed first because opening a folder reloads the window. In an untrusted folder, **Manage Workspace Trust** opens VS Code’s trust controls. Chat can run in Restricted Mode with limited tools.
+On a fresh installation with no team, the Workbench opens once without taking focus. First-task setup saves your task
+and connection choices locally for that workspace.
 
-1. **Connect.**
-   - **You use Claude Code or Codex.** Choose **Use Claude Code** or **Use Codex**. **Found** means UnodeAi detected the program. You may still need to choose the program or sign in. If the program is missing, the card shows how to install it.
-   - **You have a key.** Choose a connection marked **Key saved** or **Key found**, or choose your provider under **I have a key** and paste the key. UnodeAi saves pasted built-in keys without testing them.
-   - **You are new.** To sign up, choose a provider under **New here? Set up a provider**.
-   - **You use a custom gateway.** Choose **Other service…**. After you confirm **Create gateway**, the model picker can send the key to load the list if you’ve allowed access for model details.
-   - **More setup options** opens the connection picker or setup guide.
-2. **Choose a task.** Pick a suggestion or type your own and press Enter. If your folder has a `sales.xlsx` with `Region` and `Sales` columns, try “Total sales by region from `sales.xlsx` and create a PowerPoint slide with an editable chart.”
-3. **Start.** Choose **Start with one agent** for this example, or **Start with a team**. The Project Manager is your main contact on a team. You can also message any agent directly. **Change task** lets you edit your request. **Custom team…** opens the team picker.
+You can connect before opening a project folder. To start a task, open a folder. Use **Copy task** before **Open Folder** because the window reloads. In an untrusted folder, **Manage Workspace Trust** opens VS Code’s trust controls. Chat can run in Restricted Mode with limited tools.
 
-![Choosing a first task in the UnodeAi Workbench.](images/demo.gif)
+1. **Task.** Pick a suggestion or enter **Your own task** and choose **Continue**. You can also use **Continue** to keep a selected suggestion. If you pick a suggestion after typing, **Restore my task** on the Task page brings your text back. Choose **Connect your AI first** to set up a connection before selecting a task.
+2. **Connect.** If setup is needed, **Choose your AI** offers existing connections first. Choose **Claude Code** or **Codex** under **Use a coding tool**, or choose **Unode**, **Roam** or **OpenRouter** under **I have a key**. To sign up, choose **Unode** or **Roam** under **New here? Sign up**, then choose **Paste Unode key** or **Paste Roam key** when you return. **Add my own provider** under **I have a key** lists OpenAI and saved OpenAI-compatible gateways, with **Add custom gateway…** at the end. **More setup options** opens the Setup Guide.
+3. **Start.** Review the task, default connection and each role’s connection and model. Choose **Start with a team** to work through the Project Manager, or **Start with one agent** to work with Solo. You can use **Edit** to change any role, including Solo, and **Apply** to keep the choice. **Change task** returns to your request.
+
+Choose **Explain this project** to see a local overview of a folder on this computer without connecting to AI, including in
+Restricted Mode. Folders opened from a remote host or a network address have no overview. With a ready connection the overview appears on **Start**. After a reload, choose **Show project overview** to read it again.
+
+![The three first-task pages: choose a task, connect an AI, then review the team before it starts.](images/demo.gif)
 
 When you start a task from first-task setup, you can see **Your team is ready.** or **Solo is ready.**, with **Show sidebar**, **Open Settings**, and **Got it**. **Got it** dismisses the message for this editor profile.
 
@@ -109,8 +112,9 @@ More on formats, requirements and limits: [Office documents, spreadsheets and pr
 - For independent review, use **Starter Team** or run **UnodeAi: Add Agent** and choose **Reviewer** for your team.
 - The project manager plans, hands out the work and collects the results. Teammates can message it while they work.
 - The reviewer's findings are numbered and kept. The project manager decides what to do about each one, and a
-  finding is only closed after an independent reviewer has checked the fixed version of the same file. If nobody
-  reviewed a piece of work, the record says so.
+  finding closes only when an independent recheck reports it resolved on a changed version of the same file.
+  The card also records when a reviewer reports it resolved and the file is unchanged. If nobody reviewed a piece
+  of work, the record says so.
 - The **Job outcome** card lists what changed, each review finding and where it stands, and what is left to do.
 - You can export a run as a Markdown evidence pack, or as portable JSON that leaves out the text and file contents
   ([run evidence packs](USAGE.md#run-evidence-packs)).
@@ -157,7 +161,7 @@ network destinations. It also does not claim that Codex reads are confined to th
 
 ## Choose image and transcription models
 
-Choose a configured OpenAI-compatible connection and model in **Agent Builder > Media models**.
+Choose a configured OpenAI-compatible connection and model in **Agent Builder > Media models**, then use **Save** in the Agent Builder's top bar.
 Set inherited choices under **Settings > Providers > Defaults > Image generation** or
 **Settings > Providers > Defaults > Transcription**. To enter custom request details or verify a recording
 format, choose **Edit…** on the custom gateway card and continue to the media capabilities picker.

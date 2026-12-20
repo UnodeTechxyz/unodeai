@@ -1,6 +1,6 @@
 # UnodeAi Privacy Policy
 
-**Last updated:** 2026-12-19
+**Last updated:** 2026-12-20
 
 ## Who we are
 
@@ -18,6 +18,8 @@ This policy covers the UnodeAi extension. For how an AI provider handles your da
 - Your AI provider can receive your messages and files included in a request. Web searches and connected tools can also share information from your work.
 - Some features can contact the Unode gateway even when you use another chat provider. Examples include Unode web search, live dictation and approved price checks.
 - UnodeAi saves the API keys you enter during setup or in provider settings in your editor's secure storage.
+- After you choose to see the project overview, UnodeAi reads a few top-level files of a folder on this computer.
+  It sends nothing and keeps the overview only in memory.
 
 ## What can leave your computer, and when
 
@@ -44,16 +46,18 @@ After a reload, an eligible built-in workflow can resume at your first interacti
 
 Pasting a built-in key on the Workbench’s **Connect** step saves it locally without testing it. In first-task setup, confirming **Create gateway** opens the model picker. With permission, the picker can send the key to the gateway to load the model list before you pick a model or start a task. Pasting or replacing a key on a card in **Settings > Providers** can test the model list and refresh prices for approved hosts.
 
-Commands and other programs you allow can make their own network requests. When you open a link from UnodeAi, such as an account or **Add funds** page, your browser connects to that site.
+Commands and other programs you allow can make their own network requests. When you open a link from UnodeAi, such as an account or **Add funds** page, your browser connects to that site. In first-task setup, **Unode** and **Roam** under **New here? Sign up** open their sign-up pages on `www.unodetech.xyz` and `ai.weroam.xyz`, and the install link for Claude Code or Codex opens the help page on `code.claude.com` or `learn.chatgpt.com`. UnodeAi adds no key, task or project content to these links.
 
 ## Where UnodeAi saves data
 
+- **First-task setup** is saved in your editor's storage for that workspace: your task, the text you typed before picking a suggestion, the step you were on, the connection and model for each role, and models you picked recently. Keys are not part of it.
+- Your editor profile stores two local yes/no flags for whether the sidebar was offered for a folder and whether you dismissed the ready message.
 - **API keys** entered during setup or in provider settings are saved in your editor's secure storage. Values you type directly into an agent's environment settings can be saved in team files, so use setup or provider settings for keys.
 - **Chats, task history and copies used to restore files** are saved in your editor's storage. Team settings and saved teams can also be kept in the project folder. With a remote project, some data may be saved on the remote computer.
 - **Managed Codex** keeps downloaded programs and update records in a separate store under `%LOCALAPPDATA%\UnodeAi\cli-store` on Windows x64. Normal agent runs use your configured Codex home. An idle update check uses its own empty Codex home.
 - **Claude Code launch files** include private hook wrappers in a temporary folder and hook settings and MCP configuration under the agent's launch folder. UnodeAi tries to remove these files when it cleans up the session.
 
-**UnodeAi: Reset Workspace State** clears the editor's records for the current project, including chats, task history, workflows, connected tool approvals and an unsent first goal. It also removes the active team file and reloads the window. If UnodeAi can't confirm that the file was removed, it tells you and leaves the window open. Named saved teams, saved task batches, copies used to restore files, and files created or exported in the project can remain. Provider approvals stay in place. **Reset + clear built-in API keys** also removes saved keys for built-in providers, including keys used by other projects. To remove a custom provider's key, use **Settings > Providers**.
+**UnodeAi: Reset Workspace State** clears the editor's records for the current project, including chats, task history, workflows, connected tool approvals and your first-task setup. It also removes the active team file and reloads the window. If UnodeAi can't confirm that the file was removed, it tells you and leaves the window open. Named saved teams, saved task batches, copies used to restore files, and files created or exported in the project can remain. Provider approvals stay in place. **Reset + clear built-in API keys** also removes saved keys for built-in providers, including keys used by other projects. To remove a custom provider's key, use **Settings > Providers**.
 
 ## Problem reports
 

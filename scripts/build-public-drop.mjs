@@ -8,7 +8,7 @@ import { spawnSync } from 'node:child_process';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import {
-  CleanCheckError, checkFiles, checksum, classifyPaths, fail, git, readBlobs, readTree, reportFindings,
+  CleanCheckError, PROOF_COSTS_PATH, checkFiles, checksum, classifyPaths, fail, git, readBlobs, readTree, reportFindings,
 } from './check-public-clean.mjs';
 
 const ROOT_DOCUMENTS = {
@@ -47,6 +47,22 @@ export function publicEntries(entries, inventory) {
     published: entries.filter(({ path }) => decisions.get(path) === 'public')
       .map((entry) => ({ ...entry, path: ROOT_DOCUMENTS[entry.path] ?? entry.path })),
   };
+}
+
+export function preparePublicBlobs(entries, blobs) {
+  const publicPaths = new Set(entries.map(({ path }) => path));
+  const filterCosts = (times) => Object.fromEntries(Object.entries(times ?? {}).filter(([file]) => publicPaths.has(file)));
+  return entries.map((entry) => {
+    if (entry.path !== PROOF_COSTS_PATH) return entry;
+    const { schema, auxiliaryMs, perCaseMs, baselineMs } = JSON.parse(blobs.get(entry.oid).toString('utf8'));
+    const bytes = Buffer.from(JSON.stringify({
+      schema, auxiliaryMs, perCaseMs: filterCosts(perCaseMs), baselineMs: filterCosts(baselineMs),
+    }, null, 2) + '\n');
+    // Only this exported path uses the projected bytes, even if another path shares the original blob.
+    const oid = Symbol(PROOF_COSTS_PATH);
+    blobs.set(oid, bytes);
+    return { ...entry, oid };
+  });
 }
 
 export function writeDrop(out, entries, blobs) {
@@ -167,10 +183,11 @@ function main(args) {
   const inventory = git(root, ['show', tree + ':scripts/public-drop-inventory.tsv']).toString('utf8');
   const { decisions, published } = publicEntries(readTree(root, tree), inventory);
   const blobs = readBlobs(root, published);
+  const prepared = preparePublicBlobs(published, blobs);
   const policy = JSON.parse(git(root, ['show', tree + ':scripts/public-drop-private-policy.json']));
-  reportFindings(checkFiles(published, blobs, { offline: offlinePolicy(decisions, published, policy) }));
+  reportFindings(checkFiles(prepared, blobs, { offline: offlinePolicy(decisions, published, policy) }));
   if (!options.has('--dry-run')) {
-    writeDrop(out, published, blobs);
+    writeDrop(out, prepared, blobs);
     verifyEccPublicArtifacts(out);
     const catalog = spawnSync(process.execPath, ['scripts/check-integration-catalog.mjs'], {
       cwd: out, encoding: 'utf8', shell: false,
@@ -178,7 +195,7 @@ function main(args) {
     if (catalog.status !== 0 || !catalog.stdout.includes('planted failures killed')) {
       fail('integration catalog gate failed inside the public drop');
     }
-    const manifest = verifyDrop(out, published, blobs);
+    const manifest = verifyDrop(out, prepared, blobs);
     if (manifestPath) {
       const within = relative(realpathSync(out), manifestPath);
       if (!isAbsolute(within) && within !== '..' && !within.startsWith('..' + sep)) fail('the manifest must be outside the public tree');

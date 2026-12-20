@@ -649,13 +649,14 @@ export class AgentBuilderPanel {
       }
       if (msg.command === 'save' && this.viewModel) {
         if (msg.formToken !== this.formToken) {
-          void showResultNotice('warning', 'UnodeAi Agent Builder changed while saving. Review the current form and save again.');
+          void this.panel.webview.postMessage({ command: 'saveProblem', text: 'UnodeAi Agent Builder changed while saving. Review the current form and save again.' });
           return;
         }
         const payload = parseAgentBuilderSavePayload(msg.payload, this.viewModel);
         if (!payload) {
-          const reason = describeAgentBuilderSaveProblem(msg.payload, this.viewModel) ?? 'some fields are missing or invalid.';
-          void showResultNotice('warning', `UnodeAi Agent Builder: ${reason}`);
+          const problem = agentBuilderSaveProblem(msg.payload, this.viewModel);
+          void this.panel.webview.postMessage({ command: 'saveProblem',
+            text: `UnodeAi Agent Builder: ${problem?.message ?? 'some fields are missing or invalid.'}`, field: problem?.field });
           return;
         }
         const result = await this.deps.save({ ...payload, mcpGrantBaseline: this.renderedMcpServers });
@@ -664,17 +665,20 @@ export class AgentBuilderPanel {
           this.addedMemberResult = { message: result.message, member: result.addedMember };
           await this.render(); return;
         }
-        if (result.ok) {
-          void showResultNotice('information', `UnodeAi Agent Builder: ${result.message}`);
-        } else {
-          void showResultNotice('warning', `UnodeAi Agent Builder: ${result.message}`);
+        if (!result.ok) {
+          void this.panel.webview.postMessage({ command: 'saveProblem', text: result.message });
+          return;
         }
-        if (result.ok) {
-          this.panel.dispose();
-        }
+        void showResultNotice('information', `UnodeAi Agent Builder: ${result.message}`);
+        this.panel.dispose();
       }
     } catch (err) {
-      void showResultNotice('error', `UnodeAi Agent Builder: ${err instanceof Error ? err.message : String(err)}`);
+      const text = `UnodeAi Agent Builder: ${err instanceof Error ? err.message : String(err)}`;
+      if (msg.command === 'save') {
+        void this.panel.webview.postMessage({ command: 'saveProblem', text });
+        return;
+      }
+      void showResultNotice('error', text);
     }
   }
 
@@ -740,6 +744,7 @@ export function renderAgentBuilderHtml(
 ): string {
   const scriptNonce = nonce();
   const initial = initialFormState(view);
+  const title = (view.mode === 'edit' ? 'Edit Agent' : 'Build an Agent') + (initial.name ? ' — ' + initial.name : '');
   const initialTemperatureSeeded = isRoleTemperatureDefault({
     roleTemplateKey: view.agent?.roleKey,
     temperatureExplicit: view.agent?.temperatureExplicit,
@@ -783,9 +788,10 @@ export function renderAgentBuilderHtml(
   <title>${view.mode === 'edit' ? 'Edit Agent' : 'Build an Agent'}</title>
   <style>
     * { box-sizing: border-box; }
+    html { scroll-padding-top: calc(var(--save-bar-height, 3rem) + 8px); }
     body {
       margin: 0;
-      padding: 18px;
+      padding: 0 clamp(8px, 3vw, 18px) 18px;
       color: var(--vscode-foreground);
       background: var(--vscode-editor-background);
       font-family: var(--vscode-font-family, sans-serif);
@@ -793,8 +799,18 @@ export function renderAgentBuilderHtml(
     }
     h1 { margin: 0; font-size: 20px; line-height: 1.2; }
     h2 { margin: 0 0 10px; font-size: 14px; }
-    .topbar { display: flex; justify-content: space-between; gap: 12px; align-items: flex-start; margin-bottom: 16px; }
-    .subtitle { margin: 4px 0 0; color: var(--vscode-descriptionForeground); line-height: 1.4; }
+    .topbar {
+      position: sticky; top: 0; z-index: 30;
+      background: var(--vscode-editor-background);
+      border-bottom: 1px solid var(--vscode-contrastBorder, var(--vscode-panel-border));
+      padding: 8px 0; margin-bottom: 12px;
+    }
+    .topbar-row { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; }
+    .topbar h1 { flex: 1 1 145px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .topbar .actions { margin: 0 0 0 auto; gap: 6px; flex-wrap: wrap; }
+    .topbar p { margin: 4px 0 0; max-height: 17vh; overflow: auto; overflow-wrap: anywhere; }
+    #saveProblem { color: var(--vscode-errorForeground); font-size: 12px; white-space: pre-wrap; }
+    #saveProblem:empty { margin: 0; }
     .layout { display: grid; grid-template-columns: minmax(0, 1fr) 320px; gap: 14px; align-items: start; }
     .main { display: flex; flex-direction: column; gap: 12px; }
     /* Every section owns its less-common choices. A closed disclosure is informative by itself and its
@@ -912,7 +928,7 @@ export function renderAgentBuilderHtml(
     .prompt-template-diff summary { color: var(--vscode-textLink-foreground); cursor: pointer; }
     .prompt-template-diff pre { max-height: 260px; overflow: auto; margin: 7px 0 0; padding: 8px; white-space: pre-wrap; background: var(--vscode-textCodeBlock-background, var(--vscode-editor-background)); }
     .toolbar { display: grid; grid-template-columns: minmax(0, 1.6fr) minmax(110px, .8fr) minmax(110px, .8fr) minmax(110px, .8fr); gap: 8px; margin-bottom: 10px; }
-    .skill-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 8px; }
+    .skill-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(220px, 100%), 1fr)); gap: 8px; }
     .skill-card {
       min-height: 118px;
       display: flex;
@@ -930,7 +946,7 @@ export function renderAgentBuilderHtml(
     .meta { color: var(--vscode-descriptionForeground); font-size: 12px; }
     .tagline { display: flex; flex-wrap: wrap; gap: 5px; margin-top: auto; }
     .tag { border: 1px solid var(--vscode-panel-border); border-radius: 999px; padding: 1px 7px; font-size: 11px; color: var(--vscode-descriptionForeground); }
-    .checks { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 6px; }
+    .checks { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(180px, 100%), 1fr)); gap: 6px; }
     .check { display: flex; align-items: flex-start; gap: 7px; padding: 6px; border-radius: 6px; }
     .check:hover { background: var(--vscode-list-hoverBackground); }
     .check input { width: auto; min-height: auto; margin-top: 2px; }
@@ -939,7 +955,7 @@ export function renderAgentBuilderHtml(
     .folder-access-row .btn { min-width: 0; white-space: nowrap; }
     .folder-issues { margin-top: 8px; display: flex; flex-direction: column; gap: 4px; }
     .folder-issue { color: var(--vscode-editorWarning-foreground); font-size: 12px; line-height: 1.35; }
-    .side { position: sticky; top: 12px; display: flex; flex-direction: column; gap: 12px; }
+    .side { position: sticky; top: calc(var(--save-bar-height, 3rem) + 12px); display: flex; flex-direction: column; gap: 12px; }
     .selected-list { display: flex; flex-direction: column; gap: 6px; }
     .selected-item { border: 1px solid var(--vscode-panel-border); border-radius: 6px; padding: 7px; }
     .empty { color: var(--vscode-descriptionForeground); padding: 8px 0; }
@@ -955,27 +971,40 @@ export function renderAgentBuilderHtml(
       cursor: pointer;
     }
     .btn:hover { background: var(--vscode-button-secondaryHoverBackground); }
+    .btn:focus-visible { outline: 2px solid var(--vscode-focusBorder); outline-offset: 2px; }
     .btn:active { transform: translateY(1px); }
-    .btn.primary { border-color: transparent; color: var(--vscode-button-foreground); background: var(--vscode-button-background); }
+    .btn.primary { border-color: var(--vscode-contrastBorder, transparent); color: var(--vscode-button-foreground); background: var(--vscode-button-background); }
     .btn.primary:hover { background: var(--vscode-button-hoverBackground); }
     .btn.link { width: 100%; text-align: left; color: var(--vscode-textLink-foreground); background: transparent; }
     .count { font-weight: 700; }
     [hidden] { display: none !important; }
     @media (max-width: 860px) {
-      .layout { grid-template-columns: 1fr; }
+      .layout { grid-template-columns: minmax(0, 1fr); }
       .side { position: static; }
       .toolbar, .grid, .folder-access-row { grid-template-columns: 1fr; }
+    }
+    @media (max-width: 300px) {
+      body { overflow-wrap: anywhere; }
+      .topbar h1 { font-size: 16px; }
+      .topbar .btn { padding-inline: 8px; }
+      .icon-row { grid-template-columns: minmax(0, 1fr); }
     }
   </style>
 </head>
 <body>
   ${view.addedMemberResult ? `<section class="panel" role="status" id="memberAddedResult"><p>${esc(view.addedMemberResult.message)}</p><button class="btn" type="button" data-command="editAddedMemberInstructions">${esc(memberInstructionsLabel(view.addedMemberResult.member))}</button></section>` : ''}
-  <div class="topbar">
-    <div>
-      <h1>${view.mode === 'edit' ? 'Edit Agent' : 'Build an Agent'}</h1>
+  <header class="topbar" id="saveBar">
+    <div class="topbar-row">
+      <h1><span id="agentTitle" title="${escAttr(title)}">${esc(title)}</span></h1>
+      <span class="meta" id="unsavedChanges" role="status" hidden>Unsaved changes</span>
+      <div class="actions">
+        <button class="btn" type="button" data-command="cancel">Cancel</button>
+        <button class="btn primary" type="button" id="saveButton" title="Save your changes.">Save</button>
+      </div>
     </div>
-    <button class="btn" type="button" data-command="cancel">Cancel</button>
-  </div>
+    <p class="advanced-notice" id="toolWidening" role="status" hidden></p>
+    <p id="saveProblem" role="alert"></p>
+  </header>
 
   <div class="layout">
     <main class="main">
@@ -1183,7 +1212,7 @@ ${smartCompactionGroup(view.smartCompaction, view.focus === 'smart-compaction')}
             <p class="help" id="managedCommandStatus" role="status"${view.managedPolicy?.commands ? '' : ' hidden'}>${esc(view.managedPolicy?.commands ?? '')}</p>
             <p class="help" id="commandNarrowingSummary"></p>
             <div class="command-narrowing-options" role="radiogroup" aria-label="Command access scope">
-              <label><input type="radio" name="commandNarrowing" value="inherit"> Inherit global</label>
+              <label><input type="radio" name="commandNarrowing" value="inherit" id="commandAccessInherit"> Inherit global</label>
               <label><input type="radio" name="commandNarrowing" value="restrict"> Restrict to selected</label>
             </div>
             <div class="command-narrowing-list" id="commandNarrowingList"></div>
@@ -1224,11 +1253,6 @@ ${smartCompactionGroup(view.smartCompaction, view.focus === 'smart-compaction')}
         <div class="selected-list" id="includesPreview"></div>
         <button class="btn link" type="button" data-command="browseSkillLibrary">Need more? Browse the full skill library...</button>
       </section>
-      <p class="advanced-notice" id="toolWidening" role="status" hidden></p>
-      <div class="actions">
-        <button class="btn" type="button" data-command="cancel">Cancel</button>
-        <button class="btn primary" type="button" id="saveButton">Save</button>
-      </div>
     </aside>
   </div>
 
@@ -1238,6 +1262,7 @@ ${smartCompactionGroup(view.smartCompaction, view.focus === 'smart-compaction')}
     function markFormDirty() {
       if (!formDirtySent) {
         formDirtySent = true;
+        byId('unsavedChanges').hidden = false;
         vscode.postMessage({ command: 'formDirty' });
       }
     }
@@ -1266,6 +1291,38 @@ ${smartCompactionGroup(view.smartCompaction, view.focus === 'smart-compaction')}
     let stashedPrompt = null;
 
     const byId = (id) => document.getElementById(id);
+    const saveBar = byId('saveBar');
+    const saveButton = byId('saveButton');
+    // The webview knows the keyboard platform even when the extension host is remote.
+    const keyboardPlatform = window.navigator?.platform;
+    const isMac = typeof keyboardPlatform === 'string' && keyboardPlatform.startsWith('Mac');
+    if (typeof keyboardPlatform === 'string' && keyboardPlatform) saveButton.title = isMac ? 'Save (Cmd+S)' : 'Save (Ctrl+S)';
+
+    function syncSaveBarHeight() {
+      document.documentElement?.style?.setProperty('--save-bar-height', saveBar.getBoundingClientRect().height + 'px');
+    }
+    if (typeof ResizeObserver === 'function') new ResizeObserver(syncSaveBarHeight).observe(saveBar);
+
+    function showSaveProblem(text, field) {
+      const notice = byId('saveProblem');
+      notice.textContent = text;
+      notice.scrollTop = 0;
+      if (!field) return;
+      for (let details = field.closest('details'); details; details = details.parentElement?.closest('details')) {
+        details.open = true;
+      }
+      syncSaveBarHeight();
+      field.focus({ preventScroll: true });
+      field.scrollIntoView({ block: 'start' });
+    }
+
+    document.addEventListener('keydown', (event) => {
+      if (event.defaultPrevented || event.isComposing || event.altKey || event.shiftKey || event.key?.toLowerCase() !== 's') return;
+      if (isMac ? !event.metaKey || event.ctrlKey : !event.ctrlKey || event.metaKey) return;
+      event.preventDefault();
+      event.stopPropagation();
+      if (!event.repeat) saveButton.click();
+    });
     let formToken = ${jsonForScript(formToken)};
     const mediaModels = ${jsonForScript(initial.mediaModels)};
     const transcriptionMethodLabels = ${jsonForScript(TRANSCRIPTION_METHOD_LABELS)};
@@ -1445,6 +1502,7 @@ ${smartCompactionGroup(view.smartCompaction, view.focus === 'smart-compaction')}
         if (role.color && (!byId('color').value || byId('color').value === '#000000')) { byId('color').value = role.color; }
       }
       syncIconPreview();
+      syncAgentTitle();
     }
 
     function modelOptionText(model) {
@@ -1482,7 +1540,7 @@ ${smartCompactionGroup(view.smartCompaction, view.focus === 'smart-compaction')}
       } else {
         selectedFallback = id;
       }
-      vscode.postMessage({ command: 'formDirty' });
+      markFormDirty();
       // A picked model is set without an input event; the compaction preview depends on its window and route.
       if (inputId === 'model') requestSmartCompactionPreview();
       closeModelPicker();
@@ -1890,6 +1948,7 @@ ${smartCompactionGroup(view.smartCompaction, view.focus === 'smart-compaction')}
         permission: permission === 'readwrite' ? 'readwrite' : 'read',
       });
       folderAccessDirty = true;
+      markFormDirty();
       renderFolderAccess();
       requestFolderAccessValidation();
     }
@@ -2136,10 +2195,15 @@ ${smartCompactionGroup(view.smartCompaction, view.focus === 'smart-compaction')}
     // before the person presses Save.
     function syncToolWidening(boxes) {
       const notice = byId('toolWidening');
-      const labels = { read: 'Read files', write: 'Write files', execute: 'Run commands', delegate: 'Delegate' };
-      const granted = new Set();
+      const labels = { read: 'read files', write: 'write files', execute: 'run commands',
+        delegate: 'assign work to other agents', search: 'search files', message: 'send messages' };
+      const granted = new Map();
       boxes.filter((box) => box.checked && !(savedTools && initialSkillIds.has(box.dataset.capabilityId))).forEach((box) => {
-        String(box.dataset.capabilityTools || '').split(',').filter(Boolean).forEach((tool) => granted.add(tool));
+        String(box.dataset.capabilityTools || '').split(',').filter(Boolean).forEach((tool) => {
+          const names = granted.get(tool) || [];
+          names.push(box.dataset.capabilityName);
+          granted.set(tool, names);
+        });
       });
       const role = roles.find((entry) => entry.id === byId('role').value);
       const preference = byId('executePreference').value;
@@ -2150,16 +2214,19 @@ ${smartCompactionGroup(view.smartCompaction, view.focus === 'smart-compaction')}
       if (role?.commandToolDefaults) {
         for (const tool of role.commandToolDefaults.deniedTools) if (tool !== 'execute') granted.delete(tool);
         granted.delete('execute');
-        if (preference === 'template' || preference === 'allow' || !preference && savedTools?.includes('execute')) granted.add('execute');
+        if (preference === 'template' || preference === 'allow' || !preference && savedTools?.includes('execute')) granted.set('execute', []);
       }
-      const added = savedTools ? [...granted].filter((tool) => !savedTools.includes(tool)).sort() : [];
+      const toolLabel = (tool) => labels[tool] || tool;
+      const added = savedTools ? [...granted.keys()].filter((tool) => !savedTools.includes(tool)) : [];
+      const order = Object.keys(labels);
+      added.sort((a, b) => order.indexOf(a) - order.indexOf(b));
+      const join = (items) => items.length < 3 ? items.join(' and ') : items.slice(0, -1).join(', ') + ', and ' + items.at(-1);
+      const names = [...new Set(added.flatMap((tool) => granted.get(tool)))].sort().map((name) => '“' + name + '”');
+      const advice = join([...(names.length ? ['untick ' + join(names)] : []),
+        ...(added.includes('execute') && role?.commandToolDefaults ? ['set Run commands to Off'] : [])]);
       notice.hidden = added.length === 0;
-      notice.textContent = added.length
-        ? 'Saving adds to this agent: ' + added.map((tool) => labels[tool] || tool).join(', ')
-          + (added.includes('execute') && role?.commandToolDefaults
-            ? '. Run commands comes from the role template or your command choice; choose Off in Run commands if not needed.'
-            : '. Untick the capability that grants it to keep the agent as it is.')
-        : '';
+      notice.textContent = added.length ? 'Saving also lets this agent ' + join(added.map(toolLabel))
+        + '. To prevent this, ' + advice + '.' : '';
     }
 
     function syncPreview() {
@@ -2243,6 +2310,7 @@ ${smartCompactionGroup(view.smartCompaction, view.focus === 'smart-compaction')}
         const index = folderGrants.findIndex((grant) => grant.id === id);
         if (index >= 0) folderGrants.splice(index, 1);
         folderAccessDirty = true;
+        markFormDirty();
         renderFolderAccess();
         requestFolderAccessValidation();
         return;
@@ -2265,10 +2333,12 @@ ${smartCompactionGroup(view.smartCompaction, view.focus === 'smart-compaction')}
       if (iconButton) {
         byId('icon').value = iconButton.dataset.icon || '';
         iconChosenByUser = true;
+        markFormDirty();
         syncIconPreview();
         return;
       }
       if (event.target.closest('#saveButton')) {
+        byId('saveProblem').textContent = '';
         const subagents = byId('claudeSubagents');
         const selectedProvider = providers.find(p => p.id === byId('provider').value);
         const disableNativeSubagents = selectedProvider?.claudeSubagentsAvailable === true && !${jsonForScript(initial.subagentsForcedOff)}
@@ -2279,8 +2349,9 @@ ${smartCompactionGroup(view.smartCompaction, view.focus === 'smart-compaction')}
           const select = byId('media_' + feature);
           if (!select) continue;
           if (select.value === 'specified' && (typeof mediaModels[feature] !== 'object' || isNativeImageBinding(mediaModels[feature]))) {
-            byId('media_' + feature + '_status').textContent = 'Choose a connection and model.';
-            select.focus();
+            const problem = 'Choose a connection and model.';
+            byId('media_' + feature + '_status').textContent = problem;
+            showSaveProblem(problem, select);
             return;
           }
           media[feature] = select.value === 'specified' ? mediaModels[feature]
@@ -2450,6 +2521,7 @@ ${smartCompactionGroup(view.smartCompaction, view.focus === 'smart-compaction')}
       if (smartCompactionInputChanged(event.target)) requestSmartCompactionPreview();
     });
     document.addEventListener('input', (event) => {
+      if (event.target.id === 'name') syncAgentTitle();
       if (event.target.id === 'mp_tier' || modelBadgeFields.some(([id]) => id === event.target.id)) {
         syncModelAdvancedBadge(providers.find((p) => p.id === byId('provider').value));
       }
@@ -2518,6 +2590,12 @@ ${smartCompactionGroup(view.smartCompaction, view.focus === 'smart-compaction')}
       if (!msg) {
         return;
       }
+      if (msg.command === 'saveProblem') {
+        const field = msg.field === 'folderAccessRows'
+          ? byId('folderAccessRows').querySelector('[data-folder-path]') : msg.field && byId(msg.field);
+        showSaveProblem(msg.text, field);
+        return;
+      }
       // Codex's audit of a1f90731, F1: the native image switch's new state changes only its own line and the status
       // of the Codex native choice; nothing else in the form is touched.
       if (msg.command === 'nativeImageSwitchState' && typeof msg.on === 'boolean' && typeof msg.text === 'string' && typeof msg.codexStatus === 'string') {
@@ -2546,6 +2624,7 @@ ${smartCompactionGroup(view.smartCompaction, view.focus === 'smart-compaction')}
       if (msg.command === 'iconPicked' && typeof msg.icon === 'string') {
         byId('icon').value = msg.icon;
         iconChosenByUser = true;
+        markFormDirty();
         syncIconPreview();
         return;
       }
@@ -2554,6 +2633,7 @@ ${smartCompactionGroup(view.smartCompaction, view.focus === 'smart-compaction')}
         if (grant) {
           grant.path = msg.path;
           folderAccessDirty = true;
+          markFormDirty();
           renderFolderAccess();
           requestFolderAccessValidation();
         }
@@ -2663,6 +2743,13 @@ ${smartCompactionGroup(view.smartCompaction, view.focus === 'smart-compaction')}
       }
     });
 
+    function syncAgentTitle() {
+      const name = byId('name').value.trim();
+      const heading = ${jsonForScript(view.mode === 'edit' ? 'Edit Agent' : 'Build an Agent')};
+      const title = byId('agentTitle');
+      title.title = title.textContent = heading + (name ? ' — ' + name : '');
+    }
+
     moveModelRoutingControls();
     positionModelAdvancedSection();
     syncRoleDefaults();
@@ -2680,6 +2767,7 @@ ${smartCompactionGroup(view.smartCompaction, view.focus === 'smart-compaction')}
     syncIconPreview();
     syncSmartCompactionControls();
     requestSmartCompactionPreview();
+    syncSaveBarHeight();
     focusRequestedSection();
   </script>
 </body>
@@ -3002,36 +3090,55 @@ function smartCompactionGroup(view: AgentBuilderSmartCompactionView | undefined,
  * required-field checks in parseAgentBuilderSavePayload. Returns undefined when nothing obvious is wrong.
  */
 export function describeAgentBuilderSaveProblem(raw: unknown, view: AgentBuilderViewModel): string | undefined {
+  return agentBuilderSaveProblem(raw, view)?.message;
+}
+
+function agentBuilderSaveProblem(raw: unknown, view: AgentBuilderViewModel): { message: string; field?: string } | undefined {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-    return 'the form could not be read — reopen the Agent Builder and try again.';
+    return { message: 'the form could not be read — reopen the Agent Builder and try again.' };
   }
   const r = raw as Record<string, unknown>;
-  const missing: string[] = [];
-  if (!cleanText(r.name, 80)) { missing.push('Name'); }
   const roleKey = cleanText(r.roleKey, 80);
-  if (!roleKey) { missing.push('Role'); }
-  if (roleKey === 'custom' && !cleanCustomRole(r.customRole)) { missing.push('Custom role name'); }
-  if (!cleanText(r.providerId, 80)) { missing.push('Provider'); }
-  if (!cleanText(r.model, 180)) { missing.push('Model'); }
-  if (!(typeof r.systemPrompt === 'string' && r.systemPrompt.trim())) { missing.push('System prompt'); }
+  const providerId = cleanText(r.providerId, 80);
+  const required: Array<[field: string, label: string, invalid: boolean]> = [
+    ['name', 'Name', !cleanText(r.name, 80)],
+    ['role', 'Role', !roleKey],
+    ['customRole', 'Custom role name', roleKey === 'custom' && !cleanCustomRole(r.customRole)],
+    ['provider', 'Provider', !providerId],
+    ['model', 'Model', !cleanText(r.model, 180)],
+    ['systemPrompt', 'System prompt', !(typeof r.systemPrompt === 'string' && r.systemPrompt.slice(0, 60_000).trim())],
+  ];
+  const missing = required.filter(([, , invalid]) => invalid);
   if (missing.length > 0) {
-    return `please fill in: ${missing.join(', ')}.`;
+    return { message: `please fill in: ${missing.map(([, label]) => label).join(', ')}.`, field: missing[0][0] };
   }
   // Structural mismatches (shouldn't happen via the UI, but be specific if they do).
   const roleIds = new Set([...view.roles.map((role) => role.id), 'custom']);
-  if (roleKey && !roleIds.has(roleKey)) { return `unknown role "${roleKey}".`; }
-  const providerId = cleanText(r.providerId, 80);
-  if (providerId && !view.providers.some((p) => p.id === providerId)) { return `unknown provider "${providerId}" — pick one from the list.`; }
+  if (roleKey && !roleIds.has(roleKey)) { return { message: `unknown role "${roleKey}".`, field: 'role' }; }
+  if (providerId && !view.providers.some((p) => p.id === providerId)) {
+    return { message: `unknown provider "${providerId}" — pick one from the list.`, field: 'provider' };
+  }
   if (parseFolderAccess(r.folderAccess) === undefined) {
-    return 'folder access rows need a folder path and either Read or Read+Write permission.';
+    return { message: 'folder access rows need a folder path and either Read or Read+Write permission.', field: 'folderAccessRows' };
   }
   if (r.commandNarrowing !== undefined && parseCommandNarrowing(r.commandNarrowing, view.globalCommandPolicy) === undefined) {
-    return 'command access must select only command templates configured in the global policy.';
+    return { message: 'command access must select only command templates configured in the global policy.', field: 'commandAccessInherit' };
   }
   if (r.smartCompaction !== undefined && parseSmartCompactionChoice(r.smartCompaction) === undefined) {
-    return `Custom compaction needs a whole window share from ${WINDOW_PERCENT_RANGE.min} to ${WINDOW_PERCENT_RANGE.max}% `
-      + `and a practical ceiling from ${TOKEN_VALUE_RANGE.min.toLocaleString('en-US')} to `
-      + `${TOKEN_VALUE_RANGE.max.toLocaleString('en-US')} tokens.`;
+    const choice = r.smartCompaction as Record<string, unknown> | null;
+    let field = 'sc_mode';
+    if (choice && isSmartCompactionMode(choice.mode)) {
+      if (choice.mode === 'smart') field = 'sc_profile';
+      if (choice.mode === 'custom') {
+        field = profileValueProblem('windowPercent', wholeNumber(choice.windowPercent)) ? 'sc_window_percent' : 'sc_ceiling_tokens';
+      }
+    }
+    return {
+      message: `Custom compaction needs a whole window share from ${WINDOW_PERCENT_RANGE.min} to ${WINDOW_PERCENT_RANGE.max}% `
+        + `and a practical ceiling from ${TOKEN_VALUE_RANGE.min.toLocaleString('en-US')} to `
+        + `${TOKEN_VALUE_RANGE.max.toLocaleString('en-US')} tokens.`,
+      field,
+    };
   }
   return undefined;
 }
@@ -3242,7 +3349,7 @@ function capabilityChecks(capabilities: AgentBuilderCapabilityOption[], selected
   const ordered = [...capabilities].sort((a, b) => byDisplayName(a.name, b.name));
   return ordered.map((cap) => /* html */`
     <label class="check">
-      <input type="checkbox" data-capability-id="${escAttr(cap.id)}" data-capability-tools="${escAttr((cap.requiredTools ?? []).join(','))}" ${selectedSet.has(cap.id) ? 'checked' : ''}>
+      <input type="checkbox" data-capability-id="${escAttr(cap.id)}" data-capability-name="${escAttr(cap.name)}" data-capability-tools="${escAttr((cap.requiredTools ?? []).join(','))}" ${selectedSet.has(cap.id) ? 'checked' : ''}>
       <span><span class="skill-title">${esc(cap.name)}</span><span class="meta"> ${esc(cap.category)}</span><br><span class="meta">${esc(cap.description)}</span><br><span class="meta">Resulting permissions: ${esc((cap.requiredTools ?? []).map(permissionToolLabel).join(', ') || 'read-only')}</span><br><span class="meta" data-capability-limit hidden>Unavailable on this connection.</span></span>
     </label>`
   ).join('');

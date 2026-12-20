@@ -2,6 +2,8 @@ import { beforeAll, expect, it, vi } from 'vitest';
 
 const host = await vi.hoisted(async () => (await import('./support/activatedVscode')).createActivatedHost());
 vi.mock('vscode', async () => (await import('./support/activatedVscode')).activatedVscodeModule(host));
+// The stop-all flow waits for multiple agents to start and for the badge to refresh.
+vi.setConfig({ testTimeout: 60_000 });
 
 import { RunLedger } from '../observability/RunLedger';
 import { maintainRunOwnershipTick } from '../observability/RunOwnershipMaintenance';

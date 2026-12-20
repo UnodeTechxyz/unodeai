@@ -1,7 +1,7 @@
 import { projectionFixture } from './support/transcriptFixture';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ChatViewProvider, type ChatViewDeps } from '../ChatViewProvider';
-import { bootWebviewScript, type WebviewElement } from './support/webviewBoot';
+import { bootWebviewScript } from './support/webviewBoot';
 import { checkVoicePreviewChromium } from './support/voicePreviewChromium';
 import { VoiceInputHost, type VoiceComposer } from '../../media/voice/VoiceInputHost';
 import type { LiveTask } from '../../media/TranscriptionHost';
@@ -243,11 +243,10 @@ describe('voice composer', () => {
     page.dispatchElementEvent(button, 'click');
     expect(page.postedMessages).not.toContainEqual(expect.objectContaining({ command: 'voiceStart' }));
     expect(v.fixture.start).not.toHaveBeenCalled();
-    const card = (page.elements.get('transcript')!.children as WebviewElement[]).find(node => node.className === 'repair');
-    const action = (card?.children as WebviewElement[]).find(node => node.textContent === 'Open Settings')!;
+    const action = page.elements.get('credentialRepairAction')!;
     page.dispatchElementEvent(action, 'click');
     dispatch('repairAction');
-    expect(h.deps.runRepairAction).toHaveBeenCalledExactlyOnceWith('missing-credential');
+    expect(h.deps.runRepairAction).toHaveBeenCalledExactlyOnceWith('missing-credential', (h.provider as any).selectedAgentId);
   });
 
   it('refreshes the other visible view after live dictation finishes', async () => {

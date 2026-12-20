@@ -272,6 +272,7 @@ describe('actual Agent Builder save boundary', () => {
     const input = vi.fn(async () => 'Unlisted/Image-v2');
     const profile = { id: 'unode', revision: 1, apiKeySecretName: 'unode-key', presentation: { displayName: 'Unode' } };
     const host = { effectiveConnectionRegistry: { profiles: [profile] },
+      featureEnvironmentKeyAvailable: () => false,
       mediaConnectionProfile: () => profile, resolveModelCatalogBaseUrl: () => 'https://example.invalid/v1',
       mediaCapabilities: { list: () => [{ operation: 'imageGeneration', modelId: 'gpt-image-2', source: 'built-in' }] },
       pickMediaModelId, MetadataRedirectSlots,
@@ -489,9 +490,10 @@ describe('actual Agent Builder save boundary', () => {
     const current = new AgentConfigBuilder().fromTemplate('contract-analyst').setAllowedTools(['read']).build();
     delete current.executePreference; const page = form(fixture(current));
     page.boot.elements.get('executePreference')!.value = 'template'; page.change('executePreference');
-    expect(page.boot.elements.get('toolWidening')!.textContent).toContain('choose Off in Run commands');
+    expect(page.boot.elements.get('toolWidening')!.textContent)
+      .toBe('Saving also lets this agent run commands. To prevent this, set Run commands to Off.');
     page.boot.elements.get('executePreference')!.value = 'deny'; page.change('executePreference');
-    expect(page.boot.elements.get('toolWidening')!.textContent).not.toContain('Run commands.');
+    expect(page.boot.elements.get('toolWidening')).toMatchObject({ hidden: true, textContent: '' });
   });
   it('a roster replacement during catalog loading refuses the original form even with the same agent ID', async () => {
     const h = fixture(new AgentConfigBuilder().fromTemplate('contract-analyst').build());
@@ -680,7 +682,7 @@ describe('v0.9.102 G1: a Builder save carries the agent own tools through the sk
       providers: [{ id: 'roam', name: 'Test', models: [{ id: 'test-model', name: 'Test' }] }],
       capabilities: [{ id: 'documentation', name: 'Documentation', category: 'documentation', description: 'Write', requiredTools: boxTools.split(',') }],
       mcpServers: [], catalog: { agents: [], skills: [], mcp: [] }, skillLibraryUrl: '' };
-    const box: any = { checked: true, dataset: { capabilityId: 'documentation', capabilityTools: boxTools } };
+    const box: any = { checked: true, dataset: { capabilityId: 'documentation', capabilityName: 'Documentation', capabilityTools: boxTools } };
     box.closest = (selector: string) => selector === '[data-capability-id]' ? box : null;
     const boot = bootWebviewScript(renderAgentBuilderHtml({ cspSource: 'test:' } as never, view), {
       document: { querySelectorAll: (selector: string) => selector.includes('data-capability-id') ? [box] : [] },
@@ -717,7 +719,7 @@ describe('v0.9.102 G1: a Builder save carries the agent own tools through the sk
   it('a capability ticked in this save gives its tools back, and the form names them before Save (the Open in Agent Builder recovery)', async () => {
     const h = fixture(narrowed([])); const form = page(h, []);
     expect(form.notice().hidden).toBe(false);
-    expect(form.notice().textContent).toBe('Saving adds to this agent: Write files. Untick the capability that grants it to keep the agent as it is.');
+    expect(form.notice().textContent).toBe('Saving also lets this agent write files. To prevent this, untick “Documentation”.');
     expect((await form.save()).ok).toBe(true);
     expect(h.sessions[0].config.allowedTools).toEqual(['message', 'read', 'search', 'write']);
     expect(h.sessions[0].config.executePreference).toBe('deny');

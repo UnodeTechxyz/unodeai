@@ -1,8 +1,8 @@
-# UnodeAi Wiki · AI teams for office work
+# UnodeAi Wiki · AI teams for office work and coding
 
-Version covered: UnodeAi 1.0.1
+Version covered: UnodeAi 1.0.2
 
-Use UnodeAi to analyze Excel and CSV files, draft and review Word documents, prepare PDF reports, and build PowerPoint decks with editable charts. Choose one agent for a small task or have a project manager coordinate a team for finance, marketing, sales, procurement, contracts and compliance, or business operations.
+Use UnodeAi to analyze Excel and CSV files, draft and review Word documents, prepare PDF reports, and build PowerPoint decks with editable charts. Choose one agent for a small task or have a project manager coordinate a team for finance, marketing, sales, procurement, contracts and compliance, or business operations. For coding, agents can fix bugs, build features and run your project’s tests, with a second agent reviewing the diff.
 
 [Install UnodeAi for VS Code](https://marketplace.visualstudio.com/items?itemName=unode.unodeai) · [Open VSX](https://open-vsx.org/extension/unode/unodeai) · [User manual](../../USAGE.md)
 
@@ -14,16 +14,20 @@ Use UnodeAi to analyze Excel and CSV files, draft and review Word documents, pre
 
 ## Quick start
 
-1. Open **Extensions** in desktop VS Code, search for `UnodeAi`, and install `unode.unodeai` from publisher `unode`. If your editor uses Open VSX, use its extensions view. If you need a VSIX file, download it from the [Open VSX page](https://open-vsx.org/extension/unode/unodeai) and run **Extensions: Install from VSIX…** from the Command Palette.
+1. The VS Code Marketplace copy is for VS Code. In **Extensions**, install `unode.unodeai` from publisher `unode`. For Cursor or Devin Desktop, install from [Open VSX](https://open-vsx.org/extension/unode/unodeai) or use a VSIX from [our GitHub releases](https://github.com/UnodeTechxyz/unodeai/releases).
 2. Run **UnodeAi: Get Started** from the Command Palette to open the Workbench.
-3. **Connect.** Choose **Use Claude Code** or **Use Codex**. **Found** means UnodeAi detected the program. You may still need to choose the program or sign in. Choose a connection marked **Key saved** or **Key found**, or paste a key for **Unode**, **Roam** or **OpenRouter** under **I have a key**. UnodeAi saves pasted built-in keys without testing them. To sign up, choose **Unode** or **Roam** under **New here? Set up a provider**. For a custom gateway, choose **Other service…**. After you confirm **Create gateway**, the model picker can send the key to load the list if you’ve allowed access for model details. **More setup options** opens the connection picker or setup guide.
-4. **Choose a task.** Pick one of the three suggestions, or type your own and press Enter. Try “Use `sales.xlsx` to summarize sales by region and make a PowerPoint chart.”
-5. **Start.** Choose **Start with a team** or **Start with one agent**. **Change task** lets you edit the task. **Custom team…** opens the team picker. The Project Manager is your main contact on a team. You can message each agent directly.
+3. **Task.** Pick a suggestion or enter **Your own task** and choose **Continue**. You can also use **Continue** to keep a selected suggestion. **Restore my task** brings back your text if you chose a suggestion after typing. Choose **Connect your AI first** to set up a connection before selecting a task.
+4. **Connect.** If setup is needed, choose an existing connection, use **Claude Code** or **Codex**, or choose **Unode**, **Roam** or **OpenRouter** under **I have a key**. To sign up, choose **Unode** or **Roam** under **New here? Sign up**, then choose **Paste Unode key** or **Paste Roam key** when you return. **Add my own provider** under **I have a key** lists OpenAI and saved OpenAI-compatible gateways. Choose a service to use it or set up its key. Choose **Add custom gateway…** at the end of the list to create a gateway. **More setup options** opens the Setup Guide.
+5. **Start.** Review each role’s connection and model. The Project Manager is your main contact with **Start with a team**. **Start with one agent** uses the connection and model on Solo’s row. Use **Edit** and **Apply** to change any role, **Change** to choose the default connection, or **Change task** to edit the task.
+   **Use my other connections too** fills unset crew roles with ready connections. To undo a row, choose **Edit**, **Use default**, then **Apply**.
 6. Open the files the agent produced and compare them with the source material. Read **Request summary** for Solo or **Job outcome** for a finished team task to see the recorded changes, checks, and review findings.
 
-You can connect before opening a project folder. To start a task, open a folder. Copy any task you typed first because opening a folder reloads the window. In an untrusted folder, **Manage Workspace Trust** opens VS Code’s trust controls. Chat can run in Restricted Mode with limited tools. With no folder, the **Open a project folder** card offers **Open Folder**.
+Choose **Explain this project** for a local overview of the selected folder, with or without an AI connection or
+workspace trust. Folders opened from a remote host or a network address have no overview. With a ready connection it appears on **Start**. After reload, choose **Show project overview** to read it again.
 
-By default, the first Workbench opening in a project shows the UnodeAi sidebar if it’s hidden. While setup is open in the Workbench, sidebar **Chat** offers **Show Workbench**. Hide or close the Workbench to continue setup in Chat with the same draft. When you start a task from first-task setup, you can see **Your team is ready.** or **Solo is ready.**, with **Show sidebar**, **Open Settings**, and **Got it**. **Got it** dismisses the message for this editor profile.
+You can connect before opening a project folder. To start a task, open a folder. Use **Copy task** before **Open Folder** because the window reloads. In an untrusted folder, **Manage Workspace Trust** opens VS Code’s trust controls. Chat can run in Restricted Mode with limited tools.
+
+By default, the Workbench shows the UnodeAi sidebar if it’s hidden once per folder in your editor profile, whether you open the folder directly or through a saved workspace. While setup is open in the Workbench, sidebar **Chat** offers **Show Workbench**. Hide or close the Workbench to continue setup in Chat with the same draft. When you start a task from first-task setup, you can see **Your team is ready.** or **Solo is ready.**, with **Show sidebar**, **Open Settings**, and **Got it**. **Got it** dismisses the message for this editor profile.
 
 If you message a working agent, Chat shows whether it can take the message now or queue it for later. On Claude CLI and OpenAI-compatible connections, if the turn ends before the agent takes it, Chat quotes the beginning so you can send it again.
 
@@ -309,7 +313,7 @@ Permission controls are reachable through **UnodeAi Settings → Team → Permis
 
 Adding one member offers **Edit X's instructions** on the existing result. Agent Builder shows its own result and
 action inside the panel. The action opens the right member and focuses **Instructions**; ignoring it keeps the role
-defaults. Saving changes uses the existing Builder. **Team Rules** are shared with everyone; one member's own rules
+defaults. **Save** stays in the Agent Builder's top bar while you scroll. **Team Rules** are shared with everyone; one member's own rules
 go in that member's **Instructions**. A whole-team creation, restore or load adds no such prompt or action.
 
 ## Previously in 0.9.107: Office and connections
@@ -362,9 +366,10 @@ Native application/model field qualification and release verification remain sep
 **Reviews close the loop.** A reviewer's findings are numbered (F1, F2 …) and kept, without secret-looking text. The
 project manager decides each one: fix it, ask for a fix, not adopt it with a reason, defer it, dispute it, or ask you.
 A review is accepted only after each of its findings is decided, and a review that finds no defect has no findings.
-A finding closes only when an independent reviewer rechecks the fixed version of the same file and cites it. The Job
-outcome has a Review section; files nobody reviewed are listed as not independently reviewed. A rework sent back after
-its run ended now comes back to the project manager.
+A finding closes only when an independent reviewer cites a changed version of the same file and reports the finding
+resolved. The Job outcome's Review section also shows when a reviewer reports it resolved and the file is unchanged.
+Files nobody reviewed are listed as not independently reviewed. A rework sent back after its run ended now comes back
+to the project manager.
 
 **Start in the Workbench.** By default, the Workbench opens once on a fresh installation with no team, without taking focus.
 **UnodeAi: Get Started** and the empty Team panel’s **Start your first task** open the Workbench. For the current
@@ -373,8 +378,7 @@ without agents, **Load your team: &lt;name&gt;** can bring back a saved team.
 
 **A setup guide.** **UnodeAi: Setup Guide** goes through the basic setup in six steps: connections, team, permissions
 and safety, folders, skills and MCP, and continuing in the Workbench. Open it from the Command Palette, **Team Actions…
-→ Setup guide…**, **Settings → Providers → Setup guide**, or **More setup options** on the first-task screen. On
-**Connect**, choose **Open the setup guide** from that menu. Each step shows what
+→ Setup guide…**, **Settings → Providers → Setup guide**, or **More setup options** on the first-task screen. Each step shows what
 is set now and opens the place where it is changed. It never sends a task and never loosens a permission. **Check readiness** checks the selected connection. For an API connection, it looks for a saved key or a key from your environment without contacting the provider.
 **Test** loads the model list with a saved key and permission to contact the provider. A sign-in command is typed into a terminal. If the chosen Codex CLI could not start, the
 guide shows the reason and says “Fix the problem it names, or choose another Codex CLI in Settings →

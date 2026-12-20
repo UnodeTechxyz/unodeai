@@ -129,6 +129,7 @@ interface Ports {
   live?: LiveHostPorts;
   route(agentId: string): TranscriptionRoute | undefined;
   secret(name: string): Promise<string | undefined>;
+  environmentKeyAvailable?(name: string, agentId: string): boolean;
   modelEgress(route: TranscriptionRoute, task: TranscriptionTask, url: string): Promise<void>;
   audioEgress(request: MediaEgressRequest, task: TranscriptionTask): Promise<void>;
   egressCurrent(route: TranscriptionRoute, url: string): boolean;
@@ -354,6 +355,14 @@ export class TranscriptionHost {
     return remembered;
   }
 
+  async voiceSavedKeyConnection(agentId: string, live: boolean): Promise<string | undefined> {
+    const routeFor = () => live ? this.ports.live?.route(agentId) : this.ports.route(agentId);
+    const route = routeFor();
+    if (!route || !this.ports.environmentKeyAvailable?.(route.secretName, agentId)) return;
+    if ((await this.ports.secret(route.secretName))?.trim() || JSON.stringify(route) !== JSON.stringify(routeFor())) return;
+    return route.connectionId;
+  }
+
   /** Local preflight: no network, provider discovery or permission prompt. */
   async voicePreflight(agentId: string): Promise<{ route: TranscriptionRoute; current(): boolean; credentialsCurrent(): Promise<boolean> } | undefined> {
     const route = this.ports.route(agentId);
@@ -418,7 +427,9 @@ export class TranscriptionHost {
     const secret = await this.ports.secret(route.secretName);
     if (!admitted()) return refused;
     if (!secret?.trim()) return { state: 'unavailable',
-      message: route.contract || chatAudio
+      message: this.ports.environmentKeyAvailable?.(route.secretName, task.agentId)
+        ? hostToolRefusalDetail('Voice needs an API key saved in UnodeAi. Open Settings > Providers and choose the transcription provider.')
+        : route.contract || chatAudio
         ? hostToolRefusalDetail('Set the API key on this connection\u2019s card in Settings → Providers.')
         : hostToolRefusalDetail('Set the API key on the Unode card in Settings → Providers.') };
     const endpointUrl = route.contract?.url ?? route.endpointBase + '/audio/transcriptions';

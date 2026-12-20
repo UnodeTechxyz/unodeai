@@ -1,15 +1,98 @@
 import { createReadStream, openSync, closeSync, writeSync } from 'node:fs';
 import { Readable } from 'node:stream';
 import { createHash } from 'node:crypto';
+import { join } from 'node:path';
 import { TextDecoder } from 'node:util';
 import Papa from 'papaparse';
 
 export type CsvEncoding = 'utf-8' | 'utf-16le' | 'utf-16be' | 'gb18030';
 export interface CsvOptions { encoding?: CsvEncoding; delimiter?: string }
 export interface CsvManifest { format: 'csv'; sha256: string; rows: number; columns: number; encoding: CsvEncoding;
-  delimiter: string; newline: 'LF' | 'CRLF' | 'CR'; delimiterSelection: 'explicit' | 'detected' | 'fallback-comma'; warnings: string[] }
+  delimiter: string; newline: 'LF' | 'CRLF' | 'CR' | 'mixed'; delimiterSelection: 'explicit' | 'detected' | 'fallback-comma'; warnings: string[] }
 export class CsvInputFailure extends Error {
   constructor(readonly code: 'encoding' | 'delimiter' | 'quotes' | 'source-changed') { super(code); }
+}
+
+const LINE_ENDING_NAMES = { '\n': 'LF', '\r\n': 'CRLF', '\r': 'CR' } as const;
+type RecordEnding = keyof typeof LINE_ENDING_NAMES;
+
+/** Papa accepts one record separator. Normalize separators only, leaving field characters to Papa. */
+class CsvRecordEndings {
+  first?: RecordEnding;
+  mixed = false;
+  lastRecordEnd = 0;
+  private pendingCr = false;
+  private quoted = false;
+  private closedQuote = false;
+  private fieldStart = true;
+  private separatorTail = '';
+  private readonly longestSeparator: number;
+
+  constructor(private readonly separators: string[], private readonly outputNewline?: RecordEnding) {
+    this.longestSeparator = Math.max(...separators.map(separator => separator.length));
+  }
+
+  normalize(text: string, atEnd = false): string {
+    if (this.pendingCr) text = '\r' + text;
+    this.pendingCr = false;
+    this.lastRecordEnd = 0;
+    const pieces: string[] = [];
+    let pieceStart = 0;
+    let sizeChange = 0;
+    let end = text.length;
+    for (let index = 0; index < end; index++) {
+      const character = text[index];
+      if (character === '"') {
+        if (this.quoted) {
+          this.quoted = false;
+          this.closedQuote = true;
+        } else if (this.fieldStart || this.closedQuote) {
+          this.quoted = true;
+          this.closedQuote = false;
+        }
+        this.fieldStart = false;
+        this.separatorTail = '';
+        continue;
+      }
+      this.closedQuote = false;
+      if (this.quoted) continue;
+
+      let ending: RecordEnding | undefined;
+      if (character === '\n') ending = '\n';
+      if (character === '\r') {
+        if (index + 1 === end && !atEnd) {
+          this.pendingCr = true;
+          end--;
+          break;
+        }
+        if (text[index + 1] === '\n') ending = '\r\n';
+        else if (this.first === undefined || this.first === '\r') ending = '\r';
+      }
+      if (ending) {
+        this.first ??= ending;
+        if (ending !== this.first) this.mixed = true;
+        const output = this.outputNewline ?? this.first;
+        const after = index + ending.length;
+        if (ending !== output) {
+          pieces.push(text.slice(pieceStart, index), output);
+          pieceStart = after;
+          sizeChange += output.length - ending.length;
+        }
+        this.lastRecordEnd = after + sizeChange;
+        index = after - 1;
+        this.fieldStart = true;
+        this.separatorTail = '';
+      } else if (this.longestSeparator === 1) {
+        this.fieldStart = this.separators.includes(character);
+      } else {
+        this.separatorTail = (this.separatorTail + character).slice(-this.longestSeparator);
+        this.fieldStart = this.separators.some(separator => this.separatorTail.endsWith(separator));
+        if (this.fieldStart) this.separatorTail = '';
+      }
+    }
+    pieces.push(text.slice(pieceStart, end));
+    return pieces.join('');
+  }
 }
 
 /** Values and their fixed-width offsets stay on disk; a parser holds only the current logical row. */
@@ -34,46 +117,44 @@ export async function parseCsvSnapshot(source: string, directory: string, option
   let delimiterSelection: CsvManifest['delimiterSelection'] = options.delimiter === undefined ? 'detected' : 'explicit';
   const warnings = new Set<string>();
   try {
-    // Papa fixes newline/delimiter from its first chunk. Wait for a complete logical record, not 64 KiB.
-    // A first record can be as long as the source; its memory is governed by the same worker resource budget.
-    const prefix: string[] = []; let quoted = false; let pendingCr = false; let newline: '\n' | '\r' | '\r\n' | undefined;
-    let scanned = 0; let completeRecordsEnd = 0;
+    // Keep the existing delimiter sample: the complete logical records in the chunks through the first record ending.
+    // A long first record is governed by the same worker resource budget as any other long record.
+    const prefix: string[] = [];
+    const sample: string[] = [];
+    let sampled = 0;
+    let completeRecordsEnd = 0;
     const separators = options.delimiter === undefined ? [',', '\t', '|', ';', '\x1e', '\x1f'] : [options.delimiter];
-    const longestSeparator = Math.max(...separators.map(value => value.length));
-    let fieldStart = true; let closedQuote = false; let outsideTail = '';
-    while (!newline) {
-      const next = await chunks.next(); if (next.done) break; prefix.push(next.value);
-      for (const character of next.value) {
-        if (pendingCr) {
-          pendingCr = false; fieldStart = true; closedQuote = false; outsideTail = '';
-          if (character === '\n') { newline ??= '\r\n'; scanned++; completeRecordsEnd = scanned; continue; }
-          newline ??= '\r'; completeRecordsEnd = scanned;
-        }
-        scanned += character.length;
-        if (character === '"') {
-          if (quoted) { quoted = false; closedQuote = true; }
-          else if (closedQuote || fieldStart) { quoted = true; closedQuote = false; }
-          fieldStart = false; outsideTail = ''; continue;
-        }
-        closedQuote = false;
-        if (!quoted && character === '\r') pendingCr = true;
-        else if (!quoted && character === '\n') { newline ??= '\n'; completeRecordsEnd = scanned; fieldStart = true; outsideTail = ''; }
-        else if (!quoted) { outsideTail = (outsideTail + character).slice(-longestSeparator); fieldStart = separators.some(value => outsideTail.endsWith(value)); }
-      }
+    const sniff = new CsvRecordEndings(separators);
+    while (!sniff.first) {
+      const next = await chunks.next();
+      if (!next.done) prefix.push(next.value);
+      const text = sniff.normalize(next.value ?? '', next.done === true);
+      if (options.delimiter === undefined) sample.push(text);
+      if (sniff.lastRecordEnd) completeRecordsEnd = sampled + sniff.lastRecordEnd;
+      sampled += text.length;
+      if (next.done) break;
     }
-    if (!newline) { newline = pendingCr ? '\r' : '\n'; completeRecordsEnd = scanned; }
+    const newline = sniff.first ?? '\n';
     if (options.delimiter === undefined) {
       // Ignore empty records only while choosing the separator (including the trailing newline's empty piece).
       // The actual stream below still keeps every empty source record and field.
       // The held chunk may end midway through the NEXT quoted record; never let that fragment bias detection.
-      const probe = Papa.parse(prefix.join('').slice(0, completeRecordsEnd), { delimiter: '', newline, dynamicTyping: false, skipEmptyLines: true, preview: 10 });
+      const probe = Papa.parse(sample.join('').slice(0, sniff.first ? completeRecordsEnd : sampled),
+        { delimiter: '', newline, dynamicTyping: false, skipEmptyLines: true, preview: 10 });
       delimiter = probe.meta.delimiter;
       if (probe.errors.some(error => error.code === 'UndetectableDelimiter')) {
         delimiterSelection = 'fallback-comma'; warnings.add('Delimiter could not be detected; comma was used. Specify delimiter to choose another reading.');
       }
     }
-    decoded = Readable.from((async function* () { for (const text of prefix) yield text; yield* chunks; })());
-    for (const file of paths) fds.push(openSync(`${directory}/${file}`, 'wx'));
+    sample.length = 0;
+    const endings = new CsvRecordEndings([delimiter], newline);
+    const original = (async function* () { yield* prefix; prefix.length = 0; yield* chunks; })();
+    decoded = Readable.from((async function* () {
+      for await (const text of original) yield endings.normalize(text);
+      const tail = endings.normalize('', true);
+      if (tail) yield tail;
+    })());
+    for (const file of paths) fds.push(openSync(join(directory, file), 'wx'));
     const append = (fd: number, bytes: Buffer) => { let at = 0; while (at < bytes.length) at += writeSync(fd, bytes, at); };
     await new Promise<void>((resolve, reject) => {
       let done = false;
@@ -101,6 +182,8 @@ export async function parseCsvSnapshot(source: string, directory: string, option
         complete() { if (!done) { done = true; resolve(); } }, error: fail,
       });
     });
-    return { format: 'csv', sha256: hash.digest('hex'), rows, columns, encoding, delimiter, newline: newline === '\r\n' ? 'CRLF' : newline === '\r' ? 'CR' : 'LF', delimiterSelection, warnings: [...warnings] };
+    if (endings.mixed) warnings.add('CSV uses mixed line endings.');
+    return { format: 'csv', sha256: hash.digest('hex'), rows, columns, encoding, delimiter,
+      newline: endings.mixed ? 'mixed' : LINE_ENDING_NAMES[endings.first ?? newline], delimiterSelection, warnings: [...warnings] };
   } finally { input.destroy(); decoded?.destroy(); for (const fd of fds) closeSync(fd); }
 }

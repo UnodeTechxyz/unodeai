@@ -120,6 +120,43 @@ it('activation exposes setup controls in both composers without sending or chang
   expect(requests).toHaveLength(before);
 });
 
+it('Environment-only key explains saved-key requirement for live voice', async () => {
+  const config = host.overrides['vscode.workspace.getConfiguration']('unode');
+  const originalGet = context.secrets.get;
+  const originalExecute = host.overrides['vscode.commands.executeCommand'];
+  const execute = vi.fn((name: string, ...args: unknown[]) => host.commands.get(name)?.(...args));
+  const before = [requests.length, liveFixture.socketCalls, liveFixture.captureCalls];
+  const voice = (provider as any).deps.voiceInput as import('../media/voice/VoiceInputHost').VoiceInputHost;
+  const page = screen.page();
+  try {
+    context.secrets.get = async () => undefined as never;
+    host.overrides['vscode.commands.executeCommand'] = execute;
+    await config.update('voiceDictation', 'unode-realtime');
+    vi.stubEnv('UNODE_API_KEY', undefined);
+    vi.stubEnv('OPENAI_API_KEY', 'other-provider-fixture');
+    expect(await voice.availability('dev')).not.toHaveProperty('keySettingsConnection');
+    vi.stubEnv('UNODE_API_KEY', 'environment-voice-fixture');
+    provider.refreshVoiceAvailability();
+    await vi.waitFor(async () => {
+      await screen.pump();
+      expect(page.elements.get('voiceKeyRepairText')?.textContent).toBe('Voice needs an API key saved in UnodeAi.');
+      expect(page.elements.get('voiceKeyRepair')?.hidden).toBe(false);
+    }, { timeout: 10_000 });
+    page.dispatchElementEvent(page.elements.get('voiceKeySettings')!, 'click');
+    await vi.waitFor(async () => {
+      await screen.pump();
+      expect(execute).toHaveBeenCalledWith('unode.openSettings', 'providers', 'unode');
+    }, { timeout: 10_000 });
+    expect([requests.length, liveFixture.socketCalls, liveFixture.captureCalls]).toEqual(before);
+  } finally {
+    await config.update('voiceDictation', undefined);
+    context.secrets.get = originalGet;
+    if (originalExecute === undefined) delete host.overrides['vscode.commands.executeCommand'];
+    else host.overrides['vscode.commands.executeCommand'] = originalExecute;
+    vi.unstubAllEnvs();
+  }
+});
+
 it('wires the activated live host to authority selection, standby capture and the standalone gated request', async () => {
   const config = host.overrides['vscode.workspace.getConfiguration']('unode');
   const voice = (provider as unknown as { deps: { voiceInput: import('../media/voice/VoiceInputHost').VoiceInputHost } }).deps.voiceInput;

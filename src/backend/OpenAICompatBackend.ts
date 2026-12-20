@@ -589,7 +589,9 @@ export class OpenAICompatBackend implements AgentBackend {
   private interjections: string[] = [];
   private steeringClosed = false;
   /** v0.9.100: host notices this turn has accepted and will read at the next safe point. */
-  private hostNotices: string[] = [];
+  private hostNotices: Array<{ text: string; grantReceipt?: () => void }> = [];
+  private readonly pendingGrantNotices = new Map<ChatMessage, () => void>();
+  private readonly requestGrantNotices = new WeakMap<Record<string, unknown>, ChatMessage[]>();
   /** v0.9.100: the turn is past its last check for queued input, so an accepted notice would go unread. */
   private noticesClosed = false;
   /** Cline #2: this turn's workspace orientation (active file + diagnostics), injected ephemerally. */
@@ -1596,6 +1598,7 @@ export class OpenAICompatBackend implements AgentBackend {
    */
   abort(): void {
     this.hostNotices = [];
+    this.discardUnconfirmedGrantNotices();
     if (!this.busy) {
       return;
     }
@@ -1639,10 +1642,10 @@ export class OpenAICompatBackend implements AgentBackend {
   }
 
   /** Accepted only while this turn can still read it. The completion checks run after its last look at queued input. */
-  steerNotice(text: string): Promise<boolean> {
+  steerNotice(text: string, grantReceipt?: (status: 'delivered') => void): Promise<boolean> {
     const t = (text ?? '').trim();
     if (!t || !this.busy || this.noticesClosed) return Promise.resolve(false);
-    this.hostNotices.push(t);
+    this.hostNotices.push({ text: t, grantReceipt: grantReceipt && (() => grantReceipt('delivered')) });
     return Promise.resolve(true);
   }
 
@@ -1699,11 +1702,13 @@ export class OpenAICompatBackend implements AgentBackend {
       this.reportUnreadSteering();
       this.finishHandoffTransport();
       this.settleAnsweredRequests();
+      this.discardUnconfirmedGrantNotices();
       this.emitDelegationReceipt();
       this.emit({ kind: 'turn_complete', result: { ...result, workflowDispatch } });
     } catch (err) {
       this.reportUnreadSteering();
       this.finishHandoffTransport();
+      this.discardUnconfirmedGrantNotices();
       const diagnostic = this.credentialDiagnostic(err);
       const message = diagnostic.message ?? 'The turn ended with an error.';
       this.emitDelegationReceipt();
@@ -2012,7 +2017,9 @@ export class OpenAICompatBackend implements AgentBackend {
       // The anti-spin count of succeeding calls and the idle rounds below are unchanged.
       if (this.hostNotices.length > 0) failCounts.clear();
       while (this.hostNotices.length > 0) {
-        const notice: ChatMessage = { role: 'user', content: `[UnodeAi] ${this.hostNotices.shift()!}` };
+        const { text, grantReceipt } = this.hostNotices.shift()!;
+        const notice: ChatMessage = { role: 'user', content: `[UnodeAi] ${text}` };
+        if (grantReceipt) this.pendingGrantNotices.set(notice, grantReceipt);
         this.historySources.set(notice, 'user');
         this.appendHistory(notice);
       }
@@ -3596,6 +3603,9 @@ export class OpenAICompatBackend implements AgentBackend {
     const shape: ResponsesShape = turn.pendingIndex !== undefined && turn.shape.effort && turn.shape.effort !== 'none'
       ? { ...turn.shape, encryptedReasoningInclude: true } : turn.shape;
     const body = responsesRequest(turn.model, shape, encoded.input, tools.map(tool => responsesTool(tool.function)));
+    if (this.pendingGrantNotices.size > 0) {
+      this.captureGrantNotices(body, encoded.sourceIndexes.filter(index => index >= 0).map(index => this.history[index]));
+    }
     const params = this.currentParams ?? this.config.modelParams ?? {};
     this.responsesFieldRejections.get(turn.model)?.omitFrom(body, (field, value) => this.isDefaultSampling(params, field, value));
     const sources = openAICompositionSources({ history: this.history, requestMessages: messages, finalMessages: messages,
@@ -4395,6 +4405,7 @@ export class OpenAICompatBackend implements AgentBackend {
       stream,
     });
     const body = composed.body;
+    this.captureGrantNotices(body, chatHistory);
     this.requestCompositionSources.set(body, composed.sources);
     this.requestReadProjection.set(body, { ...composed.readProjection, new_eligible_savings_tokens: this.turnNewEligibleSavings });
     const messages = composed.messages;
@@ -5095,7 +5106,10 @@ export class OpenAICompatBackend implements AgentBackend {
       }
       const requestId = res.ok ? undefined : gatewayRequestId(res.headers, text, this.apiKey, this.previousApiKey);
       const report = reportHttpFailure && reportableHttpFailure(res.status, reportHttpFailure.requestId, text);
-      if (res.ok) this.reportTurnInputDelivered();
+      if (res.ok) {
+        this.reportGrantDelivery(requestBody);
+        this.reportTurnInputDelivered();
+      }
       else if (isGatewayContentFilter(res.status, text)) throw bindReportHttpFailure(providerContentFilterInterruption(requestId), report);
       return { ok: res.ok, status: res.status, text, requestId, reportHttpFailure: report, carriedImages: !res.ok && chatBodyCarriedImages(body) };
     } catch (err) {
@@ -5212,6 +5226,7 @@ export class OpenAICompatBackend implements AgentBackend {
       if (!res.body) {
         throw new Error('Streaming response did not include a body.');
       }
+      this.reportGrantDelivery(requestBody);
       this.reportTurnInputDelivered();
       // The `finally` below clears `timer` the moment this returns, so the request-level timeout has
       // only ever covered the wait for headers. Everything after this point is the body phase and needs
@@ -5245,6 +5260,27 @@ export class OpenAICompatBackend implements AgentBackend {
     }
     if (response.status >= 300 && response.status < 400) throw new GatewayRedirectRefusedError(this.baseUrl);
     return response;
+  }
+
+  private captureGrantNotices(body: Record<string, unknown>, history: ChatMessage[]): void {
+    if (this.pendingGrantNotices.size === 0) return;
+    this.requestGrantNotices.set(body, history.filter(message => this.pendingGrantNotices.has(message)));
+  }
+
+  private reportGrantDelivery(body: Record<string, unknown> | undefined): void {
+    if (!body || this.cancelRequested) return;
+    for (const message of this.requestGrantNotices.get(body) ?? []) {
+      const report = this.pendingGrantNotices.get(message);
+      this.pendingGrantNotices.delete(message);
+      report?.();
+    }
+  }
+
+  private discardUnconfirmedGrantNotices(): void {
+    this.hostNotices = this.hostNotices.filter(notice => !notice.grantReceipt);
+    if (this.pendingGrantNotices.size === 0) return;
+    this.history = this.history.filter(message => !this.pendingGrantNotices.has(message));
+    this.pendingGrantNotices.clear();
   }
 
   /** v0.9.97: the provider answered a request that carried this turn's user message: say what it carried, once. */

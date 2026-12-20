@@ -241,8 +241,10 @@ import { OrchestrationProgressTracker } from './views/orchestrationProgress';
 import { summarizeArchive } from './views/chatArchive';
 import { registerUnodeChatParticipant } from './chat/UnodeChatParticipant';
 import { WorkflowEditor } from './views/WorkflowEditor';
-import { FirstUseController, type FirstUseConnectionChoice, type FirstUseConnectionOption, type FirstUseControllerDeps, type FirstUseProviderPage } from './firstUse/FirstUseController';
+import { firstUseActionGate, FirstUseController, type FirstUseConnectionChoice, type FirstUseConnectionOption, type FirstUseControllerDeps, type FirstUseProviderPage } from './firstUse/FirstUseController';
 import { FIRST_USE_RECORD_KEY } from './firstUse/firstUseRecord';
+import { ProjectOverviewSession } from './firstUse/projectOverview';
+import type { TeamConnectionPlan } from './roles/TeamConnectionPlan';
 import {
   ClaudeCliCheckError, hasInheritedCredential, parseClaudeAuthStatus, type ClaudeCliCheck, type FirstUseCli,
   type FirstUseReadinessProbes,
@@ -484,10 +486,12 @@ import { reconcilePolicy } from './host/managedCli/qualify/policyReconcile';
 import { loadCodexAccountModels } from './backend/CodexModelLoader';
 import { runTransientCliUse } from './host/transientCliStart';
 import { launchCodexProgram } from './host/codexProgramLaunch';
-import { runCliProbe, runCodexCliProbe } from './backend/CodexCliProbe';
+import { CliProbeTimeoutError, runCliProbe, runCodexCliProbe } from './backend/CodexCliProbe';
 import {
   CLI_LATEST_HOST,
   CLI_LATEST_LIMITS,
+  CLAUDE_SETUP_DOCS_URL,
+  CODEX_CLI_DOCS_URL,
   classifyCliRuntimeFailure,
   classifyCliSource,
   cliLatestVersionUrl,
@@ -2700,6 +2704,7 @@ const clockReporter = new ClockReporter((line) => outputChannel.info(line));
 let stopAdminPolicy: (() => void) | undefined;
 let activationFinished: Promise<unknown>;
 let firstTrustedInteraction: Promise<void> | undefined;
+const admitFirstUseAction = firstUseActionGate(handleTrustedInteraction);
 let startDeferredHistoryIdentity: (() => void) | undefined;
 
 /** A step can fail independently of user actions and of the other deferred work. */
@@ -2929,7 +2934,7 @@ async function activateWithAdminPolicy(
   context.subscriptions.push(vscode.workspace.onDidChangeWorkspaceFolders(() => {
     accessInputsChanged();
     const location = currentFileNavigationLocation();
-    if (location !== fileNavigationLocationAtRefresh) {
+    if (location !== fileNavigationLocationAtRefresh || firstUseController?.view()?.taskKind === 'project') {
       fileNavigationLocationAtRefresh = location;
       chatViewProvider?.refresh();
     }
@@ -2997,7 +3002,9 @@ async function activateWithAdminPolicy(
   workbookRecalcEngine = new WorkbookRecalcEngine({ catalog: localApplications, stagingLedger: path.join(context.globalStorageUri.fsPath, 'native-staging-v1') });
   const gatewayKeyRevisions = new CustomGatewayKeyRevisions();
   customGatewayProfileStore = createVSCodeCustomGatewayProfileStore(context, {
-    reservedDisplayNames: CONNECTION_PROFILES.map((profile) => profile.presentation.displayName),
+    // Keep existing gateway names loadable. The effective registry distinguishes a custom OpenAI label.
+    reservedDisplayNames: CONNECTION_PROFILES.map((profile) =>
+      profile.id === 'openai' ? 'OpenAI Compatible API' : profile.presentation.displayName),
     onUserInitiatedProviderKeyCommitted: completeCommittedCustomGatewayKey,
     onKeyRevisionCommitted: (previous, next) => gatewayKeyRevisions.record(previous, next),
     // Visible but non-fatal: an orphaned secret we could not delete is unreferenced by any profile, so it
@@ -3223,6 +3230,7 @@ async function activateWithAdminPolicy(
   context.subscriptions.push({ dispose: () => { void imageHistory.flush(); } });
   imageGeneration = new ImageGenerationHost(delegationContentAssets, {
     connections: imageConnections, secret: name => secrets.get(name),
+    environmentKeyAvailable: featureEnvironmentKeyAvailable,
     usage: (agentId, attemptId) => {
       const requestId = sessionManager.currentRequestId(agentId);
       const history = imageHistory.capture({ agentId, ...(requestId ? { requestId } : {}), ...(attemptId ? { attemptId } : {}) });
@@ -3787,6 +3795,7 @@ async function activateWithAdminPolicy(
       return model && transcriptionRouteForModel(mediaCapabilities, model);
     },
     secret: name => secrets.get(name),
+    environmentKeyAvailable: featureEnvironmentKeyAvailable,
     modelEgress: (route, task, url) => egressGate(url, undefined, 'Audio transcription (' + route.model + ')',
       { profileId: route.connectionId, profileRevision: route.revision }, { agentId: task.agentId, sessionId: task.agentId }),
     audioEgress: (request, task) => mediaEgressGate(request, 'Audio transcription', { agentId: task.agentId, sessionId: task.agentId }),
@@ -3804,6 +3813,7 @@ async function activateWithAdminPolicy(
   voiceInputHost = new VoiceInputHost({
     capture: createVoiceCaptureAdapter(process.platform, process.arch, !vscode.env.remoteName && vscode.env.uiKind === vscode.UIKind.Desktop, context.extensionUri.fsPath),
     transcription: audioTranscription,
+    savedKeyConnection: (agentId, live) => audioTranscription.voiceSavedKeyConnection(agentId, live),
     streaming: { selection: () => readVoiceDictation(vscode.workspace.getConfiguration('unode')), transcription: audioTranscription },
     beginRequest: (agentId, signal) => beginVoiceRequest(ceiling, agentId, signal),
     changed: excludeGeneration => chatViewProvider?.refreshVoiceAvailability(excludeGeneration),
@@ -3821,6 +3831,7 @@ async function activateWithAdminPolicy(
       return { connectionId: profile.id, revision: profile.revision, endpointBase: UNODE_DEFAULT_BASE_URL, secretName: profile.apiKeySecretName };
     },
     secret: name => secrets.get(name),
+    environmentKeyAvailable: featureEnvironmentKeyAvailable,
     policy: agentId => memberSearchOff(agentId) ? 'off' : publicWebPolicy(),
     approve: (turn, query, unitPrice) => paidWebSearch.requestApproval({
       agentId: turn.agentId, sessionId: turn.agentId, agentName: sessionManager.get(turn.agentId)?.config.name ?? turn.agentId,
@@ -4727,6 +4738,10 @@ async function activateWithAdminPolicy(
     let suggestionInvalidated = false;
     for (const id of owners) suggestionInvalidated = replySuggestions?.invalidateConnection(id) === true || suggestionInvalidated;
     if (suggestionInvalidated) chatViewProvider?.dismissReplySuggestions();
+    if (owners.length > 0) {
+      chatViewProvider?.refresh();
+      chatViewProvider?.refreshVoiceAvailability();
+    }
     if (owners.length > 0) void refreshDefaultKeys().then(() => {
       SettingsPanel.refreshProvidersCurrent(true);
       void firstUseController?.refreshConnectionOptions();
@@ -5376,15 +5391,24 @@ async function activateWithAdminPolicy(
   const reportProblem = new ReportProblemPanel(context);
   context.subscriptions.push(reportProblem);
   const sidebarOfferedKey = 'unode.workbench.sidebarOffered';
-  const sidebarWorkspaceState = firstWorkspaceRoot() ? rootWorkspaceState : undefined;
+  const sidebarProfileKey = boundWorkspaceIdentity && `${sidebarOfferedKey}.${boundWorkspaceIdentity.id}`;
   let sidebarOfferedInWindow = false;
-  const offerWorkbenchSidebar = (sidebarChatVisible: boolean) => {
-    if (sidebarOfferedInWindow || sidebarWorkspaceState?.get(sidebarOfferedKey) === true) return;
-    if (hostShutdown.started || workspaceBinding.isStale() || !configuredSetting('workbench.autoOpen', true)) return;
+  const rememberSidebarOffer = () => {
     sidebarOfferedInWindow = true;
-    void sidebarWorkspaceState?.update(sidebarOfferedKey, true).then(undefined, (error) => {
+    if (!sidebarProfileKey) return;
+    void context.globalState.update(sidebarProfileKey, true).then(undefined, (error) => {
       outputChannel.warn(`[workbench] could not save the sidebar offer: ${String(error)}`);
     });
+  };
+  // The current workspace can supply an old offer. All openings of this folder share the profile flag.
+  if (sidebarProfileKey && !hostShutdown.started && !workspaceBinding.isStale()
+    && context.globalState.get(sidebarProfileKey) !== true && rootWorkspaceState.get(sidebarOfferedKey) === true) {
+    rememberSidebarOffer();
+  }
+  const offerWorkbenchSidebar = (sidebarChatVisible: boolean) => {
+    if (sidebarOfferedInWindow || (sidebarProfileKey && context.globalState.get(sidebarProfileKey) === true)) return;
+    if (hostShutdown.started || workspaceBinding.isStale() || !configuredSetting('workbench.autoOpen', true)) return;
+    rememberSidebarOffer();
     if (sidebarChatVisible || teamViewProvider.isVisible() || messageLogProvider.isVisible()) return;
     // The generated view command accepts Focus Options. This also preserves focus if the user switches tabs
     // or closes the Workbench while VS Code is opening the view.
@@ -5396,7 +5420,12 @@ async function activateWithAdminPolicy(
     bindProblemReport: fields => reportProblem.bindFailure(fields),
     voiceInput: voiceInputHost,
     osDictation: () => osDictationHint(process.platform, !vscode.env.remoteName && vscode.env.uiKind === vscode.UIKind.Desktop),
-    openVoiceSettings: () => { void vscode.commands.executeCommand('unode.openSettings', 'voice'); },
+    openVoiceSettings: connectionId => {
+      if (connectionId) {
+        const id = legacyProviderIdForConnectionId(connectionId, effectiveConnectionRegistry) ?? connectionId;
+        void vscode.commands.executeCommand('unode.openSettings', 'providers', id);
+      } else void vscode.commands.executeCommand('unode.openSettings', 'voice');
+    },
     voiceNotice: (kind, message) => { void (kind === 'warning' ? showResultNotice('warning', message) : showResultNotice('information', message)); },
     history: taskHistory,
     visibleConversation: id => sessionManager.visibleConversation(id),
@@ -5730,16 +5759,24 @@ async function activateWithAdminPolicy(
         return undefined;
       }
       if (!profile.apiKeySecretName) {
-        return 'missing-connection';
+        return 'missing-credential';
       }
       const route = session.config.route ?? agentRouteFromLegacyConfig(session.config, registry);
       const env = await resolveRequestEnvironment(route, registry, process.platform, process.env, session.config.env,
         name => secrets.get(name));
       return requestCredential(route, registry, env, process.platform) ? undefined : 'missing-credential';
     },
-    runRepairAction: (state) => {
+    runRepairAction: (state, agentId) => {
       if (state === 'no-team') {
         void vscode.commands.executeCommand('unode.createTeamPreset');
+        return;
+      }
+      if (state === 'missing-credential') {
+        const registry = effectiveConnectionRegistry;
+        const session = sessionManager.get(agentId);
+        const profile = session && connectionProfileForAgent(session.config, registry);
+        const providerId = profile && legacyProviderIdForConnectionId(profile.id, registry);
+        void vscode.commands.executeCommand('unode.openSettings', 'providers', providerId);
         return;
       }
       void vscode.commands.executeCommand('unode.openSettings');
@@ -5747,13 +5784,16 @@ async function activateWithAdminPolicy(
     firstUse: {
       view: () => {
         const view = firstUseController?.view();
-        if (view?.active) view.workspace = !firstWorkspaceRoot() ? 'folder' : !vscode.workspace.isTrusted ? 'trust' : undefined;
+        if (view?.active) view.workspace = !firstWorkspaceRoot() || (view.taskKind === 'project' && !localOverviewFolders().length)
+          ? 'folder' : !vscode.workspace.isTrusted ? 'trust' : undefined;
         return view;
       },
       draft: (text) => { void firstUseController?.draft(text); },
-      action: (action, offerId, connectionId, text) => { void guard(async () => {
-        await handleTrustedInteraction();
-        await firstUseController?.action(action, offerId, connectionId, text);
+      action: (action, offerId, connectionId, text, roleIndex, model) => { void guard(async () => {
+        const controller = firstUseController;
+        if (await admitFirstUseAction(action) && controller === firstUseController) {
+          await controller?.action(action, offerId, connectionId, text, roleIndex, model);
+        }
       }); },
       handoverResult: (revision, applied) => { void firstUseController?.handoverResult(revision, applied); },
     },
@@ -6434,6 +6474,11 @@ async function readStoredModelCredential(name: string): Promise<string | undefin
     summaryRouteRefusals = new WeakMap();
   }
   return value;
+}
+
+function featureEnvironmentKeyAvailable(name: string, agentId?: string): boolean {
+  const configured = agentId ? sessionManager?.get(agentId)?.config.env : undefined;
+  return !!environmentValue(mergeEnvironment(process.platform, process.env, configured), name, process.platform)?.trim();
 }
 
 /** Resolve the environment from the same registry revision as the starting backend. */
@@ -13427,40 +13472,48 @@ async function resetWorkspaceStateCommand(): Promise<void> {
     return;
   }
 
-  // Stop deactivate() from flushing the in-memory message buffer back into the state we're wiping.
-  persistence.cancelOrdinaryPersistence();
-
-  // Tear down live agents first (shrinks the persisted roster and clears their chat entries).
-  for (const session of [...sessionManager.getAll()]) {
-    await sessionManager.remove(session.config.id).catch(() => undefined);
-  }
-
-  // The Workbench draft copy stops writing first: a removal's late write must not bring agent ids back after the wipe.
-  await chatDraftMirror?.retire();
-  await persistence.resetWorkspaceState();
-  await rootWorkspaceState.update(FIRST_USE_RECORD_KEY, undefined);
-  // Also drop .unode/team.json — otherwise the now-empty workspaceState would re-seed the cleared
-  // roster from it on reload (the "Browser keeps coming back after Reset" bug).
+  let deletingTeamFile = false;
   try {
+    await firstUseController?.retire();
+    // Stop deactivate() from flushing the in-memory message buffer back into the state we're wiping.
+    persistence.cancelOrdinaryPersistence();
+
+    // Tear down live agents first (shrinks the persisted roster and clears their chat entries).
+    for (const session of [...sessionManager.getAll()]) {
+      await sessionManager.remove(session.config.id).catch(() => undefined);
+    }
+
+    // The Workbench draft copy stops writing first: a removal's late write must not bring agent ids back after the wipe.
+    await chatDraftMirror?.retire();
+    await persistence.resetWorkspaceState();
+    await rootWorkspaceState.update(FIRST_USE_RECORD_KEY, undefined);
+    // Also drop .unode/team.json — otherwise the now-empty workspaceState would re-seed the cleared
+    // roster from it on reload (the "Browser keeps coming back after Reset" bug).
+    deletingTeamFile = true;
     await persistence.deleteTeamFile();
+    deletingTeamFile = false;
+
+    if (choice === RESET_KEYS) {
+      // Custom gateway profiles are machine-scoped and must be changed through their durable store,
+      // not a workspace reset that would leave their profile record pointing at a missing secret.
+      const names = new Set(effectiveConnectionRegistry.profiles
+        .filter((profile) => !profile.id.startsWith('custom:'))
+        .flatMap((profile) => profile.apiKeySecretName ? [profile.apiKeySecretName] : []));
+      for (const name of names) {
+        await secrets.delete(name);
+      }
+    }
+
+    await vscode.commands.executeCommand('workbench.action.reloadWindow');
   } catch (error) {
+    if (extensionContext) {
+      firstUseController = new FirstUseController(firstUseDeps(extensionContext.globalState));
+      await firstUseController.rosterLoaded();
+    }
+    if (!deletingTeamFile) throw error;
     outputChannel.error(`Workspace state was cleared, but removing team.json could not be confirmed: ${String(error)}`);
     await showResultNotice('error', 'Workspace data was cleared, but .unode/team.json may still be there. The window stayed open and API keys are still stored.\nFix access to that file and run Reset before reloading, or the old team may return.');
-    return;
   }
-
-  if (choice === RESET_KEYS) {
-    // Custom gateway profiles are machine-scoped and must be changed through their durable store,
-    // not a workspace reset that would leave their profile record pointing at a missing secret.
-    const names = new Set(effectiveConnectionRegistry.profiles
-      .filter((profile) => !profile.id.startsWith('custom:'))
-      .flatMap((profile) => profile.apiKeySecretName ? [profile.apiKeySecretName] : []));
-    for (const name of names) {
-      await secrets.delete(name);
-    }
-  }
-
-  await vscode.commands.executeCommand('workbench.action.reloadWindow');
 }
 
 const JSON_FILTERS = { JSON: ['json'] };
@@ -14263,7 +14316,7 @@ function registerCommands(context: vscode.ExtensionContext, reportProblem: Repor
       return AgentBuilderPanel.createOrShow(context.extensionUri, {
       getViewModel: (id) => agentBuilderViewModel(context.extensionUri, id, creation?.providerKey),
       listModels: (providerId, baseUrl, discovery) => agentBuilderListModels(providerId, baseUrl, 'Agent Builder model picker', discovery),
-      chooseMediaModel: pickMemberMediaModel,
+      chooseMediaModel: (capability, current) => pickMemberMediaModel(capability, current, undefined, undefined, agentId),
       setNativeImageSwitch: async (on) => { await nativeImageSwitch?.set(on); },
       loadModels: (providerId) => loadCodexModelsForPicker(providerId),
       save: (payload) => handleAgentBuilderSave(payload, context.extensionUri),
@@ -16010,24 +16063,29 @@ function providerKeyForFirstUse(choice: FirstUseConnectionChoice): { providerKey
   return { providerKey, ...(choice.model ? { model: choice.model } : {}) };
 }
 
-/** §3.3 and §3.7: the starter team on exactly the first goal's connection, with no post-create prompts. */
-async function createFirstUseTeam(choice: FirstUseConnectionChoice): Promise<string | undefined> {
+/** §3.3 and §3.7: the starter team on the planned connections, with no post-create prompts. */
+async function createFirstUseTeam(choice: TeamConnectionPlan, isCurrent: () => boolean, includeSolo: boolean): Promise<string | undefined> {
   const preset = TEAM_PRESETS.starter;
+  // The default can be unavailable when every included role has its own assignment.
+  const firstOverride = choice.roleConnections?.[0];
+  const defaultAvailable = connectionProfile(choice.connectionId, effectiveConnectionRegistry)?.availability === 'available';
+  const fallback = !defaultAvailable && firstOverride ? { connectionId: firstOverride.connectionId } : choice;
   const members = await dialogs.instantiateTeam({
     ...dialogDeps({ suppressInteractivePostCreatePrompts: true }),
-    explicitConnection: providerKeyForFirstUse(choice),
-  }, preset.roles, preset.label);
+    explicitConnection: providerKeyForFirstUse(fallback),
+    roleConnections: choice.roleConnections,
+  }, preset.roles, preset.label, isCurrent, includeSolo);
   if (members.length > 0 && extensionContext?.extensionMode !== vscode.ExtensionMode.Test) void syncTeamRulesOnRosterChange();
   teamViewProvider?.refresh();
   return members.find((member) => member.role === 'pm')?.id;
 }
 
 /** §3.7: Solo on exactly the first goal's connection, with no post-create prompts. */
-async function createFirstUseSolo(choice: FirstUseConnectionChoice): Promise<string | undefined> {
+async function createFirstUseSolo(choice: FirstUseConnectionChoice, isCurrent: () => boolean): Promise<string | undefined> {
   const config = await dialogs.createSoloAgent({
     ...dialogDeps({ suppressInteractivePostCreatePrompts: true }),
     explicitConnection: providerKeyForFirstUse(choice),
-  });
+  }, isCurrent);
   if (!config) return undefined;
   teamViewProvider?.refresh();
   syncSoloContext();
@@ -16035,7 +16093,7 @@ async function createFirstUseSolo(choice: FirstUseConnectionChoice): Promise<str
 }
 
 /** §3.2 (N0, 2026-11-17): the Claude CLI starts, reports its version and, where it has one, answers `auth status`. */
-async function checkClaudeCliForFirstUse(): Promise<ClaudeCliCheck> {
+async function checkClaudeCliForFirstUse(reportTimeout: boolean): Promise<ClaudeCliCheck> {
   let launch: ClaudeCliLaunch;
   try {
     launch = currentClaudeLaunch();
@@ -16046,6 +16104,7 @@ async function checkClaudeCliForFirstUse(): Promise<ClaudeCliCheck> {
   try {
     version = await checkClaudeCliVersion(launch.executable, launch.shell);
   } catch (error) {
+    if (reportTimeout && error instanceof CliProbeTimeoutError) throw error;
     throw new ClaudeCliCheckError('version', error instanceof Error ? error.message : String(error));
   }
   const setup = connectionProfile('claude-cli', effectiveConnectionRegistry)?.presentation.setup;
@@ -16063,7 +16122,8 @@ async function checkClaudeCliForFirstUse(): Promise<ClaudeCliCheck> {
     });
     const loggedIn = parseClaudeAuthStatus(result.output);
     if (loggedIn !== undefined) return { loggedIn, loginCommand: registryLogin, version };
-  } catch {
+  } catch (error) {
+    if (reportTimeout && error instanceof CliProbeTimeoutError) throw error;
     // A CLI without the command: its sign-in is confirmed by the first task.
   }
   return { loggedIn: undefined, loginCommand: registryLogin, version };
@@ -16093,6 +16153,18 @@ function firstUseCliAvailable(cli: FirstUseCli): boolean {
     return !!executable && existsSync(executable);
   } catch {
     return false;
+  }
+}
+
+function firstUseCliIdentity(cli: FirstUseCli): string | undefined {
+  try {
+    const program = cli === 'claude-cli' ? currentClaudeLaunch().executable : configuredCodexCliPath();
+    if (!program) return undefined;
+    const physical = realpathSync.native(program);
+    const stat = statSync(physical);
+    return JSON.stringify([physical, stat.dev, stat.ino, stat.size, stat.mtimeMs, stat.ctimeMs]);
+  } catch {
+    return undefined;
   }
 }
 
@@ -16127,6 +16199,7 @@ function firstUseReadinessProbes(): FirstUseReadinessProbes {
     claudeCheck: checkClaudeCliForFirstUse,
     detectedClis: refreshDefaultClis,
     cliAvailable: firstUseCliAvailable,
+    cliIdentity: firstUseCliIdentity,
     configuredKeyConnections: async () => [...(await readConnectionKeySources()).keys()],
   };
 }
@@ -16302,16 +16375,23 @@ function openCliLoginTerminal(cli: FirstUseCli, command: string): void {
  */
 let connectionReadinessService: ReadinessService | undefined;
 function connectionReadiness(): ReadinessService {
-  connectionReadinessService ??= createReadinessService({
+  return connectionReadinessService ??= newConnectionReadiness();
+}
+
+function newConnectionReadiness(): ReadinessService {
+  return createReadinessService({
     probes: firstUseReadinessProbes,
     storeKey: (secretName) => dialogs.promptAndStoreProviderKey(dialogDeps(), secretName),
     storeFirstUseKey,
     unodeOnboarding: getUnodeKey,
     chooseCli: chooseCliExecutable,
     openLoginTerminal: openCliLoginTerminal,
-    openProviders: async () => { await vscode.commands.executeCommand('unode.openSettings', 'providers'); },
+    openProviders: async (id) => {
+      const provider = id && legacyProviderIdForConnectionId(id, effectiveConnectionRegistry);
+      if (provider) await vscode.commands.executeCommand('unode.openSettings', 'providers', provider);
+      else await vscode.commands.executeCommand('unode.openSettings', 'providers');
+    },
   });
-  return connectionReadinessService;
 }
 
 /** The existing model picker of one connection (a custom gateway has no built-in list); undefined when cancelled. */
@@ -16521,24 +16601,48 @@ async function firstUseConnectionOptions(preferred?: string): Promise<FirstUseCo
   return options;
 }
 
-async function openFirstUseProviderPage(connectionId: string, page: FirstUseProviderPage): Promise<void> {
-  const url = connectionId === 'unode'
-    ? UNODE_ONBOARDING_URLS[page === 'signup' ? 'register' : page === 'create-key' ? 'createKey' : 'topUp']
-    : connectionId === 'roam' && page === 'signup'
-      ? connectionProfile('roam', effectiveConnectionRegistry)?.presentation.signupUrl
-      : undefined;
-  if (url) await vscode.env.openExternal(vscode.Uri.parse(url));
+function firstUseProviderPageUrl(connectionId: string, page: FirstUseProviderPage): string | undefined {
+  if (connectionId === 'unode') {
+    return UNODE_ONBOARDING_URLS[page === 'signup' ? 'register' : page === 'create-key' ? 'createKey' : 'topUp'];
+  }
+  if (connectionId === 'roam' && page === 'signup') return 'https://ai.weroam.xyz/register?lang=en';
+  if (page === 'create-key' && (connectionId === 'openai' || connectionId === 'openrouter')) {
+    return connectionProfile(connectionId, effectiveConnectionRegistry)?.presentation.signupUrl;
+  }
+}
+
+async function openFirstUseProviderPage(connectionId: string, page: FirstUseProviderPage): Promise<boolean> {
+  const url = firstUseProviderPageUrl(connectionId, page);
+  return !!url && await vscode.env.openExternal(vscode.Uri.parse(url));
 }
 
 /** Every key entered during first use is saved without a request to its provider. */
 function storeFirstUseKey(secretName: string): Promise<boolean> {
-  return dialogs.promptAndStoreProviderKey(dialogDeps({ localKeySave: true }), secretName);
+  return dialogs.promptAndStoreProviderKey(dialogDeps({ localKeySave: true }), secretName, undefined, true);
+}
+
+function localOverviewFolders() {
+  return (vscode.workspace.workspaceFolders ?? [])
+    .filter(folder => folder.uri.scheme === 'file' && !folder.uri.authority && path.isAbsolute(folder.uri.fsPath))
+    .map(folder => ({ path: folder.uri.fsPath, name: folder.name || path.basename(folder.uri.fsPath) }));
 }
 
 function firstUseDeps(profileState: vscode.Memento): FirstUseControllerDeps {
+  const binding = workspaceBinding;
+  const readiness = newConnectionReadiness();
   return {
+    overview: new ProjectOverviewSession({
+      folders: localOverviewFolders,
+      boundFolder: () => binding.root(),
+      pick: async folders => (await vscode.window.showQuickPick(
+        folders.map(folder => ({ label: folder.name, description: folder.path, folder })),
+        { placeHolder: 'Choose a folder to describe.' },
+      ))?.folder,
+      changed: () => chatViewProvider?.refresh(),
+    }),
     state: rootWorkspaceState,
     folderless: !firstWorkspaceRoot(),
+    isCurrent: () => binding === workspaceBinding && !binding.isStale() && !hostShutdown.started && agentRosterEdits.admissionAllowed,
     listAgents: () => sessionManager.getAll().map((session) => ({ id: session.config.id, role: session.config.role })),
     defaultConnectionId: () => {
       const provider = resolveDefaultProvider();
@@ -16548,28 +16652,54 @@ function firstUseDeps(profileState: vscode.Memento): FirstUseControllerDeps {
     connectionLabel: (connectionId) => connectionId === 'claude-cli' ? 'Claude Code' : connectionId === 'codex-cli' ? 'Codex'
       : connectionProfile(connectionId, effectiveConnectionRegistry)?.presentation.displayName,
     connectionAdvisory: (connectionId) => cliRuntimeStatus(connectionId)?.startupFailure,
-    readiness: (input) => connectionReadiness().check(input),
+    teamForm: (plan) => dialogs.teamConnectionForm(TEAM_PRESETS.starter.roles,
+      legacyProviderIdForConnectionId(plan.connectionId, effectiveConnectionRegistry) ?? plan.connectionId, effectiveConnectionRegistry, plan),
+    connectionFacts: (id) => {
+      const profile = connectionProfile(id, effectiveConnectionRegistry);
+      if (profile?.availability !== 'available') return undefined;
+      const auth = profile.authKind;
+      const cli = auth === 'codex-cli' || auth === 'claude-cli';
+      const catalogModels = profile.catalogModels.map(model => model.id);
+      return {
+        revision: JSON.stringify([profile.revision, catalogModels, cli ? firstUseCliIdentity(auth) : undefined]),
+        cli, catalogModels, coordinator: profile.capabilities.coordinator && profile.capabilities.delegation,
+        needsTrust: auth === 'codex-cli' && !vscode.workspace.isTrusted,
+      };
+    },
+    readiness: readiness.check,
     chooseConnection: async (current) => {
       const marked = legacyProviderIdForConnectionId(current, effectiveConnectionRegistry) ?? current;
-      const picked = await vscode.window.showQuickPick(dialogs.connectionChoiceItems(marked, effectiveConnectionRegistry), {
-        title: 'UnodeAi — Connection for this task',
-        placeHolder: 'Select connection and billing path. The default for new agents does not change.',
+      const providers = dialogs.connectionChoiceItems(marked, effectiveConnectionRegistry)
+        .filter(({ connectionId }) => !['unode', 'roam', 'openrouter'].includes(connectionId)
+          && connectionProfile(connectionId, effectiveConnectionRegistry)?.kind === 'openai-compatible')
+        .sort((a, b) => Number(b.connectionId === 'openai') - Number(a.connectionId === 'openai'));
+      const add = { label: 'Add custom gateway…', detail: 'Any OpenAI-compatible address and key.', addGateway: true } as const;
+      const picked = await vscode.window.showQuickPick([...providers, add], {
+        title: 'Choose an OpenAI-compatible provider',
+        placeHolder: 'Choose a provider or add your own gateway.',
         matchOnDescription: true,
         matchOnDetail: true,
       });
-      return picked?.connectionId;
+      return picked && 'addGateway' in picked ? addCustomGateway({ firstUse: true }) : picked?.connectionId;
     },
     chooseModel: chooseModelForConnection,
-    connectionOptions: firstUseConnectionOptions,
-    addGateway: () => addCustomGateway({ firstUse: true }),
+    connectionOptions: async (preferred) => Promise.all((await firstUseConnectionOptions(preferred)).map(async option => {
+      if (!option.installCommand || option.status !== 'found') return option;
+      const check = await readiness.check({ connectionId: option.id, implicitDefault: false, localOnly: true, cliCheck: 'connect' });
+      return { ...option, usable: check.ready };
+    })),
+    browseRoleModel: chooseTeamRoleModel,
     openProviderPage: openFirstUseProviderPage,
+    hasKeyPage: id => !!firstUseProviderPageUrl(id, 'create-key'),
+    openCliInstructions: cli => Promise.resolve(vscode.env.openExternal(vscode.Uri.parse(
+      cli === 'claude-cli' ? CLAUDE_SETUP_DOCS_URL : CODEX_CLI_DOCS_URL))),
     pasteKey: async (id) => {
       const profile = connectionProfile(id, effectiveConnectionRegistry);
       return !!profile?.apiKeySecretName && storeFirstUseKey(profile.apiKeySecretName);
     },
     readyStripSeen: () => profileState.get('unode.firstUseReadySeen') === true,
     markReadyStripSeen: () => profileState.update('unode.firstUseReadySeen', true),
-    runRepair: (action) => connectionReadiness().runFirstUseRepair(action),
+    runRepair: readiness.runFirstUseRepair,
     createTeam: createFirstUseTeam,
     createSolo: createFirstUseSolo,
     admit: (agentId, text, requestId) => chatViewProvider.admitFirstUseTask(agentId, text, requestId),
@@ -17402,18 +17532,25 @@ async function newWorkDefaultsView(providers: readonly ProviderStatus[]): Promis
       options.unshift({ value, label: `${provider?.name ?? 'Unavailable service'} · ${selected.modelId || 'Choose a model'}`, disabled: true });
     }
     const replyStatus = id === 'replies' ? replySuggestions?.settingView() : undefined;
+    const environmentOnly = provider && !provider.hasApiKey && provider.apiKeySecretName
+      && featureEnvironmentKeyAvailable(provider.apiKeySecretName);
     let hint: string | undefined;
-    if (selected && !provider) hint = 'This service is unavailable.';
+    if (environmentOnly) hint = id === 'replies' ? 'Reply suggestions need an API key saved in UnodeAi.'
+      : id === 'image' ? 'This image model needs an API key saved in UnodeAi.' : 'Voice needs an API key saved in UnodeAi.';
+    else if (selected && !provider) hint = 'This service is unavailable.';
     else if (id === 'replies' && provider && (!provider.hasApiKey || replyStatus?.keyAction)) {
       hint = `Key problem on ${provider.name} - fix it above.`;
     } else if (replyStatus?.problem) hint = replyStatus.problem;
     else if (provider && !provider.hasApiKey) hint = `No key on ${provider.name} - add one above.`;
     const note = id === 'replies' && selected && !hint
       ? 'Suggestions send visible chat and quoted files to the selected model and may be billed.' : undefined;
-    rows.push({ id, label, selected: value, options, hint, note });
+    rows.push({ id, label, selected: value, options, hint, note, keySettingsProvider: environmentOnly ? provider.providerId : undefined });
   }
   const voice = readVoiceDictation(settings);
   const os = localOsDictation();
+  const liveVoiceProvider = voice === 'unode-realtime' && providers.find(provider => (provider.connectionId ?? provider.providerId) === 'unode');
+  const liveVoiceNeedsKey = liveVoiceProvider && !liveVoiceProvider.hasApiKey && liveVoiceProvider.apiKeySecretName
+    && featureEnvironmentKeyAvailable(liveVoiceProvider.apiKeySecretName);
   rows.push({ id: 'voice', label: 'Voice input', selected: voice,
     options: [
       ...(voice === 'unset' ? [{ value: 'unset', label: 'Not chosen', disabled: true }] : []),
@@ -17422,7 +17559,8 @@ async function newWorkDefaultsView(providers: readonly ProviderStatus[]): Promis
         help: "Your computer's own dictation. Free." }] : []),
       { value: 'off', label: 'Off', help: 'No voice input.' },
     ],
-    hint: voice === 'os-dictation' && !os.supported ? os.message : undefined,
+    hint: liveVoiceNeedsKey ? 'Voice needs an API key saved in UnodeAi.' : voice === 'os-dictation' && !os.supported ? os.message : undefined,
+    keySettingsProvider: liveVoiceNeedsKey ? liveVoiceProvider.providerId : undefined,
     note: voice === 'os-dictation' && os.supported ? os.message : undefined,
   });
   return { rows, canUseUnode: !!await currentUnodeTest() };
@@ -17474,7 +17612,8 @@ async function saveNewWorkDefault(field: NewWorkDefaultId, value: string): Promi
     }
     if (await readKey() !== key || !await gatewayCurrent() || !current() || !unchanged()) return STALE_PROVIDER_ACTION;
     if (!model) return CANCELLED_PROVIDER_ACTION;
-    if (field === 'replies' && !key) replyKeyProblem = `Key problem on ${provider.name} - fix it above.`;
+    if (field === 'replies' && !key) replyKeyProblem = ref && featureEnvironmentKeyAvailable(ref)
+      ? 'Reply suggestions need an API key saved in UnodeAi.' : `Key problem on ${provider.name} - fix it above.`;
   }
   if (!current() || !unchanged()) return STALE_PROVIDER_ACTION;
   const guard: DefaultWriteGuard = (staged = []) => current() && (staged.length > 0 || unchanged());
@@ -17502,24 +17641,29 @@ function mediaConnectionProfile(id: string) {
 
 let mediaModelCatalog: ModelCatalog | undefined;
 
-async function pickMemberMediaModel(capability: MediaCapability, isCurrent: () => boolean, connectionId?: string, cancelDefaults?: () => void): Promise<MediaModel | undefined> {
+async function pickMemberMediaModel(capability: MediaCapability, isCurrent: () => boolean, connectionId?: string, cancelDefaults?: () => void, agentId?: string): Promise<MediaModel | undefined> {
   const forImage = capability === 'image-generation';
   const title = forImage ? 'Image generation model' : 'Audio transcription model';
   if (!connectionId) {
     const candidates = await Promise.all(effectiveConnectionRegistry.profiles.flatMap(({ id }) => {
       const profile = mediaConnectionProfile(id);
-      return profile ? [(async () => await secrets.get(profile.apiKeySecretName!)
-        ? { label: profile.presentation.displayName, id } : undefined)()] : [];
+      return profile ? [(async () => ({
+        label: profile.presentation.displayName, id,
+        stored: !!(await secrets.get(profile.apiKeySecretName!))?.trim(),
+        environment: featureEnvironmentKeyAvailable(profile.apiKeySecretName!, agentId),
+      }))()] : [];
     }));
     if (!isCurrent()) return undefined;
-    const connections = candidates.filter((entry): entry is NonNullable<typeof entry> => entry !== undefined);
+    const connections = candidates.filter(entry => entry.stored || entry.environment).map(({ id, label, stored }) => ({
+      id, label, description: stored ? undefined : 'Needs an API key saved in UnodeAi',
+    }));
     if (!connections.length) {
       const open = 'Open Providers';
       const choice = await vscode.window.showInformationMessage('Configure an API-key connection before choosing a media model.', open);
       if (choice === open && isCurrent()) await vscode.commands.executeCommand('unode.openSettings', 'providers');
       return undefined;
     }
-    connectionId = (await vscode.window.showQuickPick(connections, { title, placeHolder: 'Choose a configured API connection' }))?.id;
+    connectionId = (await vscode.window.showQuickPick(connections, { title, placeHolder: 'Choose a service' }))?.id;
   }
   if (!connectionId || !isCurrent()) return undefined;
   const profile = mediaConnectionProfile(connectionId);
@@ -17528,7 +17672,16 @@ async function pickMemberMediaModel(capability: MediaCapability, isCurrent: () =
   const current = () => isCurrent() && mediaConnectionProfile(profile.id)?.revision === profile.revision;
   const secretName = profile.apiKeySecretName;
   const apiKey = await secrets.get(secretName);
-  if (!apiKey || !current()) return undefined;
+  if (!current()) return undefined;
+  if (!apiKey?.trim()) {
+    if (featureEnvironmentKeyAvailable(secretName, agentId)) {
+      const open = 'Open Settings';
+      const choice = await vscode.window.showInformationMessage(forImage
+        ? 'This image model needs an API key saved in UnodeAi.' : 'Voice needs an API key saved in UnodeAi.', open);
+      if (choice === open && current()) await vscode.commands.executeCommand('unode.openSettings', 'providers', legacyProviderIdForConnectionId(profile.id, effectiveConnectionRegistry));
+    }
+    return undefined;
+  }
   mediaModelCatalog ??= new ModelCatalog(() => [], metadataFetch, {
     canReadMetadata: url => hasMetadataConsent(hostOf(url)), requireEndpoint: true, onRedirect: reportProviderRedirect,
   });

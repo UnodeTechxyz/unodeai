@@ -282,16 +282,19 @@ describe('v0.9.110: deleting restore points that a finished revert holds for Und
     fs.writeFileSync(file, 'original private bytes');
     // Read the file, then write it once, then reply: by step, not by what a tool result happens to quote.
     let step = 0;
+    let writeResult: string | undefined;
     scripts.set('pm-model', (request) => {
       if (latestUser(request) !== 'change the held file') return { text: `done ${latestUser(request)}`.slice(0, 40) };
-      if (!lastToolResult(request)) { step = 1; return { calls: [{ name: 'read_file', args: { path: 'undo-held.txt' } }] }; }
+      const result = lastToolResult(request);
+      if (!result) { step = 1; return { calls: [{ name: 'read_file', args: { path: 'undo-held.txt' } }] }; }
       if (step === 1) { step = 2; return { calls: [{ name: 'write_file', args: { path: 'undo-held.txt', content: 'result private bytes' } }] }; }
+      writeResult = result;
       return { text: 'done change the held file' };
     });
     await screen.select('pm');
     await screen.send('change the held file');
     await pumpWhile(() => fs.readFileSync(file, 'utf8') !== 'result private bytes' || !replies('pm').some((reply) => reply.includes('done change the held file')), flush,
-      { detail: () => `file: ${fs.readFileSync(file, 'utf8')}; step: ${step}; replies: ${JSON.stringify(replies('pm').slice(-3))}; transcript: ${screen.transcript().slice(-600)}` });
+      { detail: () => `file: ${fs.readFileSync(file, 'utf8')}; step: ${step}; last write_file result: ${writeResult ?? '(none received)'}; replies: ${JSON.stringify(replies('pm').slice(-3))}; transcript: ${screen.transcript().slice(-600)}` });
     const store = (await liveHistory.store())!;
     const task = await waitForRecoveryManifest(store, 'change the held file');
     host.overrides['vscode.workspace.textDocuments'] = [];
@@ -348,14 +351,18 @@ describe('v0.9.110: deleting restore points that a finished revert holds for Und
   it('Delete all also deletes the Edit history with its text copies, and the archived chats, and says so', async () => {
     const created = path.join(workspace, 'delete-all-created.txt');
     let wrote = false;
+    let writeResult: string | undefined;
     scripts.set('pm-model', (request) => {
       if (latestUser(request) !== 'create the private note') return { text: `done ${latestUser(request)}`.slice(0, 40) };
-      if (!lastToolResult(request)) { wrote = true; return { calls: [{ name: 'write_file', args: { path: 'delete-all-created.txt', content: 'private note text' } }] }; }
+      const result = lastToolResult(request);
+      if (!result) { wrote = true; return { calls: [{ name: 'write_file', args: { path: 'delete-all-created.txt', content: 'private note text' } }] }; }
+      writeResult = result;
       return { text: 'done create the private note' };
     });
     await screen.select('pm');
     await screen.send('create the private note');
-    await pumpWhile(() => !wrote || !fs.existsSync(created) || !replies('pm').some((reply) => reply.includes('done create the private note')), flush);
+    await pumpWhile(() => !wrote || !fs.existsSync(created) || !replies('pm').some((reply) => reply.includes('done create the private note')), flush,
+      { detail: () => `last write_file result: ${writeResult ?? '(none received)'}` });
     // The Edit history now holds the created file's text, without an exact restore point (it had no before).
     const state = new RootScopedWorkspaceState(context.workspaceState as never, workspace);
     const records = () => ((state.get<{ items: Array<{ path: string; after: string; raw?: unknown }> }>('roam.checkpoints')?.items) ?? [])
@@ -383,14 +390,18 @@ describe('v0.9.110: deleting restore points that a finished revert holds for Und
   it('Delete all reports the Edit history deleted only once it is stored; a failed write is partial and deleting again stores it', async () => {
     const created = path.join(workspace, 'delete-all-slow.txt');
     let wrote = false;
+    let writeResult: string | undefined;
     scripts.set('pm-model', (request) => {
       if (latestUser(request) !== 'create the slow note') return { text: `done ${latestUser(request)}`.slice(0, 40) };
-      if (!lastToolResult(request)) { wrote = true; return { calls: [{ name: 'write_file', args: { path: 'delete-all-slow.txt', content: 'slow note text' } }] }; }
+      const result = lastToolResult(request);
+      if (!result) { wrote = true; return { calls: [{ name: 'write_file', args: { path: 'delete-all-slow.txt', content: 'slow note text' } }] }; }
+      writeResult = result;
       return { text: 'done create the slow note' };
     });
     await screen.select('pm');
     await screen.send('create the slow note');
-    await pumpWhile(() => !wrote || !fs.existsSync(created) || !replies('pm').some((reply) => reply.includes('done create the slow note')), flush);
+    await pumpWhile(() => !wrote || !fs.existsSync(created) || !replies('pm').some((reply) => reply.includes('done create the slow note')), flush,
+      { detail: () => `last write_file result: ${writeResult ?? '(none received)'}` });
     const state = new RootScopedWorkspaceState(context.workspaceState as never, workspace);
     const stored = () => JSON.stringify(state.get('roam.checkpoints') ?? {});
     await pumpWhile(() => !stored().includes('slow note text'), flush);

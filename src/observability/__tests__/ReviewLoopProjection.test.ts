@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { ReviewSetV1, ReviewTargetEffectV1 } from '../../backend/ReviewFindings';
-import { projectReviewLoop, type ReviewFindingView } from '../ReviewLoopProjection';
+import { projectReviewLoop, reviewLoopSection, type ReviewFindingView } from '../ReviewLoopProjection';
 import type { RunRecord } from '../RunLedger';
 
 /**
@@ -14,14 +14,14 @@ const B = 'b'.repeat(64);
 const C = 'c'.repeat(64);
 const at = (minute: number) => `2026-11-17T10:${String(minute).padStart(2, '0')}:00.000Z`;
 
-function set(id: string, handle: string, reviewer: string, options: { key?: string; digest?: string; dispatched?: number; closed?: number;
+function set(id: string, handle: string, reviewer: string, options: { key?: string; digest?: string | null; dispatched?: number; closed?: number;
   recheckOf?: Array<{ reviewSetId: string; findingId: 'F1' | 'F2' }>; rechecks?: Array<{ findingId: 'F1' | 'F2'; of: string; status: 'resolved' | 'unresolved' }>;
   changed?: { changedByTeammate: boolean }; findings?: number } = {}): ReviewSetV1 {
   return {
     schemaVersion: 1, reviewSetId: id, text: 'retained',
     review: { attemptId: `attempt-${id}`, reviewerAgentId: reviewer, admission: { policyId: 'p', code: 'not-selected' },
-      target: { inputId: 'target', lexicalPath: '/ws/a.ts', contentDigest: options.digest ?? A, capturedAt: at(options.dispatched ?? 0),
-        key: options.key ?? '/ws/a.ts' },
+      ...(options.digest === null ? {} : { target: { inputId: 'target', lexicalPath: options.key ?? '/ws/a.ts',
+        contentDigest: options.digest ?? A, capturedAt: at(options.dispatched ?? 0), key: options.key ?? '/ws/a.ts' } }),
       ...(options.changed ? { targetChangedAtSettlement: options.changed } : {}),
       dispatchedAt: at(options.dispatched ?? 0), closedAt: at(options.closed ?? (options.dispatched ?? 0) + 1),
       ...(options.recheckOf ? { recheckOf: options.recheckOf as never } : {}) },
@@ -47,8 +47,8 @@ const run = (delegations: unknown[]): RunRecord[] => [{ id: 'run-1', coordinator
 const f1 = (view: ReturnType<typeof projectReviewLoop>): ReviewFindingView => view.findings.find((entry) => entry.findingId === 'F1')!;
 
 /** The review of Dev's a.ts (by Writer), Dev's task, and decisions about the review's findings. */
-function delegatedFix(options: { recheck?: Parameters<typeof set>[3]; reviewer2?: string; fixSettledAt?: number } = {}) {
-  const review = delegation('review', 'writer', { reviewSets: [set('review-set-1', 'review', 'writer')],
+function delegatedFix(options: { recheck?: Parameters<typeof set>[3]; reviewer2?: string; fixSettledAt?: number; originalDigest?: string | null } = {}) {
+  const review = delegation('review', 'writer', { reviewSets: [set('review-set-1', 'review', 'writer', { digest: options.originalDigest })],
     dispositions: [decision('review', [{ findingId: 'F2', action: 'not-adopted', reason: 'Domain term.' }], 2)] });
   const dev = delegation('dev', 'dev', {
     dispositions: [decision('dev', [{ findingId: 'F1', action: 'fix-requested' }], 3, { disposition: 'needs-rework', resultRevision: 1 })],
@@ -74,7 +74,7 @@ describe('the review loop of a request, derived', () => {
     const before = projectReviewLoop(delegatedFix());
     expect(f1(before).state).toBe('fixed-awaiting-recheck');
     expect(before.findings.find((entry) => entry.findingId === 'F2')).toMatchObject({ state: 'not-adopted', decision: { reason: 'Domain term.' } });
-    expect(f1(projectReviewLoop(delegatedFix({ recheck: {} }))))
+    expect(f1(projectReviewLoop(delegatedFix({ recheck: { digest: B } }))))
       .toMatchObject({ state: 'closed-by-recheck', recheck: { handle: 'recheck', reviewerAgentId: 'writer', status: 'resolved' } });
   });
 
@@ -84,7 +84,9 @@ describe('the review loop of a request, derived', () => {
     expect(f1(projectReviewLoop(delegatedFix({ recheck: {}, reviewer2: 'dev' }))).state).toBe('self-checked');
   });
 
-  it('a fix dispatched as a new task (contract.fixes): requested until it settles, then closed by an independent recheck', () => {
+  it.each([
+    { digest: A, state: 'resolved-file-unchanged' }, { digest: B, state: 'closed-by-recheck' },
+  ])('a settled fix dispatched as a new task rechecks as $state', ({ digest, state }) => {
     const review = delegation('review', 'writer', { reviewSets: [set('review-set-1', 'review', 'writer')] });
     const fixRef = [{ reviewSetId: 'review-set-1', findingId: 'F1' }];
     const pending = delegation('fix', 'dev2', { state: 'active', dispatchedAt: at(3), fixesFindings: fixRef });
@@ -92,9 +94,9 @@ describe('the review loop of a request, derived', () => {
     const settled = delegation('fix', 'dev2', { dispatchedAt: at(3), fixesFindings: fixRef,
       resultHistory: [{ ref: { handle: 'fix', revision: 1 } }], resultSettledAt: { 1: at(5) } });
     expect(f1(projectReviewLoop(run([review, settled]))).state).toBe('fixed-awaiting-recheck');
-    const recheck = delegation('recheck', 'writer', { reviewSets: [set('review-set-2', 'recheck', 'writer', { dispatched: 6,
+    const recheck = delegation('recheck', 'writer', { reviewSets: [set('review-set-2', 'recheck', 'writer', { dispatched: 6, digest,
       recheckOf: [{ reviewSetId: 'review-set-1', findingId: 'F1' }], rechecks: [{ findingId: 'F1', of: 'review-set-1', status: 'resolved' }] })] });
-    expect(f1(projectReviewLoop(run([review, settled, recheck])))).toMatchObject({ state: 'closed-by-recheck' });
+    expect(f1(projectReviewLoop(run([review, settled, recheck])))).toMatchObject({ state });
     // A5: the fixer rechecking its own fix is a self-check, never an independent closure.
     const selfCheck = delegation('recheck', 'dev2', { reviewSets: [set('review-set-2', 'recheck', 'dev2', { dispatched: 6,
       recheckOf: [{ reviewSetId: 'review-set-1', findingId: 'F1' }], rechecks: [{ findingId: 'F1', of: 'review-set-1', status: 'resolved' }] })] });
@@ -107,18 +109,51 @@ describe('the review loop of a request, derived', () => {
     expect(f1(projectReviewLoop(delegatedFix({ recheck: { changed: { changedByTeammate: true } } }))).state).toBe('self-checked');
   });
 
+  it('shows an unchanged recheck in caution and keeps another finding still unresolved', () => {
+    const refs = (['F1', 'F2'] as const).map((findingId) => ({ reviewSetId: 'review-set-1', findingId }));
+    const chain = delegatedFix({ recheck: { recheckOf: refs, findings: 0,
+      rechecks: [{ findingId: 'F1', of: 'review-set-1', status: 'resolved' }, { findingId: 'F2', of: 'review-set-1', status: 'unresolved' }] } });
+    chain[0].delegations[0].dispositions.length = 0;
+    chain[0].delegations[1].fixesFindings = [refs[1]];
+    const view = projectReviewLoop(chain);
+    expect(view.findings.map((finding) => [finding.findingId, finding.state])).toEqual([
+      ['F1', 'resolved-file-unchanged'], ['F2', 'unresolved'],
+    ]);
+    const section = reviewLoopSection(view)!;
+    expect(section.rows).toEqual([{ label: 'Findings', value: '2: 1 resolved on recheck, file unchanged, 1 still unresolved', tone: 'caution' }]);
+    expect(section.items?.[0]).toContain('this file did not change');
+    expect(section.note).toContain('a changed version of the file');
+  });
+
+  it.each([{ originalDigest: null, digest: B }, { originalDigest: A, digest: null }])(
+    'explains when the review or recheck version is missing (%j)', ({ originalDigest, digest }) => {
+      const view = projectReviewLoop(delegatedFix({ originalDigest, recheck: { digest } }));
+      expect(f1(view)).toMatchObject({ state: 'fixed-awaiting-recheck', gap: 'versions-not-comparable' });
+      expect(reviewLoopSection(view)?.items?.[0]).toContain('the file versions could not be compared');
+    });
+
   /** The PM's own fix: its writes to the reviewed file after it recorded fixing-myself, with their versions. */
-  function ownFix(effects: Array<Partial<ReviewTargetEffectV1>>, recheck?: Parameters<typeof set>[3]) {
+  function ownFix(effects: Array<Partial<ReviewTargetEffectV1>>, recheck?: Parameters<typeof set>[3], originalDigest: string | null = A) {
     const fixing = decision('review', [{ findingId: 'F1', action: 'fixing-myself' }], 2);
     const targetEffects = effects.map((effect, index) => ({ schemaVersion: 1, effectId: `target-effect-${index}`, seq: index + 1,
       reviewSetId: 'review-set-1', agentId: 'pm', byCoordinator: true, operation: 'write', grade: 'host-verified', at: at(3 + index),
       fixes: [fixing.eventId], ...effect }));
-    const review = delegation('review', 'writer', { reviewSets: [set('review-set-1', 'review', 'writer')], dispositions: [fixing], targetEffects });
+    const review = delegation('review', 'writer', { reviewSets: [set('review-set-1', 'review', 'writer', { digest: originalDigest })], dispositions: [fixing], targetEffects });
     const checks = recheck ? [delegation('recheck', 'writer', { reviewSets: [set('review-set-2', 'recheck', 'writer', {
       dispatched: 8, recheckOf: [{ reviewSetId: 'review-set-1', findingId: 'F1' }],
       rechecks: [{ findingId: 'F1', of: 'review-set-1', status: 'resolved' }], ...recheck })] })] : [];
     return f1(projectReviewLoop(run([review, ...checks])));
   }
+
+  it('confirmed writes of identical bytes or a revert to the original bytes do not close a finding', () => {
+    expect(ownFix([{ sha256: A }], { digest: A }).state).toBe('resolved-file-unchanged');
+    expect(ownFix([{ sha256: B }, { sha256: A }], { digest: A }).state).toBe('resolved-file-unchanged');
+  });
+
+  it('a confirmed write still needs both reviewed versions for comparison', () => {
+    expect(ownFix([{ sha256: B }], { digest: B }, null)).toMatchObject({ state: 'fixed-awaiting-recheck', gap: 'versions-not-comparable' });
+    expect(ownFix([{ sha256: B }], { digest: null })).toMatchObject({ state: 'fixed-awaiting-recheck', gap: 'versions-not-comparable' });
+  });
 
   it('the PM\'s own fix closes only for the version the recheck was bound to; a stale recheck of the pre-fix file does not', () => {
     expect(ownFix([]).state).toBe('fix-requested');

@@ -5,14 +5,15 @@ network. Use the source at the public release tag to review its security
 controls. The release record links the source commit to the SHA-256 of the
 extension package.
 
-**Latest completed release review (1.0.1, 2026-12-19).** See the [audit log](#audit-log).
+**Latest completed release review (1.0.2, 2026-12-20).** See the [audit log](#audit-log).
 
 ## Supported versions
 
 | Version | Security support |
 | --- | --- |
-| 1.0.1 | Current release |
-| 1.0.0 | Update to 1.0.1 |
+| 1.0.2 | Current release |
+| 1.0.1 | Update to 1.0.2 |
+| 1.0.0 | Update to 1.0.2 |
 
 **Command permission fix in 1.0.0.** From 0.9.97 through 0.9.116, foreground commands from OpenAI-compatible
 agents missed a final check before they started. The initial policy and consent checks still ran. If the working
@@ -44,6 +45,10 @@ The registered connection supplies the endpoint and the key identity. Chat refus
 **Checking API keys.** Pasting a built-in key during first-task setup saves it locally without testing it. Confirming **Create gateway** there opens the model picker. With permission, the picker can send the key to load the list before you choose a model. Creating a gateway in **Settings > Providers** saves its key locally. **Paste key…**, **Replace key…** and **Test** on eligible provider cards can request the model list without sending workspace content. Each destination host needs permission, including after a redirect. Only the original origin receives the key. **Remove key** asks for confirmation.
 
 **First-task checks.** The extension checks that Connect and Start come from the current visible Chat page. Start must also match the current offer on that page. The extension cannot independently tell whether someone clicked the button. Connect can run local checks for Claude Code or Codex. Start can send the displayed task under the connection’s existing permissions.
+
+**Links in first-task setup.** **Unode** and **Roam** under **New here? Sign up** open `www.unodetech.xyz` and
+`ai.weroam.xyz` in your browser. The install link for Claude Code or Codex opens `code.claude.com` or
+`learn.chatgpt.com`. Each opens only when you choose it, and UnodeAi adds no key, task or project content to the link.
 
 **Provider refusals in Chat.** **Replace key** or **Open provider settings** opens the affected service card. For Unode, **Add funds** opens the top-up page for low account funds. **Open key page** opens key management when a key runs low on quota. After fixing the problem, you can send the task again.
 
@@ -3774,6 +3779,12 @@ packaged recorder for your platform. See the [payload inventory](#payload-invent
 
 ## 8. Dependency audit
 
+**1.0.2 (2026-12-20).** The installed extension’s dependencies keep the versions and
+integrity hashes of 1.0.1. The development dependency `ovsx`,
+the Open VSX publishing tool, moves from 1.0.2 to 1.5.0 and is pinned to that exact version, because trusted publishing
+needs it. It brings its own new prompt and keychain packages, all for development only. On 2026-12-20, `npm audit` and
+`npm audit --omit=dev` both reported zero vulnerabilities.
+
 **1.0.1 (2026-12-19).** Dependencies are unchanged from 1.0.0. On 2026-12-19, `npm audit` and
 `npm audit --omit=dev` both reported zero vulnerabilities.
 
@@ -4054,12 +4065,15 @@ owner approves the protected `release` environment with the accepted hash. Only 
 run upload the same file. It rebuilds nothing, checks the hash and the release evidence again, and uploads exactly the
 bytes it checked.
 
-**Credential boundary:** The Open VSX token is a secret of the `release` environment. Only the publish job, after the
-owner's approval, can read it; builds, tests and pull requests have no publishing credential. The repository holds no
-Marketplace token: the owner uploads the same file to the Visual Studio Marketplace by hand.
+**Credential boundary:** The release workflow publishes to Open VSX and the Visual Studio Marketplace with GitHub
+Actions OIDC (trusted publishing) from the protected release tag, and uses no stored registry token. The job's GitHub
+token only checks the release evidence. A registry accepts the workflow only after trusted publishing is registered
+there. The Marketplace step runs only when `MARKETPLACE_TRUSTED_PUBLISHING` is `true` in the `release` environment;
+otherwise the owner uploads the same file by hand.
 
 | Version | Source tag and commit | Canonical VSIX |
 | --- | --- | --- |
+| 1.0.2 | Tag `v1.0.2` | SHA-256 checked by the release workflow |
 | 1.0.1 | Tag `v1.0.1` | SHA-256 checked by the release workflow |
 
 ---
@@ -4087,6 +4101,16 @@ in a security advisory.
 ---
 
 ## Audit log
+
+- **2026-12-20. 1.0.2 release security review (offline).** Reviewed product changes since 1.0.1: the Task, Connect and
+  Start pages, the project overview, a connection for each role, agent settings, access notices, review findings, CSV
+  import and the release workflow. Findings were fixed and checked again. The project overview reads file names and a
+  limited part of the README and project files in a folder on this computer, and sends nothing. Agent settings say when
+  a save gives an agent a new permission. Chat confirms delivery after an OpenAI-compatible service responds
+  successfully to the request carrying the notice, or after Codex accepts it and the turn succeeds. Moving between the
+  first-task pages does not wait for the organization policy; connecting, starting and sending still do. Installed
+  Windows checks covered first-task setup, several connections in one team, a refused key, key removal and the update
+  from 1.0.1.
 
 - **2026-12-19. 1.0.1 release security review (offline).** Reviewed product changes since 1.0.0: first-task setup,
   default connections, key replacement and removal, environment keys, provider refusals and conversation summaries.

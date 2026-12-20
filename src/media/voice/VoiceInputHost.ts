@@ -21,6 +21,7 @@ export interface VoiceUpdate {
   limitMs: number;
   text?: string;
 }
+const SAVED_KEY_REQUIRED = 'Voice needs an API key saved in UnodeAi.';
 const MICROPHONE_PERMISSION_TIMEOUT = 'Waiting for microphone permission timed out. Try dictation again or type instead.';
 // Each packet holds at most 100 ms (4,800 bytes) of output. Include packets under verification.
 const LIVE_WAITING_PACKETS = 100;
@@ -39,6 +40,7 @@ interface Ports {
   capture: VoiceCaptureAdapter;
   transcription: Pick<TranscriptionHost, 'voicePreflight' | 'transcribe'>;
   streaming?: { selection(): VoiceDictation; transcription: Pick<TranscriptionHost, 'livePreflight' | 'openLive'> };
+  savedKeyConnection?(agentId: string, live: boolean): Promise<string | undefined>;
   beginRequest(agentId: string, signal: AbortSignal): { requestId: string; boundary: RequestBoundary; finish(): void };
   changed?: (excludeGeneration?: string) => void;
   now?: () => number;
@@ -70,7 +72,7 @@ export class VoiceInputHost {
   private readonly now: () => number;
   constructor(private readonly ports: Ports) { this.now = ports.now ?? (() => performance.now()); }
 
-  async availability(agentId: string): Promise<{ reason?: string; disclosure?: string }> {
+  async availability(agentId: string): Promise<{ reason?: string; disclosure?: string; keySettingsConnection?: string }> {
     if (this.stream) return { reason: this.stream.releaseStatus ?? 'Voice input is busy.' };
     if (this.ports.streaming) {
       const choice = this.ports.streaming.selection();
@@ -81,7 +83,8 @@ export class VoiceInputHost {
       if (!this.ports.capture.startStream) return { reason: 'Live voice input is unavailable.' };
       const pin = await this.ports.streaming.transcription.livePreflight(agentId);
       if (this.stream || this.live) return { reason: 'Voice input is busy.' };
-      return pin ? { disclosure: this.liveDisclosure(pin) } : { reason: 'Choose a usable live transcription connection and API key in Settings > Providers.' };
+      if (pin) return { disclosure: this.liveDisclosure(pin) };
+      return this.keyRepair(agentId, true, 'Choose a usable live transcription connection and API key in Settings > Providers.');
     }
     if (this.disposed) return { reason: 'Voice input is unavailable.' };
     if (this.live?.releaseState === 'observing') return { reason: RELEASE_RETRY };
@@ -93,8 +96,14 @@ export class VoiceInputHost {
     if (!agentId) return { reason: 'Select a member first.' };
     const pin = await this.ports.transcription.voicePreflight(agentId);
     if (this.live) return { reason: 'Voice input is busy.' };
-    if (!pin || !this.limit(pin)) return { reason: 'Choose a transcription model with a verified upload limit and API key in Agent Builder or Settings > Providers.' };
+    if (!pin || !this.limit(pin)) return this.keyRepair(agentId, false,
+      'Choose a transcription model with a verified upload limit and API key in Agent Builder or Settings > Providers.');
     return { disclosure: this.disclosure(pin) };
+  }
+
+  private async keyRepair(agentId: string, live: boolean, fallback: string) {
+    const keySettingsConnection = await this.ports.savedKeyConnection?.(agentId, live);
+    return keySettingsConnection ? { reason: SAVED_KEY_REQUIRED, keySettingsConnection } : { reason: fallback };
   }
 
   private limit(pin: Pin): number {
@@ -149,7 +158,11 @@ export class VoiceInputHost {
       if (!this.current(live)) return;
       const pin = await this.ports.transcription.voicePreflight(composer.agentId);
       if (!this.current(live)) return;
-      if (!pin || !this.limit(pin)) { this.end(live, 'error', 'Choose a usable transcription model and API key.'); return; }
+      if (!pin || !this.limit(pin)) {
+        const repair = await this.keyRepair(composer.agentId, false, 'Choose a usable transcription model and API key.');
+        this.end(live, 'error', repair.reason);
+        return;
+      }
       live.pin = pin; live.nextKeyCheck = this.now() + 1000; live.limit = this.limit(pin) * 1000; live.pending = false;
       this.emit(live, 'starting', 'Starting. ' + this.disclosure(pin));
     } catch { this.end(live, 'error', 'Voice input is unavailable.'); }
@@ -436,7 +449,8 @@ export class VoiceInputHost {
       }
       const pin = await this.ports.streaming!.transcription.livePreflight(composer.agentId);
       if (!this.streamCurrent(owner) || !pin || !pin.current()) {
-        this.cancelStream(owner, 'Choose a usable live transcription connection and API key in Settings > Providers.'); return 'unavailable';
+        const repair = await this.keyRepair(composer.agentId, true, 'Choose a usable live transcription connection and API key in Settings > Providers.');
+        this.cancelStream(owner, repair.reason); return 'unavailable';
       }
       owner.pin = pin; owner.phase = 'ack'; owner.deadline = this.now() + 10_000;
       this.streamUpdate(owner, 'starting', 'Starting. ' + this.liveDisclosure(pin));

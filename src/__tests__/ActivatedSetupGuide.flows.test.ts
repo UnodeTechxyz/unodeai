@@ -241,7 +241,7 @@ describe('v0.9.106 the setup guide through activate()', () => {
     // A key stored through the guide's own Set API key (the native prompt): the open guide shows it.
     host.overrides['vscode.window.showInputBox'] = vi.fn(async () => 'sk-entered');
     await guide.click('set-key', 'openai');
-    expect(guide.outcome()).toBe('The API key for OpenAI Compatible API is stored.');
+    expect(guide.outcome()).toBe('The API key for OpenAI is stored.');
     await new Promise((resolve) => setTimeout(resolve, 300));
     await guide.pump();
 
@@ -344,7 +344,7 @@ describe('v0.9.106 the setup guide through activate()', () => {
     expect(config().inspect('defaultProvider')?.globalValue).toBeUndefined();
     await guide.click('set-default', 'openai');
     expect(config().get('defaultProvider')).toBe('openai');
-    expect(guide.outcome()).toBe('OpenAI Compatible API is now the default connection for new agents.');
+    expect(guide.outcome()).toBe('OpenAI is now the default connection for new agents.');
     expect(guide.control('set-default', 'openai')).toBeUndefined();
     await setSetting('defaultProvider', undefined);
     expect(agents()).toEqual([]);
@@ -461,7 +461,7 @@ describe('v0.9.106 the setup guide through activate()', () => {
     await guide.click('create-team');
     const pm = agents().find((agent) => agent.role === 'pm')!;
     expect(pm).toBeDefined();
-    expect(new Set(listed().map((agent) => agent.routeLabel))).toEqual(new Set(['OpenAI Compatible API']));
+    expect(new Set(listed().map((agent) => agent.routeLabel))).toEqual(new Set(['OpenAI']));
     // First use's own lifecycle: the goal is handed to the project manager, or already put into its message box.
     await pumpWhile(() => record()?.handover?.agentId !== pm.id && record()?.text !== '', () => screen.pump());
     expect(firstUseChoice()).toEqual({ connectionId: undefined, model: undefined, start: undefined });
@@ -476,7 +476,7 @@ describe('v0.9.106 the setup guide through activate()', () => {
     await guide.choose('openai');
     await guide.click('create-solo');
     expect(agents().map((agent) => agent.role)).toEqual(['solo']);
-    expect(listed()[0].routeLabel).toBe('OpenAI Compatible API');
+    expect(listed()[0].routeLabel).toBe('OpenAI');
     const solo = agents()[0];
     await guide.click('step', 'continue');
     expect(guide.text()).toContain(`This opens the conversation of ${solo.name} in the Workbench.`);

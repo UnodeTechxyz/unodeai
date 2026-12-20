@@ -3,11 +3,13 @@ import { expect, it, vi } from 'vitest';
 const host = await vi.hoisted(async () => (await import('./support/activatedVscode')).createActivatedHost());
 vi.mock('vscode', async () => (await import('./support/activatedVscode')).activatedVscodeModule(host));
 vi.mock('../host/postWriteDiagnosticsSettle', () => ({ POST_WRITE_DIAGNOSTICS_SETTLE_MS: 0 }));
-import { agent, context, installActivatedExtension, requests } from './support/activatedHarness';
+import { agent, chatScreen, context, installActivatedExtension, requests, scripts } from './support/activatedHarness';
 import { recordPanels } from './support/setupGuidePage';
 import { secretStorageKey } from '../secrets/secretStorageKey';
 import { SettingsPanel } from '../views/SettingsPanel';
+import { SessionManager } from '../session/SessionManager';
 import { BalanceService } from '../models/BalanceService';
+import type { ChatViewProvider } from '../views/ChatViewProvider';
 import { bootWebviewScript } from '../views/__tests__/support/webviewBoot';
 
 vi.setConfig({ testTimeout: 60000, hookTimeout: 60000 });
@@ -18,17 +20,23 @@ let configured: string | undefined = first;
 const unodeRef = secretStorageKey('UNODE_API_KEY');
 let unodeKey: string | undefined;
 await context.globalState.update('unode.metadataConsentHosts', [{ host: 'www.unodetech.xyz' }]);
-let secretChanged: ((event: { key: string }) => void) | undefined;
+const secretListeners = new Set<(event: { key: string }) => void>();
+const secretChanged = (event: { key: string }) => { for (const listener of secretListeners) listener(event); };
 Object.assign(context.secrets, {
   get: async (key: string) => key === ref ? configured : key === unodeRef ? unodeKey : undefined,
-  onDidChange: (listener: (event: { key: string }) => void) => { secretChanged = listener; return { dispose() {} }; },
+  onDidChange: (listener: (event: { key: string }) => void) => {
+    secretListeners.add(listener);
+    return { dispose: () => secretListeners.delete(listener) };
+  },
 });
 const logs: string[] = [];
 const log = (...args: unknown[]) => logs.push(args.map(String).join(' '));
 host.overrides['vscode.window.createOutputChannel'] = () => ({ append: log, appendLine: log, trace: log, debug: log, info: log, warn: log, error: log,
   show() {}, hide() {}, clear() {}, dispose() {} });
 const panels = recordPanels(host);
-installActivatedExtension(host, () => {}, { agents: [agent('senior-dev', 'fixture', 'Fixture member', 'fixture-model')] });
+let chat: ChatViewProvider;
+installActivatedExtension(host, ({ chatProvider }) => { chat = chatProvider; },
+  { agents: [agent('senior-dev', 'fixture', 'Fixture member', 'fixture-model')] });
 
 it('S5 activated Settings describes the captured API generation and never publishes the raw fixture credential', async () => {
   await host.commands.get('unode.startAllAgents')!();
@@ -70,6 +78,157 @@ it('S5 activated Settings describes the captured API generation and never publis
   const observed = JSON.stringify([panel.webview.html, panels.flatMap(p => p.posted), saved, logs, host.warnings, host.infos, rendered, page.savedStates, page.postedMessages]);
   for (const key of [first, second]) expect(observed).not.toContain(key);
   SettingsPanel.current?.dispose();
+});
+
+it('Key removal keeps history and draft', async () => {
+  const screen = chatScreen(chat, { readable: true });
+  const page = screen.page();
+  const input = page.elements.get('input')!;
+  const send = page.elements.get('send')!;
+  const requestCount = requests.length;
+  const execute = vi.fn((name: string, ...args: unknown[]) => host.commands.get(name)?.(...args));
+  const originalExecute = host.overrides['vscode.commands.executeCommand'];
+  host.overrides['vscode.commands.executeCommand'] = execute;
+  let finishStream!: () => void;
+  const hold = new Promise<void>(resolve => { finishStream = resolve; });
+  const originalStore = context.secrets.store;
+  const originalInputBox = host.overrides['vscode.window.showInputBox'];
+  context.secrets.store = async (key: string, value: string) => {
+    expect(key).toBe(ref);
+    configured = value;
+    secretChanged({ key });
+  };
+  host.overrides['vscode.window.showInputBox'] = async () => second;
+  try {
+    configured = first;
+    chat.refresh();
+    scripts.set('fixture-model', () => ({ text: 'A completed reply.' }));
+    await vi.waitFor(() => expect(send.disabled).toBe(false));
+    await screen.send('First question');
+    await vi.waitFor(() => expect(screen.transcript()).toContain('A completed reply.'));
+    scripts.set('fixture-model', () => ({ text: 'Streaming reply begins and then it ends.', hold }));
+    await screen.send('Second question');
+    await vi.waitFor(() => expect(screen.transcript()).toContain('Streaming reply'));
+
+    input.value = 'An unsent draft';
+    page.dispatchElementEvent(input, 'input', {});
+    configured = undefined;
+    secretChanged({ key: ref });
+    await vi.waitFor(() => expect(send.disabled).toBe(true));
+    expect(screen.transcript()).toContain('A completed reply.');
+    expect(screen.transcript()).toContain('Streaming reply');
+    expect(input.disabled).toBe(false);
+    expect(input.value).toBe('An unsent draft');
+    chat.appendDelta('fixture', ' (Still streaming.) ');
+    await vi.waitFor(() => expect(screen.transcript()).toContain('Still streaming.'));
+    const priorSends = page.postedMessages.filter((m: any) => m.command === 'send').length;
+    page.dispatchElementEvent(send, 'click');
+    page.dispatchElementEvent(input, 'keydown', { key: 'Enter', preventDefault() {} });
+    const status = page.elements.get('sendStatus')!;
+    expect(status.hidden).toBe(false);
+    expect(status.textContent).toBe('Add an API key to send this. Your draft is kept.');
+    expect(input.value).toBe('An unsent draft');
+    expect(page.postedMessages.filter((m: any) => m.command === 'send')).toHaveLength(priorSends);
+    page.postedMessages.push({ command: 'send', agentId: 'fixture', text: 'Blocked draft', requestId: 'missing-key', mode: 'act' });
+    await screen.pump();
+    await vi.waitFor(() => expect(logs).toEqual(expect.arrayContaining([
+      expect.stringMatching(/composer send rejected: clause=missing-credential;.*requestId=missing-key/),
+    ])));
+    expect(screen.transcript()).not.toContain('Blocked draft');
+    expect(requests).toHaveLength(requestCount + 2);
+    finishStream();
+    await vi.waitFor(() => expect(screen.transcript()).toContain('and then it ends.'));
+    expect(requests).toHaveLength(requestCount + 2);
+
+    expect(page.elements.get('credentialRepairText')?.textContent).toBe('Add an API key to send messages with OpenAI.');
+    const action = page.elements.get('credentialRepairAction')!;
+    expect(action.title).toBe('Open OpenAI in UnodeAi Settings.');
+    page.dispatchElementEvent(action, 'click');
+    await screen.pump();
+    expect(execute).toHaveBeenCalledWith('unode.openSettings', 'providers', 'openai');
+    const panel = panels.filter(p => p.viewType === 'unodeSettings').at(-1)!;
+    await vi.waitFor(() => expect(panel.webview.html).toContain('data-provider-section="provider:openai"'));
+    await panel.receive?.({ command: 'providerAction', cardId: 'provider:openai', action: 'saveProviderKey', clickId: 'restore-key', revision: 1 });
+    await vi.waitFor(() => expect(send.disabled).toBe(false));
+    expect(input.value).toBe('An unsent draft');
+    scripts.set('fixture-model', () => ({ text: 'Reply after saving.' }));
+    await screen.send(String(input.value));
+    await vi.waitFor(() => expect(screen.transcript()).toContain('Reply after saving.'));
+    expect(requests).toHaveLength(requestCount + 3);
+  } finally {
+    finishStream();
+    scripts.delete('fixture-model');
+    context.secrets.store = originalStore;
+    if (originalInputBox === undefined) delete host.overrides['vscode.window.showInputBox'];
+    else host.overrides['vscode.window.showInputBox'] = originalInputBox;
+    if (originalExecute === undefined) delete host.overrides['vscode.commands.executeCommand'];
+    else host.overrides['vscode.commands.executeCommand'] = originalExecute;
+    SettingsPanel.current?.dispose();
+    configured = undefined;
+  }
+});
+
+it('Member-only key is visible on provider card', async () => {
+  const envKey = 'OPENAI_API_KEY';
+  const memberKey = 'synthetic-short-fixture';
+  vi.stubEnv(envKey, undefined);
+  configured = undefined;
+  const original = SessionManager.prototype.getAll;
+  let manager: SessionManager | undefined;
+  const getAll = vi.spyOn(SessionManager.prototype, 'getAll').mockImplementation(function (this: SessionManager) {
+    manager = this;
+    return original.call(this);
+  });
+  try {
+    await host.commands.get('unode.openSettings')!('providers');
+    const panel = panels.filter(p => p.viewType === 'unodeSettings').at(-1)!;
+    const latest = () => panel.posted.filter((message: any) => message.command === 'credentialDisplays').at(-1) as any;
+    const provider = () => latest()?.providers.find((p: any) => p.providerId === 'openai');
+    const wait = (check: () => void) => vi.waitFor(check, { timeout: 10_000 });
+    await wait(() => expect(provider()?.keyStatus).toBe('Key: not set'));
+    const member = manager!.get('fixture')!;
+    const previous = member.config.env;
+    try {
+      member.config.env = { ...previous, [envKey]: memberKey };
+      SettingsPanel.refreshProvidersCurrent();
+      await wait(() => expect(provider()?.keyStatus).toBe('Set for Fixture member only.'));
+      expect(JSON.stringify(provider())).not.toContain(memberKey);
+      expect(JSON.stringify(provider())).not.toContain(envKey);
+      const slot = { dataset: { providerKeyStatus: 'openai' }, textContent: '' };
+      const page = bootWebviewScript(panel.webview.html, { document: {
+        querySelectorAll: selector => selector === '[data-provider-key-status]' ? [slot] : [],
+      } });
+      for (const listener of page.listeners.message ?? []) listener({ data: latest() });
+      expect(slot.textContent).toBe('Set for Fixture member only.');
+
+      await host.commands.get('unode.startAllAgents')!();
+      await wait(() => expect(provider()?.rows[0].active).toBeDefined());
+      member.config.env = previous;
+      SettingsPanel.refreshProvidersCurrent();
+      await wait(() => expect(provider()?.keyStatus).toBe('Key: not set'));
+      expect(provider().rows[0].active).toBeDefined();
+
+      member.config.env = { ...previous, [envKey]: memberKey };
+      vi.stubEnv(envKey, 'synthetic-provider-environment');
+      SettingsPanel.refreshProvidersCurrent(true);
+      await wait(() => expect(panel.posted.some((msg: any) =>
+        msg.command === 'providerSections' && JSON.stringify(msg).includes('Key: from your environment'))).toBe(true));
+
+      vi.stubEnv(envKey, undefined);
+      configured = first;
+      secretChanged({ key: ref });
+      await wait(() => expect(panel.posted.some((msg: any) =>
+        msg.command === 'providerSections' && JSON.stringify(msg).includes('provider-key-set'))).toBe(true));
+    } finally {
+      member.config.env = previous;
+      await host.commands.get('unode.stopAllAgents')!();
+    }
+  } finally {
+    getAll.mockRestore();
+    vi.unstubAllEnvs();
+    SettingsPanel.current?.dispose();
+    configured = undefined;
+  }
 });
 
 it('projects the actual activated billing reply without exposing the credential or making an extra request', async () => {

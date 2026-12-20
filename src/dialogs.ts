@@ -55,7 +55,7 @@ import { showResultNotice } from './resultNotice';
 import { describeTeamEntry, type TeamLibraryEntry, type TeamLibraryRef } from './state/TeamLibrary';
 import { smartCompactionChoiceLabel } from './compaction/SmartCompactionPreview';
 import type { TeamFileDocument } from './state/TeamFileSchema';
-import { parseTeamRoleConnections, type TeamRoleConnectionChoice, type TeamConnectionPlan, type TeamConnectionForm } from './roles/TeamConnectionPlan';
+import { parseTeamRoleConnections, teamRoleModel, type TeamRoleConnectionChoice, type TeamConnectionPlan, type TeamConnectionForm } from './roles/TeamConnectionPlan';
 
 /** Icons the roster is already wearing. Read fresh at each creation, because a crew preset creates
  *  its agents one at a time and each must see the ones before it. */
@@ -452,10 +452,13 @@ export async function pickModel(
 export async function instantiateTeam(
   d: DialogDeps,
   roleKeys: (keyof typeof ROLE_TEMPLATES)[],
-  label: string
+  label: string,
+  offerCurrent = () => true,
+  includeStandaloneSolo = true,
 ): Promise<AgentConfig[]> {
-  const isCurrent = d.captureRosterTarget?.() ?? (() => true);
-  const prepared = await prepareTeam(d, roleKeys, isCurrent, false);
+  const rosterCurrent = d.captureRosterTarget?.() ?? (() => true);
+  const isCurrent = () => rosterCurrent() && offerCurrent();
+  const prepared = await prepareTeam(d, roleKeys, isCurrent, false, includeStandaloneSolo);
   if (!prepared || !isCurrent()) return [];
   for (const config of prepared.members) d.sessionManager.create(config);
   await finishTeamCreation(d, prepared.providerKey, label, d.captureRosterTarget?.() ?? (() => true));
@@ -464,11 +467,10 @@ export async function instantiateTeam(
 
 /** Prepare the entire candidate before changing the live roster. Cancelling either picker is inert. */
 async function prepareTeam(d: DialogDeps, roleKeys: (keyof typeof ROLE_TEMPLATES)[],
-  isCurrent: () => boolean, replacing: boolean): Promise<{ members: AgentConfig[]; providerKey: string } | undefined> {
-  // Every team ships with a standalone Solo agent (a no-delegate generalist) so the user always has a
-  // fast, single-agent option for a simple one-off alongside the PM-orchestrated crew. Solo is NOT a
-  // crew member the PM delegates to — TeamTools excludes role 'solo' from the delegation roster.
-  const roster = roleKeys.includes('solo') ? roleKeys : [...roleKeys, 'solo'];
+  isCurrent: () => boolean, replacing: boolean, includeStandaloneSolo = true): Promise<{ members: AgentConfig[]; providerKey: string } | undefined> {
+  // Teams add a standalone Solo for one-off tasks. First use leaves it out when its connection no longer exists.
+  // TeamTools excludes Solo from the PM's delegation roster.
+  const roster = includeStandaloneSolo && !roleKeys.includes('solo') ? [...roleKeys, 'solo'] : roleKeys;
   // Honor the configured default provider (set by the setup wizard / Settings → Providers). Previously
   // hardcoded to 'unode', which silently discarded a Claude Headless choice.
   const configured = !d.explicitConnection && d.chooseTeamConnections ? await d.chooseTeamConnections(roster, d.defaultProvider()) : undefined;
@@ -538,7 +540,7 @@ async function prepareTeam(d: DialogDeps, roleKeys: (keyof typeof ROLE_TEMPLATES
       .setProviderRef(roleSelection.connection.provider)
       // Provider-aware: for 'anthropic' this resolves the role's tier to a Claude model. For a custom
       // gateway, crewModelOverride is the one model the user chose above (applied to every role).
-      .setModel(roleChoice?.model ?? (!roleChoice || roleChoice.connectionId === selection.connectionId ? crewModelOverride : undefined) ?? initialModelForConnection(template, roleSelection.key, roleSelection.connection))
+      .setModel(teamRoleModel(roleChoice, selection.connectionId, crewModelOverride, initialModelForConnection(template, roleSelection.key, roleSelection.connection)))
       .setAutoApprove(false)
       .build();
     if (!roleChoice && crewMeasuredContextWindow?.model === config.model) {
@@ -839,7 +841,7 @@ export async function resolveSoloWorkingDirectory(): Promise<string | undefined>
   return chosen;
 }
 
-export async function createSoloAgent(d: DialogDeps): Promise<AgentConfig | undefined> {
+export async function createSoloAgent(d: DialogDeps, isCurrent = () => true): Promise<AgentConfig | undefined> {
   const existing = d.sessionManager.getAll().find((s) => s.config.role === 'solo');
   if (existing) { return existing.config; }
 
@@ -852,11 +854,9 @@ export async function createSoloAgent(d: DialogDeps): Promise<AgentConfig | unde
   // Custom gateways have no built-in catalog, so initialModelForConnection would pin the solo template's
   // fixed id and 404. Ask for a model (same picker the Add-Agent flow uses); abort on cancel. Built-in
   // gateways keep their tier-resolved model with no extra prompt.
-  let soloModel = initialModelForConnection(template, providerKey, selection);
+  let soloModel = d.explicitConnection?.model ?? initialModelForConnection(template, providerKey, selection);
   let soloPickedModel: PickedModel | undefined;
-  if (isDynamicCustomConnection(selection.connectionId) && d.explicitConnection?.model) {
-    soloModel = d.explicitConnection.model;
-  } else if (isDynamicCustomConnection(selection.connectionId)) {
+  if (isDynamicCustomConnection(selection.connectionId) && !d.explicitConnection?.model) {
     const secretName = selection.profile.apiKeySecretName;
     const apiKey = secretName ? await d.secrets.get(secretName) : undefined;
     const picked = await pickModel(d, providerKey, '', selection.profile.presentation.endpointDefault, apiKey);
@@ -880,6 +880,7 @@ export async function createSoloAgent(d: DialogDeps): Promise<AgentConfig | unde
     await showResultNotice('warning', rejected);
     return undefined;
   }
+  if (!isCurrent()) return undefined;
   d.sessionManager.create(config);
   d.output.info(`Solo agent created: ${config.name} (model ${config.model}).`);
   if (removed.length > 0) {
@@ -1399,15 +1400,15 @@ function connectionIdForSecret(d: DialogDeps, secretName: string): string | unde
 }
 
 /** Prompt for a built-in provider key, then cross the one user-initiated storage boundary. */
-export async function promptAndStoreProviderKey(d: DialogDeps, secretName: string, displayName?: string): Promise<boolean> {
+export async function promptAndStoreProviderKey(d: DialogDeps, secretName: string, displayName?: string, firstUse = false): Promise<boolean> {
   const name = displayName ?? (d.connectionResolver ?? BUILTIN_CONNECTION_REGISTRY).profiles
     .find(profile => profile.apiKeySecretName === secretName)?.presentation.displayName;
   const value = await vscode.window.showInputBox({
     title: name ? `UnodeAi – Set key for ${name}` : 'UnodeAi – Set API key',
-    prompt: 'Paste the API key. VS Code stores it encrypted.',
+    prompt: firstUse && name ? `Paste your ${name} API key. Press Enter to save it.` : 'Paste the API key. VS Code stores it encrypted.',
     password: true,
     ignoreFocusOut: true,
-    validateInput: (input) => input.trim() ? undefined : 'Paste a non-empty value, or press Esc to cancel.',
+    validateInput: (input) => input.trim() ? undefined : firstUse ? 'Enter an API key.' : 'Paste a non-empty value, or press Esc to cancel.',
   });
   if (!value || !value.trim()) {
     return false;

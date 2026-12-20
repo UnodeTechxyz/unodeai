@@ -23,11 +23,12 @@ function harness() {
     permissionDeniedMessage: createVoiceCaptureAdapter('win32', 'x64', true, 'fixture').permissionDeniedMessage };
   const fetch = vi.fn<typeof globalThis.fetch>(async () => new Response(JSON.stringify({ text: '<literal>', usage: { type: 'duration', seconds: 1 } })));
   const modelEgress = vi.fn(async () => {}), audioEgress = vi.fn(async () => {}), receipt = vi.fn();
-  const transcription = new TranscriptionHost({ route: () => route, secret: async () => key, modelEgress, audioEgress,
+  const environmentKeyAvailable = vi.fn((_name: string) => false);
+  const transcription = new TranscriptionHost({ route: () => route, secret: async () => key, environmentKeyAvailable, modelEgress, audioEgress,
     egressCurrent: () => true, activity: () => {}, receipt, fetch });
   const finish = vi.fn();
   const boundary = vi.fn(async () => 'proceed' as 'proceed' | 'stopped');
-  const host = new VoiceInputHost({ capture, transcription, beginRequest: () => ({ requestId: 'voice-fixture',
+  const host = new VoiceInputHost({ capture, transcription, savedKeyConnection: (agentId, live) => transcription.voiceSavedKeyConnection(agentId, live), beginRequest: () => ({ requestId: 'voice-fixture',
     boundary, finish }), now: () => now, schedule: fn => { tick = fn; return () => {}; } });
   const composer = { generation: 'generation', agentId: 'member', current: () => current, update: (u: VoiceUpdate) => updates.push(u) };
   const startVoice = async () => {
@@ -38,12 +39,27 @@ function harness() {
     const id = await startVoice();
     host.visible('generation', id); await flush(); return id;
   };
-  return { host, composer, capture, transcription, start, session, updates, fetch, modelEgress, audioEgress, receipt, wav, finish, boundary, startVoice, record,
+  return { host, composer, capture, transcription, environmentKeyAvailable, start, session, updates, fetch, modelEgress, audioEgress, receipt, wav, finish, boundary, startVoice, record,
     setKey: (value: string) => { key = value; }, setRoute: (value?: TranscriptionRoute) => { route = value; },
     hide: () => { current = false; }, advance: (ms: number) => { now += ms; tick(); } };
 }
 
 describe('Voice input host', () => {
+  it('Environment-only key explains saved-key requirement for recorded voice', async () => {
+    const h = harness();
+    expect(await h.host.availability('member')).toHaveProperty('disclosure');
+    h.setKey('');
+    expect(await h.host.availability('member')).not.toHaveProperty('keySettingsConnection');
+    h.environmentKeyAvailable.mockImplementation(name => name === 'key');
+    expect(await h.host.availability('member')).toEqual({
+      reason: 'Voice needs an API key saved in UnodeAi.', keySettingsConnection: 'unode',
+    });
+    await h.host.start(h.composer);
+    expect(h.updates.at(-1)?.status).toBe('Voice needs an API key saved in UnodeAi.');
+    expect(h.start).not.toHaveBeenCalled();
+    expect(h.fetch).not.toHaveBeenCalled();
+  });
+
   it('requires visible acknowledgement and one exclusive session, then releases before upload', async () => {
     const h = harness();
     const id = await h.startVoice();

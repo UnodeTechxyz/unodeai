@@ -6,13 +6,15 @@ import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from 'vite
 
 const host = await vi.hoisted(async () => (await import('./support/activatedVscode')).createActivatedHost());
 vi.mock('vscode', async () => (await import('./support/activatedVscode')).activatedVscodeModule(host));
+// The key-save flows wait for both profile persistence and the provider view to settle.
+vi.setConfig({ testTimeout: 30_000 });
 
 import { CUSTOM_GATEWAY_REGISTRY_FILE_NAME, type CustomGatewayProfileV1, type CustomGatewayRegistryV1 } from '../connections/CustomGatewayProfile';
 import { secretStorageKey } from '../secrets/secretStorageKey';
 import { SessionManager } from '../session/SessionManager';
 import { SettingsPanel } from '../views/SettingsPanel';
 import { agent, context, installActivatedExtension, latestUser, replies, sse, textOf, type ModelRequest } from './support/activatedHarness';
-import { recordPanels } from './support/setupGuidePage';
+import { recordPanels, type RecordedPanel } from './support/setupGuidePage';
 
 // Vitest's 1 s default is too short for a queued turn on a loaded Windows runner (CI run 50561349816).
 const settled = <T>(check: () => T | Promise<T>) => vi.waitFor(check, { timeout: 10_000 });
@@ -105,9 +107,12 @@ afterAll(async () => {
   });
 });
 
-async function keyAction(profile: CustomGatewayProfileV1, action: 'saveProviderKey' | 'removeProviderKey', revision: number) {
+async function openGatewaySettings(profile: CustomGatewayProfileV1) {
   await host.commands.get('unode.openSettings')!('providers', profile.connectionId);
-  const panel = panels.findLast(item => item.viewType === 'unodeSettings')!;
+  return panels.findLast(item => item.viewType === 'unodeSettings')!;
+}
+
+async function keyAction(panel: RecordedPanel, profile: CustomGatewayProfileV1, action: 'saveProviderKey' | 'removeProviderKey', revision: number) {
   await settled(() => {
     expect(panel.webview.html).toMatch(new RegExp(`data-command="${action}" data-provider-action data-provider-revision="${revision}"`));
     expect(panel.webview.html).toContain(`provider:${profile.connectionId}`);
@@ -134,7 +139,7 @@ it('recovers from a custom gateway 401 on the next message with the same convers
   });
 
   host.overrides['vscode.window.showInputBox'] = vi.fn(async () => right);
-  await keyAction(replacement, 'saveProviderKey', 1);
+  await keyAction(await openGatewaySettings(replacement), replacement, 'saveProviderKey', 1);
   expect(metadata).toContain(`Bearer ${right}`);
   expect(calls).toHaveLength(1);
   expect(manager.get('stopped')?.status).toBe('stopped');
@@ -179,19 +184,51 @@ it('refuses the next custom gateway message without a key and recovers after Pas
 
   host.overrides['vscode.window.showWarningMessage'] = vi.fn(async (message: string) =>
     message.startsWith('Remove the stored key') ? 'Remove key' : undefined);
-  await keyAction(removal, 'removeProviderKey', 1);
-  await screen.send('While removed');
+  await keyAction(await openGatewaySettings(removal), removal, 'removeProviderKey', 1);
+  SettingsPanel.current?.dispose();
+
+  // A teammate's message reaches the backend through the inbox without the composer's key check.
+  manager['bus'].send('second', 'remove', 'ask.question', { instruction: 'A question from a teammate' });
   await settled(() => expect(replies('remove').join(' ')).toContain(
     `Custom gateway "${removal.displayName}" has no API key. In UnodeAi Settings > Providers, choose Paste key… on its card.`,
   ));
+
+  const page = screen.page();
+  const input = page.elements.get('input')!;
+  const send = page.elements.get('send')!;
+  const repair = page.elements.get('credentialRepair')!;
+  const draft = 'While removed';
+  await settled(() => expect(repair.hidden).toBe(false));
+  expect(send.disabled).toBe(true);
+  input.value = draft;
+  page.dispatchElementEvent(input, 'input', {});
+  await screen.sendBox();
+  page.dispatchElementEvent(input, 'keydown', { key: 'Enter', preventDefault() {} });
+  expect(page.elements.get('sendStatus')?.textContent).toBe('Add an API key to send this. Your draft is kept.');
   expect(calls).toHaveLength(1);
   expect(metadata).toEqual([]);
+  expect(input.value).toBe(draft);
+  expect(page.elements.get('credentialRepairText')?.textContent).toBe('Add an API key to send messages with Removal Gateway.');
 
+  const beforeOpen = panels.length;
+  host.overrides['vscode.commands.executeCommand'] = (name: string, ...args: unknown[]) =>
+    name === 'unode.openSettings' ? host.commands.get(name)?.(...args) : undefined;
+  try {
+    page.dispatchElementEvent(page.elements.get('credentialRepairAction')!, 'click');
+    await screen.pump();
+  } finally {
+    delete host.overrides['vscode.commands.executeCommand'];
+  }
+  const panel = panels.slice(beforeOpen).find(item => item.viewType === 'unodeSettings')!;
+  await panel.receive?.({ command: 'credentialDisplayReady' });
+  expect(panel.posted).toContainEqual({ command: 'focusProvider', providerId: removal.connectionId });
   host.overrides['vscode.window.showInputBox'] = vi.fn(async () => pasted);
-  await keyAction(removal, 'saveProviderKey', 2);
+  await keyAction(panel, removal, 'saveProviderKey', 2);
+  await settled(() => expect(send.disabled).toBe(false));
   expect(calls).toHaveLength(1);
-  await screen.send('After paste');
-  await settled(() => expect(replies('remove')).toContain('Reply to After paste'));
+  await screen.sendBox();
+  await settled(() => expect(replies('remove')).toContain(`Reply to ${draft}`));
+  expect(calls.map(call => latestUser(call.body))).toEqual(['Before removal', draft]);
   expect(calls.map(call => call.authorization)).toEqual([`Bearer ${removalKey}`, `Bearer ${pasted}`]);
   expect(calls[1].body.messages.some(message => textOf(message.content).includes('Reply to Before removal'))).toBe(true);
   expect(manager.getBackend('remove')).toBe(backend);

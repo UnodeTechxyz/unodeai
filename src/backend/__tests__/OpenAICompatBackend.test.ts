@@ -266,6 +266,36 @@ describe('turn credential', () => {
     expect(messages.filter(message => message.content === `[UnodeAi] ${notice}`)).toHaveLength(1);
   });
 
+  it.each([401, 200, 503])('settles a grant only from the request carrying it (HTTP %i)', async status => {
+    const notice = 'File access changed for this request.';
+    const receipt = vi.fn();
+    const fetch = vi.fn<FetchFn>(async () => reply());
+    fetch.mockImplementationOnce(async () => {
+      expect(await backend.steerNotice(notice, receipt)).toBe(true);
+      expect(receipt).not.toHaveBeenCalled();
+      return reply();
+    }).mockImplementationOnce(async (_url, init) => {
+      expect(init.body).toContain(notice);
+      expect(receipt).not.toHaveBeenCalled();
+      return status === 200 ? reply() : new Response('Synthetic refusal', { status });
+    });
+    if (status === 503) fetch.mockImplementationOnce(async (_url, init) => {
+      expect(init.body).toContain(notice);
+      expect(receipt).not.toHaveBeenCalled();
+      return reply();
+    });
+    const backend = new OpenAICompatBackend(makeConfig(), fetch, undefined, undefined, undefined, { maxRetries: 1, retryBaseMs: 0 });
+    await backend.start({ ROAM_API_KEY: first });
+
+    await send(backend, 'First task');
+    const delivered = status !== 401;
+    expect(receipt.mock.calls).toEqual(delivered ? [['delivered']] : []);
+    if (delivered) fetch.mockResolvedValueOnce(new Response('Synthetic later refusal', { status: 401 }));
+    await send(backend, 'Another request');
+    expect(receipt).toHaveBeenCalledTimes(delivered ? 1 : 0);
+    if (status === 401) expect(fetch.mock.calls.at(-1)![1].body).not.toContain(notice);
+  });
+
   it('prepares a newer credential route for a queued message when its turn starts', async () => {
     let revision = 1;
     let key = first;

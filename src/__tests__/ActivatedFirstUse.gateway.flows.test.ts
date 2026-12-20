@@ -125,11 +125,13 @@ beforeEach(async () => {
   keys.clear();
   chat.refresh();
   const findWorkbench = () => panels.find(panel => panel.viewType === ChatViewProvider.workbenchViewType);
-  await vi.waitFor(() => expect(findWorkbench()).toBeDefined());
+  await vi.waitFor(() => expect(findWorkbench()).toBeDefined(), { timeout: 10_000 });
   const workbench = findWorkbench();
   expect(workbench).toBeDefined();
   screen ??= recordedChatScreen(workbench!);
-  await pumpWhile(() => !action('paste-key', 'unode'), screen.pump);
+  await pumpWhile(() => !action('paste-key', 'unode') && !action('change-connection'), screen.pump, { deadlineMs: 10_000 });
+  if (!action('paste-key', 'unode')) await click(action('change-connection'));
+  await pumpWhile(() => !action('paste-key', 'unode'), screen.pump, { deadlineMs: 10_000 });
   commands.length = 0;
   openExternal.mockClear();
   httpCalls.length = 0;
@@ -144,9 +146,10 @@ afterEach(() => {
 
 it.each([
   ['unode', 'Unode', 'https://www.unodetech.xyz/register'],
-  ['roam', 'Roam', 'https://ai.weroam.xyz/login?lang=en'],
+  ['roam', 'Roam', 'https://ai.weroam.xyz/register?lang=en'],
 ])('opens the exact %s signup address and shows the paste card without waiting for the browser question', async (id, name, url) => {
-  const pasteTitle = `Paste your ${name} key`;
+  const pasteButton = () => transcript().find(node => node.type === 'button'
+    && node.textContent === `Paste ${name} key` && node.dataset.connectionId === id);
   let finishOpening!: (opened: boolean) => void;
   openExternal.mockReturnValueOnce(new Promise(resolve => { finishOpening = resolve; }));
   try {
@@ -154,14 +157,16 @@ it.each([
     expect(button).toBeDefined();
     page().dispatchElementEvent(button, 'click');
     page().dispatchElementEvent(button, 'click');
-    await pumpWhile(() => openExternal.mock.calls.length === 0, screen.pump);
+    await pumpWhile(() => openExternal.mock.calls.length === 0, screen.pump, { deadlineMs: 10_000 });
     expect(openExternal.mock.calls.map(([uri]) => uri.toString())).toEqual([url]);
-    await pumpWhile(() => !screen.transcript().includes(pasteTitle), screen.pump);
+    await pumpWhile(() => !pasteButton(), screen.pump, { deadlineMs: 10_000 });
+    expect(screen.transcript()).toContain(name);
   } finally {
     finishOpening(true);
   }
   await screen.pump();
-  expect(screen.transcript()).toContain(pasteTitle);
+  expect(pasteButton()).toBeDefined();
+  expect(screen.transcript()).toContain('The provider’s website is open.');
   expect(fetchGateway).not.toHaveBeenCalled();
 });
 
@@ -177,13 +182,13 @@ it.each([
   const prompt = vi.fn(async () => rejectedKey);
   host.overrides['vscode.window.showInputBox'] = prompt;
   await click(action('paste-key', 'unode'));
-  await pumpWhile(() => !transcript().some(node => node.className === 'fu-suggestion fu-choice'), screen.pump);
+  await pumpWhile(() => !action('choose-project'), screen.pump, { deadlineMs: 10_000 });
   expect(prompt).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ password: true }));
   expect(keys.get(secretStorageKey('UNODE_API_KEY'))).toBe(rejectedKey);
   expect(fetchGateway).not.toHaveBeenCalled();
   expect(chat.currentState().agents).toEqual([]);
 
-  await click(transcript().find(node => node.className === 'fu-suggestion fu-choice'));
+  await click(action('choose-project'));
   await pumpWhile(() => !action('start-team'), screen.pump);
   expect(screen.transcript()).toContain(FIRST_USE_SUGGESTIONS[0]);
   expect(fetchGateway).not.toHaveBeenCalled();

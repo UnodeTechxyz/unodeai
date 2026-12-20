@@ -95,7 +95,7 @@ describe('SettingsPanel default provider', () => {
     });
     await vi.waitFor(() => expect(state.panel.webview.html).toContain('Key: <span'));
     const html = state.panel.webview.html;
-    expect([...html.matchAll(/<p class="meta">(Key: .*?)(?: · |<\/p>)/g)].map((match) => match[1])).toEqual([
+    expect([...html.matchAll(/<span data-provider-key-status="[^"]+">(Key: .*?)<\/span>(?: · |<\/p>)/g)].map((match) => match[1])).toEqual([
       'Key: from your environment',
       'Key: <span class="provider-key-set">set</span>',
       'Key: not set',
@@ -559,6 +559,8 @@ describe('Providers result and refresh contract', () => {
     await vi.waitFor(() => expect(state.panel.webview.html).toContain('Command-line tools'));
     const html: string = state.panel.webview.html;
     expect(html.match(/<h3 title="Claude or Codex programs on this computer\.">Command-line tools<\/h3>/g)).toHaveLength(1);
+    expect(html.match(/<button[^>]*data-command="chooseExternalCli"[^>]*title="Choose from the programs on this computer\."[^>]*>Choose program…<\/button>/g))
+      .toHaveLength(2);
     expect(html).toContain('<strong>Status:</strong> ' + variant.status);
     expect(html).toContain(stateName === 'missing' ? '<strong>Program:</strong> not found' : '<code>/fixture/cli</code> (1.2.3)');
     expect(html).toContain('<details><summary>Details</summary>');

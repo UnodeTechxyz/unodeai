@@ -37,6 +37,142 @@ const vscodeMock = vi.hoisted(() => {
   };
 });
 
+describe('Agent Builder save bar', () => {
+  const render = () => renderAgentBuilderHtml({ cspSource: 'test:' } as never, view);
+  const click = (page: ReturnType<typeof bootWebviewScript>, selector: string, match: object = {}) => {
+    for (const listener of page.listeners.click ?? []) {
+      listener({ target: { closest: (candidate: string) => candidate === selector ? match : null } });
+    }
+  };
+
+  it('puts one Cancel and one filled Save beside the title in both modes', () => {
+    const newHtml = render();
+    const editHtml = renderAgentBuilderHtml({ cspSource: 'test:' } as never, {
+      ...view, mode: 'edit',
+      agent: { id: 'a', name: 'Review <team>', role: 'senior-dev', roleLabel: 'Developer', providerId: 'roam',
+        model: 'test-model', systemPrompt: 'Review it.', skillIds: [], playbooks: [], mcpServers: [] },
+    });
+    for (const html of [newHtml, editHtml]) {
+      const header = html.match(/<header class="topbar"[\s\S]*?<\/header>/)?.[0];
+      expect(header).toMatch(/<h1>[\s\S]*?data-command="cancel"[\s\S]*?class="btn primary"[^>]*id="saveButton"/);
+      expect(html.match(/data-command="cancel"/g)).toHaveLength(1);
+      expect(html.match(/id="saveButton"/g)).toHaveLength(1);
+    }
+    expect(newHtml).toContain('Build an Agent');
+    expect(editHtml).toContain('Edit Agent');
+    expect(editHtml).toContain('Review &lt;team&gt;');
+  });
+
+  it('keeps the tools notice and save alert together above the form', () => {
+    const header = render().match(/<header class="topbar"[\s\S]*?<\/header>/)?.[0];
+    expect(header).toMatch(/id="toolWidening" role="status"/);
+    expect(header).toMatch(/id="saveProblem" role="alert"/);
+  });
+
+  it('uses a wrapping theme-colored sticky bar with space for keyboard focus', () => {
+    const html = render();
+    expect(html).toMatch(/\.topbar\s*\{[^}]*position: sticky;[^}]*top: 0;[^}]*z-index: \d+;[^}]*background: var\(--vscode-editor-background\);[^}]*border-bottom:/);
+    expect(html).toMatch(/\.topbar-row\s*\{[^}]*flex-wrap: wrap/);
+    expect(html).toMatch(/\.topbar h1\s*\{[^}]*text-overflow: ellipsis/);
+    expect(html).toMatch(/scroll-padding-top:.*--save-bar-height/);
+    expect(html).toMatch(/\.btn:focus-visible\s*\{[^}]*--vscode-focusBorder/);
+  });
+
+  it('shows unsaved changes through the once-per-form dirty event and keeps Cancel wired', () => {
+    expect(render()).toMatch(/id="unsavedChanges" role="status" hidden>Unsaved changes/);
+    const page = bootWebviewScript(render());
+    for (const listener of page.listeners.input ?? []) listener({ target: { id: 'name' } });
+    for (const listener of page.listeners.input ?? []) listener({ target: { id: 'name' } });
+    expect(page.elements.get('unsavedChanges')?.hidden).toBe(false);
+    expect(page.postedMessages.filter((message) => (message as { command?: string }).command === 'formDirty')).toHaveLength(1);
+    click(page, 'button[data-command]', { dataset: { command: 'cancel' } });
+    expect(page.postedMessages.at(-1)).toEqual({ command: 'cancel' });
+  });
+
+  it.each([['Win32', 'ctrlKey', 'Ctrl+S'], ['MacIntel', 'metaKey', 'Cmd+S']])(
+    'saves from the focused %s webview once per key press and leaves other shortcuts alone',
+    (platform, modifier, label) => {
+      const page = bootWebviewScript(render(), { window: { navigator: { platform } } });
+      const button = page.elements.get('saveButton')!;
+      expect(button.title).toBe('Save (' + label + ')');
+      button.click = () => click(page, '#saveButton');
+      const key = (extra: object) => {
+        const preventDefault = vi.fn();
+        for (const listener of page.listeners.keydown ?? []) {
+          listener({ target: button, key: 's', [modifier]: true, preventDefault, stopPropagation() {}, ...extra });
+        }
+        return preventDefault;
+      };
+      click(page, '#saveButton');
+      const save = page.postedMessages.at(-1);
+      expect(save).toMatchObject({ command: 'save' });
+      expect(key({})).toHaveBeenCalledOnce();
+      expect(key({ repeat: true })).toHaveBeenCalledOnce();
+      expect(key({ shiftKey: true })).not.toHaveBeenCalled();
+      expect(key({ altKey: true })).not.toHaveBeenCalled();
+      expect(key({ defaultPrevented: true })).not.toHaveBeenCalled();
+      expect(key({ key: 'p' })).not.toHaveBeenCalled();
+      expect(page.postedMessages.filter((message) => (message as { command?: string }).command === 'save')).toEqual([save, save]);
+    },
+  );
+
+  it('uses the inline alert and still focuses the media selection on local validation failure', () => {
+    const page = bootWebviewScript(renderAgentBuilderHtml({ cspSource: 'test:' } as never, {
+      ...view, mediaModelsAvailable: true,
+    }), { focusModel: {}, initialValues: { media_imageGeneration: 'specified' } });
+    click(page, '#saveButton');
+    const field = page.elements.get('media_imageGeneration')!;
+    field.scrollIntoView = vi.fn();
+    click(page, '#saveButton');
+    expect(page.elements.get('saveProblem')?.textContent).toContain('Choose a connection and model.');
+    expect(page.activeElement()).toBe(field);
+    expect(field.scrollIntoView).toHaveBeenCalledWith({ block: 'start' });
+    expect(page.postedMessages).not.toContainEqual(expect.objectContaining({ command: 'save' }));
+  });
+
+  it('reports host validation and refusals in the bar, with field focus only for validation', async () => {
+    AgentBuilderPanel.current = undefined;
+    vscodeMock.panels.length = 0;
+    const save = vi.fn().mockResolvedValue({ ok: false, message: 'Keep current settings.' });
+    AgentBuilderPanel.createOrShow({} as never, {
+      getViewModel: async () => view, listModels: () => [], save, pickIcon: async () => undefined,
+      pickFolderAccessFolder: async () => undefined, resolveFolderAccessIssues: () => [],
+      openSkillLibrary() {}, addMcpServer() {},
+    });
+    try {
+      await vi.waitFor(() => expect(vscodeMock.panels[0]?.webview.html).toContain('id="saveButton"'), { timeout: 10_000 });
+      const panel = vscodeMock.panels[0];
+      const page = bootWebviewScript(panel.webview.html, { focusModel: {}, initialValues: {
+        name: 'Reviewer', role: 'senior-dev', provider: 'roam', model: 'test-model', systemPrompt: '',
+      } });
+      click(page, '#saveButton');
+      const field = page.elements.get('systemPrompt')!;
+      field.scrollIntoView = vi.fn();
+      const submit = async () => {
+        click(page, '#saveButton');
+        await panel.webview.messageHandler(page.postedMessages.at(-1));
+        const message = panel.webview.postMessage.mock.calls.at(-1)?.[0];
+        for (const listener of page.listeners.message ?? []) listener({ data: message });
+        return page.elements.get('saveProblem')?.textContent;
+      };
+      expect(await submit()).toContain('System prompt');
+      expect(save).not.toHaveBeenCalled();
+      expect(page.activeElement()).toBe(field);
+      expect(field.scrollIntoView).toHaveBeenCalledWith({ block: 'start' });
+
+      field.value = 'Review it.';
+      const button = page.elements.get('saveButton')!;
+      (button.focus as () => void)();
+      expect(await submit()).toContain('Keep current settings.');
+      expect(save).toHaveBeenCalledOnce();
+      expect(page.activeElement()).toBe(button);
+      expect(panel.dispose).not.toHaveBeenCalled();
+    } finally {
+      AgentBuilderPanel.current = undefined;
+    }
+  });
+});
+
 vi.mock('vscode', () => vscodeMock);
 
 import {
@@ -204,13 +340,14 @@ describe('the builder opens on the decisions that are the user\'s', () => {
     }
   });
 
-  it('reports actionable notices on the affected closed summary and has no auto-open path', () => {
+  it('reports actionable notices on closed summaries without opening disclosures until Save needs a field', () => {
     const source = html();
     for (const id of ['modelAdvancedSummary', 'folderAccessAdvancedSummary', 'mcpAdvancedSummary']) {
       expect(source).toContain(`id="${id}" role="status" hidden`);
     }
     expect(source).not.toContain('MutationObserver');
-    expect(source).not.toMatch(/\.open\s*=\s*true/);
+    const outsideSaveValidation = source.replace(/function showSaveProblem\([\s\S]*?\n    \}/, '');
+    expect(outsideSaveValidation).not.toMatch(/\.open\s*=\s*true/);
   });
 
   describe('actionable advanced badges', () => {
@@ -699,10 +836,15 @@ describe('renderAgentBuilderHtml', () => {
     const source = saved.match(/function syncToolWidening\(boxes\) \{[\s\S]*?\r?\n    \}\r?\n/)?.[0];
     expect(source).toBeTruthy();
     const notice = { hidden: true, textContent: '' };
-    const run = (savedTools: string[] | null, boxes: Array<{ checked: boolean; tools: string; id?: string }>) => {
+    const run = (savedTools: string[] | null, boxes: Array<{ checked: boolean; tools: string; id?: string; name?: string }>,
+      preference = '') => {
       new Function('byId', 'savedTools', 'initialSkillIds', 'roles', 'providers', `${source}\nreturn syncToolWidening;`)(
-        () => notice, savedTools, new Set(['architecture']), [], [])(
-        boxes.map((box) => ({ checked: box.checked, dataset: { capabilityId: box.id ?? 'architecture', capabilityTools: box.tools } })),
+        (id: string) => id === 'executePreference' ? { value: preference }
+          : id === 'role' ? { value: 'architect' } : notice,
+        savedTools, new Set(['architecture']), preference ? [{ id: 'architect', commandToolDefaults: { deniedTools: [] } }] : [], [])(
+        boxes.map((box) => ({ checked: box.checked, dataset: {
+          capabilityId: box.id ?? 'architecture', capabilityTools: box.tools, capabilityName: box.name ?? 'Testing',
+        } })),
       );
       return { ...notice };
     };
@@ -712,7 +854,7 @@ describe('renderAgentBuilderHtml', () => {
     // A capability ticked in this save names what it adds.
     expect(run(held, [{ checked: true, tools: architecture, id: 'testing' }])).toEqual({
       hidden: false,
-      textContent: 'Saving adds to this agent: Run commands. Untick the capability that grants it to keep the agent as it is.',
+      textContent: 'Saving also lets this agent run commands. To prevent this, untick “Testing”.',
     });
     // The capability the agent already had adds nothing, even if its shipped tools grew since (G1): the save keeps the list.
     expect(run(held, [{ checked: true, tools: architecture }])).toEqual({ hidden: true, textContent: '' });
@@ -721,7 +863,22 @@ describe('renderAgentBuilderHtml', () => {
     expect(run([...held, 'execute'], [{ checked: true, tools: architecture, id: 'testing' }])).toEqual({ hidden: true, textContent: '' });
     expect(run(null, [{ checked: true, tools: architecture, id: 'testing' }])).toEqual({ hidden: true, textContent: '' });
     // A saved list that is empty is still the agent's own: a newly ticked capability names everything it adds.
-    expect(run([], [{ checked: true, tools: 'read,write', id: 'testing' }]).textContent).toContain('Read files, Write files');
+    const documentation = { checked: true, tools: 'write', id: 'documentation', name: 'Documentation' };
+    const testing = { checked: true, tools: 'write,execute', id: 'testing', name: 'Testing' };
+    expect(run([], [documentation]).textContent)
+      .toBe('Saving also lets this agent write files. To prevent this, untick “Documentation”.');
+    expect(run(['execute'], [documentation, testing]).textContent)
+      .toBe('Saving also lets this agent write files. To prevent this, untick “Documentation” and “Testing”.');
+    expect(run([], [testing]).textContent)
+      .toBe('Saving also lets this agent write files and run commands. To prevent this, untick “Testing”.');
+    expect(run([], [documentation, testing]).textContent)
+      .toBe('Saving also lets this agent write files and run commands. To prevent this, untick “Documentation” and “Testing”.');
+    expect(run([], [documentation, { ...testing, checked: false }]).textContent)
+      .toBe('Saving also lets this agent write files. To prevent this, untick “Documentation”.');
+    expect(run([], [], 'template').textContent)
+      .toBe('Saving also lets this agent run commands. To prevent this, set Run commands to Off.');
+    expect(run([], [documentation], 'allow').textContent)
+      .toBe('Saving also lets this agent write files and run commands. To prevent this, untick “Documentation” and set Run commands to Off.');
   });
 
   it('never uses a blocking browser dialog — a VS Code webview stubs confirm/alert/prompt out', () => {

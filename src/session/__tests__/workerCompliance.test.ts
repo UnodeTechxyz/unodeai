@@ -226,9 +226,9 @@ describe('workerComplianceProtocol', () => {
     const builder = readFileSync(join(process.cwd(), 'src/views/AgentBuilderPanel.ts'), 'utf8');
     expect(builder).toContain('<h2>Tools</h2>');
     expect(builder).toContain('Resulting permissions: ');
-    // Under a capability the form writes them in lower case; its notice beside Save capitalises them.
+    // Under a capability and in its notice beside Save the form writes them in lower case.
     expect(builder).toMatch(/case 'write': return 'write files';\s+case 'execute': return 'run commands';/);
-    expect(builder).toMatch(/write: 'Write files', execute: 'Run commands'/);
+    expect(builder).toMatch(/write: 'write files', execute: 'run commands'/);
     // The Run commands control and its On choice, shown for a role that has command defaults: every shipped role,
     // which the form opens by the agent's template key. A Custom role has none.
     expect(builder).toContain('<label for="executePreference">Run commands</label>');

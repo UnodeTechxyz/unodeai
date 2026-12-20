@@ -359,10 +359,9 @@ jobs:
           vsix="$RUNNER_TEMP/canonical/unodeai-${GITHUB_REF_NAME#v}-bundled.vsix"
           node scripts/publish-frozen.mjs --file "$vsix" --sha256 "$ACCEPTED_SHA256" \
             --audit "$RUNNER_TEMP/release-audit.json" --run "$GITHUB_RUN_ID" --registry vsce --oidc
-      - name: Publish to Open VSX
+      - name: Publish to Open VSX using trusted publishing
         env:
           GITHUB_TOKEN: ${{ github.token }}
-          OVSX_PAT: ${{ secrets.OVSX_PAT }}
         run: |
           vsix="$RUNNER_TEMP/canonical/unodeai-${GITHUB_REF_NAME#v}-bundled.vsix"
           node scripts/publish-frozen.mjs --file "$vsix" --sha256 "$ACCEPTED_SHA256" \

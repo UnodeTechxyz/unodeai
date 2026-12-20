@@ -37,6 +37,7 @@ interface Generated { receipt: ImageGenerationReceipt; assetId: string; sha256: 
 export interface ImageGenerationPorts {
   connections: ImageConnectionRegistry;
   secret(name: string): Promise<string | undefined>;
+  environmentKeyAvailable?(name: string, agentId?: string): boolean;
   egress(connection: ImageConnection, signal: AbortSignal): Promise<void>;
   egressCurrent(connection: ImageConnection): boolean;
   fetch?: typeof fetch;
@@ -190,10 +191,16 @@ export class ImageGenerationHost {
         throw new ImageOperationFailure('image-size-refused-this-session');
       };
       checkSizeRefusal();
+      if (this.ports.environmentKeyAvailable?.(connection.secretName, connection.agentId)) {
+        const saved = await this.ports.secret(connection.secretName);
+        check();
+        if (!saved?.trim()) throw new ImageOperationFailure('image-key-environment-only');
+      }
       await this.ports.egress(connection, controller.signal); check();
       if (!this.ports.egressCurrent(connection)) throw new ImageOperationFailure('image-egress-disabled');
       const key = await this.ports.secret(connection.secretName); check();
-      if (!key?.trim()) throw new ImageOperationFailure('image-key-not-configured');
+      if (!key?.trim()) throw new ImageOperationFailure(this.ports.environmentKeyAvailable?.(connection.secretName, connection.agentId)
+        ? 'image-key-environment-only' : 'image-key-not-configured');
       if (!this.ports.egressCurrent(connection)) throw new ImageOperationFailure('image-egress-disabled');
       checkSizeRefusal();
       // Endpoint and key come from this exact captured connection. Never follow a redirect with the bearer.

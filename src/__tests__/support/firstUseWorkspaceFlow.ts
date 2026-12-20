@@ -51,7 +51,7 @@ export function firstUseWorkspaceFlow(host: ActivatedHost, withoutWorkspace: boo
   return {
     state: () => chat.currentState(),
     press,
-    chooseTask: (screen: ReturnType<typeof chatScreen>) => click(screen, button => button.className === 'fu-suggestion fu-choice'),
+    chooseTask: (screen: ReturnType<typeof chatScreen>) => click(screen, button => button.dataset.firstUseAction === 'choose-project'),
     assertCard,
     async open() {
       await pumpWhile(() => context.globalState.get(FIRST_USE_REVEAL_HANDLED_KEY) !== true, sidebar.pump);
@@ -81,7 +81,7 @@ export function firstUseWorkspaceFlow(host: ActivatedHost, withoutWorkspace: boo
       expect(teamReveals()).toEqual(withoutWorkspace ? [['unode.teamPanel.focus', { preserveFocus: true }]] : []);
       sidebar.setVisible(true);
       await sidebar.pump();
-      expect(sidebar.transcript()).toBe('Setup is open in the Workbench. Show Workbench');
+      expect(sidebar.transcript()).toBe('Setup is open in Workbench. Show Workbench');
 
       for (const screen of [workbench, sidebar]) {
         panel.setVisible(screen === workbench);
@@ -94,8 +94,10 @@ export function firstUseWorkspaceFlow(host: ActivatedHost, withoutWorkspace: boo
       return { workbench, sidebar, panel, teamReveals };
     },
     async checkCli(screen: ReturnType<typeof chatScreen>) {
+      await press(screen, 'change-connection');
+      await pumpWhile(() => chat.currentState().firstUse?.phase !== 'connect', screen.pump, { deadlineMs: 10_000 });
       await press(screen, 'connect', 'claude-cli');
-      expect(screen.transcript()).toContain('npm install -g @anthropic-ai/claude-code');
+      expect(screen.transcript()).toContain('Install Claude Code');
       await press(screen, 'check-program');
       await pumpWhile(() => !!chat.currentState().firstUse?.checking, screen.pump);
       expect(chat.currentState().firstUse?.repair?.title).toMatch(/did not find the Claude CLI/);

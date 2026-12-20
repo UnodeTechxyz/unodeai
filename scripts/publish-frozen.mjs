@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
 import { pathToFileURL } from 'node:url';
+import { PUBLIC_REPOSITORY } from './check-public-source-drop.mjs';
 import { verifyPublicRelease, verifyVsixHash } from './public-release.mjs';
 
 const PLAN = new URL('./mutation-ci-plan.json', import.meta.url);
@@ -12,6 +13,14 @@ const CLI = {
   ovsx: ['ovsx', 'bin', 'ovsx'],
   vsce: ['@vscode', 'vsce', 'vsce'],
 };
+const OIDC_KEYS = ['ACTIONS_ID_TOKEN_REQUEST_URL', 'ACTIONS_ID_TOKEN_REQUEST_TOKEN'];
+const RUNTIME_KEYS = ['PATH', 'SystemRoot', 'TMP', 'TEMP', 'TMPDIR'];
+
+function redactPublisherOutput(output, requestToken) {
+  return output.replaceAll(requestToken, '[redacted]')
+    .replace(/(?<![\w-])eyJ[\w-]*\.[\w-]+\.[\w-]*/g, '[redacted]')
+    .replace(/([?&](?:[\w-]+[_-])?token=)[^&#\s"'<>]+/gi, '$1[redacted]');
+}
 
 export async function publishFrozen(argv, {
   env = process.env, root = process.cwd(), fetchImpl, log = console.log, launch = spawnSync,
@@ -31,15 +40,8 @@ export async function publishFrozen(argv, {
   const hash = verifyVsixHash(bytes, expected);
   log('Verified SHA-256 ' + hash + ' (' + bytes.length + ' bytes).');
 
-  const cli = join(root, 'node_modules', ...CLI[args.registry]);
-  if (args.oidc) {
-    const help = launch(process.execPath, [cli, 'publish', '--help'], { cwd: root, env, encoding: 'utf8', windowsHide: true });
-    if (help.status !== 0 || !/^\s+--oidc\s/m.test(help.stdout)) {
-      throw new Error('Upgrade @vscode/vsce to a version that supports publish --oidc (4.1.1 or later).');
-    }
-  }
-
-  if (args['dry-run'] && !args.audit && !args.run) {
+  const dryRun = args['dry-run'];
+  if (dryRun && !args.audit && !args.run) {
     log('dry run: verified only the hash; no credentials or network used.');
     return;
   }
@@ -47,6 +49,31 @@ export async function publishFrozen(argv, {
   const inActions = env.GITHUB_ACTIONS === 'true';
   if (inActions && (env.GITHUB_REF_PROTECTED !== 'true' || args.run !== env.GITHUB_RUN_ID)) {
     throw new Error('Use the protected tag run that scheduled this publish job.');
+  }
+  const cli = join(root, 'node_modules', ...CLI[args.registry]);
+  let publisherEnv;
+  if (!dryRun) {
+    if (!inActions || env.GITHUB_REPOSITORY !== PUBLIC_REPOSITORY || env.GITHUB_REF_TYPE !== 'tag') {
+      throw new Error('Publish from the protected public release tag in GitHub Actions.');
+    }
+    if (args.registry === 'vsce' && !args.oidc) {
+      throw new Error('Use --oidc to publish to Visual Studio Marketplace.');
+    }
+    if (OIDC_KEYS.some((key) => !env[key]?.trim())) {
+      throw new Error('GitHub did not provide a publishing identity. Check the release job’s id-token permission.');
+    }
+    const runtimeEnv = Object.fromEntries(RUNTIME_KEYS.filter((key) => env[key] !== undefined).map((key) => [key, env[key]]));
+    if (args.oidc) {
+      const help = launch(process.execPath, [cli, 'publish', '--help'], {
+        cwd: root, env: runtimeEnv, encoding: 'utf8', windowsHide: true,
+      });
+      if (help.status !== 0 || !/^\s+--oidc\s/m.test(help.stdout)) {
+        throw new Error('Use @vscode/vsce 4.1.1 or later to publish with --oidc.');
+      }
+    }
+    // Registry options and stored credentials in the parent environment must never override OIDC.
+    publisherEnv = { ...runtimeEnv, GITHUB_ACTIONS: 'true' };
+    for (const key of OIDC_KEYS) publisherEnv[key] = env[key];
   }
   const audit = JSON.parse(readFileSync(args.audit, 'utf8'));
   const plan = JSON.parse(readFileSync(PLAN, 'utf8'));
@@ -58,21 +85,29 @@ export async function publishFrozen(argv, {
     throw new Error('Release receipt differs from the triggering public tag.');
   }
   log(JSON.stringify(receipt));
-  if (args['dry-run']) {
+  if (dryRun) {
     log('dry run: verified the release evidence. No registry credentials or upload used.');
     return receipt;
   }
-  if (args.registry === 'vsce' && inActions && !args.oidc) throw new Error('Marketplace publishing in Actions requires --oidc.');
-  if (args.registry === 'ovsx' && !env.OVSX_PAT?.trim()) throw new Error('Set OVSX_PAT in the approved release environment.');
-
   // Publish the bytes we verified, even if the caller's file changes during verification.
   const staging = mkdtempSync(join(tmpdir(), 'unode-publish-'));
   try {
     const file = join(staging, receipt.file);
     writeFileSync(file, bytes, { flag: 'wx', mode: 0o600 });
-    const flags = args.registry === 'ovsx' ? [file] : ['--packagePath', file, ...(args.oidc ? ['--oidc'] : [])];
-    const result = launch(process.execPath, [cli, 'publish', ...flags], { cwd: root, env, stdio: 'inherit', windowsHide: true });
-    if (result.status !== 0) throw new Error(args.registry + ' publish failed. Check the registry before retrying.');
+    const flags = args.registry === 'ovsx' ? ['--trusted-publishing', file] : ['--packagePath', file, '--oidc'];
+    const result = launch(process.execPath, [cli, 'publish', ...flags], {
+      cwd: root, env: publisherEnv, stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8', windowsHide: true,
+    });
+    const diagnostics = [result.stdout, result.stderr];
+    if (result.error) diagnostics.push('Publisher spawn error: ' + result.error.message);
+    if (result.signal) diagnostics.push('Publisher terminated by ' + result.signal + '.');
+    for (const output of diagnostics) {
+      if (output?.trim()) log(redactPublisherOutput(output, publisherEnv.ACTIONS_ID_TOKEN_REQUEST_TOKEN).trimEnd());
+    }
+    if (result.status !== 0 || result.error || result.signal) {
+      const registry = args.registry === 'ovsx' ? 'Open VSX' : 'Visual Studio Marketplace';
+      throw new Error(registry + ' publish failed. Check the registry before retrying.');
+    }
     log('Published the verified VSIX at SHA-256 ' + hash + '.');
     return receipt;
   } finally {

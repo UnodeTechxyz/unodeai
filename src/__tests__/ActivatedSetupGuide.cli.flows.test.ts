@@ -207,22 +207,26 @@ describe.runIf(process.platform === 'win32')('v0.9.106 setup guide readiness at 
       screen.page().dispatchElementEvent(actionButton(action, id), 'click');
       await screen.pump();
     };
+    await press('change-connection');
+    await pumpWhile(() => !actionButton('connect', 'claude-cli'), screen.pump, { deadlineMs: 10_000 });
     await pumpWhile(() => !actionButton('connect', 'claude-cli'), () => screen.pump());
     expect(actionButton('connect', 'claude-cli').children).toContainEqual(expect.objectContaining({ textContent: 'Found' }));
     const starts = cli.starts.length;
     await screen.pump();
     expect(cli.starts).toHaveLength(starts);
     await press('connect', 'claude-cli');
-    await pumpWhile(() => !screen.transcript().includes('The Claude CLI is not signed in'), () => screen.pump());
+    await pumpWhile(() => !screen.transcript().includes('Claude Code Sign in to continue.'), () => screen.pump(), { deadlineMs: 10_000 });
+    expect(actionButton('choose-program')).toBeUndefined();
     expect(cli.starts.slice(starts)).toEqual([['--version'], ['auth', 'status', '--json']]);
     const terminalsBefore = terminals.length;
     await press('repair');
     await pumpWhile(() => terminals.length === terminalsBefore, () => screen.pump());
     expect(terminals.at(-1)).toEqual({ name: 'UnodeAi — Claude CLI', shown: 1, sent: [['claude auth login', false]] });
-    await pumpWhile(() => actionButton('repair')?.textContent !== 'Check again', () => screen.pump());
+    await pumpWhile(() => !screen.transcript().includes('Run the sign-in command in the terminal'), () => screen.pump(), { deadlineMs: 10_000 });
+    expect(actionButton('check-program').className).toBe('fu-button');
     expect(cli.starts.length).toBe(starts + 2);
     signedIn(true);
-    await press('repair');
+    await press('check-program');
     await pumpWhile(() => chatProvider.currentState().firstUse?.phase !== 'task', () => screen.pump());
     expect(cli.starts.slice(starts + 2)).toEqual([['--version'], ['auth', 'status', '--json']]);
     expect(record()).toMatchObject({ step: 'task', connectionId: 'claude-cli' });
@@ -418,10 +422,10 @@ it.each(['claude-cli', 'codex-cli'] as const)('first use admits a task on a sign
   const nodes = () => descendants(screen.page().elements.get('transcript'));
   const action = (name: string, connection?: string) => nodes().find(node =>
     node.dataset?.firstUseAction === name && (!connection || node.dataset.connectionId === connection));
-  if (record()?.step) {
+  if (chatProvider.currentState().firstUse?.phase !== 'connect') {
     await pumpWhile(() => !action('change-connection'), () => screen.pump());
     screen.page().dispatchElementEvent(action('change-connection'), 'click');
-    await pumpWhile(() => record()?.step, () => screen.pump());
+    await pumpWhile(() => record()?.step !== 'connect', screen.pump, { deadlineMs: 10_000 });
   }
   if (id === 'claude-cli') {
     signedIn(true);
@@ -435,7 +439,7 @@ it.each(['claude-cli', 'codex-cli'] as const)('first use admits a task on a sign
     await config().update('codexCliPath', exe);
   }
   for (const listener of configListeners) listener({ affectsConfiguration: (section: string) => section === 'unode' || section.endsWith('CliPath') });
-  await pumpWhile(() => !action('connect', id)?.children.some((node: any) => node.textContent === 'Found'), () => screen.pump());
+  await pumpWhile(() => !action('connect', id)?.children.some((node: any) => ['Found', 'Ready'].includes(node.textContent)), () => screen.pump(), { deadlineMs: 10_000 });
   let clicks = 0;
   const click = (button: any) => { expect(button).toBeDefined(); clicks++; screen.page().dispatchElementEvent(button, 'click'); };
   click(action('connect', id));

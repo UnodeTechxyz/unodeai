@@ -309,6 +309,27 @@ describe('host public search', () => {
     }
   });
 
+  it('Environment-only key explains saved-key requirement for paid web search', async () => {
+    let key: string | undefined;
+    let environment = 'OTHER_API_KEY';
+    const f = fixture({ secret: async () => key, environmentKeyAvailable: name => name === environment, policy: () => 'ask' });
+    const tools = new WorkspaceTools(process.cwd(), new Set(['read']), 'researcher');
+    tools.setWebSearch({ host: f.host, turnId: () => 'turn' });
+    const search = () => tools.run('web_search', { query: 'synthetic query' });
+    try {
+      expect((await search()).output).not.toContain('saved in UnodeAi');
+      environment = 'UNODE_API_KEY';
+      expect(await search()).toMatchObject({ status: 'refused', output: expect.stringContaining('Paid web search needs a Unode API key saved in UnodeAi.') });
+      expect(f.ports.approve).not.toHaveBeenCalled();
+      expect(f.ports.fetch).not.toHaveBeenCalled();
+      key = 'saved-fixture';
+      expect((await search()).status).toBe('success');
+      key = undefined;
+      expect((await search()).output).toContain('saved in UnodeAi');
+      expect(f.ports.fetch).toHaveBeenCalledTimes(1);
+    } finally { tools.retire(); }
+  });
+
   it('keeps the call-limit and missing-key guidance in the model-facing tool refusal', async () => {
     const f = fixture();
     const tools = new WorkspaceTools(process.cwd(), new Set(['read']), 'researcher');

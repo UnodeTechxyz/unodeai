@@ -53,15 +53,16 @@ async function fixture(options: Parameters<typeof saveHost>[0] = {}) {
   const connections = new ImageConnectionRegistry(() => registry, () => selected, agentId => agentId === 'dev' ? mediaChoice : undefined);
   const transport = vi.fn<typeof fetch>(async () => new Response(JSON.stringify({ data: [{ b64_json: png.toString('base64') }],
     usage: { input_tokens: 10, output_tokens: 20, input_tokens_details: { text_tokens: 10, image_tokens: 0, cached_tokens: 0 } } }), { headers: { 'x-request-id': 'req-fixture' } }));
-  const secret = vi.fn(async () => 'fixture-secret-never-in-receipt');
+  const secret = vi.fn(async (): Promise<string | undefined> => 'fixture-secret-never-in-receipt');
+  const environmentKeyAvailable = vi.fn((_name: string, _agentId?: string) => false);
   const preview = vi.fn();
   let usage: ImageGenerationPorts['usage'];
   const egress = vi.fn(async () => {});
-  const host = new ImageGenerationHost(h.assets, { connections, secret, egress, egressCurrent: () => granted, fetch: transport, preview,
+  const host = new ImageGenerationHost(h.assets, { connections, secret, environmentKeyAvailable, egress, egressCurrent: () => granted, fetch: transport, preview,
     usage: (agentId, attemptId) => usage?.(agentId, attemptId) });
   tools.setImageGeneration(host); tools.setPresentationRenderer(renderer);
   cleanup.push(() => h.assets.dispose(), () => { tools.retire(); host.dispose(); connections.dispose(); });
-  return { h, tools, host, connections, transport, secret, preview, egress,
+  return { h, tools, host, connections, transport, secret, preview, egress, environmentKeyAvailable,
     setUsage(port: ImageGenerationPorts['usage']) { usage = port; },
     changeEndpoint(endpoint: string, revision = 2) { registry = profile(endpoint, revision); connections.invalidate('custom:image-test'); },
     memberChoice(choice: MediaSelection) { mediaChoice = choice; connections.invalidateMember('dev'); },
@@ -69,6 +70,23 @@ async function fixture(options: Parameters<typeof saveHost>[0] = {}) {
     revoke() { granted = false; connections.invalidate('custom:image-test'); },
   };
 }
+it('Environment-only key explains saved-key requirement for image generation', async () => {
+  const f = await fixture();
+  f.secret.mockResolvedValue(undefined);
+  const generate = () => f.tools.run('generate_image', { prompt: 'Synthetic diagram' });
+  expect((await generate()).output).not.toContain('saved in UnodeAi');
+  const egressBefore = f.egress.mock.calls.length;
+  f.environmentKeyAvailable.mockImplementation((name, agentId) => name === 'image-test-key' && agentId === 'dev');
+  expect((await generate()).output).toContain('This image model needs an API key saved in UnodeAi.');
+  expect(f.egress).toHaveBeenCalledTimes(egressBefore);
+  expect(f.transport).not.toHaveBeenCalled();
+  f.secret.mockResolvedValue('saved-fixture');
+  expect((await generate()).status).toBe('success');
+  f.secret.mockResolvedValue(undefined);
+  expect((await generate()).output).toContain('saved in UnodeAi');
+  expect(f.transport).toHaveBeenCalledTimes(1);
+});
+
 it('uses separate image models per member and aborts only the member whose selection changes', async () => {
   const f = await fixture();
   f.memberChoice({ connectionId: 'unode', modelId: 'gpt-image-2' });

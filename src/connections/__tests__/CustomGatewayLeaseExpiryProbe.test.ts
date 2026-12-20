@@ -55,8 +55,8 @@ async function fixture() {
     storageDir: directory,
     secrets,
     clock,
-    // Keep the production 30,000ms lease; shorten only the acquisition timeout.
-    acquireTimeoutMs: 100,
+    // The fixture advances lease expiry itself. Give real filesystem I/O time to complete on loaded runners.
+    acquireTimeoutMs: 5_000,
     retryDelayMs: 5,
   };
   const lock = async () => parseCustomGatewayLock(await fs.readFile(path.join(directory, CUSTOM_GATEWAY_LOCK_FILE_NAME), 'utf8'));
@@ -132,8 +132,13 @@ function watchReload(f: Fixture) {
   };
 }
 
-async function assertCommitted(f: Fixture, revision: number) {
-  const identity = await f.entered.promise;
+type SaveOperation = ReturnType<CustomGatewayProfileStore['add']>;
+
+async function assertCommitted(f: Fixture, saving: SaveOperation, revision: number) {
+  const identity = await Promise.race([
+    f.entered.promise,
+    saving.then(() => { throw new Error('Save finished before the coefficient prompt was reached'); }),
+  ]);
   await expect(f.lock()).rejects.toMatchObject({ code: 'ENOENT' });
   const registry = await f.registry();
   expect(registry.operation).toBeUndefined();
@@ -146,7 +151,7 @@ async function assertCommitted(f: Fixture, revision: number) {
   return identity;
 }
 
-async function finish(f: Fixture, saving: Promise<Awaited<ReturnType<CustomGatewayProfileStore['add']>>>, revision: number, identity: Awaited<Fixture['entered']['promise']>) {
+async function finish(f: Fixture, saving: SaveOperation, revision: number, identity: Awaited<Fixture['entered']['promise']>) {
   f.resume.resolve();
   f.refreshResume.resolve();
   const saved = await saving;
@@ -167,9 +172,8 @@ describe('custom gateway lease release regressions', () => {
       const f = await fixture();
       const watcher = variant !== 'B' ? watchReload(f) : undefined;
       const saving = f.store.add(addInput);
-      void saving.catch(() => undefined);
       try {
-        const identity = await assertCommitted(f, 1);
+        const identity = await assertCommitted(f, saving, 1);
         if (watcher) {
           const loaded = await watcher.first;
           expect(loaded.error).toBeUndefined();
@@ -200,9 +204,8 @@ describe('custom gateway lease release regressions', () => {
     const saving = f.store.replaceApiKey({
       expectedRegistryRevision: 1, expectedProfileRevision: 1, connectionId: original.connectionId, apiKey: addInput.apiKey,
     });
-    void saving.catch(() => undefined);
     try {
-      const identity = await assertCommitted(f, 2);
+      const identity = await assertCommitted(f, saving, 2);
       expect(identity.connectionId).toBe(original.connectionId);
       expect(identity.secretName).not.toBe(original.secretRef);
       expect(await f.secrets.has(original.secretRef!)).toBe(false);
@@ -218,9 +221,8 @@ describe('custom gateway lease release regressions', () => {
   it('a deferred credential refresh also leaves the registry free after lease expiry', async () => {
     const f = await fixture();
     const saving = f.store.add(addInput);
-    void saving.catch(() => undefined);
     try {
-      const identity = await assertCommitted(f, 1);
+      const identity = await assertCommitted(f, saving, 1);
       f.resume.resolve();
       await Promise.resolve();
       await Promise.resolve();
@@ -237,9 +239,8 @@ describe('custom gateway lease release regressions', () => {
   it('a later writer may replace the same committed gateway while the first coefficient is pending', async () => {
     const f = await fixture();
     const saving = f.store.add(addInput);
-    void saving.catch(() => undefined);
     try {
-      const identity = await assertCommitted(f, 1);
+      const identity = await assertCommitted(f, saving, 1);
       const contender = new CustomGatewayProfileStore(f.options);
       const later = await contender.replaceApiKey({
         expectedRegistryRevision: 1,

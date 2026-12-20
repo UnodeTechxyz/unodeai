@@ -17,22 +17,15 @@ const impossibleHash = '0'.repeat(64);
 
 try {
   writeFileSync(fixture, 'this is intentionally not a valid VSIX; the hash guard runs before upload');
-  const result = spawnSync(process.execPath, [
-    frozenPublisher,
-    '--file', fixture,
-    '--sha256', impossibleHash,
-    '--registry', 'ovsx',
-    '--dry-run',
-  ], { cwd: root, encoding: 'utf8' });
-  const output = `${result.stdout ?? ''}${result.stderr ?? ''}`;
-
-  if (result.status === 0) {
-    throw new Error('planted mismatched hash unexpectedly succeeded.');
+  for (const flags of [['--registry', 'ovsx'], ['--registry', 'vsce', '--oidc']]) {
+    const result = spawnSync(process.execPath, [
+      frozenPublisher, '--file', fixture, '--sha256', impossibleHash, ...flags,
+    ], { cwd: fixtureDir, env: {}, encoding: 'utf8', windowsHide: true });
+    if (result.status !== 1 || !result.stderr.includes('SHA-256 MISMATCH')) {
+      throw new Error(`Expected ${flags[1]} to refuse the mismatched hash.\n${result.stderr ?? ''}`);
+    }
   }
-  if (!output.includes('SHA-256 MISMATCH') || output.includes('would run:')) {
-    throw new Error(`mismatched hash did not fail closed before upload:\n${output}`);
-  }
-  console.log('OK: planted SHA-256 mismatch was refused before any upload path was reached.');
+  console.log('OK: both publish commands refused the planted SHA-256 mismatch.');
 } finally {
   rmSync(fixtureDir, { recursive: true, force: true });
 }

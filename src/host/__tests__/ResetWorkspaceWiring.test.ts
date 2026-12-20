@@ -12,6 +12,12 @@ function fixture(choice: string, fails = false) {
     vscode: { window: { showWarningMessage: vi.fn(async () => choice) }, commands: { executeCommand: vi.fn(async () => { steps.push('reload'); }) } },
     sessionManager: { getAll: () => [{ config: { id: 'worker' } }], remove: vi.fn(async () => { steps.push('remove'); }) },
     messageSaveTimer: undefined, runSaveTimer: undefined,
+    extensionContext: { globalState: {} },
+    firstUseDeps: vi.fn(),
+    firstUseController: { retire: vi.fn(async () => { steps.push('retire first use'); }) },
+    FirstUseController: class {
+      async rosterLoaded() { steps.push('restore first use'); }
+    },
     chatDraftMirror: { retire: vi.fn(async () => { steps.push('retire'); }) },
     persistence: { cancelOrdinaryPersistence: vi.fn(() => { steps.push('cancel'); }), resetWorkspaceState: vi.fn(async () => { steps.push('reset'); }), deleteTeamFile: vi.fn(async () => {
       steps.push('delete'); if (fails) throw new Error('private-error-canary');
@@ -31,15 +37,29 @@ function fixture(choice: string, fails = false) {
 describe('actual reset command partial-failure truth', () => {
   it('reports what was cleared and what was not; never reloads into an undeleted team or clears keys after refusal', async () => {
     const { host, steps, run } = fixture('Reset + clear built-in API keys', true); await run();
-    expect(steps).toEqual(['cancel', 'remove', 'retire', 'reset', 'clear unode.firstUse.v1=undefined', 'delete', 'notice']);
+    expect(steps).toEqual(['retire first use', 'cancel', 'remove', 'retire', 'reset',
+      'clear unode.firstUse.v1=undefined', 'delete', 'restore first use', 'notice']);
     expect(host.showResultNotice).toHaveBeenCalledExactlyOnceWith('error', expect.stringContaining('The window stayed open and API keys are still stored.'));
     expect(host.showResultNotice.mock.calls[0].join(' ')).not.toContain('private-error-canary');
     expect(host.outputChannel.error).toHaveBeenCalledWith(expect.stringContaining('private-error-canary'));
     expect(host.vscode.commands.executeCommand).not.toHaveBeenCalled(); expect(host.secrets.delete).not.toHaveBeenCalled();
   });
+  it('restores a live first-use controller when resetting persisted state fails before team deletion', async () => {
+    const { host, steps, run } = fixture('Reset');
+    const retired = host.firstUseController;
+    const failure = new Error('reset failed before deleting team');
+    host.persistence.resetWorkspaceState.mockRejectedValueOnce(failure);
+    await expect(run()).rejects.toBe(failure);
+    expect(retired.retire).toHaveBeenCalledOnce();
+    expect(host.firstUseController).toBeInstanceOf(host.FirstUseController);
+    expect(steps).toContain('restore first use');
+    expect(host.persistence.deleteTeamFile).not.toHaveBeenCalled();
+    expect(host.vscode.commands.executeCommand).not.toHaveBeenCalled();
+  });
   it('retains the successful reset/key/reload order and never deletes custom gateway keys', async () => {
     const { host, steps, run } = fixture('Reset + clear built-in API keys'); await run();
-    expect(steps).toEqual(['cancel', 'remove', 'retire', 'reset', 'clear unode.firstUse.v1=undefined', 'delete', 'key', 'reload']);
+    expect(steps).toEqual(['retire first use', 'cancel', 'remove', 'retire', 'reset',
+      'clear unode.firstUse.v1=undefined', 'delete', 'key', 'reload']);
     expect(host.vscode.window.showWarningMessage).toHaveBeenCalledWith(expect.stringContaining('permanently deletes .unode/team.json'), { modal: true }, 'Keep current workspace', 'Reset', 'Reset + clear built-in API keys');
     expect(host.secrets.delete).toHaveBeenCalledExactlyOnceWith('API_KEY'); expect(host.showResultNotice).not.toHaveBeenCalled();
   });

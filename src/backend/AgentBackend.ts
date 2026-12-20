@@ -644,11 +644,10 @@ export interface AgentBackend {
   unreadSteers?(): string[];
 
   /**
-   * v0.9.100: put a host notice into the CURRENT turn. True only when the backend has confirmed that this turn will
-   * still read it. A refusal is an answer, not a turn error. Absent for Claude: a written packet is not proof that a
-   * notice was read (v0.9.103 leaves that to its own slice).
+   * Put a host notice into the current turn. The boolean reports admission. A grant receipt distinguishes
+   * delivery from server acceptance. A refusal is an answer, and leaves the turn running.
    */
-  steerNotice?(text: string): Promise<boolean>;
+  steerNotice?(text: string, grantReceipt?: (status: 'delivered' | 'accepted') => void): Promise<boolean>;
 
   /** Switch the model used for subsequent turns (tier hot-swap / fallback escalation). The running
    *  backend holds its own config copy, so SessionManager must push the change here, not just into

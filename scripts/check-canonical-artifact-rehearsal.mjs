@@ -4,7 +4,7 @@
  *
  * A person downloads the Ubuntu-built VSIX, compares its SHA-256 with the value CI recorded, and
  * invokes publish:frozen --dry-run first. This test proves that the existing frozen verifier accepts
- * that preflight without resolving .ovsx-pat / OVSX_PAT / a registry CLI, and still refuses a mismatch.
+ * that preflight for either registry with an empty environment and no registry CLI in the fixture.
  *--------------------------------------------------------------------------------------------*/
 
 import { spawnSync } from 'node:child_process';
@@ -19,18 +19,18 @@ const fixture = join(fixtureDir, 'downloaded-from-ci.vsix');
 const frozenPublisher = join(root, 'scripts', 'publish-frozen.mjs');
 const fixtureBytes = 'synthetic downloaded VSIX bytes - no archive is needed before hash verification';
 
-function run(expectedHash) {
+function run(expectedHash, flags) {
   return spawnSync(process.execPath, [
     frozenPublisher,
     '--file', fixture,
     '--sha256', expectedHash,
-    '--registry', 'ovsx',
+    ...flags,
     '--dry-run',
   ], {
-    // The isolated cwd contains no .ovsx-pat. A successful preflight must not need a credential.
     cwd: fixtureDir,
     encoding: 'utf8',
-    env: { ...process.env, OVSX_PAT: '' },
+    env: {},
+    windowsHide: true,
   });
 }
 
@@ -38,21 +38,15 @@ try {
   writeFileSync(fixture, fixtureBytes);
   const expected = createHash('sha256').update(fixtureBytes).digest('hex');
 
-  const accepted = run(expected);
-  const acceptedOutput = `${accepted.stdout ?? ''}${accepted.stderr ?? ''}`;
-  if (accepted.status !== 0
-    || !acceptedOutput.includes('dry run: verified only')
-    || acceptedOutput.includes('would run:')
-    || acceptedOutput.includes('no Open VSX token')) {
-    throw new Error(`canonical artifact preflight was not credential-free:\n${acceptedOutput}`);
-  }
-
-  const rejected = run('0'.repeat(64));
-  const rejectedOutput = `${rejected.stdout ?? ''}${rejected.stderr ?? ''}`;
-  if (rejected.status === 0
-    || !rejectedOutput.includes('SHA-256 MISMATCH')
-    || rejectedOutput.includes('would run:')) {
-    throw new Error(`canonical artifact mismatch did not fail closed before any upload path:\n${rejectedOutput}`);
+  for (const flags of [['--registry', 'ovsx'], ['--registry', 'vsce', '--oidc']]) {
+    const accepted = run(expected, flags);
+    if (accepted.status !== 0 || !accepted.stdout.includes('dry run: verified only')) {
+      throw new Error(`Expected ${flags[1]} to verify the hash offline.\n${accepted.stderr ?? ''}`);
+    }
+    const rejected = run('0'.repeat(64), flags);
+    if (rejected.status !== 1 || !rejected.stderr.includes('SHA-256 MISMATCH')) {
+      throw new Error(`Expected ${flags[1]} to refuse the mismatched hash.\n${rejected.stderr ?? ''}`);
+    }
   }
 
   console.log('OK: a CI-artifact dry run needs no publish credential and a planted mismatch is refused.');

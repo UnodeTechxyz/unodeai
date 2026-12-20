@@ -8,7 +8,8 @@ import {
 
 const host = await vi.hoisted(async () => (await import('./support/activatedVscode')).createActivatedHost());
 vi.mock('vscode', async () => (await import('./support/activatedVscode')).activatedVscodeModule(host));
-vi.setConfig({ hookTimeout: 60_000 });
+// The running request waits for the refusal, the grant receipt, and the retried read.
+vi.setConfig({ testTimeout: 60_000, hookTimeout: 60_000 });
 
 let screen: ReturnType<typeof chatScreen>;
 installActivatedExtension(host, (ready) => { screen = ready.screen; });

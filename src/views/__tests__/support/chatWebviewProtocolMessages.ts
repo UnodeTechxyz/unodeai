@@ -1,6 +1,7 @@
 export const validWebviewMessages: Record<string, Record<string, unknown>> = {
   copyChatText: { command: 'copyChatText', page: 'page-1', id: 1, text: 'Rendered report' },
   voiceStart: { command: 'voiceStart', attempt: 1, agentId: 'agent-1', generation: '12345678-1234-1234-1234-123456789abc' },
+  voiceKeySettings: { command: 'voiceKeySettings', generation: '12345678-1234-1234-1234-123456789abc' },
   voiceVisible: { command: 'voiceVisible', generation: '12345678-1234-1234-1234-123456789abc' },
   voiceHeartbeat: { command: 'voiceHeartbeat', generation: '12345678-1234-1234-1234-123456789abc', sessionId: '12345678-1234-1234-1234-123456789abc' },
   voiceStop: { command: 'voiceStop', generation: '12345678-1234-1234-1234-123456789abc', sessionId: '12345678-1234-1234-1234-123456789abc' },
@@ -54,6 +55,7 @@ const tooLong = (length: number) => 'x'.repeat(length + 1);
 export const malformedWebviewMessages: Record<string, Record<string, unknown>> = {
   copyChatText: { ...validWebviewMessages.copyChatText, text: ['not text'] },
   voiceStart: { ...validWebviewMessages.voiceStart, audio: 'not allowed' },
+  voiceKeySettings: { ...validWebviewMessages.voiceKeySettings, providerId: 'untrusted-provider' },
   voiceVisible: { ...validWebviewMessages.voiceVisible, audio: 'not allowed' },
   voiceHeartbeat: { ...validWebviewMessages.voiceHeartbeat, audio: 'not allowed' },
   voiceStop: { ...validWebviewMessages.voiceStop, audio: 'not allowed' },

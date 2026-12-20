@@ -38,6 +38,19 @@ import { contributedSettingProperties } from '../../settings/contributedSettings
 
 const MODELS = ['claude-opus-4-8', 'gpt-5-codex', 'codex-cli-default', 'Claude/../gpt', 'ＡＡ'];
 
+it('distinguishes an existing custom gateway called OpenAI without changing its route identity', () => {
+  const resolver = customGatewayResolver({ displayName: 'OpenAI' });
+  expect(resolver.connectionProfile('openai')).toMatchObject({
+    apiKeySecretName: 'OPENAI_API_KEY',
+    presentation: { displayName: 'OpenAI', endpointDefault: 'https://api.openai.com/v1' },
+  });
+  expect(resolver.connectionProfile(CUSTOM_GATEWAY_ID)).toMatchObject({
+    id: CUSTOM_GATEWAY_ID,
+    apiKeySecretName: CUSTOM_GATEWAY_SECRET_REF,
+    presentation: { displayName: 'OpenAI (custom gateway)' },
+  });
+}, 30_000);
+
 function envelope(connectionId: string, modelId = 'model-a') {
   const profile = connectionProfile(connectionId)!;
   const kind = profile.kind;

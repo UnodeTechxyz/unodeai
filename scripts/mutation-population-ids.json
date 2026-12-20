@@ -1,6 +1,6 @@
 {
   "schema": "unode-mutation-population-ids/v1",
-  "recordedAt": "2026-12-19",
+  "recordedAt": "2026-12-20",
   "minimumPopulation": {
     "main": 883,
     "terminal-outcome": 41,
@@ -2690,6 +2690,13 @@
       "main-v100-providers-managed-consent-superseded",
       "main-v100-providers-update-now-terminal-reply",
       "main-v100-trusted-execute-drops-arguments",
+      "main-v101-compaction-raw-provider-error",
+      "main-v101-custom-gateway-key-only-authority",
+      "main-v101-custom-gateway-stale-key-revision",
+      "main-v101-key-removal-omits-environment-notice",
+      "main-v101-steering-leaks-after-key-read",
+      "main-v101-turn-sends-with-removed-key",
+      "main-v101-turn-uses-startup-key",
       "main-worktree-auto-finalize-duplicate-notice",
       "main-worktree-auto-finalize-forgets-acceptance",
       "main-worktree-auto-finalize-launders-unchecked",

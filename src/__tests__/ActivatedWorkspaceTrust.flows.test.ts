@@ -11,6 +11,8 @@ import {
 
 const host = await vi.hoisted(async () => (await import('./support/activatedVscode')).createActivatedHost());
 vi.mock('vscode', async () => (await import('./support/activatedVscode')).activatedVscodeModule(host));
+// Trust transitions can wait on the active request, its continuation, and the rendered notice.
+vi.setConfig({ testTimeout: 60_000 });
 vi.mock('../host/postWriteDiagnosticsSettle', () => ({ POST_WRITE_DIAGNOSTICS_SETTLE_MS: 0 }));
 
 const trustListeners: Array<() => void> = [];

@@ -4,6 +4,9 @@ import { appendFileSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseRawDiff, publicChangeScope } from './change-scope.mjs';
+import { validateProofCosts } from './mutation-partition.mjs';
+
+export const PROOF_COSTS_PATH = 'scripts/mutation-proof-costs.json';
 
 const patterns = JSON.parse(readFileSync(new URL('../src/security/secret-patterns.json', import.meta.url)))
   .map(({ source }) => new RegExp(source));
@@ -151,8 +154,38 @@ export function standardExceptions() {
   return new Set(JSON.parse(readFileSync(new URL('./public-clean-exceptions.json', import.meta.url))));
 }
 
-export function checkFiles(entries, blobs, { offline, exceptions = standardExceptions() } = {}) {
+function checkPublicProofCosts(bytes, publicPaths) {
+  const isMap = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
+  let table;
+  try {
+    table = JSON.parse(bytes.toString('utf8'));
+    if (!isMap(table) || Object.keys(table).some((key) =>
+      !['schema', 'perCaseMs', 'baselineMs', 'auxiliaryMs'].includes(key))) {
+      fail('unexpected proof cost metadata');
+    }
+    for (const key of ['perCaseMs', 'baselineMs', 'auxiliaryMs']) {
+      if (Object.hasOwn(table, key) && !isMap(table[key])) fail('invalid proof cost map');
+    }
+    validateProofCosts(table);
+  } catch {
+    // The parser and validator can quote input. Keep private values out of the report.
+    fail('public mutation proof costs contain private metadata or invalid values');
+  }
+  if (Object.keys(table.auxiliaryMs ?? {}).some((key) => !['sensors', 'shared-memory'].includes(key))) {
+    fail('public mutation proof costs name an unknown auxiliary group');
+  }
+  if (['perCaseMs', 'baselineMs'].some((key) =>
+    Object.keys(table[key] ?? {}).some((file) => !publicPaths.has(file)))) {
+    fail('public mutation proof costs name a file missing from the public tree');
+  }
+}
+
+export function checkFiles(entries, blobs, {
+  offline, exceptions = standardExceptions(), publicPaths = new Set(entries.map(({ path }) => path)),
+} = {}) {
   verifyPaths(entries);
+  const proofCosts = entries.find(({ path }) => path === PROOF_COSTS_PATH);
+  if (proofCosts) checkPublicProofCosts(blobs.get(proofCosts.oid), publicPaths);
   return entries.flatMap(({ path, oid }, index) => scanFile(path, blobs.get(oid), {
     offline, exceptions, ordinal: index + 1,
   }));
@@ -184,12 +217,15 @@ export function checkPullRequest(root, base, head, merge) {
     const entries = readTree(root, revision);
     verifyPaths(entries);
     const pending = entries.filter(({ path, oid }) => {
+      // A test can disappear in this revision even when the cost table itself is unchanged.
+      if (path === PROOF_COSTS_PATH) return true;
       const key = path + '\0' + oid;
       if (checked.has(key)) return false;
       checked.add(key);
       return true;
     });
-    reportFindings(checkFiles(pending, readBlobs(root, pending), { exceptions }));
+    const publicPaths = new Set(entries.map(({ path }) => path));
+    reportFindings(checkFiles(pending, readBlobs(root, pending), { exceptions, publicPaths }));
   }
   console.log('Public clean check passed for ' + commits.length + ' PR commit(s) and the candidate merge tree.');
   const diff = git(root, ['diff', '--raw', '-z', '--no-renames', '--no-abbrev', base, merge, '--']);

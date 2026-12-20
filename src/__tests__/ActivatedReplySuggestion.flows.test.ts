@@ -3,9 +3,14 @@ import { describe, expect, it, vi } from 'vitest';
 
 const host = await vi.hoisted(async () => (await import('./support/activatedVscode')).createActivatedHost());
 vi.mock('vscode', async () => (await import('./support/activatedVscode')).activatedVscodeModule(host));
+// The rendered suggestion follows the completed reply and a separate suggestion response.
+vi.setConfig({ testTimeout: 60_000 });
 vi.mock('../host/postWriteDiagnosticsSettle', () => ({ POST_WRITE_DIAGNOSTICS_SETTLE_MS: 0 }));
 
-import { fakeFetch, installActivatedExtension, pumpWhile, replies, requests, scripts } from './support/activatedHarness';
+import { recordPanels } from './support/setupGuidePage';
+import { secretStorageKey } from '../secrets/secretStorageKey';
+import { SettingsPanel } from '../views/SettingsPanel';
+import { context, fakeFetch, installActivatedExtension, pumpWhile, replies, requests, scripts } from './support/activatedHarness';
 
 /*
  * v0.9.110 S2 (Codex audit F1): the reply suggestion through the real window. activate(), the registered sidebar, the
@@ -14,6 +19,7 @@ import { fakeFetch, installActivatedExtension, pumpWhile, replies, requests, scr
  * suggestion appears as ghost text, and Tab fills an ordinary draft without sending it.
  */
 
+const panels = recordPanels(host);
 let screen: any;
 let provider: any;
 installActivatedExtension(host, (ready) => { screen = ready.screen; provider = ready.chatProvider; });
@@ -29,7 +35,65 @@ async function withSuggestionModel(input: unknown, init?: { body?: unknown; sign
   }), { status: 200, headers: { 'Content-Type': 'application/json' } });
 }
 
+it('Environment-only key explains saved-key requirement in the image picker', async () => {
+  const originalGet = context.secrets.get;
+  const overrideNames = ['vscode.window.showQuickPick', 'vscode.window.showInformationMessage', 'vscode.commands.executeCommand'];
+  const overrides = new Map(overrideNames.map(name => [name, host.overrides[name]]));
+  const before = requests.length;
+  let builder: (typeof panels)[number] | undefined;
+  try {
+    context.secrets.get = async () => undefined as never;
+    vi.stubEnv('UNODE_API_KEY', 'environment-image-fixture');
+    const choose = vi.fn(async (items: Array<{ id: string }>) => items.find(item => item.id === 'unode'));
+    const message = vi.fn(async (_text: string, action: string) => action);
+    const execute = vi.fn((name: string, ...args: unknown[]) => host.commands.get(name)?.(...args));
+    host.overrides['vscode.window.showQuickPick'] = choose;
+    host.overrides['vscode.window.showInformationMessage'] = message;
+    host.overrides['vscode.commands.executeCommand'] = execute;
+    await host.commands.get('unode.openAgentBuilder')!('dev');
+    builder = panels.find(p => p.viewType === 'unodeAgentBuilder');
+    await builder!.receive?.({ command: 'chooseMediaModel', payload: 'image-generation' });
+    expect(choose).toHaveBeenCalledOnce();
+    expect(message).toHaveBeenCalledWith('This image model needs an API key saved in UnodeAi.', 'Open Settings');
+    expect(execute).toHaveBeenCalledWith('unode.openSettings', 'providers', 'unode');
+    expect(builder!.posted).not.toContainEqual(expect.objectContaining({ command: 'mediaModelPicked' }));
+    expect(requests).toHaveLength(before);
+  } finally {
+    builder?.dispose();
+    SettingsPanel.current?.dispose();
+    context.secrets.get = originalGet;
+    for (const [name, implementation] of overrides) {
+      if (implementation === undefined) delete host.overrides[name];
+      else host.overrides[name] = implementation;
+    }
+    vi.unstubAllEnvs();
+  }
+});
+
 describe('reply suggestion in the activated window', () => {
+  it('Environment-only key explains saved-key requirement for reply suggestions', async () => {
+    const config = host.overrides['vscode.workspace.getConfiguration']('unode');
+    const originalGet = context.secrets.get;
+    const before = requests.filter(request => request.model === 'sugg-model').length;
+    try {
+      context.secrets.get = async (key?: string) => key === secretStorageKey('UNODE_API_KEY') ? undefined as never : originalGet();
+      vi.stubEnv('UNODE_API_KEY', 'environment-suggestion-fixture');
+      await config.update('replySuggestions.model', { connectionId: 'unode', modelId: 'sugg-model' });
+      await host.commands.get('unode.openSettings')!('providers');
+      const panel = panels.filter(p => p.viewType === 'unodeSettings').at(-1)!;
+      await vi.waitFor(() => {
+        expect(panel.webview.html).toContain('Reply suggestions need an API key saved in UnodeAi.');
+        expect(panel.webview.html).toContain('data-key-settings-provider="unode"');
+      }, { timeout: 10_000 });
+      expect(requests.filter(request => request.model === 'sugg-model')).toHaveLength(before);
+    } finally {
+      await config.update('replySuggestions.model', undefined);
+      context.secrets.get = originalGet;
+      SettingsPanel.current?.dispose();
+      vi.unstubAllEnvs();
+    }
+  });
+
   it('typed message, Send, the real final delivery, ghost text, Tab: an ordinary draft, and nothing sent', async () => {
     vi.stubGlobal('fetch', withSuggestionModel);
     try {

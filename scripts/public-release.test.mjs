@@ -1,7 +1,8 @@
 import { createHash } from 'node:crypto';
+import { spawnSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { ZipFile } from 'yazl';
 import yaml from 'js-yaml';
 import { describe, expect, it } from 'vitest';
@@ -22,6 +23,37 @@ const artifact = {
   schema: 'unode-public-release-artifact/v1', tag: audit.tag, tagObject: audit.tagObject, commit: audit.commit,
   tree: audit.tree, runId, attempt, file, sha256: hash(bytes), bytes: bytes.length,
 };
+const actions = {
+  GITHUB_ACTIONS: 'true', GITHUB_REPOSITORY: PUBLIC_REPOSITORY, GITHUB_REF_TYPE: 'tag',
+  GITHUB_REF_PROTECTED: 'true', GITHUB_REF_NAME: audit.tag, GITHUB_SHA: audit.tagObject,
+  GITHUB_RUN_ID: String(runId), GITHUB_RUN_ATTEMPT: String(attempt),
+};
+const oidc = {
+  ACTIONS_ID_TOKEN_REQUEST_URL: 'https://oidc.example.invalid/token', ACTIONS_ID_TOKEN_REQUEST_TOKEN: 'stub-request-token',
+};
+const unexpectedLaunch = () => { throw new Error('Unexpected registry CLI launch'); };
+const unexpectedFetch = () => { throw new Error('Unexpected network request'); };
+const oidcHelp = { status: 0, stdout: 'Options:\n  --oidc  Use OpenID Connect\n' };
+
+async function withPublisher(registry, test) {
+  const folder = mkdtempSync(join(tmpdir(), 'release-publish-test-'));
+  try {
+    const auditPath = join(folder, 'audit.json');
+    const vsixPath = join(folder, 'accepted.vsix');
+    writeFileSync(auditPath, JSON.stringify(audit));
+    writeFileSync(vsixPath, bytes);
+    const base = ['--file', vsixPath, '--sha256', artifact.sha256, '--registry', registry];
+    const evidence = ['--audit', auditPath, '--run', String(runId)];
+    const publish = ({ flags = registry === 'vsce' ? ['--oidc'] : [], withEvidence = true, ...options } = {}) =>
+      publishFrozen([...base, ...(withEvidence ? evidence : []), ...flags], {
+        root: folder, env: { ...actions, ...oidc }, log: () => {}, launch: unexpectedLaunch, fetchImpl: unexpectedFetch,
+        ...options,
+      });
+    await test({ publish, folder, vsixPath });
+  } finally {
+    rmSync(folder, { recursive: true, force: true });
+  }
+}
 
 async function zip(entries) {
   const archive = new ZipFile();
@@ -181,40 +213,167 @@ describe('public release evidence', () => {
   });
 
   it('passes the same verified bytes to both registry commands and blocks before either on a bad release', async () => {
-    const folder = mkdtempSync(join(tmpdir(), 'release-publish-test-'));
-    try {
-      const auditPath = join(folder, 'audit.json');
-      const vsixPath = join(folder, 'accepted.vsix');
-      writeFileSync(auditPath, JSON.stringify(audit));
-      const launches = [];
-      const use = async ({ fetchImpl }) => {
-        for (const [registry, flags] of [['vsce', ['--oidc']], ['ovsx', []]]) {
-          writeFileSync(vsixPath, bytes);
-          await publishFrozen(['--file', vsixPath, '--sha256', artifact.sha256, '--run', String(runId),
-            '--audit', auditPath, '--registry', registry, ...flags], {
-            env: { OVSX_PAT: 'fake-for-test' }, log: () => {},
-            fetchImpl: (url) => {
-              // Replace the original after the verifier has read it. The CLI must get its verified snapshot.
+    const launches = [];
+    const use = async ({ fetchImpl }) => {
+      for (const registry of ['vsce', 'ovsx']) {
+        await withPublisher(registry, async ({ publish, folder, vsixPath }) => {
+          const cli = registry === 'vsce' ? join(folder, 'node_modules', '@vscode', 'vsce', 'vsce')
+            : join(folder, 'node_modules', 'ovsx', 'bin', 'ovsx');
+          const receipt = await publish({
+            env: { ...actions, ...oidc, PATH: folder, GITHUB_TOKEN: 'stub-evidence-token',
+              OVSX_PAT: 'stub-pat', OVSX_REGISTRY_URL: 'https://wrong.example.invalid', OVSX_ID_TOKEN: 'stub-id',
+              VSCE_PAT: 'stub-marketplace-pat', NODE_OPTIONS: '--trace-warnings' },
+            fetchImpl: (url, options) => {
+              // Replace the input after the verifier reads it. The CLI must get the verified bytes.
               writeFileSync(vsixPath, 'changed on disk');
-              return fetchImpl(url);
+              expect(options?.headers?.authorization).toBe(url.startsWith('https://api.github.com/')
+                ? 'Bearer stub-evidence-token' : undefined);
+              return fetchImpl(url, options);
             },
-            launch: (_node, args) => {
-              if (args[2] === '--help') return { status: 0, stdout: 'Options:\n  --oidc  Use OpenID Connect\n' };
+            launch: (node, args, options) => {
+              expect(node).toBe(process.execPath);
+              if (args[2] === '--help') {
+                expect(args).toEqual([cli, 'publish', '--help']);
+                expect(options.env).toEqual({ PATH: folder });
+                return oidcHelp;
+              }
               const staged = args.find((arg) => arg.endsWith('.vsix'));
               expect(staged).not.toBe(vsixPath);
-              launches.push({ registry, bytes: readFileSync(staged), oidc: args.includes('--oidc') });
+              expect(args).toEqual(registry === 'vsce' ? [cli, 'publish', '--packagePath', staged, '--oidc']
+                : [cli, 'publish', '--trusted-publishing', staged]);
+              expect(options.env).toEqual({ ...oidc, GITHUB_ACTIONS: 'true', PATH: folder });
+              expect(options.stdio).toEqual(['ignore', 'pipe', 'pipe']);
+              expect(options.encoding).toBe('utf8');
+              launches.push({ registry, bytes: readFileSync(staged), staged });
               return { status: 0 };
             },
           });
-        }
-      };
-      await expect(verify({ use, missing: true })).rejects.toThrow(/0 unexpired artifacts/);
-      expect(launches).toEqual([]);
-      await expect(verify({ use })).resolves.toBeUndefined();
-      expect(launches).toEqual([{ registry: 'vsce', bytes, oidc: true }, { registry: 'ovsx', bytes, oidc: false }]);
-    } finally {
-      rmSync(folder, { recursive: true, force: true });
+          expect(receipt.sha256).toBe(artifact.sha256);
+        });
+      }
+    };
+    await expect(verify({ use, missing: true })).rejects.toThrow(/0 unexpired artifacts/);
+    expect(launches).toEqual([]);
+    await expect(verify({ use })).resolves.toBeUndefined();
+    expect(launches.map(({ registry }) => registry)).toEqual(['vsce', 'ovsx']);
+    for (const upload of launches) {
+      expect(upload.bytes).toEqual(bytes);
+      expect(existsSync(dirname(upload.staged))).toBe(false);
     }
+  });
+
+  it.each(['vsce', 'ovsx'])('both dry runs for %s avoid publishing credentials and CLIs', async (registry) => {
+    await withPublisher(registry, async ({ publish }) => {
+      const env = new Proxy({}, {
+        get(_, key) {
+          expect(['GITHUB_ACTIONS', 'GITHUB_TOKEN']).toContain(key);
+          return undefined;
+        },
+      });
+      const flags = ['--dry-run', ...(registry === 'vsce' ? ['--oidc'] : [])];
+      await expect(publish({ flags, withEvidence: false, env })).resolves.toBeUndefined();
+      await expect(verify({ use: ({ fetchImpl }) => publish({ flags, env, fetchImpl }) }))
+        .resolves.toMatchObject({ sha256: artifact.sha256 });
+    });
+  });
+
+  it.each(['vsce', 'ovsx'])('missing OIDC context for %s never launches a CLI', async (registry) => {
+    await withPublisher(registry, async ({ publish }) => {
+      for (const key of Object.keys(oidc)) {
+        await expect(publish({ env: { ...actions, ...oidc, [key]: '' } })).rejects.toThrow('GitHub did not provide');
+      }
+      await expect(publish({ env: oidc })).rejects.toThrow('protected public release tag');
+    });
+  });
+
+  it('requires Marketplace OIDC before using the CLI', async () => {
+    await withPublisher('vsce', async ({ publish }) => {
+      await expect(publish({ flags: [] })).rejects.toThrow('Use --oidc to publish to Visual Studio Marketplace');
+    });
+  });
+
+  it('refuses a different trigger identity before uploading to either registry', async () => {
+    for (const registry of ['vsce', 'ovsx']) {
+      await withPublisher(registry, async ({ publish }) => {
+        const launch = (_node, args) => args[2] === '--help' ? oidcHelp : unexpectedLaunch();
+        for (const [key, value, message] of [
+          ['GITHUB_REPOSITORY', 'other/repo', 'protected public release tag'],
+          ['GITHUB_REF_TYPE', 'branch', 'protected public release tag'],
+          ['GITHUB_REF_PROTECTED', 'false', 'protected tag run'],
+          ['GITHUB_RUN_ID', '888', 'protected tag run'],
+          ['GITHUB_REF_NAME', 'v1.2.4', 'triggering public tag'],
+          ['GITHUB_SHA', oid('d'), 'triggering public tag'],
+          ['GITHUB_RUN_ATTEMPT', '3', 'Run attempt differs'],
+        ]) {
+          await expect(verify({ use: ({ fetchImpl }) => publish({ env: { ...actions, ...oidc, [key]: value }, fetchImpl, launch }) }))
+            .rejects.toThrow(message);
+        }
+      });
+    }
+  });
+
+  it('reports partial publication and cleans staged bytes when the second registry fails', async () => {
+    const stagedFiles = [];
+    const logs = [];
+    const use = async ({ fetchImpl }) => {
+      for (const registry of ['vsce', 'ovsx']) {
+        await withPublisher(registry, async ({ publish }) => {
+          await publish({ fetchImpl, log: (line) => logs.push(line), launch: (_node, args) => {
+            if (args[2] === '--help') return oidcHelp;
+            stagedFiles.push(args.find((arg) => arg.endsWith('.vsix')));
+            return registry === 'ovsx'
+              ? { status: 1, stdout: 'Using trusted publishing', stderr: 'Publisher Agreement required. See https://open-vsx.org/user-settings.' }
+              : { status: 0, stdout: 'Marketplace upload complete', stderr: 'Marketplace indexing pending' };
+          } });
+        });
+      }
+    };
+    await expect(verify({ use })).rejects.toThrow('Open VSX publish failed. Check the registry before retrying.');
+    expect(stagedFiles).toHaveLength(2);
+    expect(stagedFiles.some((path) => existsSync(dirname(path)))).toBe(false);
+    expect(logs.filter((line) => line.startsWith('Published'))).toEqual(['Published the verified VSIX at SHA-256 ' + artifact.sha256 + '.']);
+    expect(logs).toContain('Using trusted publishing');
+    expect(logs).toContain('Publisher Agreement required. See https://open-vsx.org/user-settings.');
+    expect(logs).toContain('Marketplace upload complete');
+    expect(logs).toContain('Marketplace indexing pending');
+  });
+
+  it.each([
+    ['request token', oidc.ACTIONS_ID_TOKEN_REQUEST_TOKEN, 'Identity: ', ''],
+    ['JWT', 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJzdHViIn0.stub-signature', 'Bearer ', ''],
+    ['URL token', 'stub%2Burl%2Ftoken', 'See https://marketplace.visualstudio.com/manage?token=', '&view=policy'],
+  ])('redacts the publisher %s from both streams', async (_kind, secret, prefix, suffix) => {
+    const logs = [];
+    await withPublisher('ovsx', async ({ publish }) => {
+      const use = ({ fetchImpl }) => publish({ fetchImpl, log: (line) => logs.push(line), launch: () => ({
+        status: 1, stdout: 'Request ' + prefix + secret + suffix, stderr: 'Response ' + prefix + secret + suffix,
+      }) });
+      await expect(verify({ use })).rejects.toThrow('Open VSX publish failed. Check the registry before retrying.');
+    });
+    expect(logs.join('\n')).not.toContain(secret);
+    expect(logs).toContain('Request ' + prefix + '[redacted]' + suffix);
+    expect(logs).toContain('Response ' + prefix + '[redacted]' + suffix);
+  });
+
+  it.each([
+    ['spawn error', { error: new Error('spawnSync node ENOENT') }, 'Publisher spawn error: spawnSync node ENOENT'],
+    ['signal', { signal: 'SIGTERM' }, 'Publisher terminated by SIGTERM.'],
+  ])('names the publisher %s in the log', async (_kind, failure, diagnostic) => {
+    const logs = [];
+    await withPublisher('ovsx', async ({ publish }) => {
+      const use = ({ fetchImpl }) => publish({ fetchImpl, log: (line) => logs.push(line), launch: () => ({ status: null, ...failure }) });
+      await expect(verify({ use })).rejects.toThrow('Open VSX publish failed. Check the registry before retrying.');
+    });
+    expect(logs).toContain(diagnostic);
+  });
+
+  it('reports a missing publisher CLI from the child process', async () => {
+    const logs = [];
+    await withPublisher('ovsx', async ({ publish }) => {
+      const use = ({ fetchImpl }) => publish({ fetchImpl, log: (line) => logs.push(line), launch: spawnSync });
+      await expect(verify({ use })).rejects.toThrow('Open VSX publish failed. Check the registry before retrying.');
+    });
+    expect(logs.join('\n')).toContain('MODULE_NOT_FOUND');
   });
 
   it('requires release evidence on the real publish entry even for a matching hash', async () => {
@@ -241,13 +400,13 @@ describe('public release evidence', () => {
       const launches = [];
       await expect(publishFrozen(['--file', vsixPath, '--sha256', artifact.sha256, '--run', String(runId),
         '--audit', auditPath, '--registry', 'vsce', '--oidc'], {
-        root: folder, env: {}, log: () => {},
+        root: folder, env: { ...actions, ...oidc }, log: () => {},
         launch: (_node, args) => {
           launches.push(args);
           return { status: 0, stdout: 'Options:\n  --azure-credential  Use Microsoft Entra ID\n' };
         },
         fetchImpl: () => { throw new Error('Network was reached before checking vsce OIDC support'); },
-      })).rejects.toThrow('Upgrade @vscode/vsce');
+      })).rejects.toThrow('Use @vscode/vsce 4.1.1 or later');
       expect(launches).toEqual([[join(folder, 'node_modules', '@vscode', 'vsce', 'vsce'), 'publish', '--help']]);
     } finally {
       rmSync(folder, { recursive: true, force: true });
@@ -257,7 +416,8 @@ describe('public release evidence', () => {
   it('uses a tag-only workflow with an approved publish job and scoped registry authentication', () => {
     const installed = new URL('../.github/workflows/public-release.yml', import.meta.url);
     const draft = new URL('../.github/workflow-drafts/public-release.yml', import.meta.url);
-    const workflow = yaml.load(readFileSync(existsSync(installed) ? installed : draft, 'utf8'));
+    const source = readFileSync(existsSync(installed) ? installed : draft, 'utf8');
+    const workflow = yaml.load(source);
     expect(workflow.on).toEqual({ push: { tags: ['v*'] } });
     expect(workflow.jobs.source.if).toContain('github.ref_protected');
     expect(workflow.jobs.source.if).toContain('github.event.created');
@@ -266,10 +426,11 @@ describe('public release evidence', () => {
     expect(publish.needs).toEqual(['source', 'validate', 'e2e', 'release-integrity', 'mutation-warm']);
     expect(publish.permissions['id-token']).toBe('write');
     const marketplace = publish.steps.find((step) => step.name?.includes('Marketplace'));
-    expect(marketplace.if).toContain("vars.MARKETPLACE_TRUSTED_PUBLISHING == 'true'");
+    expect(marketplace.if).toBe("${{ vars.MARKETPLACE_TRUSTED_PUBLISHING == 'true' }}");
     expect(marketplace.run).toContain('--registry vsce --oidc');
-    const openVsx = publish.steps.find((step) => step.name === 'Publish to Open VSX');
-    expect(openVsx.env.OVSX_PAT).toContain('secrets.OVSX_PAT');
+    expect(source).not.toMatch(/\b(?:OVSX_PAT|VSCE_PAT)\b|\s--pat\b|secrets\./);
+    const openVsx = publish.steps.find((step) => step.name?.includes('Open VSX'));
+    expect(openVsx.run).toContain('--registry ovsx');
     for (const step of [marketplace, openVsx]) {
       expect(step.run).toContain('--file "$vsix" --sha256 "$ACCEPTED_SHA256"');
     }

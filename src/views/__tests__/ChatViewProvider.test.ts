@@ -808,7 +808,7 @@ describe('ChatViewProvider interject UI', () => {
       action: 'Open Settings',
     });
     expect((missingCredential as any).currentState().repairCopy).toMatchObject({
-      title: 'This connection needs a credential',
+      title: 'Add an API key to send messages with this provider.',
       action: 'Open Settings',
     });
 
@@ -1018,7 +1018,7 @@ describe('ChatViewProvider interject UI', () => {
     (provider as any).onMessage({ command: 'repairAction', kind: 'forged-command' });
 
     expect(runRepairAction).toHaveBeenCalledTimes(1);
-    expect(runRepairAction).toHaveBeenCalledWith('missing-credential');
+    expect(runRepairAction).toHaveBeenCalledWith('missing-credential', agent.id);
   });
 
   it('runs a delegate-empty repair only for its host-issued outcome and makes duplicate retry delivery idempotent', async () => {
@@ -1532,6 +1532,134 @@ describe('ChatViewProvider interject UI', () => {
     }));
   });
 
+  it('rejects a composer send when the host finds a missing API key', async () => {
+    const deps = { ...depsFor(), getRepairState: vi.fn(async () => 'missing-credential' as const) };
+    const provider = providerWith(deps);
+    const sidebar = webviewViewForTest();
+    provider.resolveWebviewView(sidebar.view as never);
+
+    sidebar.fireMessage({ command: 'send', requestId: 'missing-key', agentId: agent.id, text: 'Keep this draft' });
+
+    await vi.waitFor(() => expect(sidebar.view.webview.postMessage, 'the host must refuse a send without a key')
+      .toHaveBeenCalledWith(expect.objectContaining({
+        command: 'sendRejected', requestId: 'missing-key', reason: expect.stringContaining('Your draft is kept.'),
+      })));
+    expect(deps.send).not.toHaveBeenCalled();
+    expect(deps.interject).not.toHaveBeenCalled();
+    expect(sidebar.view.webview.html).toMatch(/id="sendStatus" role="status" aria-live="polite"/);
+  });
+
+  it.each(['throws', 'rejects'] as const)('answers a composer send when the key lookup %s', async failure => {
+    const getRepairState = vi.fn<NonNullable<ChatViewDeps['getRepairState']>>().mockResolvedValue(undefined);
+    const deps = { ...depsFor(), getRepairState };
+    const provider = providerWith(deps);
+    const sidebar = webviewViewForTest();
+    provider.resolveWebviewView(sidebar.view as never);
+    const problem = new Error('fixture lookup failure');
+    if (failure === 'throws') getRepairState.mockImplementationOnce(() => { throw problem; });
+    else getRepairState.mockRejectedValueOnce(problem);
+
+    await Promise.resolve(sidebar.fireMessage({
+      command: 'send', requestId: 'lookup-error', agentId: agent.id, text: 'Keep this draft',
+    })).catch(() => undefined);
+
+    await vi.waitFor(() => expect(sidebar.view.webview.postMessage).toHaveBeenCalledWith(expect.objectContaining({
+      command: 'sendRejected', requestId: 'lookup-error', reason: expect.stringContaining('Your draft is kept.'),
+    })));
+    expect(deps.send).not.toHaveBeenCalled();
+    expect(deps.interject).not.toHaveBeenCalled();
+  });
+
+  it('keeps a refused dispatch eligible for a normal retry', async () => {
+    const deps = depsFor();
+    vi.mocked(deps.send).mockImplementationOnce(() => { throw new Error('fixture dispatch failure'); });
+    const provider = providerWith(deps);
+    const sidebar = webviewViewForTest();
+    provider.resolveWebviewView(sidebar.view as never);
+
+    sidebar.fireMessage({ command: 'send', requestId: 'dispatch-error', agentId: agent.id, text: 'Retry this draft' });
+
+    expect(sidebar.view.webview.postMessage).toHaveBeenCalledWith(expect.objectContaining({
+      command: 'sendRejected', requestId: 'dispatch-error', reason: expect.stringContaining('Your draft is kept.'),
+    }));
+    expect((provider as any).currentState().runningAgentIds).not.toContain(agent.id);
+    sidebar.fireMessage({ command: 'send', requestId: 'dispatch-retry', agentId: agent.id, text: 'Retry this draft' });
+    expect(deps.send).toHaveBeenCalledTimes(2);
+    expect(deps.interject).not.toHaveBeenCalled();
+    expect(sidebar.view.webview.postMessage).toHaveBeenCalledWith({ command: 'sendAccepted', requestId: 'dispatch-retry' });
+  });
+
+  it('cancels a composer send when Stop arrives during the key lookup', async () => {
+    const getRepairState = vi.fn<NonNullable<ChatViewDeps['getRepairState']>>().mockResolvedValue(undefined);
+    const deps = { ...depsFor(), getRepairState };
+    const provider = providerWith(deps);
+    const sidebar = webviewViewForTest();
+    provider.resolveWebviewView(sidebar.view as never);
+    provider.appendDelta(agent.id, 'Already working');
+    vi.mocked(deps.interrupt).mockImplementation(() => provider.stopWaitingSends([agent.id]));
+    let ready!: () => void;
+    getRepairState.mockImplementationOnce(() => new Promise(resolve => { ready = () => resolve(undefined); }));
+
+    sidebar.fireMessage({ command: 'send', requestId: 'lookup-stop', stopSeen: 0, agentId: agent.id, text: 'Keep this steer' });
+    expect(sidebar.fireMessage({ command: 'interrupt', agentId: agent.id })).toBeUndefined();
+    expect(deps.interrupt).toHaveBeenCalledWith(agent.id);
+    ready();
+
+    await vi.waitFor(() => expect(sidebar.view.webview.postMessage).toHaveBeenCalledWith(expect.objectContaining({
+      command: 'sendRejected', requestId: 'lookup-stop', reason: expect.stringContaining('stopped'),
+    })));
+    expect(deps.send).not.toHaveBeenCalled();
+    expect(deps.interject).not.toHaveBeenCalled();
+  });
+
+  it('keeps composer sends in arrival order while checking readiness', async () => {
+    const getRepairState = vi.fn<NonNullable<ChatViewDeps['getRepairState']>>().mockResolvedValue(undefined);
+    const deps = { ...depsFor(), getRepairState };
+    const provider = providerWith(deps);
+    const sidebar = webviewViewForTest();
+    provider.resolveWebviewView(sidebar.view as never);
+    let ready!: () => void;
+    getRepairState.mockImplementationOnce(() => new Promise(resolve => { ready = () => resolve(undefined); }));
+
+    sidebar.fireMessage({ command: 'send', requestId: 'first', agentId: agent.id, text: 'First send' });
+    sidebar.fireMessage({ command: 'send', requestId: 'second', agentId: agent.id, text: 'Second send' });
+    await settle();
+    expect(deps.send).not.toHaveBeenCalled();
+    expect(deps.interject).not.toHaveBeenCalled();
+    ready();
+
+    await vi.waitFor(() => expect(deps.interject).toHaveBeenCalledWith(agent.id, 'Second send'));
+    expect(deps.send).toHaveBeenCalledWith(agent.id, 'First send', 'act', [], 1, expect.anything(), 'typed-send');
+    const accepted = sidebar.view.webview.postMessage.mock.calls
+      .map(([message]) => message).filter(message => message.command === 'sendAccepted');
+    expect(accepted.map(message => message.requestId)).toEqual(['first', 'second']);
+  });
+
+  it.each(['removed', 'reselected'] as const)('handles an agent %s during the key lookup', async change => {
+    const other = { ...agent, id: 'agent-2' };
+    const agents = [agent, other];
+    const getRepairState = vi.fn<NonNullable<ChatViewDeps['getRepairState']>>().mockResolvedValue(undefined);
+    const deps = { ...depsFor(agents), getRepairState };
+    const provider = providerWith(deps);
+    const sidebar = webviewViewForTest();
+    provider.resolveWebviewView(sidebar.view as never);
+    let ready!: () => void;
+    getRepairState.mockImplementationOnce(() => new Promise(resolve => { ready = () => resolve(undefined); }));
+
+    sidebar.fireMessage({ command: 'send', requestId: 'lookup-roster', agentId: agent.id, text: 'For the original agent' });
+    if (change === 'removed') agents.shift();
+    else sidebar.fireMessage({ command: 'selectAgent', agentId: other.id });
+    ready();
+
+    await vi.waitFor(() => expect(sidebar.view.webview.postMessage).toHaveBeenCalledWith(expect.objectContaining({
+      command: change === 'removed' ? 'sendRejected' : 'sendAccepted', requestId: 'lookup-roster',
+    })));
+    expect(getRepairState).toHaveBeenCalledWith(agent.id);
+    expect((provider as any).currentState().selectedAgentId).toBe(other.id);
+    if (change === 'removed') expect(deps.send).not.toHaveBeenCalled();
+    else expect(deps.send).toHaveBeenCalledWith(agent.id, 'For the original agent', 'act', [], 1, expect.anything(), 'typed-send');
+  });
+
   it('treats an existing agent named by a stale composer as an intentional send', () => {
     const other: ChatAgent = { id: 'agent-2', name: 'Reviewer', role: 'Reviewer', backend: 'openai' };
     const deps = depsFor([agent, other]);
@@ -1562,8 +1690,8 @@ describe('ChatViewProvider interject UI', () => {
       const ctxMeter: any = { classList: { remove: () => {}, toggle: () => {} } };
       const state = { selectedAgentId: agent.id, runningAgentIds, mode: 'act', agents: [selectedAgent] };
       const ringReading = () => ({ state: 'unknown', filled: 0, lead: '', detail: '' });
-      const fn = new Function('state', 'input', 'sendButton', 'stopButton', 'steerHint', 'planMode', 'actMode', 'agentSelect', 'ctxCompact', 'ctxMeter', 'compactInFlight', 'COMPACT_GLYPH', 'ctxRingGlyph', 'ctxRingFill', 'ringReading', 'setMeterText', `const awaitingDraftState = false; const dictationHint = ''; ${updateComposer}\nupdateComposer();`);
-      fn(state, input, sendButton, stopButton, steerHint, {}, {}, {}, ctxCompact, ctxMeter, false, '⤓', {}, { setAttribute: () => {} }, ringReading, () => {});
+      const fn = new Function('state', 'input', 'sendButton', 'firstUseOwnLabel', 'stopButton', 'steerHint', 'planMode', 'actMode', 'agentSelect', 'ctxCompact', 'ctxMeter', 'compactInFlight', 'COMPACT_GLYPH', 'ctxRingGlyph', 'ctxRingFill', 'ringReading', 'setMeterText', `const awaitingDraftState = false; const dictationHint = ''; const credentialRepair = {}; ${updateComposer}\nupdateComposer();`);
+      fn(state, input, sendButton, {}, stopButton, steerHint, {}, {}, {}, ctxCompact, ctxMeter, false, '⤓', {}, { setAttribute: () => {} }, ringReading, () => {});
       return { input, sendButton, stopButton, steerHint };
     };
 
@@ -1592,7 +1720,7 @@ describe('ChatViewProvider interject UI', () => {
     expect(queued.sendButton.labels['aria-label']).toContain('Queue a follow-up');
     expect(queued.sendButton.title).toContain('Queue a follow-up');
     expect(queued.steerHint.textContent).toContain('Your message is queued for the next turn');
-  });
+  }, 30_000);
 
   it('persists a finalized tool card so its diff survives a reload (0.6.13)', () => {
     const deps = depsFor();
@@ -3461,6 +3589,10 @@ describe('chat transcript rendering', () => {
       const transcript: any = {
         children: [] as any[],
         scrollTop: 0,
+        replaceChildren(card: unknown) {
+          this.children = [card];
+          this.scrollTop = 0;
+        },
         getBoundingClientRect: () => ({ top: 0, bottom: 600 }),
         removeChild(node: any) {
           this.children.splice(this.children.indexOf(node), 1);
@@ -3499,6 +3631,7 @@ describe('chat transcript rendering', () => {
         const selectedAgent = () => undefined;
         const pmSoloHint = () => undefined;
         const empty = () => undefined;
+        const repairCard = (kind) => ({ kind });
         const transcriptFocusAnchor = () => null;
         const restoreTranscriptFocus = () => undefined;
         let pendingTranscriptFocus = null;
@@ -3508,12 +3641,26 @@ describe('chat transcript rendering', () => {
         ${emittedFunction(html, 'renderTranscript')}
         return renderTranscript;
       `)(state, transcript, node, follow, settled) as () => void;
-      const show = (messages: any[]) => { state.rows = messages; render(); };
+      const show = (messages: any[], repair?: string) => { state.rows = messages; state.repair = repair; render(); };
       return { transcript, show, settled };
     }
     const conversation = (changed: Record<number, number> = {}) => Array.from({ length: 40 }, (_, seq) => ({
       kind: 'message', role: 'assistant', ts: '', text: `line ${seq}`, seq, version: changed[seq] ?? 0,
     }));
+
+    it('keeps the mounted conversation and scroll position when a key is removed', () => {
+      const { transcript, show } = placeKeepingRenderer(false);
+      show(conversation());
+      const reading = transcript.children[12];
+      transcript.scrollTop = 1250;
+      show(conversation(), 'missing-credential');
+      expect(transcript.children[12]).toBe(reading);
+      expect(transcript.scrollTop).toBe(1250);
+      for (const repair of ['missing-connection', 'no-team']) {
+        show(conversation(), repair);
+        expect(transcript.children).toEqual([{ kind: repair }]);
+      }
+    });
 
     it('keeps the item the person is reading where it was when a card further down is rebuilt', () => {
       const { transcript, show } = placeKeepingRenderer(false);

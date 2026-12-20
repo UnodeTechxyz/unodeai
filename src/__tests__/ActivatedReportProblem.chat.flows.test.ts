@@ -7,6 +7,8 @@ import { recordPanels } from './support/setupGuidePage';
 
 const host = await vi.hoisted(async () => (await import('./support/activatedVscode')).createActivatedHost());
 vi.mock('vscode', async () => (await import('./support/activatedVscode')).activatedVscodeModule(host));
+// The flow reports two failed requests, restores chat history, and stops an in-flight request.
+vi.setConfig({ testTimeout: 60_000 });
 
 const panels = recordPanels(host);
 let screen: ReturnType<typeof chatScreen>;

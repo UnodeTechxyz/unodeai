@@ -2,7 +2,7 @@
  *  UnodeAi - The review loop of one request, derived (v0.9.106)
  *
  *  For each finding a review of the request numbered: pending, sent for a fix, fixed and awaiting a
- *  recheck, closed by an independent recheck (for the version it covered), self-checked, not adopted
+ *  recheck, closed by an independent recheck of changed bytes, resolved on unchanged bytes, self-checked, not adopted
  *  with a reason, or still unresolved. Everything is derived from what the run ledger holds: the review
  *  sets, the finding decisions, the fix dispatches, the result revisions and the target effects. There
  *  is no state of its own, and reading it starts nothing. A fact that is missing gives a gap, never a
@@ -16,7 +16,7 @@ import type { OfficeReviewCitation } from '../backend/OfficeReviewCitations';
 
 export type ReviewFindingState =
   | 'pending' | 'fix-requested' | 'fixed-awaiting-recheck' | 'closed-by-recheck' | 'self-checked'
-  | 'not-adopted' | 'unresolved';
+  | 'resolved-file-unchanged' | 'not-adopted' | 'unresolved';
 
 export interface ReviewFindingView {
   reviewHandle: string;
@@ -29,13 +29,13 @@ export interface ReviewFindingView {
   state: ReviewFindingState;
   /** The latest decision on it, when it is not a fix: its action and the coordinator's reason. */
   decision?: { action: FindingAction; reason?: string };
-  /** The recheck that closed it, or the self-check: its handle and the version it covered. */
+  /** The recheck used for this state: its handle and the version it covered. */
   recheck?: { handle: string; reviewerAgentId: string; versionAt?: string; status: 'resolved' | 'unresolved' };
   /** A later change to the reviewed file after the version the closing recheck covered. */
   changedLaterBy?: string;
   /** Why a stronger state could not be established. */
   gap?: 'fix-version-not-confirmed' | 'recheck-of-another-version' | 'fix-time-not-recorded' | 'fix-not-linked'
-    | 'target-effects-incomplete' | 'target-changed-during-recheck';
+    | 'target-effects-incomplete' | 'target-changed-during-recheck' | 'versions-not-comparable';
 }
 
 export interface ReviewLoopView {
@@ -154,13 +154,18 @@ function fixState(origin: ReviewSetV1, originDelegation: RunDelegation, decision
   }
   if (originDelegation.targetEffectsTruncated || originDelegation.targetEffectsRecovery === 'partial') gap = 'target-effects-incomplete';
 
+  let recheckGap: ReviewFindingView['gap'] = rechecks.length ? 'recheck-of-another-version' : undefined;
   for (const { delegation, set, entry } of rechecks) {
-    // The recheck must be bound to the same file as the review it rechecks, whichever way the fix's version is known.
-    const sameFile = !!set.review.target?.key && set.review.target.key === origin.review.target?.key;
-    const covers = !sameFile ? undefined : fixed.versions
-      ? fixed.versions.find((effect) => effect.sha256 === set.review.target?.contentDigest)
-      : set.review.dispatchedAt >= fixed.settledAt! ? { seq: Number.MAX_SAFE_INTEGER, at: set.review.dispatchedAt } as ReviewTargetEffectV1 : undefined;
-    if (!covers) continue;
+    if (fixed.settledAt && set.review.dispatchedAt < fixed.settledAt) continue;
+    const original = origin.review.target;
+    const target = set.review.target;
+    if (!original?.contentDigest || !target?.contentDigest) {
+      recheckGap = 'versions-not-comparable';
+      continue;
+    }
+    if (!target.key || target.key !== original.key) continue;
+    const covers = fixed.versions?.find((effect) => effect.sha256 === target.contentDigest);
+    if (fixed.versions && !covers) continue;
     // The file changed while the recheck was settling: by the reviewer it is a self-check; by anyone else, the version
     // it covered is not known, and nothing is closed.
     const changedDuring = set.review.targetChangedAtSettlement;
@@ -169,15 +174,19 @@ function fixState(origin: ReviewSetV1, originDelegation: RunDelegation, decision
     }
     const independent = set.review.reviewerAgentId !== author && !changedDuring
       && (!ownFix || set.review.reviewerAgentId !== coordinatorId);
-    const later = fixed.versions && covers.seq !== Number.MAX_SAFE_INTEGER
+    const later = covers
       ? effects.filter((effect) => effect.seq > covers.seq).at(-1)
       : effects.filter((effect) => effect.at > set.review.dispatchedAt).at(-1);
     const recheck = { handle: delegation.handle, reviewerAgentId: set.review.reviewerAgentId,
       versionAt: set.review.target?.capturedAt, status: entry!.status };
-    const state: ReviewFindingState = entry!.status === 'unresolved' ? 'unresolved' : independent ? 'closed-by-recheck' : 'self-checked';
+    let state: ReviewFindingState;
+    if (entry!.status === 'unresolved') state = 'unresolved';
+    else if (!independent) state = 'self-checked';
+    else state = target.contentDigest === original.contentDigest ? 'resolved-file-unchanged' : 'closed-by-recheck';
     return { state, recheck, ...(later ? { changedLaterBy: later.agentId } : {}), ...(gap ? { gap } : {}) };
   }
-  return { state: 'fixed-awaiting-recheck', ...(rechecks.length ? { gap: 'recheck-of-another-version' as const } : gap ? { gap } : {}) };
+  gap = recheckGap ?? gap;
+  return { state: 'fixed-awaiting-recheck', ...(gap ? { gap } : {}) };
 }
 
 // ─── The Review section of a Job outcome card (v0.9.106 R3) ─────────────────
@@ -187,6 +196,7 @@ const STATE_WORD: Record<ReviewFindingState, string> = {
   'fix-requested': 'fix requested',
   'fixed-awaiting-recheck': 'fixed, awaiting a recheck',
   'closed-by-recheck': 'closed by an independent recheck',
+  'resolved-file-unchanged': 'resolved on recheck, file unchanged',
   'self-checked': 'fixed, not independently rechecked',
   'not-adopted': 'not adopted',
   'unresolved': 'still unresolved',
@@ -199,6 +209,7 @@ const GAP_WORD: Record<NonNullable<ReviewFindingView['gap']>, string> = {
   'fix-not-linked': 'the fix is not linked to this finding',
   'target-effects-incomplete': 'some changes to the file were not kept',
   'target-changed-during-recheck': 'the file changed while it was rechecked',
+  'versions-not-comparable': 'the file versions could not be compared',
 };
 
 const NOT_LINKED_WORD: Record<ReviewLoopView['notLinked'][number]['reason'], string> = {
@@ -239,6 +250,7 @@ export function reviewLoopSection(view: ReviewLoopView, options: {
       STATE_WORD[finding.state]];
     if (finding.decision?.reason) parts.push(`reason: ${finding.decision.reason}`);
     if (finding.recheck) parts.push(`recheck by ${name(finding.recheck.reviewerAgentId)}${finding.recheck.versionAt ? ` of the version at ${finding.recheck.versionAt}` : ''}`);
+    if (finding.state === 'resolved-file-unchanged') parts.push('this file did not change between the versions reviewed');
     if (finding.changedLaterBy) parts.push(`changed later by ${name(finding.changedLaterBy)}`);
     if (finding.gap) parts.push(GAP_WORD[finding.gap]);
     return parts.join(' · ');
@@ -248,7 +260,7 @@ export function reviewLoopSection(view: ReviewLoopView, options: {
     title: 'Review',
     rows,
     ...(items.length ? { items } : {}),
-    note: 'Statements are the reviewer\'s words, not UnodeAi\'s. A finding is closed only by a new review of the fixed version '
-      + 'by someone other than whoever fixed it; UnodeAi checks that relation, not whether the finding is right.',
+    note: 'Statements are the reviewer\'s words, not UnodeAi\'s. A finding closes only when someone other than the fixer rechecks '
+      + 'a changed version of the file and reports it resolved.',
   };
 }
