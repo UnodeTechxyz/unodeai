@@ -2,13 +2,41 @@
 
 All notable changes to UnodeAi are documented here.
 
+## [1.0.1] - 2026-12-19
+
+### Getting started
+
+- **Start in three steps.** Connect, choose a task, then start with a team or one agent. Use Claude Code, Codex or a key you already have, or open a provider’s sign-up page.
+- **The Workbench can open the UnodeAi sidebar.** By default, the first Workbench opening in a project shows the sidebar if it’s hidden. While setup is open in the Workbench, sidebar **Chat** offers **Show Workbench**.
+- **Talk to the Project Manager.** It brings in the other agents and reports back. You can also talk to any teammate.
+- **A ready message** can appear when you start a task from first-task setup. It offers **Show sidebar**, **Open Settings**, and **Got it**.
+- **New agents use what you have.** If **New agents use** is unset, UnodeAi tries the Project Manager’s connection (the first agent’s if there is no Project Manager), then keys for Unode, Roam, OpenRouter and other services, then Claude Code, then Codex. If none is available, it offers setup.
+- **No folder open yet?** You can connect first. Setup offers **Open Folder** and **Manage Workspace Trust** when you need them.
+
+### Providers and teamwork
+
+- **Fix a provider refusal from Chat.** When UnodeAi recognizes the error, **Replace key** or **Open provider settings** opens the affected service card.
+- **Open the right Unode account page.** **Add funds** opens the top-up page, and **Open key page** opens key management when a key runs low on quota.
+- **Use a replacement key on your next message.** Built-in API connections read the replacement at the start of the next turn. Gateway key edits made in this window can apply on the next turn. A turn in progress keeps its key.
+- **See what happens after a key change.** Settings clears the old key’s balance and balance errors. **Remove key** tells you if a built-in connection will use a key from your environment.
+- **Use a key from your environment in Chat.** To test the connection, check balances or use Unode realtime dictation, save a key in **Settings > Providers**.
+- **Restore a missing gateway key before starting.** If you removed a custom gateway’s key, first-task setup asks you to add it before the task starts.
+- **Saved keys are easy to spot.** In **Settings > Providers**, **set** appears in green.
+- **Team Rules** explains the built-in protections and when **Review by a different model** applies. Write your own guidance under **This project's rules**.
+- **Chat tells you when an OpenAI-compatible agent misses your mid-task message.** The notice quotes the start of the message so you can send it again if needed.
+- **Failed conversation summaries leave out the provider’s reply.** Chat shows a short reason and, when available, the HTTP status.
+
+### Documentation
+
+- The README, user guide, and wiki cover the new first-task screens and show how to use UnodeAi for office work and coding.
+
 ## [1.0.0] - 2026-12-18
 
 ### Getting started
 
 - **The README and Marketplace page show two examples.** Fix a failing test with a second agent reviewing the diff, or turn Excel data into slides.
 - **Privacy policy.** [PRIVACY.md](PRIVACY.md) is included in the extension. UnodeAi sends no telemetry.
-- **Report a problem.** Open **UnodeAi: Report a Problem** from the Command Palette or **Settings > More**. **Copy report** copies the draft. You can open an email draft or the public issue form. Failed connection tests and some provider errors in Chat can offer a draft. Nothing is sent automatically.
+- **Report a problem.** Open **UnodeAi: Report a Problem** from the Command Palette or **Settings > More**. Review the editable draft, then choose **Copy report** or open an email draft or the public issue form. Failed connection tests and some provider errors in Chat can offer a draft. Nothing is sent automatically.
 
 ### Settings > Providers
 
@@ -25,7 +53,7 @@ All notable changes to UnodeAi are documented here.
 ### Chat and teamwork
 
 - **Plainer on-screen text.** Notices, confirmations and status lines use shorter wording.
-- **Simpler Autonomy menu.** Hover over or focus **Approve for me**, **Ask for approval** or **Full access** to read what it does. When limits apply, the selected option shows **Limited by** with an info icon for details. **Security** still shows the full policy.
+- **Simpler Autonomy menu.** Hover over or focus **Approve for me**, **Ask for approval** or **Full access** to read what it does. When limits apply, the selected option shows **Limited by** with an info icon for details. Open **Security** for the full policy.
 - **Changing a member's connection asks one short question.** **Show conversation** opens the exact earlier text in a read-only tab. **Send earlier conversation** sends it with your next message. **Start fresh** keeps the earlier chat on screen without sending it. When there is no earlier text to send and nothing was left out, UnodeAi starts fresh without asking.
 - The default Project Manager instructions ask it to say when it decides a review is unnecessary after changing files, and that you can ask it for one. Outside a coordinated job, the one-line result says **no Reviewer check** when UnodeAi records a file change by the agent you’re chatting with and the change hasn’t been restored.
 - A request card that needs read access names **Read** and lists the read choices first.
@@ -86,7 +114,7 @@ On the final Windows candidate, an external process recorder saw no PowerShell o
 
 ### Providers and permissions
 
-- A member uses its selected connection's current key when it starts. After replacing a gateway key, start the same member again. If a named gateway has no key, Start directs you to **Settings > Providers > Edit this gateway > Replace API key**.
+- A member uses its selected connection's current key when it starts. After replacing a gateway key, start the same member again. If a named gateway has no key, the member stays stopped and Start directs you to **Settings > Providers > Edit this gateway > Replace API key**.
 - Inherited tuning defaults stay quiet on a CLI connection. An explicit choice the CLI cannot use is kept and shown as unused.
 
 ### Installed checks
@@ -4462,8 +4490,8 @@ to a composition root that had grown in every release since the question was fir
   v0.9.61 was re-run afterwards and still fails its test.
 - **One missing guard was found and closed.** Dropping either the declared files or the task contract from a
   firm retry failed no test — the behaviour was correct, the regression test was not. It had stopped
-  discriminating in v0.9.61 when `dispatch` was rewritten. Re-running the authority canaries is now a
-  release-runbook step for every release rather than advice for refactors, because **a canary loses its
+  discriminating in v0.9.61 when `dispatch` was rewritten. Re-running the authority canaries is now
+  required for every release, because **a canary loses its
   power in the release that rewrites the code it guards.**
 
 ## [0.9.61] - 2026-08-25
@@ -5161,8 +5189,7 @@ long waits keep their state visible.**
   summaries, explicit `@` context, user attachments, and workspace orientation. The card says how many
   sources and the byte-derived text-token estimate up front; its breakdown names each source's origin and
   admission rule. Image token estimates, staleness, and sensitivity are explicitly unavailable/unpopulated
-  rather than invented. This is read-only instrumentation: it does not change what loads. The runbook
-  records the Tier 1 instruction-context baseline for the upcoming progressive-disclosure comparison.
+  rather than invented. This is read-only instrumentation: it does not change what loads.
 - **Progress and Solo routing:** a worker now emits a distinct `task.status` activity update when it begins
   and when the framework observes a tool use. Roster, rail, and delegation cards show that activity while
   completion remains reserved for an actually finished turn; the focused mutation test proves the old
@@ -5170,8 +5197,7 @@ long waits keep their state visible.**
   non-blocking user handoff to Solo. Solo remains outside the delegation roster, and ambiguous work stays
   with the PM instead of receiving a noisy suggestion.
 - **Hygiene:** removed an obsolete bundled VSIX from the maintained checkout. The one existing stash was
-  examined and retained as a named pre-v0.9.26 Claude permission/deny-list experiment; its 11-file contents
-  are recorded in the release runbook rather than left unexplained.
+  examined and retained as a named pre-v0.9.26 Claude permission/deny-list experiment.
 
 ## [0.9.42] - 2026-08-05
 

@@ -181,6 +181,7 @@ describe('renderSecurityHtml', () => {
     const body = html.slice(html.lastIndexOf('</style>'));
 
     expect(body).toContain('Granted 2026-08-02 12:34:56.000 UTC');
+    expect(body).toContain('Requested by Developer via Roam');
     expect(body).toContain('Requested by Refresh model prices');
     expect(body).toContain('Granted before 0.9.35 — date unknown');
     expect(body).toContain('Requester unknown (legacy grant)');

@@ -11,8 +11,18 @@
 // v0.9.104's tag run showed the next gap. Every share was estimated at 908 s, but the three took 1351, 913 and 2294 s
 // of worker time: a proof file's baseline was counted as one more case, while some baselines take 30-130 s (the
 // activation flows). The table now also keeps each file's measured baseline time, and the estimate uses it.
+//
+// The table then stayed unchanged while the population grew. In the v1.0.0 release record's CI, a quarter of the cases had
+// no measured time; three equal estimates took 2127 to 4220 s, and the first share to finish gave up waiting for the
+// last. Each coordinator now says how many of its run's cases are unmeasured, and the release record rebuilds the table.
 
 export const PROOF_COSTS_SCHEMA = 'unode-mutation-proof-costs/v1';
+
+/**
+ * A proof file: a source test, or a test of a build script. Every part between slashes starts with a letter, digit or
+ * underscore and holds only those, dots and hyphens, so no other path form fits.
+ */
+const PROOF_FILE = /^(?:src(?:\/\w[\w.-]*)*\/\w[\w.-]*\.test\.ts|scripts(?:\/\w[\w.-]*)*\/\w[\w.-]*\.test\.mjs)$/;
 
 /** Check a cost table and return it with the median per-case time, used for a proof file the table does not name. */
 export function validateProofCosts(table) {
@@ -21,13 +31,13 @@ export function validateProofCosts(table) {
   const perCase = Object.entries(table.perCaseMs ?? {});
   if (perCase.length === 0) throw new Error('Proof cost table names no proof file.');
   for (const [file, ms] of perCase) {
-    if (!/^src\/.+\.test\.ts$/.test(file) || !positive(ms)) throw new Error(`Proof cost table entry ${file} must be a src/ test file with a positive whole number of ms.`);
+    if (!PROOF_FILE.test(file) || !positive(ms)) throw new Error(`Proof cost table entry ${file} must be a src/ or scripts/ test file with a positive whole number of ms.`);
   }
   for (const [group, ms] of Object.entries(table.auxiliaryMs ?? {})) {
     if (!positive(ms)) throw new Error(`Proof cost table auxiliary ${group} must be a positive whole number of ms.`);
   }
   for (const [file, ms] of Object.entries(table.baselineMs ?? {})) {
-    if (!/^src\/.+\.test\.ts$/.test(file) || !positive(ms)) throw new Error(`Proof cost table baseline ${file} must be a src/ test file with a positive whole number of ms.`);
+    if (!PROOF_FILE.test(file) || !positive(ms)) throw new Error(`Proof cost table baseline ${file} must be a src/ or scripts/ test file with a positive whole number of ms.`);
   }
   const sorted = perCase.map(([, ms]) => ms).sort((left, right) => left - right);
   return {
@@ -36,6 +46,11 @@ export function validateProofCosts(table) {
     auxiliaryMs: table.auxiliaryMs ?? {},
     medianPerCaseMs: sorted[Math.floor(sorted.length / 2)],
   };
+}
+
+/** How many of `items` the table does not measure. Each counts as a median case, so a slow one can overload a share. */
+export function unmeasuredCases(items, costs) {
+  return items.filter((item) => !(item.testFile in costs.perCaseMs)).length;
 }
 
 /**

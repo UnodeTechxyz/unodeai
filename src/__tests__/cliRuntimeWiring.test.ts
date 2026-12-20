@@ -69,21 +69,36 @@ describe('Check / choose CLI wiring (v0.9.96)', () => {
     expect(body('function cliRuntimeHost(')).toMatch(/if \(provider === 'claude-cli'\) \{\s*const launch = currentClaudeLaunch\(\);/);
   });
 
-  it('checks or lists programs only from Check / choose CLI, never at activation', () => {
+  it('looks up CLI program files at activation and creation without checking versions or starting programs', () => {
     const port = body('function cliRuntimePort(');
     // v0.9.106 (first use, design §3.2): the person's Send on the first-task screen checks the Claude CLI the task will
     // use (version, then `auth status`). That is a user action too, never activation.
     const firstUse = body('async function checkClaudeCliForFirstUse(');
-    for (const call of ['checkClaudeCliVersion(', 'discoverClaudeCliCandidates(', 'discoverCodexExtensionCandidates(']) {
+    // Activation, creation and onboarding share a file-only lookup. Version checks and program starts require user actions.
+    const refresh = body('function refreshDefaultClis(');
+    const available = body('function firstUseCliAvailable(');
+    for (const lookup of [refresh, available]) {
+      expect(lookup).not.toMatch(/\b(?:checkClaudeCliVersion|checkClaudeCliForFirstUse|verifyCodexCli|firstUseReadiness|runCliProbe|chooseCliRuntime|spawn(?:Sync)?|exec(?:File)?(?:Sync)?|fork|startTransient)\s*\(/);
+    }
+    for (const call of ['discoverClaudeCliCandidates(', 'discoverCodexCliCandidates(']) {
+      expect(refresh).toContain(call);
+    }
+    const allowedSites = [
+      { call: 'checkClaudeCliVersion(', functions: [port, firstUse], definitions: 1 },
+      { call: 'discoverClaudeCliCandidates(', functions: [port, refresh], definitions: 0 },
+      { call: 'discoverCodexCliCandidates(', functions: [port, refresh], definitions: 0 },
+      { call: 'discoverCodexExtensionCandidates(', functions: [port], definitions: 0 },
+    ];
+    for (const { call, functions, definitions } of allowedSites) {
       const sites = source.split(call).length - 1;
-      const inPort = port.split(call).length - 1;
-      const inFirstUse = firstUse.split(call).length - 1;
-      const definitions = call === 'checkClaudeCliVersion(' ? 1 : 0;
-      expect(sites - definitions, call).toBe(inPort + inFirstUse);
+      const allowedCalls = functions.reduce((count, fn) => count + fn.split(call).length - 1, 0);
+      expect(sites - definitions, call).toBe(allowedCalls);
     }
     expect(firstUse.split('checkClaudeCliVersion(').length - 1).toBe(1);
     const activate = body('export async function activate(');
     expect(activate).not.toMatch(/chooseCliRuntime\(|checkClaudeCliVersion\(|discoverClaudeCliCandidates\(|checkClaudeCliForFirstUse\(|firstUseReadiness\(/);
+    expect(body('async function activateWithAdminPolicy(')).toContain('refreshDefaultClis();');
+    expect(body('async function connectionForCreation(')).toContain('refreshDefaultClis();');
   });
 
   it('saves only the user setting, after the chooser\'s confirmation', () => {
@@ -450,7 +465,7 @@ describe('the first-task Claude CLI check and an inherited credential', () => {
       ['resolveEnv', 'firstUseClaudeEnvironment', 'checkClaudeCliForFirstUse'], state);
     const readiness = firstUseReadiness({ connectionId: 'claude-cli', implicitDefault: false }, {
       profile: (id) => connectionProfile(id, BUILTIN_CONNECTION_REGISTRY),
-      hasSecret: async () => false,
+      keySource: async () => undefined,
       codexPreflight: async () => {},
       claudeCheck: api.checkClaudeCliForFirstUse,
       detectedClis: () => [],

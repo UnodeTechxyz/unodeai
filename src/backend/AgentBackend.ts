@@ -75,6 +75,7 @@ export type BackendEvent =
   /** Host-observed send. The optional per-response transport fact selects the silence budget, never retries.
    * Missing visibility retains the route default; it is not proof that a streaming gateway exposes every token. */
   | { kind: 'model_request'; outputVisibility?: 'streaming' | 'buffered' }
+  | { kind: 'turn_credential_captured' }
   /** Private numeric diagnostics for an actual send. Never forwarded as session output or persisted. */
   | { kind: 'request_composition'; attempt: number; measurement?: RequestComposition }
   /**

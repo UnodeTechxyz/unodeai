@@ -1,6 +1,6 @@
 # UnodeAi Privacy Policy
 
-**Last updated:** 2026-12-16
+**Last updated:** 2026-12-19
 
 ## Who we are
 
@@ -17,7 +17,7 @@ This policy covers the UnodeAi extension. For how an AI provider handles your da
 - UnodeAi has no ads and sends no usage statistics or automatic crash reports.
 - Your AI provider can receive your messages and files included in a request. Web searches and connected tools can also share information from your work.
 - Some features can contact the Unode gateway even when you use another chat provider. Examples include Unode web search, live dictation and approved price checks.
-- UnodeAi saves the API keys you enter in its provider settings in your editor's secure storage.
+- UnodeAi saves the API keys you enter during setup or in provider settings in your editor's secure storage.
 
 ## What can leave your computer, and when
 
@@ -36,17 +36,19 @@ The table shows what UnodeAi and the programs it starts may send, and when. Some
 | Websites and search services | The page request or search words, which can include text the agent has read. Unode web search sends the query and your Unode API key to the Unode gateway. | When an agent with read access uses a web tool and your web settings allow it. Agent web access is on by default. |
 | A web page you add with `@` in chat | A request for the page. If UnodeAi loads the page, its text can go to your AI provider with your message. | When you send a message with `@` right before a web address, even if web access for agents is off. |
 | Websites a spreadsheet uses | Requests made by Excel or LibreOffice. The spreadsheet app decides what it sends. | When an agent recalculates a spreadsheet that fetches data from the web and your web settings allow it. |
-| Services for prices, model lists and account balance | A request for the list or balance, with an API key where the service needs one. No chat messages or project files. Public reference prices are requested without a key. | Only to sites you allowed: when you choose a model, test a connection, or check prices or balance. Live prices can also refresh once a day; this is on by default and can be turned off. Updating Unode or Roam reference prices is a separate action. |
+| Services for prices, model lists and account balance | A request for the list or balance, with an API key where the service needs one. No chat messages or project files. Public reference prices are requested without a key. | Only to hosts you’ve approved. Requests can follow model selection, a connection test or a price or balance check. Settings can also request balances when it displays or refreshes eligible provider cards. Daily live price refresh is on by default. You can turn it off. Updating Unode or Roam reference prices is a separate action. |
 | External tools you connect (MCP servers) | Basic connection details, and the information passed to a tool when it is used. | When UnodeAi connects to a server you allowed, when you test a connection, or when an agent you gave access uses a tool. |
-| Sites that publish Claude Code and Codex | Requests to check versions, verify downloads or download software. No API keys, chat messages or project files. | UnodeAi can look up versions when you choose or check either program. On 64-bit Windows with an Intel or AMD processor, UnodeAi can also check for and download updates if you let it manage Codex. It can do that in the background if you turn on automatic updates. These requests go only to sites you allowed. |
+| Sites that publish Claude Code and Codex | Requests to check versions, verify downloads or download software. No API keys, chat messages or project files. | UnodeAi can look up versions when you choose or check either program. On Windows x64, UnodeAi can also check for and download updates if you let it manage Codex. It can do that in the background if you turn on automatic updates. These requests go only to sites you allowed. |
 
 After a reload, an eligible built-in workflow can resume at your first interaction. It can send its saved step to the assigned agent. That agent can start its CLI or request its selected provider under the usual permissions.
 
-Commands and other programs you allow can make their own network requests. When you open a link from UnodeAi, such as a Unode account page, your browser connects to that site.
+Pasting a built-in key on the Workbench’s **Connect** step saves it locally without testing it. In first-task setup, confirming **Create gateway** opens the model picker. With permission, the picker can send the key to the gateway to load the model list before you pick a model or start a task. Pasting or replacing a key on a card in **Settings > Providers** can test the model list and refresh prices for approved hosts.
+
+Commands and other programs you allow can make their own network requests. When you open a link from UnodeAi, such as an account or **Add funds** page, your browser connects to that site.
 
 ## Where UnodeAi saves data
 
-- **API keys** entered in UnodeAi's provider settings are saved in your editor's secure storage. Values you type directly into an agent's environment settings can be saved in team files, so use the provider settings for keys.
+- **API keys** entered during setup or in provider settings are saved in your editor's secure storage. Values you type directly into an agent's environment settings can be saved in team files, so use setup or provider settings for keys.
 - **Chats, task history and copies used to restore files** are saved in your editor's storage. Team settings and saved teams can also be kept in the project folder. With a remote project, some data may be saved on the remote computer.
 - **Managed Codex** keeps downloaded programs and update records in a separate store under `%LOCALAPPDATA%\UnodeAi\cli-store` on Windows x64. Normal agent runs use your configured Codex home. An idle update check uses its own empty Codex home.
 - **Claude Code launch files** include private hook wrappers in a temporary folder and hook settings and MCP configuration under the agent's launch folder. UnodeAi tries to remove these files when it cleans up the session.

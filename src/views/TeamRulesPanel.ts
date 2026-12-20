@@ -46,11 +46,11 @@ export interface TeamRulesPanelDeps {
 
 /** Display-only rows backed by host enforcement and removal proof. */
 export const BUILT_IN_PROTECTIONS = [
-  'Delegate-required contracts never authorize coordinator fallback.',
-  'Task read and write scope is intersected with the target connection authority.',
-  'MCP access comes only from a host grant.',
-  'Attempts and receipts are host-issued, current-attempt-bound, and terminal once.',
-  'Execution hooks require an approved digest and origin.',
+  'When a task must go to a teammate, UnodeAi will not give it back to the Project Manager instead.',
+  'A task’s own file limits never add to what the agent is allowed to access. Some connections can only apply the agent’s file permissions.',
+  'Agents can use MCP tools provided by UnodeAi only where access was granted.',
+  'Once UnodeAi ends a task attempt, agents cannot reopen it.',
+  'UnodeAi runs hooks only when their settings, and where they are set, match what you approved.',
 ] as const;
 
 let currentPanel: vscode.WebviewPanel | undefined;
@@ -304,7 +304,14 @@ function getHtml(
     section { border: 1px solid var(--vscode-panel-border); border-radius: 6px; padding: 10px; }
     ul { margin: 6px 0 0; padding-left: 20px; }
     .policy { display: flex; align-items: flex-start; gap: 8px; }
-    .policy input { margin-top: 2px; }
+    #reviewPolicy {
+      max-width: 100%;
+      margin: 4px 0 6px;
+      background: var(--vscode-dropdown-background, var(--vscode-input-background));
+      color: var(--vscode-dropdown-foreground, var(--vscode-input-foreground));
+      border: 1px solid var(--vscode-dropdown-border, var(--vscode-input-border, var(--vscode-panel-border)));
+    }
+    #reviewPolicy:focus-visible { outline: 2px solid var(--vscode-focusBorder); outline-offset: 2px; }
     p.hint { margin: 0; color: var(--vscode-descriptionForeground); font-size: 12px; line-height: 1.4; }
     textarea {
       flex: 1 1 auto; min-height: 280px; resize: vertical;
@@ -330,23 +337,23 @@ function getHtml(
   <h2>Team Rules</h2>
   <section>
     <h3>Built-in protections</h3>
-    <p class="hint">Host-enforced and not configurable here.</p>
+    <p class="hint">Always on. You cannot turn these off.</p>
     <ul>${BUILT_IN_PROTECTIONS.map((row) => `<li>${esc(row)}</li>`).join('')}</ul>
   </section>
   <section>
     <h3>Team policy</h3>
-    <label class="policy" for="reviewPolicy">Reported-model review policy</label>
+    <label class="policy" for="reviewPolicy">Review by a different model</label>
     <select id="reviewPolicy">
       <option value="off" ${reviewMode === 'off' ? 'selected' : ''}>Off</option>
       <option value="different-when-author-known" ${reviewMode === 'different-when-author-known' ? 'selected' : ''}>Different when author known (recommended)</option>
       <option value="strict-different-reported-model" ${reviewMode === 'strict-different-reported-model' ? 'selected' : ''}>Strict: require known, different reported models</option>
     </select>
-    <p class="hint">Recommended: known author requires a different reported model; unknown author can be reviewed with independence unverified. Strict retains the restriction when author evidence is missing. Existing choices are preserved.</p>
-    <p class="hint">Host-enforced after the exact turn model is selected. Different reported identities do not prove different underlying models or review quality.${latestPolicyChangeAt ? ` Latest human-panel change: ${esc(latestPolicyChangeAt)}.` : ''}</p>
+    <p class="hint">Applies to tasks marked as reviews of specific work. Recommended: the reviewer’s model name must differ from the writer’s. If the writer’s model name is unknown, this setting allows the review. Strict: both model names must be known and different.</p>
+    <p class="hint">UnodeAi compares the model names it has for the writer and reviewer. Two different names can still be the same model.${latestPolicyChangeAt ? ` Last changed here: ${esc(latestPolicyChangeAt)}.` : ''}</p>
   </section>
-  <h3>Guidance</h3>
-  <p class="hint">Advisory text for agent judgement. It cannot change permissions, built-in protections, or team policy. Saved to <code>.unode/rules.md</code>.</p>
-  <textarea id="rules" placeholder="Write advisory team guidance here…" spellcheck="false">${esc(content)}</textarea>
+  <h3 id="rulesHeading">This project's rules</h3>
+  <p class="hint">Your project's own text, in any language. Agents can use it as advice. It cannot change permissions or the settings above. Saved in <code>.unode/rules.md</code>.</p>
+  <textarea id="rules" aria-labelledby="rulesHeading" placeholder="Write your team's rules here…" spellcheck="false">${esc(content)}</textarea>
   <div class="row">
     <button id="save" type="button">Save</button>
     <span id="saved" class="saved">Saved ✓</span>

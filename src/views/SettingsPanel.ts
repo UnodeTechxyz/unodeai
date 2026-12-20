@@ -1,3 +1,4 @@
+import { ROAM_DISPLAY_NAME, referenceProviderDisplayName } from '../routes/connectionNames';
 import { formatLocalInstant } from './localInstant';
 import { UNODE_BUILD_ORIGIN } from '../routes/BuiltinUnodeEndpoint';
 /*---------------------------------------------------------------------------------------------
@@ -26,6 +27,7 @@ import { managedPolicyLines, type ManagedPolicyPresentation } from '../settings/
 import { csp, esc, escAttr, nonce } from './webviewSecurity';
 import { isModelTier, parseModelTierCellPatch } from './settingsSmartValidation';
 import { roleTierOverride, templateTierForRole } from '../workflow/SmartMode';
+import { createHash } from 'node:crypto';
 import type { BalanceInfo } from '../models/BalanceService';
 import { CUSTOM_GATEWAY_REMOVE_HELP } from '../connections/CustomGatewayHelp';
 import { stableProviderSort } from '../routes/stableProviderSort';
@@ -36,6 +38,10 @@ import type { CredentialDisplayRow } from '../host/RequestCredential';
 
 /** Quota status and presentation preference, never the API key. */
 export type BalanceView = BalanceInfo & { thresholdUsd: number };
+
+function balanceKeyDigest(key: string): string {
+  return createHash('sha256').update(key).digest('hex');
+}
 
 export type SettingsPanelTab = 'providers' | 'account' | 'tuning' | 'smart' | 'team' | 'mcp' | 'spend' | 'more';
 
@@ -258,7 +264,8 @@ export interface SettingsPanelDeps {
   /** Live quota resolved host-side from that provider's stored key. No result for providers without these
    *  billing endpoints, missing credentials or unapproved metadata; failed lookups carry typed status. */
   getMetadataRedirect?: (connectionId: string) => string | undefined;
-  getProviderBalance?: (providerId: string) => Promise<BalanceView | undefined>;
+  getBalanceKey?: (providerId: string) => Promise<string | undefined>;
+  getProviderBalance?: (providerId: string, key?: string) => Promise<BalanceView | undefined>;
   /** v0.9.115 (A1a): the guided "Get a Unode key" steps, ending in the existing masked key prompt. */
   getUnodeKey?: () => Promise<unknown>;
   /** Registry-routed user-initiated CLI setup. The connection id was rendered from the same registry. */
@@ -272,7 +279,8 @@ export interface SettingsPanelDeps {
   /** v0.9.97: one of the person's managed Codex actions; the host asks before anything that changes the store. */
   managedCodexAction?: (action: ManagedCodexAction, key: string | undefined, generation: number, progress: (text: string) => void) => Promise<ProviderActionOutcome>;
   /** `unode.defaultProvider` — the provider new agents are created with. */
-  getDefaultProvider?: () => string;
+  getDefaultProvider?: () => string | undefined;
+  environmentKeyAvailable?: (providerId: string) => boolean;
   /** Persist a new default provider. Must work for key-less, CLI-authenticated providers (Anthropic /
    *  Claude Headless) — that is the only post-setup path to switch to it. */
   setDefaultProvider?: (providerId: string, expected: { connectionId: string; revision?: number }) => Promise<void | 'no-change' | 'stale'>;
@@ -346,6 +354,7 @@ export class SettingsPanel {
   private tabRevision = 0;
   private credentialGeneration = 0;
   private providerSections: ProviderSection[] = [];
+  private balanceKeys = new Map<string, { digest: string; version: number }>();
   private providerRenderGeneration = 0;
   private otherTabsDirty = false;
   private fullRenderPending = false;
@@ -353,10 +362,11 @@ export class SettingsPanel {
   private readonly pendingProviderClicks = new Map<string, string>();
   private disposed = false;
 
-  static createOrShow(extensionUri: vscode.Uri, deps: SettingsPanelDeps, initialTab: SettingsPanelTab = 'providers', focusVoice = false): void {
+  static createOrShow(extensionUri: vscode.Uri, deps: SettingsPanelDeps, initialTab: SettingsPanelTab = 'providers', focusVoice = false, focusProvider?: string): void {
     if (SettingsPanel.current) {
       SettingsPanel.current.showTab(initialTab);
       if (focusVoice) void SettingsPanel.current.panel.webview.postMessage({ command: 'focusVoiceInput' });
+      if (focusProvider) void SettingsPanel.current.panel.webview.postMessage({ command: 'focusProvider', providerId: focusProvider });
       return;
     }
     const panel = vscode.window.createWebviewPanel(
@@ -365,7 +375,7 @@ export class SettingsPanel {
       vscode.ViewColumn.One,
       { enableScripts: true, retainContextWhenHidden: true, localResourceRoots: [extensionUri] }
     );
-    SettingsPanel.current = new SettingsPanel(panel, deps, initialTab, focusVoice);
+    SettingsPanel.current = new SettingsPanel(panel, deps, initialTab, focusVoice, focusProvider);
   }
 
   static refreshCurrent(): void {
@@ -404,7 +414,7 @@ export class SettingsPanel {
   private newWorkDefaults: readonly NewWorkDefaultRow[] = [];
   private offersUnodeDefaults = false;
 
-  private constructor(panel: vscode.WebviewPanel, private deps: SettingsPanelDeps, initialTab: SettingsPanelTab, private focusVoice = false) {
+  private constructor(panel: vscode.WebviewPanel, private deps: SettingsPanelDeps, initialTab: SettingsPanelTab, private focusVoice = false, private focusProvider?: string) {
     this.panel = panel;
     this.activeTab = initialTab;
     this.panel.onDidDispose(() => this.dispose(), null, this.disposables);
@@ -512,7 +522,8 @@ export class SettingsPanel {
       });
       if (saved === 'stale') return STALE_PROVIDER_ACTION;
       return { kind: saved === 'no-change' ? 'no-change' : 'ok', refresh: true,
-        text: provider.authKind === 'api-key' && !provider.hasApiKey ? 'No key yet - add one above.' : 'Saved.' };
+        text: provider.authKind === 'api-key' && !provider.hasApiKey && !this.deps.environmentKeyAvailable?.(provider.providerId)
+          ? 'No key yet - add one above.' : 'Saved.' };
     }
     const providerId = cardId.startsWith('provider:') ? cardId.slice('provider:'.length) : undefined;
     const provider = this.isKnownProviderId(providerId) ? this.providerForMessage(providerId) : undefined;
@@ -599,6 +610,7 @@ export class SettingsPanel {
     patch?: unknown;
     linkKey?: unknown;
     providerId?: unknown;
+    version?: unknown;
     baseUrl?: unknown;
     managedAction?: unknown;
     managedKey?: unknown;
@@ -626,6 +638,10 @@ export class SettingsPanel {
         case 'credentialDisplayReady':
           if (this.activeTab === 'providers') void this.refreshCredentialDisplays();
           if (this.focusVoice) { this.focusVoice = false; void this.panel.webview.postMessage({ command: 'focusVoiceInput' }); }
+          if (this.focusProvider) {
+            void this.panel.webview.postMessage({ command: 'focusProvider', providerId: this.focusProvider });
+            this.focusProvider = undefined;
+          }
           return;
         case 'selectSettingsTab': {
           const tab = msg.value;
@@ -801,10 +817,18 @@ export class SettingsPanel {
           // 0.9.8: resolve a provider's live balance host-side (key never crosses to the webview) and post
           // back just the typed quota status and numbers. MUST return — re-rendering would wipe in-progress edits (bug class above).
           const providerId = typeof msg.providerId === 'string' ? msg.providerId : '';
-          const balance = providerId && this.isKnownProviderId(providerId) && this.deps.getProviderBalance
-            ? await this.deps.getProviderBalance(providerId)
-            : undefined;
-          void this.panel.webview.postMessage({ command: 'balance', providerId, balance });
+          const known = this.isKnownProviderId(providerId);
+          const version = this.balanceKeys.get(providerId)?.version;
+          if (msg.version !== undefined && msg.version !== version) return;
+          const readKey = known ? this.deps.getBalanceKey : undefined;
+          const key = await readKey?.(providerId);
+          if (msg.version !== undefined && (!key || this.balanceKeys.get(providerId)?.digest !== balanceKeyDigest(key))) return;
+          const balance = known && (!readKey || key)
+            ? await (key ? this.deps.getProviderBalance?.(providerId, key) : this.deps.getProviderBalance?.(providerId)) : undefined;
+          if (readKey && (key !== await readKey(providerId) || version !== this.balanceKeys.get(providerId)?.version)) return;
+          if (this.disposed) return;
+          void this.panel.webview.postMessage({ command: 'balance', providerId, balance,
+            ...(msg.version === undefined ? {} : { version }) });
           return;
         }
         case 'openMcpMarketplace':
@@ -959,7 +983,7 @@ export class SettingsPanel {
     if (enabled === undefined) return '';
     return `<label class="hint" style="display:flex;flex-direction:row;align-items:center;gap:6px;margin-top:10px">
       <input type="checkbox" data-provider-automatic-refresh data-provider-id="${escAttr(providerId)}" ${enabled ? 'checked' : ''}>
-      ${providerId === 'unode' ? 'Unode' : 'Roam'} automatic daily price refresh
+      ${referenceProviderDisplayName(providerId)} automatic daily price refresh
     </label>`;
   }
 
@@ -1033,7 +1057,16 @@ export class SettingsPanel {
       }
     }
     const defaults = await this.deps.getNewWorkDefaults?.(snapshot.providers);
+    const balanceKeys = await Promise.all(snapshot.providers.filter(p => p.hasApiKey && p.presentation.balanceAvailable).map(async p => {
+      const key = await this.deps.getBalanceKey?.(p.providerId);
+      return [p.providerId, key ? balanceKeyDigest(key) : undefined] as const;
+    }));
     if (this.disposed || generation !== this.renderGeneration) return;
+    this.balanceKeys = new Map(balanceKeys.flatMap(([id, digest]) => {
+      if (!digest) return [];
+      const previous = this.balanceKeys.get(id);
+      return [[id, previous?.digest === digest ? previous : { digest, version: generation }]];
+    }));
     this.allowedSecretNames = new Set(
       snapshot.providers
         .filter((p) => p.authKind === 'api-key' && p.canManageApiKey)
@@ -1102,9 +1135,11 @@ export class SettingsPanel {
       const options = providers.filter(p => (p.availability ?? 'available') === 'available')
         .map(p => ({ value: p.providerId, label: p.name, revision: p.revision }));
       if (options.length) {
-        const keyless = providers.some(p => p.providerId === selected && p.authKind === 'api-key' && !p.hasApiKey);
+        const keyless = providers.some(p => p.providerId === selected && p.authKind === 'api-key' && !p.hasApiKey)
+          && !this.deps.environmentKeyAvailable?.(selected);
         rows.unshift({ id: 'agents', label: 'New agents use', selected,
-          options: options.some(p => p.value === selected) ? options : [{ value: selected, label: 'Choose a service', disabled: true }, ...options],
+          options: options.some(p => p.value === selected) ? options : [{ value: selected,
+            label: selected ? `${providers.find(p => p.providerId === selected)?.name ?? selected} (unavailable)` : 'Choose a service', disabled: true }, ...options],
           hint: keyless ? 'No key yet - add one above.' : undefined });
       }
     }
@@ -1159,7 +1194,7 @@ export class SettingsPanel {
     const mode = (value: SpendSettingsView['referenceMode'], label: string, detail: string) =>
       `<label class="spend-mode"><input type="radio" name="spend-mode" value="${value}"${view.referenceMode === value ? ' checked' : ''}> <strong>${esc(label)}</strong> — <span class="meta">${esc(detail)}</span></label>`;
     const catalogs = view.catalogs.map((catalog) =>
-      `<li>${catalog.provider === 'unode' ? 'Unode' : 'Roam'} reference: ${catalog.models} models, captured ${esc(catalog.capturedAt.slice(0, 10))}${catalog.stale ? ' — <strong>stale</strong>' : ''}</li>`).join('');
+      `<li>${referenceProviderDisplayName(catalog.provider)} reference: ${catalog.models} models, captured ${esc(catalog.capturedAt.slice(0, 10))}${catalog.stale ? ' — <strong>stale</strong>' : ''}</li>`).join('');
     const repo = view.repository;
     const repoLine = repo.state === 'none' ? 'This project has no <code>.unode/budget.json</code> proposal.'
       : repo.state === 'invalid' ? `This project's <code>.unode/budget.json</code> was not used: ${esc(repo.detail ?? 'invalid')}.`
@@ -1190,11 +1225,11 @@ export class SettingsPanel {
       <p class="meta">Dollar reminders use billed amounts or your account price when known.<br>A reference price is used only when neither is known.</p>
       ${mode('unselected', 'Not chosen', 'the dated Unode estimate is shown but never used for a dollar reminder')}
       ${mode('unode', 'Unode estimate', 'dollar reminders may use the dated Unode reference')}
-      ${mode('roam', 'Roam estimate', 'dollar reminders may use the dated Roam reference')}
+      ${mode('roam', `${ROAM_DISPLAY_NAME} estimate`, `dollar reminders may use the dated ${ROAM_DISPLAY_NAME} reference`)}
       ${mode('token-only', 'Token reminders only', 'reference dollars are shown, never used for a reminder')}
       <ul class="meta">${catalogs}</ul>
       <div class="actions"><button class="btn" data-spend-action="updateUnode">Update Unode reference prices</button>
-        <button class="btn" data-spend-action="updateRoam">Update Roam reference prices</button></div>
+        <button class="btn" data-spend-action="updateRoam">Update ${ROAM_DISPLAY_NAME} reference prices</button></div>
       ${view.priceSources.length ? `<ul class="meta">${view.priceSources.map((line) => `<li>${esc(line)}</li>`).join('')}</ul>` : ''}
       ${view.dollarCoverage.length ? `<div class="name" style="margin-top:8px">What a dollar target covers now</div><ul class="meta">${view.dollarCoverage.map((row) => `<li>${esc(row.agentName)} (${esc(row.connectionName)}): ${esc(row.detail)}</li>`).join('')}</ul>` : ''}
     </div>
@@ -1302,6 +1337,10 @@ export class SettingsPanel {
     .row { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
     .name { font-weight: 600; }
     .meta { color: var(--vscode-descriptionForeground); font-size: 12px; margin-top: 4px; }
+    .provider-key-set { color: var(--vscode-terminal-ansiBrightGreen, #4ade80); font-weight: 600; }
+    .vscode-light .provider-key-set, .vscode-high-contrast-light .provider-key-set {
+      color: var(--vscode-terminal-ansiGreen, #166534);
+    }
     .pill { font-size: 11px; padding: 2px 8px; border-radius: 10px; font-weight: 600; }
     .pill.set { background: #28a74522; color: #28a745; }
     .pill.unset { background: #ffc10722; color: #ffc107; }
@@ -1604,11 +1643,19 @@ export class SettingsPanel {
           el.innerHTML = '<div data-provider-content></div>' + ${JSON.stringify(this.providerFeedback())};
         }
         if (el.dataset.providerVersion !== String(section.version)) {
-          el.querySelector('[data-provider-content]').innerHTML = section.html;
+          const content = el.querySelector('[data-provider-content]');
+          const previousBalance = content.querySelector('[data-balance]');
+          content.innerHTML = section.html;
+          const nextBalance = content.querySelector('[data-balance]');
+          if (previousBalance && nextBalance && previousBalance.dataset.balanceVersion === nextBalance.dataset.balanceVersion) {
+            nextBalance.replaceWith(previousBalance);
+          } else {
+            if (section.key === 'provider:unode') renderAccountBalance('unode', undefined);
+            if (nextBalance) changed.push(el);
+          }
           el.dataset.providerVersion = String(section.version);
           const pending = pendingProviderActions.get(section.key);
           if (pending) setProviderBusy(el, pending.action, true, pending.managedAction, pending.managedKey);
-          changed.push(el);
         }
         if (el !== cursor) parent.insertBefore(el, cursor);
         cursor = el.nextElementSibling;
@@ -1661,7 +1708,9 @@ export class SettingsPanel {
     });
     function requestBalances(root = document) {
       root.querySelectorAll('[data-balance]').forEach(function (el) {
-        vscode.postMessage({ command: 'requestBalance', providerId: el.getAttribute('data-provider') });
+        const version = el.dataset.balanceVersion;
+        vscode.postMessage({ command: 'requestBalance', providerId: el.getAttribute('data-provider'),
+          ...(version ? { version: Number(version) } : {}) });
       });
     }
     function activateTab(tab, remember = true) {
@@ -1916,8 +1965,9 @@ export class SettingsPanel {
       el.className = presentation.low ? 'balance low' : 'balance';
       el.textContent = presentation.text;
     }
-    function renderBalance(providerId, balance) {
+    function renderBalance(providerId, balance, version) {
       const el = document.querySelector('[data-balance][data-provider="' + providerId + '"]');
+      if (version !== undefined && el?.dataset.balanceVersion !== String(version)) return;
       renderAccountBalance(providerId, balance);
       if (!el) return;
       if (!balance) { el.hidden = true; return; }
@@ -1947,6 +1997,11 @@ export class SettingsPanel {
         }
       }
       if (msg && msg.command === 'focusVoiceInput') document.getElementById('voiceInputSettings')?.focus();
+      if (msg && msg.command === 'focusProvider') {
+        const card = Array.from(document.querySelectorAll('[data-provider-section]'))
+          .find(node => node.dataset.providerSection === 'provider:' + msg.providerId);
+        if (card) { card.focus(); card.scrollIntoView({ block: 'nearest' }); }
+      }
       if (msg?.command === 'selectTab' && msg.tabRevision >= tabRevision) {
         tabRevision = msg.tabRevision;
         activateTab(msg.tab);
@@ -1970,7 +2025,7 @@ export class SettingsPanel {
             const line = document.createElement('p');
             line.textContent = (row.agentName ? row.agentName + ' · ' : '')
               + (row.active ? 'Active now: ' + label(row.active.credential) + ' · ' : '')
-              + 'Next start: ' + label(row.nextStart);
+              + 'Next message: ' + label(row.nextStart);
             slot.appendChild(line);
           }
         }
@@ -1980,7 +2035,7 @@ export class SettingsPanel {
           if (slot.getAttribute('data-metadata-redirect') === msg.connectionId) slot.textContent = msg.text || '';
         }
       }
-      if (msg && msg.command === 'balance' && typeof msg.providerId === 'string') renderBalance(msg.providerId, msg.balance);
+      if (msg && msg.command === 'balance' && typeof msg.providerId === 'string') renderBalance(msg.providerId, msg.balance, msg.version);
       if (msg?.command === 'priceCoefficientResult') {
         const row = Array.from(document.querySelectorAll('[data-price-coefficient]'))
           .find(el => el.dataset.priceCoefficient === msg.providerId);
@@ -2044,11 +2099,13 @@ export class SettingsPanel {
       : '';
 
     if (!unode.hasApiKey) {
+      const environmentKey = this.deps.environmentKeyAvailable?.(unode.providerId);
       return /* html */`
-        <div class="card" data-account-state="no-key">
-          <div class="name">No Unode API key configured</div>
-          <p class="meta">Choose Get a Unode key to sign up and create a key. API use needs account funds.<br>Already have a key? Choose Connect an API key.</p>
-          <div class="actions" style="margin-top:10px">${getKeyAction}${keyAction}${accountActions}</div>
+        <div class="card" data-account-state="${environmentKey ? 'environment-key' : 'no-key'}">
+          <div class="name">${environmentKey ? 'Unode API key found in your environment' : 'No Unode API key saved'}</div>
+          <p class="meta">${environmentKey ? 'Balance checks here use a key saved in secure storage.'
+            : 'Choose Get a Unode key to sign up and create a key. API use needs account funds.<br>Already have a key? Choose Connect an API key.'}</p>
+          <div class="actions" style="margin-top:10px">${environmentKey ? '' : getKeyAction}${keyAction}${accountActions}</div>
         </div>`;
     }
 
@@ -2159,12 +2216,14 @@ export class SettingsPanel {
     const prices = p.presentation.pricingUrl
       ? ` · <a href="#" data-command="openProviderPrices" data-provider-action data-provider-revision="${revision}" data-busy-label="Opening…">Prices</a>` : '';
     const balanceSlot = p.hasApiKey && p.presentation.balanceAvailable
-      ? `<div class="balance" data-balance data-provider="${escAttr(p.providerId)}" hidden></div>`
+      ? `<div class="balance" data-balance data-provider="${escAttr(p.providerId)}" data-balance-version="${this.balanceKeys.get(p.providerId)?.version ?? ''}" hidden></div>`
       : '';
+    const keyStatus = p.hasApiKey ? '<span class="provider-key-set">set</span>'
+      : this.deps.environmentKeyAvailable?.(p.providerId) ? 'from your environment' : 'not set';
     return `
       <div class="${cardCls}">
         <div class="row"><span class="name">${esc(p.name)}</span>${inUsePill}</div>
-        <p class="meta">Key: ${p.hasApiKey ? 'set' : 'not set'}${isDefault ? ' · ★ Default for new agents' : ''}${prices}</p>
+        <p class="meta">Key: ${keyStatus}${isDefault ? ' · ★ Default for new agents' : ''}${prices}</p>
         ${balanceSlot}
         ${redirectSlot}
         <details data-settings-detail="credentials"><summary>Details</summary>
@@ -2420,7 +2479,7 @@ export class SettingsPanel {
         <p class="meta">Each tier's model per provider (the "2–3 models" each role can run). Edits save to
         <code>unode.modelTiers</code>; blanks fall back to the built-in defaults.</p>
         <p class="meta" style="color:var(--vscode-errorForeground)">⚠ Use each provider's <b>exact</b> model id — the
-        same model is named differently per provider (e.g. <code>claude-opus-4-8</code> on Roam/Anthropic vs
+        same model is named differently per provider (e.g. <code>claude-opus-4-8</code> on ${ROAM_DISPLAY_NAME}/Anthropic vs
         <code>anthropic/claude-opus-4</code> on OpenRouter). A blank cell falls back to another provider's id, which
         won't resolve there — fill the column for every provider your agents use.</p>
         <table class="matrix"><thead>${header}</thead><tbody>${rows}</tbody></table>

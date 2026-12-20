@@ -63,6 +63,20 @@ function receipt(unit: string, input: number, output: number, nano: string, cove
 const request = { kind: 'request' as const, requestId: 'req-1' };
 
 describe('aggregation', () => {
+  it('counts records saved under the name Roam or the id roam as one connection without changing the source records', () => {
+    const labels = ['Roam', 'roam'];
+    const events = labels.flatMap((connectionId, index) => {
+      const usageUnitId = `rename-${index}`;
+      return [stored({ kind: 'usage-unit-start', usageUnitId, requestId: 'req-1', agentId: 'pm',
+        connectionId, modelId: 'm1', providerAttempts: 1 }), receipt(usageUnitId, 50, 25, '100', [], { connectionId })];
+    });
+    const original = structuredClone(events);
+    const result = aggregateSpend(events);
+    expect([...result.units.values()].map((unit) => unit.connectionId)).toEqual(['roam', 'roam']);
+    expect(counterTotals(result, emptySpendControl(), request)).toMatchObject({ eligibleTokens: 150, eligibleNanoUsd: 200n });
+    expect(events).toEqual(original);
+  });
+
   it('counts one aggregate receipt for several attempts and never splits it per attempt', () => {
     const events = [start('u1', 1), start('u1', 2), start('u1', 3), receipt('u1', 900, 100, '1000', [], { providerAttempts: 3 })];
     const result = aggregateSpend(events);

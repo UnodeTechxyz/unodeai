@@ -48,6 +48,9 @@ function harness(options: { state?: ReturnType<typeof memento>; agents?: Agent[]
     readiness: vi.fn(async () => (options.ready === false
       ? { ready: false as const, repair: { title: 'Unode needs an API key', detail: 'd', action: { kind: 'set-api-key' as const, label: 'Set the API key', secretName: 'UNODE_API_KEY' } } }
       : { ready: true as const })),
+    connectionOptions: async () => ['unode', 'openai', 'claude-cli'].map(id => ({ id, label: id })),
+    addGateway: vi.fn(async () => undefined),
+    openProviderPage: vi.fn(async () => {}),
     chooseConnection: vi.fn(async () => 'openai'),
     chooseModel: vi.fn(async () => undefined),
     runRepair: vi.fn(async () => 'done' as const),
@@ -85,6 +88,10 @@ const flush = async () => { for (let i = 0; i < 10; i++) await Promise.resolve()
 describe('the first goal record', () => {
   it('reads only well-formed parts of a stored record', () => {
     expect(parseFirstUseRecord(undefined)).toEqual({ text: '', revision: 0 });
+    expect(parseFirstUseRecord({ text: 'goal', revision: 3, step: 'task', sidebarOffered: true }))
+      .toEqual({ text: 'goal', revision: 3, step: 'task' });
+    expect(parseFirstUseRecord({ text: 'goal', revision: 3, step: 'connect', sidebarOffered: false }))
+      .toEqual({ text: 'goal', revision: 3 });
     expect(parseFirstUseRecord({ text: 'goal', revision: 3, connectionId: 'openai', start: { startId: 'x' } }))
       .toEqual({ text: 'goal', revision: 3, connectionId: 'openai' });
   });
@@ -95,6 +102,9 @@ describe('the first goal record', () => {
     const accepted = recoverFirstUseStart(base, { agentExists: () => true, admitted: () => true });
     expect(accepted.start?.phase).toBe('accepted');
     expect(accepted.text).toBe('');
+    const acceptedNew = recoverFirstUseStart({ ...base, step: 'start' }, { agentExists: () => true, admitted: () => true });
+    expect(acceptedNew).toMatchObject({ text: '', start: { phase: 'accepted' } });
+    expect(acceptedNew.step).toBeUndefined();
     const resume = recoverFirstUseStart(base, { agentExists: () => true, admitted: () => false });
     expect(resume.start).toBeUndefined();
     expect(resume.handover).toEqual({ agentId: 'pm', revision: 4 });
@@ -107,7 +117,7 @@ describe('the first goal record', () => {
 describe('firstUseReadiness: the chosen connection, checked before any agent exists', () => {
   const probes = (overrides: Partial<FirstUseReadinessProbes> = {}): FirstUseReadinessProbes => ({
     profile: (id) => connectionProfile(id, BUILTIN_CONNECTION_REGISTRY),
-    hasSecret: async () => false,
+    keySource: async () => undefined,
     codexPreflight: async () => {},
     claudeCheck: async () => ({ loggedIn: true, loginCommand: 'claude auth login' }),
     detectedClis: () => [],
@@ -119,7 +129,7 @@ describe('firstUseReadiness: the chosen connection, checked before any agent exi
     expect(explicit).toMatchObject({ ready: false, repair: { action: { kind: 'set-api-key', secretName: 'OPENAI_API_KEY' } } });
     const implicit = await firstUseReadiness({ connectionId: 'unode', implicitDefault: true }, probes({ detectedClis: () => ['claude-cli'] }));
     expect(implicit).toMatchObject({ ready: false, repair: { action: { kind: 'use-connection', connectionId: 'claude-cli' } } });
-    const configured = await firstUseReadiness({ connectionId: 'unode', implicitDefault: true }, probes({ hasSecret: async () => true }));
+    const configured = await firstUseReadiness({ connectionId: 'unode', implicitDefault: true }, probes({ keySource: async () => 'saved' }));
     expect(configured).toEqual({ ready: true, note: 'API key saved.' });
   });
 
@@ -164,10 +174,22 @@ describe('firstUseReadiness: the chosen connection, checked before any agent exi
 
   it('a custom gateway needs its chosen model', async () => {
     const custom = { ...connectionProfile('openai', BUILTIN_CONNECTION_REGISTRY)!, id: 'custom:abc' } as ConnectionProfile;
-    const p = probes({ profile: () => custom, hasSecret: async () => true });
+    const p = probes({ profile: () => custom, keySource: async () => 'saved' });
     expect(await firstUseReadiness({ connectionId: 'custom:abc', implicitDefault: false }, p))
       .toMatchObject({ ready: false, repair: { action: { kind: 'choose-model' } } });
     expect(await firstUseReadiness({ connectionId: 'custom:abc', model: 'm-1', implicitDefault: false }, p)).toMatchObject({ ready: true });
+  });
+
+  it('repairs a named gateway whose key reference was removed before Start', async () => {
+    const custom = { ...connectionProfile('openai', BUILTIN_CONNECTION_REGISTRY)!, id: 'custom:abc',
+      apiKeySecretName: undefined } as ConnectionProfile;
+    expect(await firstUseReadiness({ connectionId: custom.id, model: 'm-1', implicitDefault: false },
+      probes({ profile: () => custom }))).toMatchObject({ ready: false, repair: { action: { kind: 'open-providers' } } });
+  });
+
+  it('identifies an environment-only API key in the readiness note', async () => {
+    expect(await firstUseReadiness({ connectionId: 'unode', implicitDefault: false }, probes({ keySource: async () => 'environment' })))
+      .toEqual({ ready: true, note: 'Using the key from your environment.' });
   });
 
   it('the Codex CLI: each preflight failure names its own repair; a login is typed into a terminal, never run', async () => {
@@ -252,7 +274,7 @@ describe('the returning team offered in one click', () => {
   it('prefers the team opened last, then says when it is only the most recently saved one', () => {
     const entries = [entry('old', '2026-11-01T00:00:00Z'), entry('new', '2026-11-10T00:00:00Z'), entry('snap', '2026-11-12T00:00:00Z', true)];
     expect(returningTeamChoice(entries, [{ scope: 'global', slug: 'old', at: '2026-11-11T00:00:00Z' }]))
-      .toEqual({ ref: { scope: 'global', slug: 'old' }, label: 'Load your team: OLD', detail: 'The saved team you opened last.' });
+      .toMatchObject({ ref: { scope: 'global', slug: 'old' }, teamLabel: 'OLD', label: 'Load your team: OLD', detail: 'The saved team you opened last.' });
     expect(returningTeamChoice(entries, [undefined])).toMatchObject({ ref: { slug: 'new' }, detail: 'Your most recently saved team.' });
     expect(returningTeamChoice([entries[2]], [])).toMatchObject({ ref: { slug: 'snap' }, label: 'Restore your previous team' });
     expect(returningTeamChoice([], [])).toBeUndefined();
@@ -263,44 +285,108 @@ describe('FirstUseController', () => {
   async function ready(h: ReturnType<typeof harness>, text = 'Fix the login bug') {
     await h.controller.rosterLoaded();
     await h.controller.draft(text);
+    await h.controller.action('connect', undefined, 'unode');
     await h.controller.action('continue');
   }
 
-  it('Send checks the connection and shows the start buttons; it creates and sends nothing', async () => {
+  it('Connect checks the selected connection and choosing a task creates and sends nothing', async () => {
     const h = harness();
     await ready(h);
-    expect(h.controller.view()).toMatchObject({ active: true, phase: 'choose', text: 'Fix the login bug', connection: { label: 'Unode' } });
+    expect(h.controller.view()).toMatchObject({ active: true, phase: 'start', text: 'Fix the login bug', connection: { label: 'Unode' } });
     expect(h.created()).toBe(0);
     expect(h.admittedGoals).toEqual([]);
+  });
+
+  it('keeps the strip hidden when agents were created but admission failed', async () => {
+    const h = harness();
+    await ready(h);
+    vi.mocked(h.deps.admit).mockReturnValue('Admission refused.');
+    await h.controller.action('start-solo', h.controller.view()?.startOfferId);
+    expect(h.controller.view()?.readyStrip, 'a refused admission has no ready strip').toBeUndefined();
   });
 
   it('a missing connection shows one repair and no start buttons; the repair does not start the task', async () => {
     const h = harness({ ready: false });
     await ready(h);
-    expect(h.controller.view()).toMatchObject({ phase: 'repair', repair: { actionLabel: 'Set the API key' } });
+    expect(h.controller.view()).toMatchObject({ phase: 'connect', repair: { actionLabel: 'Set the API key' } });
     (h.deps.readiness as ReturnType<typeof vi.fn>).mockResolvedValue({ ready: true });
     await h.controller.action('repair');
     expect(h.deps.runRepair).toHaveBeenCalledWith(expect.objectContaining({ kind: 'set-api-key' }));
-    expect(h.controller.view()?.phase).toBe('choose');
+    expect(h.controller.view()?.phase).toBe('task');
     expect(h.created()).toBe(0);
+  });
+
+  it('replaces signup and install cards with the chosen connection repair and keeps a cancelled task', async () => {
+    const h = harness();
+    h.deps.connectionOptions = async () => [
+      { id: 'unode', label: 'Unode', website: true },
+      { id: 'codex-cli', label: 'Codex', installCommand: 'install-codex' },
+      { id: 'claude-cli', label: 'Claude', status: 'found' },
+    ];
+    const login = { kind: 'cli-login', cli: 'claude-cli', label: 'Open a terminal' } as const;
+    vi.mocked(h.deps.readiness).mockResolvedValueOnce({ ready: false, repair: { title: 'Sign in', detail: '', action: login } });
+    vi.mocked(h.deps.runRepair).mockResolvedValueOnce('cancelled');
+    vi.mocked(h.deps.addGateway).mockResolvedValueOnce('custom:fixture');
+    vi.mocked(h.deps.readiness).mockResolvedValueOnce({ ready: false, repair: {
+      title: 'Choose a model', detail: '', action: { kind: 'choose-model', connectionId: 'custom:fixture', label: 'Choose a model' },
+    } });
+    await h.controller.rosterLoaded();
+    await h.controller.draft('Keep this goal');
+    await h.controller.action('provider-website', undefined, 'unode');
+    expect(h.controller.view()?.pasteKey?.id).toBe('unode');
+    await h.controller.action('connect', undefined, 'claude-cli');
+    expect(h.controller.view()?.pasteKey, 'the old signup card is cleared').toBeUndefined();
+    expect(h.controller.view()?.repair?.actionLabel).toBe(login.label);
+    await h.controller.action('repair');
+    expect(h.controller.view()?.repair?.actionLabel).toBe(login.label);
+    await h.controller.action('connect', undefined, 'codex-cli');
+    expect(h.controller.view()?.installCli).toBe('codex-cli');
+    await h.controller.action('other-service');
+    expect(h.controller.view()?.installCli).toBeUndefined();
+    expect(h.controller.view()).toMatchObject({ phase: 'connect', text: 'Keep this goal', repair: { title: 'Choose a model' } });
+    await h.controller.action('connect', undefined, 'unode');
+    expect(h.controller.view()).toMatchObject({ phase: 'task', text: 'Keep this goal' });
+    expect(h.admittedGoals).toEqual([]);
+  });
+
+  it('renews a Start offer when a task is edited or returns to the same phase', async () => {
+    const h = harness();
+    await ready(h);
+    const first = h.controller.view()!;
+    await h.controller.action('change-task');
+    expect(h.controller.view()?.startOfferId).toBeUndefined();
+    await h.controller.action('continue');
+    const second = h.controller.view()!;
+    expect(second.revision).toBe(first.revision);
+    expect(second.startOfferId).not.toBe(first.startOfferId);
+    await h.controller.draft('A different goal');
+    const third = h.controller.view()!;
+    expect(third.startOfferId).not.toBe(second.startOfferId);
+    await h.controller.action('start-solo', second.startOfferId);
+    expect(h.created()).toBe(0);
+    await h.controller.action('start-solo', third.startOfferId);
+    expect(h.admittedGoals.map(goal => goal.text)).toEqual(['A different goal']);
   });
 
   it('a repeated click is the same start: one team created, one task admitted, then the accepted text is retired', async () => {
     const h = harness();
     await ready(h);
-    const first = h.controller.action('start-team');
-    const second = h.controller.action('start-team');
-    const solo = h.controller.action('start-solo');
+    await h.controller.action('start-team', 'expired-offer');
+    expect(h.deps.createTeam).not.toHaveBeenCalled();
+    const first = h.controller.action('start-team', h.controller.view()?.startOfferId);
+    const second = h.controller.action('start-team', h.controller.view()?.startOfferId);
+    const solo = h.controller.action('start-solo', h.controller.view()?.startOfferId);
     await flush();
+    expect(h.deps.createTeam, 'one creation starts across repeated clicks').toHaveBeenCalledTimes(1);
     expect(stored(h.state).start?.phase).toBe('creating');
-    expect(h.controller.view()?.phase).toBe('starting');
+    expect(h.controller.view()?.starting).toBe(true);
     h.release();
     await Promise.all([first, second, solo]);
     expect(h.created()).toBe(1);
     expect(h.deps.createSolo).not.toHaveBeenCalled();
-    expect(h.admittedGoals).toEqual([{ agentId: 'pm', text: 'Fix the login bug', requestId: 'first-use:start-1' }]);
+    expect(h.admittedGoals).toEqual([{ agentId: 'pm', text: 'Fix the login bug', requestId: 'first-use:start-2' }]);
     const record = stored(h.state);
-    expect(record.start).toMatchObject({ phase: 'accepted', receiverAgentId: 'pm', requestId: 'first-use:start-1', connectionId: 'unode' });
+    expect(record.start).toMatchObject({ phase: 'accepted', receiverAgentId: 'pm', requestId: 'first-use:start-2', connectionId: 'unode' });
     expect(record.text).toBe('');
   });
 
@@ -308,8 +394,10 @@ describe('FirstUseController', () => {
     const h = harness();
     await ready(h);
     await h.controller.action('change-connection');
+    await h.controller.action('more-connections');
+    await h.controller.action('continue');
     expect(h.controller.view()?.connection?.label).toBe('OpenAI Compatible API');
-    await h.controller.action('start-solo');
+    await h.controller.action('start-solo', h.controller.view()?.startOfferId);
     expect(h.deps.createSolo).toHaveBeenCalledWith({ connectionId: 'openai' });
     expect(stored(h.state).start?.connectionId).toBe('openai');
   });
@@ -318,18 +406,87 @@ describe('FirstUseController', () => {
     const h = harness();
     (h.deps.readiness as ReturnType<typeof vi.fn>).mockResolvedValue({ ready: false, repair: { title: 't', detail: 'd', action: { kind: 'choose-model', label: 'Choose a model' } } });
     await ready(h);
-    await h.controller.action('repair');
     expect(h.deps.chooseModel).toHaveBeenCalled();
-    expect(h.controller.view()).toMatchObject({ phase: 'repair', text: 'Fix the login bug' });
+    expect(h.controller.view()).toMatchObject({ phase: 'connect', text: 'Fix the login bug' });
     expect(h.created()).toBe(0);
+  });
+
+  it('does not advance on a stale connect result after the newer choice was cancelled', async () => {
+    const h = harness({ state: memento({ [FIRST_USE_RECORD_KEY]: { text: 'Keep this goal', revision: 4, connectionId: 'openai' } }) });
+    await h.controller.rosterLoaded();
+    const readiness = vi.mocked(h.deps.readiness);
+    expect(readiness).not.toHaveBeenCalled();
+    expect(h.controller.view()).toMatchObject({ phase: 'connect', text: 'Keep this goal' });
+    let resolve!: (result: Awaited<ReturnType<FirstUseControllerDeps['readiness']>>) => void;
+    readiness.mockImplementationOnce(() => new Promise((done) => { resolve = done; }));
+    const oldCheck = h.controller.action('connect', undefined, 'claude-cli');
+    await flush();
+    expect(h.controller.view()).toMatchObject({ phase: 'connect', checking: true });
+    vi.mocked(h.deps.chooseConnection).mockResolvedValueOnce(undefined);
+    await h.controller.action('more-connections');
+    resolve({ ready: true });
+    await oldCheck;
+    expect(h.controller.view()?.phase, 'stale readiness cannot leave Connect').toBe('connect');
+    expect(stored(h.state)).toEqual({ text: 'Keep this goal', revision: 4, connectionId: 'openai' });
+  });
+
+  it('keeps the exact goal when the key disappears before Start and throughout reconnect', async () => {
+    const h = harness();
+    await h.controller.rosterLoaded();
+    await h.controller.action('connect', undefined, 'unode');
+    await h.controller.draft('An earlier draft');
+    await h.controller.action('continue', undefined, undefined, '  Keep these spaces.  ');
+    expect(stored(h.state)).toMatchObject({ text: '  Keep these spaces.  ', revision: 2, step: 'start' });
+    vi.mocked(h.deps.readiness).mockResolvedValueOnce({ ready: false, repair: {
+      title: 'Missing key', detail: 'Paste the key', action: { kind: 'set-api-key', label: 'Paste', secretName: 'UNODE_API_KEY' },
+    } });
+    await h.controller.action('start-solo', h.controller.view()?.startOfferId);
+    expect(h.deps.readiness).toHaveBeenLastCalledWith(expect.objectContaining({ localOnly: true }));
+    expect(h.controller.view(), 'Start repair keeps the goal').toMatchObject({ phase: 'connect', text: '  Keep these spaces.  ' });
+    expect(h.deps.createSolo).not.toHaveBeenCalled();
+    expect(h.admittedGoals).toEqual([]);
+    await h.controller.action('repair');
+    expect(h.controller.view()).toMatchObject({ phase: 'task', text: '  Keep these spaces.  ' });
+    await h.controller.action('continue');
+    await h.controller.action('change-task');
+    expect(h.controller.view()).toMatchObject({ phase: 'task', text: '  Keep these spaces.  ' });
+  });
+
+  it('a cancelled key prompt retains the prior choice and cannot advance', async () => {
+    const h = harness({ ready: false });
+    vi.mocked(h.deps.runRepair).mockResolvedValueOnce('cancelled');
+    await ready(h);
+    expect(h.deps.readiness).toHaveBeenCalledTimes(1);
+    expect(h.controller.view()).toMatchObject({ phase: 'connect', text: 'Fix the login bug' });
+    expect(stored(h.state).connectionId).toBeUndefined();
+    expect(h.created()).toBe(0);
+  });
+
+  it('a saved gateway remains available after cancelling its first model choice', async () => {
+    const h = harness();
+    await h.controller.rosterLoaded();
+    await h.controller.draft('Use my gateway');
+    vi.mocked(h.deps.addGateway).mockResolvedValue('custom:abc');
+    const missingModel = { ready: false, repair: {
+      title: 'Choose a model', detail: 'Select a model', action: { kind: 'choose-model', label: 'Choose a model' },
+    } } as const;
+    vi.mocked(h.deps.readiness).mockResolvedValueOnce(missingModel);
+    await h.controller.action('other-service');
+    expect(h.deps.chooseModel).toHaveBeenCalledWith('custom:abc');
+    expect(stored(h.state)).toEqual({ text: 'Use my gateway', revision: 1 });
+    vi.mocked(h.deps.readiness).mockResolvedValueOnce(missingModel);
+    vi.mocked(h.deps.chooseModel).mockResolvedValueOnce('model-a');
+    await h.controller.action('repair');
+    expect(stored(h.state)).toMatchObject({ text: 'Use my gateway', step: 'task', connectionId: 'custom:abc', model: 'model-a' });
+    expect(h.deps.addGateway).toHaveBeenCalledTimes(1);
   });
 
   it('nothing created: the draft stays, with the real reason', async () => {
     const h = harness();
     (h.deps.createSolo as ReturnType<typeof vi.fn>).mockRejectedValue(new Error('The selected connection cannot run a Project Manager.'));
     await ready(h);
-    await h.controller.action('start-solo');
-    expect(h.controller.view()).toMatchObject({ phase: 'choose', text: 'Fix the login bug', error: 'The selected connection cannot run a Project Manager.' });
+    await h.controller.action('start-solo', h.controller.view()?.startOfferId);
+    expect(h.controller.view()).toMatchObject({ phase: 'start', text: 'Fix the login bug', error: 'The selected connection cannot run a Project Manager.' });
     expect(stored(h.state).start).toBeUndefined();
   });
 
@@ -337,12 +494,12 @@ describe('FirstUseController', () => {
     const state = memento();
     const h = harness({ state });
     await ready(h);
-    const start = h.controller.action('start-team');
+    const start = h.controller.action('start-team', h.controller.view()?.startOfferId);
     await flush();
     // The window reloads while the team is being created: a new controller over the same state, no agents.
     const reloaded = harness({ state });
     await reloaded.controller.rosterLoaded();
-    expect(reloaded.controller.view()).toMatchObject({ active: true, phase: 'compose', text: 'Fix the login bug' });
+    expect(reloaded.controller.view()).toMatchObject({ active: true, phase: 'start', text: 'Fix the login bug' });
     expect(stored(state).start).toBeUndefined();
     expect(reloaded.created()).toBe(0);
     h.release();
@@ -387,18 +544,42 @@ describe('FirstUseController', () => {
     expect(h.controller.view()).toBeUndefined();
   });
 
-  const sendingRecord = (requestId = 'first-use:s') => ({ [FIRST_USE_RECORD_KEY]: { text: 'Ship it', revision: 2,
+  const sendingRecord = () => ({ [FIRST_USE_RECORD_KEY]: { text: 'Ship it', revision: 2,
     start: { startId: 's', kind: 'team', phase: 'sending', connectionId: 'unode', textRevision: 2, startedAt: '2026-11-17T00:00:00.000Z',
-      receiverAgentId: 'pm', requestId } } });
+      receiverAgentId: 'pm', requestId: 'first-use:s' } } });
+
+  it('hides the ready strip on upgrade from 1.0.0 and restores it after reloading a new accepted first task', async () => {
+    const legacy = sendingRecord()[FIRST_USE_RECORD_KEY];
+    const accepted = { ...legacy.start, phase: 'accepted' };
+    const agents = [{ id: 'pm', role: 'pm' }];
+    for (const start of [accepted, { ...accepted, readyStripEligible: 'true' }, { ...accepted, readyStripEligible: false }]) {
+      const state = memento({ [FIRST_USE_RECORD_KEY]: { text: '', revision: 3, start } });
+      const upgraded = harness({ state, agents });
+      await upgraded.controller.rosterLoaded();
+      expect(upgraded.controller.snapshot().start).not.toHaveProperty('readyStripEligible');
+      expect(upgraded.controller.view()?.readyStrip).toBeUndefined();
+    }
+
+    const current = harness();
+    await ready(current);
+    await current.controller.action('start-solo', current.controller.view()?.startOfferId);
+    expect(stored(current.state).start).toMatchObject({ phase: 'accepted', readyStripEligible: true });
+    expect(current.controller.view()?.readyStrip).toBe('solo');
+    const reloaded = harness({ state: current.state, agents: current.agents, history: current.history });
+    await reloaded.controller.rosterLoaded();
+    expect(reloaded.controller.view()?.readyStrip).toBe('solo');
+    expect(reloaded.admittedGoals).toEqual([]);
+  });
 
   it('a reload between the admission and the record update finds the admission by its request identity: accepted, not sent again', async () => {
-    const state = memento(sendingRecord());
+    const pending = sendingRecord()[FIRST_USE_RECORD_KEY];
+    const state = memento({ [FIRST_USE_RECORD_KEY]: { ...pending, start: { ...pending.start, readyStripEligible: true } } });
     const history = new Map([['pm', [{ text: 'Ship it', requestId: 'first-use:s' }]]]);
     const h = harness({ state, agents: [{ id: 'pm', role: 'pm' }], history });
     await h.controller.rosterLoaded();
     expect(stored(state)).toMatchObject({ text: '', start: { phase: 'accepted', requestId: 'first-use:s' } });
     expect(h.admittedGoals).toEqual([]);
-    expect(h.controller.view()).toBeUndefined();
+    expect(h.controller.view()).toMatchObject({ active: false, readyStrip: 'team' });
   });
 
   it('the same text typed by the person is not taken for the start: the goal goes back to the box unsent', async () => {
@@ -423,10 +604,10 @@ describe('FirstUseController', () => {
       if (failNext && (value as FirstUseRecord | undefined)?.start) { failNext = false; throw new Error('disk full'); }
       return update(key, value);
     };
-    await h.controller.action('start-team');
+    await h.controller.action('start-team', h.controller.view()?.startOfferId);
     expect(h.deps.createTeam).not.toHaveBeenCalled();
     expect(h.admittedGoals).toEqual([]);
-    expect(h.controller.view()).toMatchObject({ phase: 'choose', text: 'Fix the login bug',
+    expect(h.controller.view()).toMatchObject({ phase: 'start', text: 'Fix the login bug',
       error: expect.stringContaining('The task was not started: UnodeAi could not save its start (disk full)') });
     expect(stored(state)).toMatchObject({ text: 'Fix the login bug' });
     expect(stored(state).start).toBeUndefined();
@@ -434,7 +615,7 @@ describe('FirstUseController', () => {
     expect(stored(state)).toMatchObject({ text: 'Fix the logout bug' });
     expect(h.controller.view()?.error).toBeUndefined();
     // And the next start goes through, once.
-    const start = h.controller.action('start-solo');
+    const start = h.controller.action('start-solo', h.controller.view()?.startOfferId);
     await start;
     expect(h.deps.createSolo).toHaveBeenCalledTimes(1);
     expect(h.admittedGoals.map((goal) => goal.text)).toEqual(['Fix the logout bug']);

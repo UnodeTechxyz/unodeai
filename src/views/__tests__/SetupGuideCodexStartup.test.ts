@@ -6,7 +6,7 @@ const guidance = 'Fix the problem it names, or choose another Codex CLI in Setti
 
 it('shows a ready check even while an older Codex startup failure is still in the snapshot', async () => {
   const connection: SetupGuideConnection = {
-    id: 'codex-cli', name: 'Codex CLI', kind: 'codex-cli', configured: true, hasKey: false, canSetKey: false,
+    id: 'codex-cli', name: 'Codex CLI', kind: 'codex-cli', configured: true, canSetKey: false,
     status: 'version 0.169.0', startupFailure: reason + '\n' + guidance,
   };
   const guide = new SetupGuideSession({
@@ -24,7 +24,7 @@ it('shows a ready check even while an older Codex startup failure is still in th
 
 it('shows a new Codex startup failure after an earlier ready check', async () => {
   const connection = {
-    id: 'codex-cli', name: 'Codex CLI', kind: 'codex-cli', configured: true, hasKey: false, canSetKey: false,
+    id: 'codex-cli', name: 'Codex CLI', kind: 'codex-cli', configured: true, canSetKey: false,
     status: 'version 0.169.0', startupFailure: undefined as string | undefined, startupFailureAt: undefined as string | undefined,
   };
   const guide = new SetupGuideSession({
@@ -42,7 +42,7 @@ it('shows a new Codex startup failure after an earlier ready check', async () =>
 
 it('shows the failed Codex start in setup and still offers the CLI chooser and team creation', async () => {
   const connection: SetupGuideConnection & { startupFailure?: string } = {
-    id: 'codex-cli', name: 'Codex CLI', kind: 'codex-cli', configured: true, hasKey: false, canSetKey: false,
+    id: 'codex-cli', name: 'Codex CLI', kind: 'codex-cli', configured: true, canSetKey: false,
     status: 'version 0.169.0',
   };
   const chooseCli = vi.fn(async () => 'unchanged');

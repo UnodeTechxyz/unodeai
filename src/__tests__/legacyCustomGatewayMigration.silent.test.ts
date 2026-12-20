@@ -10,6 +10,7 @@ import {
 } from '../connections/LegacyCustomGatewayMigration';
 import { PersistentLegacyCustomMigrationDeclines } from '../connections/PersistentLegacyCustomMigrationDeclines';
 import { legacyMigrationRosterSignature } from '../connections/LegacyMigrationRosterSignature';
+import { readExplicitUserAuthoritySetting } from '../settings/AuthoritySettings';
 
 /**
  * v0.9.99 B21: the real `migrateLegacySingletonCustomGateways` of extension.ts. The retired singleton Custom gateway
@@ -43,7 +44,7 @@ function legacyAgent(id: string, legacy: { secretName?: string; baseUrl?: string
  */
 function harness(options: {
   declined?: boolean; fromTeamFile?: boolean; answer?: string; workspace?: AgentConfig[]; team?: AgentConfig[];
-  state?: Map<string, unknown>; trust?: { trusted: boolean }; ownEndpoint?: string;
+  state?: Map<string, unknown>; trust?: { trusted: boolean }; ownEndpoint?: string; defaultProvider?: string;
 } = {}) {
   const workspaceState = options.state ?? new Map<string, unknown>();
   const stateStore = {
@@ -58,8 +59,15 @@ function harness(options: {
   const profiles: Array<{ connectionId: string; displayName: string; endpointBase: string; secretRef?: string }> = [];
   const warnings: unknown[][] = [];
   const notices: Array<[string, string]> = [];
+  const updateSetting = vi.fn();
   const host: Record<string, unknown> = {
-    vscode: { workspace: { get isTrusted() { return trust.trusted; } }, window: { showWarningMessage: vi.fn((...args: unknown[]) => { warnings.push(args); return Promise.resolve(options.answer); }), showErrorMessage: vi.fn() } },
+    vscode: {
+      workspace: {
+        get isTrusted() { return trust.trusted; },
+        getConfiguration: () => ({ inspect: () => ({ defaultValue: 'unode', globalValue: options.defaultProvider }) }),
+      },
+      window: { showWarningMessage: vi.fn((...args: unknown[]) => { warnings.push(args); return Promise.resolve(options.answer); }), showErrorMessage: vi.fn() },
+    },
     firstWorkspaceRoot: () => '/workspace',
     rootWorkspaceState: stateStore,
     PersistentLegacyCustomMigrationDeclines,
@@ -86,19 +94,21 @@ function harness(options: {
     effectiveConnectionRegistry: { profiles: [] },
     customGatewayProfileStore: { importLegacy: vi.fn(async (entry: { connectionId: string; displayName: string; endpointBase: string; secretRef?: string }) => { profiles.push(entry); }) },
     reloadEffectiveConnectionRegistry: async () => {},
-    makeConfigStore: () => ({ get: () => 'unode', update: vi.fn() }),
+    readExplicitUserAuthoritySetting,
+    makeConfigStore: () => ({ update: updateSetting }),
     showResultNotice: vi.fn((kind: string, message: string) => { notices.push([kind, message]); }),
     outputChannel: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
   };
+  host.resolveDefaultProvider = extensionFunction('resolveDefaultProvider', host);
   host.legacyCustomGatewayMigrationNotice = extensionFunction('legacyCustomGatewayMigrationNotice', host);
   host.legacyCustomGatewayMigrationPreview = extensionFunction('legacyCustomGatewayMigrationPreview', host);
   const migrate = extensionFunction('migrateLegacySingletonCustomGateways', host) as () => Promise<void>;
-  return { migrate, warnings, notices, profiles, agents: () => agents, saveAgents: (next: AgentConfig[]) => { agents = next; } };
+  return { migrate, warnings, notices, profiles, updateSetting, agents: () => agents, saveAgents: (next: AgentConfig[]) => { agents = next; } };
 }
 
 describe('v0.9.99 B21: legacy Custom gateway migration without a modal', () => {
-  it('migrates at activation without asking, and says what moved and where to review it', async () => {
-    const h = harness();
+  it.each([undefined, LEGACY_CUSTOM_PROVIDER_ID])('migrates at activation without asking, and says what moved and where to review it (User default %s)', async (defaultProvider) => {
+    const h = harness({ defaultProvider });
     await h.migrate();
     expect(h.warnings).toEqual([]);
     expect(h.profiles).toHaveLength(1);
@@ -108,6 +118,11 @@ describe('v0.9.99 B21: legacy Custom gateway migration without a modal', () => {
     expect(h.notices[0][1]).toContain('named gateway');
     expect(h.notices[0][1]).toContain('Nothing was sent.');
     expect(h.notices[0][1]).toContain('UnodeAi Settings, Providers tab');
+    if (defaultProvider === LEGACY_CUSTOM_PROVIDER_ID) {
+      expect(h.updateSetting).toHaveBeenCalledExactlyOnceWith('defaultProvider', h.profiles[0].connectionId);
+    } else {
+      expect(h.updateSetting).not.toHaveBeenCalled();
+    }
   });
 
   it('a decline recorded by an earlier release is still honoured: nothing is migrated or asked', async () => {

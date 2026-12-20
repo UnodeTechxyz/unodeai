@@ -9,6 +9,7 @@ import { adminPolicyInstalled, installAdminPolicy } from '../settings/AuthorityS
 const host = await vi.hoisted(async () => (await import('./support/activatedVscode')).createActivatedHost());
 vi.mock('vscode', async () => (await import('./support/activatedVscode')).activatedVscodeModule(host));
 
+// Loads the whole extension inside the test, so it carries its own limit: mutation runs allow 5 s by default.
 it('releases the administrator policy after editor initialization fails', async () => {
   const root = await mkdtemp(join(tmpdir(), 'unode-activation-policy-'));
   isolateActivatedCli(root);
@@ -42,4 +43,4 @@ it('releases the administrator policy after editor initialization fails', async 
     vi.unstubAllEnvs();
     await rm(root, { recursive: true, force: true });
   }
-});
+}, 30_000);

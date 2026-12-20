@@ -39,6 +39,7 @@ describe('S5 request credential', () => {
     expect(requestCredential(roam, registry, env, 'win32')).toBe(stored);
     expect(await configuredCredentialDisplay(roam, registry, 'win32', inherited, configured, read)).toEqual(maskCredential(stored));
     expect(await configuredCredentialDisplay(roam, registry, 'win32', inherited, configured, async () => '')).toEqual(maskCredential(nextKey));
+    expect(await configuredCredentialDisplay(roam, registry, 'win32', inherited, configured, async () => undefined)).toEqual(maskCredential(nextKey));
     expect(await configuredCredentialDisplay(roam, registry, 'win32', inherited, undefined, async () => undefined)).toEqual(maskCredential(activeKey));
     expect(await configuredCredentialDisplay(openai, registry, 'win32', inherited, configured, async () => undefined)).toEqual(maskCredential(inherited.OPENAI_API_KEY));
     expect(await configuredCredentialDisplay(roam, registry, 'win32', {}, {}, async () => undefined)).toEqual({ kind: 'not-configured' });

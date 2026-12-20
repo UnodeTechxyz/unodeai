@@ -10,6 +10,7 @@
  *  redirects, bounds the payload and never borrows a row from the other provider.
  *--------------------------------------------------------------------------------------------*/
 
+import { referenceProviderDisplayName } from '../routes/connectionNames';
 import * as fsp from 'fs/promises';
 import * as path from 'path';
 import { bundledReferenceCatalog } from '../models/spend/BundledCatalogs';
@@ -147,7 +148,7 @@ export class ReferenceCatalogStore {
     const response = await fetchFn(url.href, { headers: { Accept: 'application/json' }, redirect: 'error' });
     if (!response.ok) {
       throw new Error(response.status === 401 || response.status === 403
-        ? `${provider === 'unode' ? 'Unode' : 'Roam'} now requires sign-in for its price list, so its anonymous reference cannot be refreshed. The previous capture stays in use.`
+        ? `${referenceProviderDisplayName(provider)} now requires sign-in for its price list, so its anonymous reference cannot be refreshed. The previous capture stays in use.`
         : `HTTP ${response.status} from ${url.host}.`);
     }
     const text = await response.text();

@@ -37,6 +37,21 @@ describe('chat webview protocol boundary', () => {
     expect(parseChatWebviewInboundMessage({ ...validWebviewMessages.voiceCancel, attempt: 1 }).ok).toBe(false);
   });
 
+  it('binds connection and Start actions to their own bounded input', () => {
+    const parse = (fields: object) => parseChatWebviewInboundMessage({ command: 'firstUseAction', page: 'first-use-page', ...fields });
+    expect(parse({ action: 'connect', connectionId: 'claude-cli' }).ok).toBe(true);
+    expect(parse({ action: 'connect', connectionId: 'claude-cli', page: undefined }).ok).toBe(false);
+    expect(parse({ action: 'provider-website', connectionId: 'unode', url: 'https://example.test' }).ok).toBe(false);
+    expect(parse({ action: 'connect', connectionId: 'x'.repeat(401) }).ok).toBe(false);
+    expect(parse({ action: 'continue', text: '  Preserve this text.  ' }).ok).toBe(true);
+    expect(parse({ action: 'continue' }).ok).toBe(false);
+    expect(parse({ action: 'start-team', offerId: 'offer-4' }).ok).toBe(true);
+    expect(parse({ action: 'start-team' }).ok).toBe(false);
+    expect(parse({ action: 'start-solo', connectionId: 'unode', offerId: 'offer-4' }).ok).toBe(false);
+    expect(parse({ action: 'load-team', offerId: 'saved-4' }).ok).toBe(true);
+    expect(parse({ action: 'load-team' }).ok).toBe(false);
+  });
+
   it('lets the Edit history close request name nothing at all', () => {
     expect(parseChatWebviewInboundMessage({ command: 'closeInspector' })).toEqual({ ok: true, message: { command: 'closeInspector' } });
     for (const extra of [

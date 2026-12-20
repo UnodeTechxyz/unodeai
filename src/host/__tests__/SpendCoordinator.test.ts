@@ -107,9 +107,9 @@ async function flush(coordinator: SpendCoordinator): Promise<void> {
   }
 }
 
-function coefficient(): PriceCandidate[] {
+function coefficient(multiplier = 1): PriceCandidate[] {
   const snapshot = gatewaySnapshotFromPricing(pricing, { sourceId: 'acct', connectionId: 'unode', capturedAt: '2026-09-28T00:00:00.000Z', authenticated: true });
-  return gatewayCandidates(snapshot, 'm1', { coefficient: 1 });
+  return gatewayCandidates(snapshot, 'm1', { coefficient: multiplier });
 }
 
 const tieredPricing = { group_ratio: { default: 1 }, data: [{
@@ -521,6 +521,48 @@ describe('usage units and receipts', () => {
     h.coordinator.closeUsageUnit('unit1');
     await flush(h.coordinator);
     expect(h.ledger.snapshot().events).toHaveLength(0);
+  });
+
+  it('pins API pricing at credential capture and retains it through later attempts', async () => {
+    const h = harness();
+    h.setCandidates(coefficient());
+    h.coordinator.beginUsageUnit({ usageUnitId: 'before', requestId: 'req1', agentId: 'pm', modelId: 'm1' });
+    h.coordinator.noteModelRequest('before');
+    h.coordinator.beginUsageUnit({ usageUnitId: 'after', requestId: 'req2', agentId: 'pm', modelId: 'm1' });
+    h.setCandidates(coefficient(0.25));
+    h.coordinator.refreshUnsentUsagePrice('before');
+    h.coordinator.refreshUnsentUsagePrice('after');
+    h.coordinator.noteModelRequest('after');
+    h.coordinator.noteModelRequest('before');
+
+    const usage = { inputTokens: 1_000_000, outputTokens: 0, usageBasis: 'reported' as const };
+    expect(h.coordinator.settleUsageUnit('before', usage)?.costUsd).toBe(1);
+    expect(h.coordinator.settleUsageUnit('after', usage)?.costUsd).toBe(0.25);
+    await flush(h.coordinator);
+    h.coordinator.dispose();
+  });
+
+  it('does not adjust an earlier credential receipt with prices discovered after rotation', async () => {
+    let generation = 1;
+    const refresh = vi.fn(async () => {
+      generation++;
+      h.setCandidates(coefficient(0.25));
+    });
+    const h = harness({ accountPriceGeneration: () => generation, postTurnPriceRefresh: refresh });
+    const usage = { inputTokens: 1_000_000, outputTokens: 0, usageBasis: 'reported' as const, attributedAttempts: 1 };
+    h.coordinator.beginUsageUnit({ usageUnitId: 'before', requestId: 'req1', agentId: 'pm', modelId: 'm1' });
+    h.coordinator.refreshUnsentUsagePrice('before');
+    h.coordinator.noteModelRequest('before');
+    h.coordinator.settleUsageUnit('before', usage);
+    await flush(h.coordinator);
+    expect(refresh).toHaveBeenCalledOnce();
+    expect(h.ledger.snapshot().events.some(({ event }) => event.kind === 'cost-adjustment')).toBe(false);
+
+    h.coordinator.beginUsageUnit({ usageUnitId: 'after', requestId: 'req2', agentId: 'pm', modelId: 'm1' });
+    h.coordinator.refreshUnsentUsagePrice('after');
+    h.coordinator.noteModelRequest('after');
+    expect(h.coordinator.settleUsageUnit('after', usage)?.costUsd).toBe(0.25);
+    await h.coordinator.dispose();
   });
 
   it('keeps exact progress and records one gap when a started turn never reports a total', async () => {

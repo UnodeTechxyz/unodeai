@@ -67,6 +67,8 @@ export interface MessageLogExportSnapshot {
 export class MessageLogProvider implements vscode.WebviewViewProvider {
   public static readonly viewType = 'unode.activityPanel';
   private _views = new Set<vscode.WebviewView>();
+
+  isVisible(): boolean { return [...this._views].some(view => view.visible); }
   private delegations: DelegationProgressSummary[] = [];
   private compact = false;
   /** Number of older activity entries omitted from this bounded presentation window. */

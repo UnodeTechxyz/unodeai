@@ -81,12 +81,14 @@ host.overrides['vscode.window.createTerminal'] = (options: unknown) => {
 
 // UnodeAi's folder for CLI checks must be outside the workspace: a global storage of its own beside it.
 context.globalStorageUri.fsPath = path.join(base, '.global');
+// These first-use actions start in sidebar Chat in a window with no Workbench open.
+await context.globalState.update(FIRST_USE_REVEAL_HANDLED_KEY, true);
 
 let chatProvider: any;
 let chatScreen: any;
 installActivatedExtension(host, (ready) => { chatProvider = ready.chatProvider; chatScreen = ready.screen; }, { agents: [] });
 
-/** No key is stored: the default connection (Unode) cannot run, and the Claude CLI is found on this computer. */
+/** No key is stored. The Claude CLI is found on this computer. */
 const storedSecrets = new Map<string, string>();
 Object.assign(context.secrets, {
   get: async (name: string) => storedSecrets.get(name),
@@ -115,7 +117,7 @@ describe.runIf(process.platform === 'win32')('v0.9.106 setup guide readiness at 
     await host.commands.get('unode.setupGuide')!();
     guide = guidePage(guides().at(-1)!);
     await pumpWhile(() => guide.views().length === 0, guide.pump);
-    expect(guide.text()).toContain(`Claude CLI Claude CLI · ${cli.claudeExe} (version not checked yet)`);
+    expect(guide.text()).toContain(`Claude CLI (default for new agents) Claude CLI · ${cli.claudeExe} (version not checked yet)`);
     for (const step of ['team', 'permissions', 'folders', 'skills', 'continue', 'connections']) await guide.click('step', step);
     for (let i = 0; i < 5; i++) await guide.click('next');
     for (let i = 0; i < 5; i++) await guide.click('back');
@@ -129,30 +131,21 @@ describe.runIf(process.platform === 'win32')('v0.9.106 setup guide readiness at 
     expect(terminals).toEqual([]);
   });
 
-  it('Check readiness runs nothing for the default without a key; Use the Claude CLI changes only the guide\'s choice and checks it, starting the CLI', async () => {
-    const before = cli.started.length;
-    await guide.click('check');
-    expect(guide.text()).toContain('Choose how UnodeAi reaches a model');
-    // A Codex CLI on this computer's PATH is named too; the Claude CLI comes first.
-    expect(guide.text()).toMatch(/UnodeAi detected the Claude CLI (and the Codex CLI )?on this computer\. Sign-in has not been checked\./);
-    expect(guide.control('repair')?.textContent).toBe('Use the Claude CLI');
-    expect(cli.started.slice(before)).toEqual([]);
-
+  it('Check readiness checks the automatically selected Claude CLI only when clicked', async () => {
     signedIn(false);
     // The configured User Settings program remains the readiness target when repository layers disagree.
     // These are inert, nonexistent names within the isolated fixture; the child boundary is a stand-in.
     repositorySettingLayers.workspace.set('unode.claudeCliPath', path.join(cli.folder, 'fixture-workspace-cli'));
     repositorySettingLayers.workspaceFolder.set('unode.claudeCliPath', path.join(cli.folder, 'fixture-folder-cli'));
     try {
-      await guide.click('repair');
+      await guide.click('check');
       expect(guide.text()).toContain(cli.claudeExe);
       expect(guide.text()).not.toContain('fixture-folder-cli');
     } finally {
       repositorySettingLayers.workspace.clear();
       repositorySettingLayers.workspaceFolder.clear();
     }
-    expect(SetupGuidePanel.openSession()!.creationChoice()).toEqual({ connectionId: 'claude-cli' });
-    // The recheck was part of that click: the CLI's version, then its sign-in.
+    expect(SetupGuidePanel.openSession()!.creationChoice()).toBeUndefined();
     expect(cli.starts).toEqual([['--version'], ['auth', 'status', '--json']]);
     expect(guide.text()).toContain('The Claude CLI is not signed in');
     expect(guide.text()).toContain('Press Open a terminal to sign in. The sign-in command is typed in it and has not run; press Enter there.');
@@ -178,7 +171,7 @@ describe.runIf(process.platform === 'win32')('v0.9.106 setup guide readiness at 
     expect(guide.text()).toContain('Claude CLI is ready');
     // Retest 3, T2: the row no longer says "version not checked yet" beside the guide's own "is ready". It names the
     // version this check reported, and Settings' record of CLI checks is untouched.
-    expect(guide.text()).toContain(`Claude CLI Claude CLI · ${cli.claudeExe} (version 2.1.326, checked by Check readiness here)`);
+    expect(guide.text()).toContain(`Claude CLI (default for new agents) Claude CLI · ${cli.claudeExe} (version 2.1.326, checked by Check readiness here)`);
     expect(guide.text()).not.toContain('version not checked yet');
     expect(guide.text()).toContain(`Claude CLI: ${cli.claudeExe} (version 2.1.326, checked by Check readiness here).`);
     expect(context.globalState.get('unode.cliRuntimeChecks.v1') ?? []).toEqual([]);
@@ -202,30 +195,24 @@ describe.runIf(process.platform === 'win32')('v0.9.106 setup guide readiness at 
     expect(cli.starts.length).toBe(starts);
   });
 
-  it('first use, through the same service: Send checks the Claude CLI, the login repair types its command, Check again finds it ready, nothing starts', async () => {
+  it('first-use Claude selection checks readiness only on choice and its login repair does not send a task', async () => {
     signedIn(false);
     const screen = chatScreen;
     await pumpWhile(() => !chatProvider.currentState().firstUse?.active, () => screen.pump());
-    const input = screen.page().elements.get('input') as any;
-    input.value = 'Explain the build.';
-    screen.page().dispatchElementEvent(input, 'input');
-    screen.page().dispatchElementEvent(input, 'blur');
-    await screen.pump();
-    const actionButton = (action: string) => descendants(screen.page().elements.get('transcript'))
-      .find((node) => node.type === 'button' && node.dataset?.firstUseAction === action);
-    const press = async (action: string) => {
+    const actionButton = (action: string, id?: string) => descendants(screen.page().elements.get('transcript'))
+      .find((node) => node.type === 'button' && node.dataset?.firstUseAction === action && (!id || node.dataset.connectionId === id));
+    const press = async (action: string, id?: string) => {
       await screen.pump();
-      expect(actionButton(action), `${action} is on the page`).toBeDefined();
-      screen.page().dispatchElementEvent(actionButton(action), 'click');
+      expect(actionButton(action, id), `${action} is on the page`).toBeDefined();
+      screen.page().dispatchElementEvent(actionButton(action, id), 'click');
       await screen.pump();
     };
-    host.overrides['vscode.window.showQuickPick'] = vi.fn(async (items: any[]) => items.find((item) => item.connectionId === 'claude-cli'));
-    await screen.sendBox();
-    await pumpWhile(() => !actionButton('repair') && !actionButton('start-team'), () => screen.pump());
-    // The goal's connection is Unode, with no key and no explicit default: first use offers the Claude CLI.
-    expect(screen.transcript()).toContain('Use the Claude CLI');
+    await pumpWhile(() => !actionButton('connect', 'claude-cli'), () => screen.pump());
+    expect(actionButton('connect', 'claude-cli').children).toContainEqual(expect.objectContaining({ textContent: 'Found' }));
     const starts = cli.starts.length;
-    await press('repair');
+    await screen.pump();
+    expect(cli.starts).toHaveLength(starts);
+    await press('connect', 'claude-cli');
     await pumpWhile(() => !screen.transcript().includes('The Claude CLI is not signed in'), () => screen.pump());
     expect(cli.starts.slice(starts)).toEqual([['--version'], ['auth', 'status', '--json']]);
     const terminalsBefore = terminals.length;
@@ -236,10 +223,9 @@ describe.runIf(process.platform === 'win32')('v0.9.106 setup guide readiness at 
     expect(cli.starts.length).toBe(starts + 2);
     signedIn(true);
     await press('repair');
-    await pumpWhile(() => !actionButton('start-team'), () => screen.pump());
+    await pumpWhile(() => chatProvider.currentState().firstUse?.phase !== 'task', () => screen.pump());
     expect(cli.starts.slice(starts + 2)).toEqual([['--version'], ['auth', 'status', '--json']]);
-    expect(screen.transcript()).toContain('Connection: Claude CLI');
-    expect(record()).toMatchObject({ text: 'Explain the build.', connectionId: 'claude-cli' });
+    expect(record()).toMatchObject({ step: 'task', connectionId: 'claude-cli' });
     expect(agents()).toEqual([]);
     expect(requests).toHaveLength(0);
   });
@@ -424,6 +410,48 @@ describe('External CLI Providers through activate()', () => {
       configureActivatedCli({ executable: cli.claudeExe, args: () => [cli.standIn, cli.control], started: argv => cli.starts.push(argv) });
     }
   });
+});
+
+it.each(['claude-cli', 'codex-cli'] as const)('first use admits a task on a signed-in %s in three clicks', async id => {
+  for (const agent of agents()) await host.commands.get('unode.agentRemove')!(agent.id);
+  const screen = chatScreen;
+  const nodes = () => descendants(screen.page().elements.get('transcript'));
+  const action = (name: string, connection?: string) => nodes().find(node =>
+    node.dataset?.firstUseAction === name && (!connection || node.dataset.connectionId === connection));
+  if (record()?.step) {
+    await pumpWhile(() => !action('change-connection'), () => screen.pump());
+    screen.page().dispatchElementEvent(action('change-connection'), 'click');
+    await pumpWhile(() => record()?.step, () => screen.pump());
+  }
+  if (id === 'claude-cli') {
+    signedIn(true);
+    await config().update('claudeCliPath', cli.claudeExe);
+  } else {
+    const exe = path.join(cli.folder, process.platform === 'win32' ? 'codex.exe' : 'codex');
+    const fixture = path.join(cli.folder, 'onboarding-codex.json');
+    fs.writeFileSync(exe, 'synthetic program', { mode: 0o700 });
+    fs.writeFileSync(fixture, JSON.stringify({ log: path.join(cli.folder, 'onboarding-codex.jsonl'), scenario: {} }));
+    configureActivatedCli({ executable: exe, args: () => [path.join(process.cwd(), 'src', '__tests__', 'fixtures', 'fakeCodexAppServer.cjs'), fixture] });
+    await config().update('codexCliPath', exe);
+  }
+  for (const listener of configListeners) listener({ affectsConfiguration: (section: string) => section === 'unode' || section.endsWith('CliPath') });
+  await pumpWhile(() => !action('connect', id)?.children.some((node: any) => node.textContent === 'Found'), () => screen.pump());
+  let clicks = 0;
+  const click = (button: any) => { expect(button).toBeDefined(); clicks++; screen.page().dispatchElementEvent(button, 'click'); };
+  click(action('connect', id));
+  const task = () => nodes().find(node => node.type === 'button' &&
+    node.children.some((child: any) => child.children?.some((label: any) => label.textContent === 'Explain this project')));
+  await pumpWhile(() => !task(), () => screen.pump(), { detail: () => screen.transcript() });
+  click(task());
+  await pumpWhile(() => !action('start-solo'), () => screen.pump());
+  const send = vi.spyOn(chatProvider.deps, 'send').mockImplementation(() => {});
+  try {
+    click(action('start-solo'));
+    await pumpWhile(() => record()?.start?.phase !== 'accepted' || !send.mock.calls.length, () => screen.pump());
+    expect(record().start.connectionId).toBe(id);
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(clicks).toBeLessThanOrEqual(3);
+  } finally { send.mockRestore(); }
 });
 
 it('rejects every unexpected CLI executable before spawning it', async () => {

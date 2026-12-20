@@ -8751,8 +8751,8 @@ export const MUTATIONS = [
     "id": "main-transcript-retain-empty",
     "name": "An unchanged empty transcript hint is rebuilt on every snapshot",
     "file": "src/views/transcriptRenderer.ts",
-    "from": "        if (tailKey !== transcriptTailKey) {\n          transcriptTail = soloId",
-    "to": "        {\n          transcriptTail = soloId",
+    "from": "        if (tailKey !== transcriptTailKey) {\n          transcriptTail = pm && sel?.id === pm.id ? pmSoloHint(solo?.id)",
+    "to": "        {\n          transcriptTail = pm && sel?.id === pm.id ? pmSoloHint(solo?.id)",
     "testFile": "src/views/__tests__/webviewBoot.test.ts",
     "testName": "inline webview boot harness retains an unchanged transcript tail across snapshots",
     "proof": {
@@ -9645,7 +9645,7 @@ export const MUTATIONS = [
     id: "main-v0989-dismissed-modal-saved",
     name: "dismissing the first-run reference choice saves a mode",
     file: "src/host/SpendHost.ts",
-    from: "    if (choice === 'Use Unode estimate for dollar reminders' || choice === 'Use Roam estimate for dollar reminders' || choice === 'Use token reminders only') {",
+    from: "    if (choice === unodeChoice || choice === roamChoice || choice === tokenOnlyChoice) {",
     to: "    if (true) {",
     testFile: "src/host/__tests__/SpendHost.test.ts",
     testName: "first-run reference choice records nothing when dismissed, and does not ask again within seven days",
@@ -19361,8 +19361,8 @@ export const MUTATIONS = [
     "id": "main-v09100-redesign-steer-abort-kept",
     "name": "an abort keeps an accepted notice",
     "file": "src/backend/OpenAICompatBackend.ts",
-    "from": "    this.hostNotices = [];\n",
-    "to": "",
+    "from": "  abort(): void {\n    this.hostNotices = [];",
+    "to": "  abort(): void {",
     "testFile": "src/backend/__tests__/OpenAICompatBackend.test.ts",
     "testName": "OpenAICompatBackend MCP integration a host notice into the running turn refuses when no turn is running, and an abort discards what it had taken",
     "proof": {
@@ -24932,8 +24932,8 @@ export const MUTATIONS = [
     "id": "main-v09114-a8-tooltip",
     "name": "compact tooltip omits member media overrides",
     "file": "src/views/TeamViewProvider.ts",
-    "from": "    const tip = `${config.name} - ${config.role} - ${status.label}${status.detail ? ` - ${status.detail}` : ''}${meta ? ` - ${meta}` : ''}${media.length ? ` - ${media.join(' - ')}` : ''}`;",
-    "to": "    const tip = `${config.name} - ${config.role} - ${status.label}${status.detail ? ` - ${status.detail}` : ''}${meta ? ` - ${meta}` : ''}`;",
+    "from": "    const tip = `${config.name} - ${config.role}${mainContact ? ' - Your main contact' : ''} - ${status.label}${status.detail ? ` - ${status.detail}` : ''}${meta ? ` - ${meta}` : ''}${media.length ? ` - ${media.join(' - ')}` : ''}`;",
+    "to": "    const tip = `${config.name} - ${config.role}${mainContact ? ' - Your main contact' : ''} - ${status.label}${status.detail ? ` - ${status.detail}` : ''}${meta ? ` - ${meta}` : ''}`;",
     "testFile": "src/views/__tests__/TeamViewProvider.rosterRow.test.ts",
     "testName": "TeamViewProvider roster row media overrides shows short model labels only for specific overrides",
     "proof": {
@@ -28650,8 +28650,8 @@ export const MUTATIONS = [
     "id": "main-v09116-s1b2-host-snapshot",
     "name": "resolve the backend environment from the live registry instead of the launch revision",
     "file": "src/extension.ts",
-    "from": "  const env = await resolveRequestEnvironment(route, registry, process.platform, process.env, config.env, name => secrets.get(name));",
-    "to": "  const env = await resolveRequestEnvironment(route, effectiveConnectionRegistry, process.platform, process.env, config.env, name => secrets.get(name));",
+    "from": "  const env = await resolveRequestEnvironment(route, registry, process.platform, process.env, config.env, readStoredModelCredential);",
+    "to": "  const env = await resolveRequestEnvironment(route, effectiveConnectionRegistry, process.platform, process.env, config.env, readStoredModelCredential);",
     "testFile": "src/host/__tests__/desktopEnvironment.test.ts",
     "testName": "A1 desktop environment reads only the supplied launch revision for a saved gateway member",
     "proof": {
@@ -28949,8 +28949,8 @@ export const MUTATIONS = [
   {
     "id": "main-report-live-chat-import",
     "file": "src/views/ChatViewProvider.ts",
-    "from": "    this.reportActions.delete(agentId);\n  }\n\n  /** Keep the abandoned attempt",
-    "to": "  }\n\n  /** Keep the abandoned attempt",
+    "from": "    this.reportActions.delete(agentId);\n    for (const [key, item] of this.gatewayRepairs)",
+    "to": "    for (const [key, item] of this.gatewayRepairs)",
     "testFile": "src/__tests__/ActivatedReportProblem.chat.flows.test.ts",
     "testName": "opens a report from the live Chat notice with only safe facts about the failed request",
     "name": "An imported notice inherits the previous live action",
@@ -29261,7 +29261,7 @@ export const MUTATIONS = [
   {
     "id": "main-report-live-id-credential",
     "file": "src/backend/gatewayErrorGuidance.ts",
-    "from": "try { return gatewayRequestId({ get: () => id }, '', secret); } catch { return undefined; }",
+    "from": "try { return gatewayRequestId({ get: () => id }, '', ...secrets); } catch { return undefined; }",
     "to": "return id;",
     "testFile": "src/connections/__tests__/ConnectionTest.test.ts",
     "testName": "testApiKeyConnection projects only eligible request IDs from the connection test (credential match)",
@@ -29273,8 +29273,8 @@ export const MUTATIONS = [
   {
     "id": "main-report-live-id-unencodable",
     "file": "src/backend/gatewayErrorGuidance.ts",
-    "from": "try { return gatewayRequestId({ get: () => id }, '', secret); } catch { return undefined; }",
-    "to": "return gatewayRequestId({ get: () => id }, '', secret);",
+    "from": "try { return gatewayRequestId({ get: () => id }, '', ...secrets); } catch { return undefined; }",
+    "to": "return gatewayRequestId({ get: () => id }, '', ...secrets);",
     "testFile": "src/connections/__tests__/ConnectionTest.test.ts",
     "testName": "testApiKeyConnection projects only eligible request IDs from the connection test (unencodable credential)",
     "name": "An unreadable credential interrupts the connection-test notice",
@@ -30277,6 +30277,76 @@ export const MUTATIONS = [
     "proof": {
       "kind": "vitest"
     }
+  },
+  {
+    "id": "main-v101-turn-uses-startup-key",
+    "name": "The active model turn keeps the stale startup key after replacement",
+    "file": "src/backend/OpenAICompatBackend.ts",
+    "from": "this.captureCredential({ ...this.resolvedResponsesRoute!, profileRevision }, key);",
+    "to": "this.captureCredential({ ...this.resolvedResponsesRoute!, profileRevision }, this.apiKey);",
+    "testFile": "src/__tests__/ActivatedFirstUse.gateway.flows.test.ts",
+    "testName": "starts one team for Unode 401 invalid_api_key and shows \"Unode rejected the key.\" with Replace key",
+    "proof": { "kind": "vitest" }
+  },
+  {
+    "id": "main-v101-turn-sends-with-removed-key",
+    "name": "A turn runs after the stored API key was removed",
+    "file": "src/backend/OpenAICompatBackend.ts",
+    "from": "this.requireCredential();\n      if (this.resolveCredential) this.emit({ kind: 'turn_credential_captured' });",
+    "to": "if (this.resolveCredential) this.emit({ kind: 'turn_credential_captured' });",
+    "testFile": "src/backend/__tests__/OpenAICompatBackend.test.ts",
+    "testName": "turn credential refuses a removed key before egress and recovers with the same conversation",
+    "proof": { "kind": "vitest" }
+  },
+  {
+    "id": "main-v101-key-removal-omits-environment-notice",
+    "name": "Omit the environment key notice when removing the stored key in Settings",
+    "file": "src/extension.ts",
+    "from": "text: removedProviderKeyNotice(secretName) ?? 'Key removed.'",
+    "to": "text: 'Key removed.'",
+    "testFile": "src/__tests__/ActivatedAuditFixes.flows.test.ts",
+    "testName": "announces and uses the environment key after Settings removal and after reload",
+    "proof": { "kind": "vitest" }
+  },
+  {
+    "id": "main-v101-steering-leaks-after-key-read",
+    "name": "Keep unread steering on the backend after a key lookup throws",
+    "file": "src/backend/OpenAICompatBackend.ts",
+    "from": "} catch (err) {\n      this.reportUnreadSteering();\n      this.finishHandoffTransport();",
+    "to": "} catch (err) {\n      this.finishHandoffTransport();",
+    "testFile": "src/backend/__tests__/OpenAICompatBackend.test.ts",
+    "testName": "turn credential keeps steering from a rejected key lookup out of the next task",
+    "proof": { "kind": "vitest" }
+  },
+  {
+    "id": "main-v101-compaction-raw-provider-error",
+    "name": "Copy the raw provider body into the compaction notice",
+    "file": "src/extension.ts",
+    "from": "throw new Error(`HTTP ${failure.status} while summarizing history: ${detail}`);",
+    "to": "throw new Error(`HTTP ${failure.status} while summarizing history: ${failure.text.slice(0, 300)}`);",
+    "testFile": "src/__tests__/ActivatedAuditFixes.flows.test.ts",
+    "testName": "shows only a safe provider failure in the manual compaction notice after key rotation",
+    "proof": { "kind": "vitest" }
+  },
+  {
+    "id": "main-v101-custom-gateway-stale-key-revision",
+    "name": "Leave a started custom gateway bound to its stale key revision",
+    "file": "src/extension.ts",
+    "from": "if (next !== credentialRegistry) {\n            credentialPin = captureActiveConnectionProfile(selectedRoute, next);",
+    "to": "if (next === credentialRegistry) {\n            credentialPin = captureActiveConnectionProfile(selectedRoute, next);",
+    "testFile": "src/__tests__/ActivatedCustomGatewayKey.flows.test.ts",
+    "testName": "recovers from a custom gateway 401 on the next message with the same conversation",
+    "proof": { "kind": "vitest" }
+  },
+  {
+    "id": "main-v101-custom-gateway-key-only-authority",
+    "name": "Rebind a custom gateway without comparing the profile authority",
+    "file": "src/connections/CustomGatewayKeyRevisions.ts",
+    "from": "      && isDeepStrictEqual(authority(previous), authority(current))) return live;",
+    "to": "      ) return live;",
+    "testFile": "src/connections/__tests__/CustomGatewayKeyRevisions.test.ts",
+    "testName": "keeps a pin when the endpoint, API kind, or other profile authority differs",
+    "proof": { "kind": "vitest" }
   }
 ];
 

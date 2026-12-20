@@ -5,6 +5,10 @@ export const CUSTOM_GATEWAY_EDIT_HELP =
 export const CUSTOM_GATEWAY_REMOVE_HELP =
   'Remove only when no agent, default, or Smart Mode tier points at it. Rebind those first.';
 
+export function customGatewayMissingKeyMessage(gatewayName: string): string {
+  return `Custom gateway "${gatewayName}" has no API key. In UnodeAi Settings > Providers, choose Paste key… on its card.`;
+}
+
 /** v0.9.99: an edit made while an agent is mid-turn waits for the turn to end instead of being refused. */
 export function customGatewayEditWaitingMessage(gatewayName: string, agentNames: readonly string[]): string {
   const who = agentNames.join(', ');

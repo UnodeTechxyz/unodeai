@@ -14,10 +14,11 @@ vi.mock('../host/postWriteDiagnosticsSettle', () => ({ POST_WRITE_DIAGNOSTICS_SE
 
 import { DEFAULT_MODEL_TIERS } from '../roles/RoleConfig';
 import { FIRST_USE_RECORD_KEY } from '../firstUse/firstUseRecord';
+import { FIRST_USE_SUGGESTIONS } from '../firstUse/FirstUseController';
 import { FIRST_USE_REVEAL_HANDLED_KEY } from '../firstUse/installCohort';
 import { ChatViewProvider } from '../views/ChatViewProvider';
 import {
-  chatScreen, context, installActivatedExtension, latestUser, pumpWhile, requests, scripts, workspace,
+  chatScreen, context, fakeFetch, installActivatedExtension, latestUser, pumpWhile, requests, scripts, workspace,
 } from './support/activatedHarness';
 import { RootScopedWorkspaceState } from '../state/RootScopedWorkspaceState';
 import { secretStorageKey } from '../secrets/secretStorageKey';
@@ -48,6 +49,7 @@ let chatProvider: any;
 installActivatedExtension(host, (ready) => { chatProvider = ready.chatProvider; screen = ready.screen; }, { agents: [] });
 
 /** The secrets the window sees: every key present, except those a flow removes; stored keys are kept. */
+await context.globalState.update('unode.metadataConsentHosts', [{ host: 'www.unodetech.xyz' }, { host: '127.0.0.1' }]);
 const missingSecrets = new Set<string>();
 const storedSecrets = new Map<string, string>();
 Object.assign(context.secrets, {
@@ -59,7 +61,8 @@ const descendants = (node: any): any[] => (Array.isArray(node?.children) ? node.
 const page = () => screen.page();
 const transcriptNodes = () => descendants(page().elements.get('transcript'));
 const buttons = () => transcriptNodes().filter((node) => node.type === 'button');
-const actionButton = (action: string) => buttons().find((node) => node.dataset?.firstUseAction === action);
+const buttonContains = (button: any, label: string) => descendants(button).some(node => node.textContent === label);
+const actionButton = (action: string, id?: string) => buttons().find((node) => node.dataset?.firstUseAction === action && (!id || node.dataset.connectionId === id));
 const input = () => page().elements.get('input') as any;
 const record = () => new RootScopedWorkspaceState(context.workspaceState as never, workspace).get<any>(FIRST_USE_RECORD_KEY);
 const agents = () => chatProvider.currentState().agents as Array<{ id: string; name: string; role: string }>;
@@ -79,9 +82,9 @@ async function typeGoal(text: string) {
   await screen.pump();
 }
 
-async function press(action: string) {
+async function press(action: string, id?: string) {
   await screen.pump();
-  const button = actionButton(action);
+  const button = actionButton(action, id);
   expect(button, `the ${action} control is on the page`).toBeDefined();
   page().dispatchElementEvent(button, 'click');
   await screen.pump();
@@ -102,20 +105,83 @@ describe('v0.9.106 first use through activate()', () => {
     expect(chatOpenings()).toEqual([]);
   });
 
-  it('with no agent the Chat shows only the goal box: heading, one line, three suggestions, the input and Send', async () => {
-    await pumpWhile(() => !chatProvider.currentState().firstUse?.active, () => screen.pump());
-    const state = chatProvider.currentState();
-    expect(state.repair).toBeUndefined();
-    expect(page().body.classList.contains('first-use')).toBe(true);
-    expect(screen.transcript()).toContain('What do you want to get done?');
-    expect(screen.transcript()).not.toContain('Create a team to start working');
-    // The only controls in the transcript are the three suggestions and the setup guide's one-line link (v0.9.106, the
-    // Owner's Q1), which only opens the guide; nothing starts the task yet.
-    expect(buttons().map((node) => node.className)).toEqual(['fu-suggestion', 'fu-suggestion', 'fu-suggestion', 'fu-link']);
-    expect(buttons().at(-1)?.dataset?.setupGuide).toBe('open');
+  it('discloses the key use before gateway creation and still honors model metadata consent', async () => {
+    const modelRequests: Array<{ url: string; key: string | null }> = [];
+    vi.stubGlobal('fetch', async (input: unknown, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith('/models')) {
+        modelRequests.push({ url, key: new Headers(init?.headers).get('authorization') });
+        return Response.json({ data: [{ id: 'fixture/model' }] });
+      }
+      return fakeFetch(input, init);
+    });
+    const saved = { ...host.overrides };
+    try {
+      for (const [label, gatewayHost, create] of [
+        ['Cancelled Gateway', '127.0.0.1', false],
+        ['Approved Gateway', '127.0.0.1', true],
+        ['Declined Gateway', 'localhost', true],
+      ] as const) {
+        modelRequests.length = 0;
+        const answer = vi.fn().mockResolvedValueOnce(label).mockResolvedValueOnce(`https://${gatewayHost}/fixture/v1`)
+          .mockResolvedValueOnce('synthetic-gateway-key');
+        const confirm = vi.fn(async () => create ? 'Create gateway' : 'Not now');
+        const consent = vi.fn(async () => undefined);
+        let cancelPicker: (() => void) | undefined;
+        const picker = vi.fn(() => ({
+          onDidChangeValue() {}, onDidAccept() {},
+          onDidHide(listener: () => void) { cancelPicker = listener; },
+          show() {}, dispose() {},
+        }));
+        host.overrides['vscode.window.showInputBox'] = answer;
+        host.overrides['vscode.window.showInformationMessage'] = confirm;
+        host.overrides['vscode.window.showQuickPick'] = consent;
+        host.overrides['vscode.window.createQuickPick'] = picker;
+        await press('other-service');
+        await pumpWhile(() => !confirm.mock.calls.length, screen.pump);
+        expect(confirm).toHaveBeenCalledWith(expect.stringContaining(`Create ${label} at`), {
+          modal: true, detail: 'UnodeAi will next ask this gateway for its models and send your key.',
+        }, 'Not now', 'Create gateway');
+        if (create) {
+          await pumpWhile(() => !cancelPicker, screen.pump);
+          if (gatewayHost === '127.0.0.1') {
+            await pumpWhile(() => !modelRequests.length, screen.pump);
+            expect(modelRequests).toEqual([{ url: 'https://127.0.0.1/fixture/v1/models', key: 'Bearer synthetic-gateway-key' }]);
+            expect(consent).not.toHaveBeenCalled();
+          } else {
+            expect(consent).toHaveBeenCalledWith(expect.any(Array), expect.objectContaining({ title: 'Allow model metadata requests?' }));
+            expect(modelRequests).toEqual([]);
+          }
+          cancelPicker!();
+        } else {
+          expect(picker).not.toHaveBeenCalled();
+          expect(consent).not.toHaveBeenCalled();
+          expect(modelRequests).toEqual([]);
+        }
+        await pumpWhile(() => chatProvider.currentState().firstUse?.checking, screen.pump);
+        expect(modelRequests).toHaveLength(create && gatewayHost === '127.0.0.1' ? 1 : 0);
+        expect(chatProvider.currentState().firstUse?.phase).toBe('connect');
+        expect(agents()).toEqual([]);
+        expect(requests).toEqual([]);
+      }
+    } finally {
+      for (const key of ['showInputBox', 'showInformationMessage', 'showQuickPick', 'createQuickPick']) {
+        host.overrides[`vscode.window.${key}`] = saved[`vscode.window.${key}`];
+      }
+      vi.stubGlobal('fetch', fakeFetch);
+    }
+  });
 
-    expect(input().disabled).toBe(false);
-    expect((page().elements.get('send') as any).disabled).toBe(false);
+  it('shows Connect with the task composer hidden and opens no model request', async () => {
+    await pumpWhile(() => !actionButton('connect', 'unode'), () => screen.pump());
+    expect(chatProvider.currentState().repair).toBeUndefined();
+    expect(page().body.classList.contains('first-use')).toBe(true);
+    expect(screen.transcript()).toContain('Choose your AI');
+    expect(screen.transcript()).not.toContain('Create a team to start working');
+    expect(buttons().at(-1)?.dataset?.setupGuide).toBe('open');
+    expect(input().disabled).toBe(true);
+    expect((page().elements.get('send') as any).disabled).toBe(true);
+    expect(requests).toHaveLength(0);
     // The page hides every other control of the Chat while no agent exists.
     const html = String(chatProvider.getHtml({ cspSource: 'test:', asWebviewUri: (u: unknown) => u }));
     for (const control of ['.topbar', '#sessionSummary', '#autonomyControl', '#commandApprovalControl', '#writeApprovalControl',
@@ -146,18 +212,26 @@ describe('v0.9.106 first use through activate()', () => {
     expect(host.infos.filter((text) => /No agents yet|Create a team first/.test(text))).toEqual([]);
     expect(chatProvider.currentState().firstUse?.active).toBe(true);
     expect(agents()).toEqual([]);
+    chatProvider.disposeWorkbenchPanel();
+    screen = chatScreen(chatProvider);
+    await screen.pump();
   });
 
-  it('the goal is kept by the host and a reloaded page shows it again; a suggestion only fills the box', async () => {
-    await screen.pump();
-    const suggestion = buttons().find((node) => node.className === 'fu-suggestion');
+  it('a saved key goes to Task, a suggestion goes to Start, and a draft survives reloading the page', async () => {
+    await press('connect', 'unode');
+    await pumpWhile(() => screen.transcript().includes('Choose your AI'), () => screen.pump(), {
+      deadlineMs: 5_000,
+      detail: () => JSON.stringify({ view: chatProvider.currentState().firstUse, posted: page().postedMessages.slice(-5) }),
+    });
+    const suggestion = buttons().find((node) => node.className === 'fu-suggestion fu-choice');
     page().dispatchElementEvent(suggestion, 'click');
-    await screen.pump();
-    expect(input().value).toBe(suggestion.textContent);
+    await pumpWhile(() => !actionButton('start-team'), () => screen.pump());
+    expect(screen.transcript()).toContain(FIRST_USE_SUGGESTIONS[0]);
     expect(requests).toHaveLength(0);
+    await press('change-task');
+    await pumpWhile(() => input().disabled, () => screen.pump());
     await typeGoal('Summarise the open issues in this project.');
-    expect(record()).toMatchObject({ text: 'Summarise the open issues in this project.' });
-    // The page reloads: a new page booted from what the chat view serves now.
+    expect(record()).toMatchObject({ text: 'Summarise the open issues in this project.', step: 'task' });
     screen = chatScreen(chatProvider);
     await screen.pump();
     expect(input().value).toBe('Summarise the open issues in this project.');
@@ -174,9 +248,12 @@ describe('v0.9.106 first use through activate()', () => {
     expect(actionButton('repair')).toBeUndefined();
     expect(agents()).toEqual([]);
     expect(requests).toHaveLength(0);
-    // "Use a different connection": the existing picker; this goal's connection only.
-    host.overrides['vscode.window.showQuickPick'] = vi.fn(async (items: any[]) => items.find((item) => item.connectionId === 'openai'));
     await press('change-connection');
+    host.overrides['vscode.window.showQuickPick'] = vi.fn(async (items: any[]) => items.find((item) => item.connectionId === 'openai' || item === 'Choose a connection'));
+    page().dispatchElementEvent(buttons().find(node => node.dataset?.setupGuide === 'open'), 'click');
+    await pumpWhile(() => input().disabled, () => screen.pump());
+    expect(input().value).toBe(goal);
+    await screen.sendBox();
     await pumpWhile(() => !actionButton('start-team'), () => screen.pump());
     expect(screen.transcript()).toContain('Connection: OpenAI Compatible API');
     // Two clicks: one start.
@@ -203,9 +280,10 @@ describe('v0.9.106 first use through activate()', () => {
     expect([...host.infos, ...host.warnings].filter((text) => /Team created|API key|Enable command|commands/i.test(text))).toEqual([]);
     // An agent exists: the normal Chat, with nothing of first use.
     await screen.pump();
-    expect(chatProvider.currentState().firstUse).toBeUndefined();
+    expect(chatProvider.currentState().firstUse?.active).toBe(false);
+    expect(chatProvider.currentState().firstUse?.readyStrip).toBe('team');
     expect(page().body.classList.contains('first-use')).toBe(false);
-    expect(screen.transcript()).not.toContain('What do you want to get done?');
+    expect(screen.transcript()).not.toContain('What should we do first?');
     // The Team panel shows its Status key again, unchanged. The stale reference-price reminder waits for the next
     // window that opens with an agent (ActivatedExtension.checks.flows.test.ts): it does not interrupt this first task.
     expect(teamHtml()).toContain('<summary>Status key</summary>');
@@ -214,7 +292,7 @@ describe('v0.9.106 first use through activate()', () => {
     expect(context.globalState.get(STALE_REMINDED_KEY)).toBeUndefined();
   });
 
-  it('a missing key: one repair card, the key is set, the start buttons appear, and only the Solo button starts, also untrusted with commands Off', async () => {
+  it('pasting a built-in key makes no request even with saved metadata consent', async () => {
     await emptyRoster();
     const goal = 'List the files that changed this week.';
     await config().update('defaultProvider', 'unode');
@@ -222,35 +300,36 @@ describe('v0.9.106 first use through activate()', () => {
     missingSecrets.add(secretStorageKey('UNODE_API_KEY'));
     host.overrides['vscode.workspace.isTrusted'] = false;
     scripts.set(DEFAULT_MODEL_TIERS.standard.unode, () => ({ text: 'Two files changed.' }));
-    await typeGoal(goal);
-    // The goal box keeps the connection chosen for the first goal (OpenAI, ready); this goal goes back to Unode.
-    await screen.sendBox();
-    await pumpWhile(() => !actionButton('start-team'), () => screen.pump());
-    expect(screen.transcript()).toContain('Connection: OpenAI Compatible API');
-    host.overrides['vscode.window.showQuickPick'] = vi.fn(async (items: any[]) => items.find((item) => item.connectionId === 'unode'));
-    await press('change-connection');
-    await pumpWhile(() => !actionButton('repair'), () => screen.pump(), { detail: () => `${JSON.stringify(chatProvider.currentState().firstUse)} | ${screen.transcript()}` });
-    expect(screen.transcript()).toContain('Unode needs an API key');
-
-    expect(actionButton('start-team')).toBeUndefined();
-    expect(actionButton('change-connection')).toBeDefined();
-    expect(screen.transcript()).toContain('Get a Unode key');
-    expect(actionButton('repair').className).toBe('fu-button fu-secondary');
-    expect(actionButton('change-connection').className).toBe('fu-button fu-secondary');
-    const answers = ['sk-entered', ''];
-    host.overrides['vscode.window.showInputBox'] = vi.fn(async () => answers.shift());
-    // v0.9.115 (A1a): the guided steps. A browser step opens the fixed page and shows the steps again; Paste stores.
     const opened: string[] = [];
     host.overrides['vscode.env.openExternal'] = vi.fn(async (uri: { toString(): string }) => { opened.push(uri.toString()); return true; });
-    const steps = ['createKey', 'paste'];
-    host.overrides['vscode.window.showQuickPick'] = vi.fn(async (items: any[]) => items.find((item) => item.step === steps[0] && steps.shift()));
+    await press('provider-website', 'unode');
+    await pumpWhile(() => !buttonContains(actionButton('paste-key'), 'Paste your Unode key'), () => screen.pump());
+    expect(opened).toEqual([expect.stringMatching(/https:\/\/www\.unodetech\.xyz\/register$/)]);
+    expect(buttonContains(actionButton('paste-key'), 'Paste your Unode key')).toBe(true);
+    const answers = [undefined, 'sk-entered'];
+    const prompt = vi.fn(async () => answers.shift());
+    host.overrides['vscode.window.showInputBox'] = prompt;
+    const fetch = vi.spyOn(globalThis, 'fetch');
+    try {
+      await press('paste-key');
+      await pumpWhile(() => prompt.mock.calls.length < 1 || !actionButton('paste-key'), () => screen.pump());
+      expect(record()?.step).toBeUndefined();
+      expect(storedSecrets.has(secretStorageKey('UNODE_API_KEY'))).toBe(false);
+
+      await press('paste-key');
+      await pumpWhile(() => input().disabled, () => screen.pump());
+      expect(prompt).toHaveBeenCalledTimes(2);
+      expect(screen.transcript()).toContain('API key saved.');
+      expect(fetch, 'a successful first-use paste makes no request').not.toHaveBeenCalled();
+      expect(storedSecrets.get(secretStorageKey('UNODE_API_KEY'))).toBe('sk-entered');
+      expect(agents()).toEqual([]);
+    } finally {
+      fetch.mockRestore();
+    }
     host.warnings.length = 0;
-    await press('repair');
+    await typeGoal(goal);
+    await screen.sendBox();
     await pumpWhile(() => !actionButton('start-solo'), () => screen.pump());
-    // The stand-in Uri prints with a file:// prefix; the address handed to it is the fixed key-management page.
-    expect(opened).toEqual([expect.stringMatching(/https:\/\/www\.unodetech\.xyz\/console\/token$/)]);
-    expect(storedSecrets.get(secretStorageKey('UNODE_API_KEY'))).toBe('sk-entered');
-    expect(agents()).toEqual([]);
     expect(modelRequestsWith(goal)).toHaveLength(0);
     const solo = actionButton('start-solo');
     page().dispatchElementEvent(solo, 'click');
@@ -266,6 +345,52 @@ describe('v0.9.106 first use through activate()', () => {
     await config().update('commandApproval', undefined);
   });
 
+  it('shows the unique Project Manager by current name and keeps the departing draft', async () => {
+    await emptyRoster();
+    await press('connect', 'unode');
+    await pumpWhile(() => input().disabled, () => screen.pump());
+    await typeGoal('Explain the folder.');
+    await screen.sendBox();
+    await pumpWhile(() => !actionButton('start-team'), () => screen.pump());
+    const send = vi.spyOn(chatProvider.deps, 'send').mockImplementation(() => {});
+    try {
+      await press('start-team');
+      await pumpWhile(() => !agents().some(agent => agent.role === 'reviewer'), () => screen.pump());
+      const actual = agents();
+      const pm = actual.find(agent => agent.role === 'pm')!;
+      const peer = actual.find(agent => agent.role === 'reviewer')!;
+      const list = chatProvider.deps.listAgents.bind(chatProvider.deps);
+      let variant = 'renamed';
+      const roster = vi.spyOn(chatProvider.deps, 'listAgents').mockImplementation(() => list().map((agent: any) => {
+        if (agent.id === pm.id) return { ...agent, name: 'Morgan', role: variant === 'none' ? 'custom' : 'pm' };
+        if (agent.role === 'custom' && variant === 'multiple') return { ...agent, role: 'pm' };
+        return agent;
+      }));
+      try {
+        chatProvider.selectAgent(peer.id);
+        await pumpWhile(() => !screen.transcript().includes('Your main contact is Morgan.'), () => screen.pump());
+        expect(input().placeholder).toContain(peer.name);
+        await typeGoal('Draft for the reviewer.');
+        const contact = buttons().find(node => node.textContent === 'Talk to Morgan');
+        page().dispatchElementEvent(contact, 'click');
+        await pumpWhile(() => !(input().placeholder as string).includes('Morgan'), () => screen.pump());
+        expect(input().value).toBe('');
+        expect(send).toHaveBeenCalledTimes(1);
+        chatProvider.selectAgent(peer.id);
+        await pumpWhile(() => input().value !== 'Draft for the reviewer.', () => screen.pump());
+        for (variant of ['none', 'multiple']) {
+          chatProvider.refresh();
+          await pumpWhile(() => screen.transcript().includes('Your main contact'), () => screen.pump());
+          expect(screen.transcript()).toContain('No messages with this agent yet.');
+        }
+        variant = 'renamed';
+        chatProvider.selectAgent(actual.find(agent => agent.role === 'solo')!.id);
+        await screen.pump();
+        expect(screen.transcript()).not.toContain('Your main contact');
+      } finally { roster.mockRestore(); }
+    } finally { send.mockRestore(); }
+  });
+
   it('a single agent added outside the goal box takes the unsent goal into its message box, unsent', async () => {
     await emptyRoster();
     // The person works in the sidebar Chat: the Workbench tab is closed (the stand-in panel has no close event) and is
@@ -273,6 +398,8 @@ describe('v0.9.106 first use through activate()', () => {
     await config().update('workbench.autoOpen', false);
     chatProvider.workbenchPanel = undefined;
     const goal = 'Plan the next release.';
+    await press('connect', 'unode');
+    await pumpWhile(() => input().disabled, () => screen.pump());
     await typeGoal(goal);
     const before = requests.length;
     // The person adds one agent another way (here Solo from the Team panel's title bar) before starting the goal.
@@ -285,5 +412,149 @@ describe('v0.9.106 first use through activate()', () => {
     await pumpWhile(() => record()?.text !== '', () => screen.pump());
     expect(requests.slice(before).filter((request) => latestUser(request).includes(goal))).toEqual([]);
     expect(chatProvider.currentState().firstUse).toBeUndefined();
+  });
+
+  it.each([
+    ['saved', 'unode', 'UNODE_API_KEY', 3],
+    ['paste', 'unode', 'UNODE_API_KEY', 3],
+    ['paste', 'roam', 'ROAM_API_KEY', 3],
+    ['paste', 'openrouter', 'OPENROUTER_API_KEY', 3],
+    ['website', 'unode', 'UNODE_API_KEY', 4],
+    ['website', 'roam', 'ROAM_API_KEY', 4],
+  ] as const)('%s on %s stays within its click target', async (kind, id, secret, limit) => {
+    await emptyRoster();
+    const secretName = secretStorageKey(secret);
+    if (kind !== 'saved') {
+      storedSecrets.delete(secretName);
+      missingSecrets.add(secretName);
+    }
+    chatProvider.refresh();
+    await pumpWhile(() => !actionButton('connect', id), () => screen.pump());
+    const prompt = vi.fn(async () => 'synthetic-key');
+    const website = vi.fn(async () => true);
+    host.overrides['vscode.window.showInputBox'] = prompt;
+    host.overrides['vscode.env.openExternal'] = website;
+    let clicks = 0;
+    const click = async (action: string, connection?: string) => { clicks++; await press(action, connection); };
+    if (kind === 'website') {
+      await click('provider-website', id);
+      await pumpWhile(() => !descendants(actionButton('paste-key')).some(node => node.textContent?.startsWith('Paste your ')),
+        () => screen.pump());
+      await click('paste-key');
+    } else {
+      await click(kind === 'saved' ? 'connect' : 'paste-key', id);
+    }
+    await pumpWhile(() => input().disabled, () => screen.pump());
+    const office = buttons().find(node => buttonContains(node, 'Turn a spreadsheet into a slide'));
+    expect(office).toBeDefined();
+    clicks++;
+    page().dispatchElementEvent(office, 'click');
+    await pumpWhile(() => !actionButton('start-solo'), () => screen.pump());
+    expect(screen.transcript()).toContain(FIRST_USE_SUGGESTIONS[2]);
+    const send = vi.spyOn(chatProvider.deps, 'send').mockImplementation(() => {});
+    try {
+      await click('start-solo');
+      await pumpWhile(() => record()?.step || !send.mock.calls.length, () => screen.pump());
+      expect(send).toHaveBeenCalledTimes(1);
+      expect(record().start).toMatchObject({ phase: 'accepted', connectionId: id });
+      expect(clicks, `${kind} ${id} clicks`).toBeLessThanOrEqual(limit);
+      expect(prompt).toHaveBeenCalledTimes(kind === 'saved' ? 0 : 1);
+      if (kind !== 'saved') expect(prompt).toHaveBeenCalledWith(expect.objectContaining({ password: true }));
+      expect(website).toHaveBeenCalledTimes(kind === 'website' ? 1 : 0);
+      if (kind === 'saved') {
+        const banner = page().elements.get('firstUseReady');
+        expect(banner?.hidden).toBe(false);
+        const notice = descendants(banner);
+        expect(notice.some(node => node.textContent === 'Solo is ready.')).toBe(true);
+        for (const label of ['Show sidebar', 'Open Settings']) {
+          page().dispatchElementEvent(notice.find(node => node.textContent === label), 'click');
+          await screen.pump();
+          expect(banner?.hidden).toBe(false);
+        }
+        page().dispatchElementEvent(notice.find(node => node.textContent === 'Got it'), 'click');
+        await screen.pump();
+        expect(banner?.hidden).toBe(true);
+        screen = chatScreen(chatProvider);
+        await screen.pump();
+        expect(page().elements.get('firstUseReady')?.hidden).toBe(true);
+      } else {
+        expect(page().elements.get('firstUseReady')?.hidden).toBe(true);
+      }
+    } finally {
+      send.mockRestore();
+      missingSecrets.clear();
+    }
+  });
+
+  it.each(['creation', 'admission'] as const)('shows no strip after failed %s', async failure => {
+    await emptyRoster();
+    await context.globalState.update('unode.firstUseReadySeen', undefined);
+    await pumpWhile(() => !actionButton('connect', 'unode'), () => screen.pump());
+    await press('connect', 'unode');
+    await pumpWhile(() => input().disabled, () => screen.pump());
+    await typeGoal('Keep this task.');
+    await screen.sendBox();
+    await pumpWhile(() => !actionButton('start-solo'), () => screen.pump());
+    const admit = vi.spyOn(chatProvider, 'admitFirstUseTask').mockReturnValue('Not admitted.');
+    const create = failure === 'creation' ? vi.spyOn(await import('../dialogs'), 'createSoloAgent').mockResolvedValue(undefined as never) : undefined;
+    try {
+      await press('start-solo');
+      await pumpWhile(() => !/No agents were created|Not admitted/.test(
+        [screen.transcript(), ...descendants(page().elements.get('firstUseNotice')).map(n => n.textContent)].join(' ')), () => screen.pump());
+      expect(page().elements.get('firstUseReady')?.hidden).toBe(true);
+      expect(admit).toHaveBeenCalledTimes(failure === 'creation' ? 0 : 1);
+    } finally {
+      admit.mockRestore();
+      create?.mockRestore();
+    }
+    if (failure === 'creation') await press('change-connection');
+  });
+
+  it.each([
+    ['unode', 401, 'invalid_api_key', 'Replace key'],
+    ['roam', 401, 'invalid_api_key', 'Replace key'],
+    ['openrouter', 401, 'invalid_api_key', 'Replace key'],
+    ['unode', 403, 'insufficient_user_quota', 'Add funds'],
+    ['roam', 403, 'model_not_allowed', 'Open provider settings'],
+    ['roam', 401, 'token_quota_exhausted', 'Open provider settings'],
+    ['openrouter', 402, 'unknown_code', undefined],
+  ] as const)('handles a live %s %i %s refusal', async (id, status, code, label) => {
+    await emptyRoster();
+    await press('connect', id);
+    await pumpWhile(() => input().disabled, () => screen.pump());
+    await typeGoal('Summarise this spreadsheet.');
+    await screen.sendBox();
+    await pumpWhile(() => !actionButton('start-solo'), () => screen.pump());
+    const fake = globalThis.fetch;
+    const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(async (url, init) => {
+      if (!/\/(chat\/completions|responses)\/?$/.test(String(url))) return fake(url, init);
+      return new Response(JSON.stringify({ error: { code, message: 'Synthetic refusal' } }), { status });
+    });
+    const website = vi.fn(async () => true);
+    host.overrides['vscode.env.openExternal'] = website;
+    try {
+      await press('start-solo');
+      await pumpWhile(() => !screen.transcript().includes('Original error details'), () => screen.pump(), {
+        detail: () => `${screen.transcript()} | paths: ${fetch.mock.calls.map(([url]) => new URL(String(url)).pathname).join(', ')}`,
+      });
+      const repairs = transcriptNodes().filter(node => node.className === 'fu-gateway');
+      expect(repairs, label ? 'a recognised response has one repair' : 'an unrecognised response has no repair').toHaveLength(label ? 1 : 0);
+      if (!label) return;
+      const connection = chatProvider.deps.listAgents()[0].routeLabel;
+      const expected = code === 'model_not_allowed'
+        ? "This key or its group is not allowed to use the model. Choose another model or change the key's group on the gateway's site."
+        : code === 'token_quota_exhausted' ? `This ${connection} key has too little quota left. Raise its limit or use another key.`
+          : code === 'insufficient_user_quota' ? `${connection} reports insufficient account funds.` : `${connection} rejected the key.`;
+      expect(descendants(repairs[0]).some(node => node.textContent === expected)).toBe(true);
+      expect(descendants(repairs[0]).some(node => node.textContent?.includes('Synthetic refusal'))).toBe(false);
+      const button = descendants(repairs[0]).find(node => node.textContent === label);
+      expect(button).toMatchObject({ type: 'button', className: 'fu-button fu-secondary' });
+      const before = fetch.mock.calls.length;
+      page().dispatchElementEvent(button, 'click');
+      await screen.pump();
+      expect(fetch).toHaveBeenCalledTimes(before);
+      if (label === 'Add funds') expect(website).toHaveBeenCalledWith(expect.objectContaining({ path: 'https://www.unodetech.xyz/console/topup' }));
+      else expect(executed).toContainEqual(['unode.openSettings', 'providers', id]);
+    } finally { fetch.mockRestore(); }
   });
 });

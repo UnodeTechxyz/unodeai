@@ -7,6 +7,7 @@ import { agent, context, installActivatedExtension, requests } from './support/a
 import { recordPanels } from './support/setupGuidePage';
 import { secretStorageKey } from '../secrets/secretStorageKey';
 import { SettingsPanel } from '../views/SettingsPanel';
+import { BalanceService } from '../models/BalanceService';
 import { bootWebviewScript } from '../views/__tests__/support/webviewBoot';
 
 vi.setConfig({ testTimeout: 60000, hookTimeout: 60000 });
@@ -46,7 +47,7 @@ it('S5 activated Settings describes the captured API generation and never publis
   } });
   const deliver = () => { for (const listener of page.listeners.message ?? []) listener({ data: updates().at(-1) }); };
   deliver();
-  expect(rendered).toEqual(['Fixture member · Active now: fake••••-one · Next start: fake••••-one']);
+  expect(rendered).toEqual(['Fixture member · Active now: fake••••-one · Next message: fake••••-one']);
   const generation = row().active.generation;
   configured = second;
   secretChanged?.({ key: ref });
@@ -54,7 +55,7 @@ it('S5 activated Settings describes the captured API generation and never publis
   expect(row().active.credential).toEqual({ kind: 'masked', label: 'fake••••-one' });
   expect(row().active.generation).toBe(generation);
   deliver();
-  expect(rendered).toEqual(['Fixture member · Active now: fake••••-one · Next start: next••••-two']);
+  expect(rendered).toEqual(['Fixture member · Active now: fake••••-one · Next message: next••••-two']);
   expect(page.savedStates).toEqual([]);
   configured = undefined;
   secretChanged?.({ key: ref });
@@ -63,7 +64,7 @@ it('S5 activated Settings describes the captured API generation and never publis
   await host.commands.get('unode.stopAllAgents')!();
   await vi.waitFor(() => expect(row()?.active).toBeUndefined());
   deliver();
-  expect(rendered).toEqual(['Fixture member · Next start: Not configured']);
+  expect(rendered).toEqual(['Fixture member · Next message: Not configured']);
   expect(requests).toHaveLength(0);
   const saved = [context.globalState, context.workspaceState].map(state => state.keys().map(key => [key, state.get(key)]));
   const observed = JSON.stringify([panel.webview.html, panels.flatMap(p => p.posted), saved, logs, host.warnings, host.infos, rendered, page.savedStates, page.postedMessages]);
@@ -115,6 +116,97 @@ it('projects the actual activated billing reply without exposing the credential 
   } finally {
     vi.stubGlobal('fetch', fallback);
     SettingsPanel.current?.dispose();
+    unodeKey = undefined;
+  }
+});
+
+it('replaces the Providers quota line after saving a key and discards an older reply', async () => {
+  unodeKey = first;
+  const balanceRequests: string[] = [];
+  const fetchBefore = globalThis.fetch;
+  vi.stubGlobal('fetch', async (input: string, init?: RequestInit) => {
+    const key = new Headers(init?.headers).get('Authorization') ?? '';
+    if (input.endsWith('/api/usage/balance')) {
+      balanceRequests.push(key);
+      return new Response('{}', { status: key === `Bearer ${first}` ? 401 : 404 });
+    }
+    if (input.endsWith('/subscription')) return Response.json({ hard_limit_usd: 10 });
+    if (input.endsWith('/usage')) return Response.json({ total_usage: 0 });
+    if (input.endsWith('/models')) return Response.json({ data: [] });
+    return new Response('{}', { status: 404 });
+  });
+  host.overrides['vscode.window.showInputBox'] = async () => second;
+  const originalStore = context.secrets.store;
+  context.secrets.store = async (name: string, value: string) => {
+    expect(name).toBe(unodeRef);
+    unodeKey = value;
+    secretChanged?.({ key: name });
+  };
+  const originalFetch = BalanceService.prototype.fetchBalanceDetailed;
+  let holdOld = false;
+  let oldWaiting = false;
+  let releaseOld!: () => void;
+  const oldReply = new Promise<void>(resolve => { releaseOld = resolve; });
+  const fetchBalance = vi.spyOn(BalanceService.prototype, 'fetchBalanceDetailed').mockImplementation(async function (this: BalanceService, ...args) {
+    const result = await originalFetch.apply(this, args);
+    if (holdOld && args[1] === first) {
+      oldWaiting = true;
+      await oldReply;
+    }
+    return result;
+  });
+  try {
+    await host.commands.get('unode.openSettings')!('providers');
+    const panel = panels.filter(p => p.viewType === 'unodeSettings').at(-1)!;
+    await vi.waitFor(() => expect(panel.webview.html).toContain('data-balance data-provider="unode"'));
+    const slot = { dataset: { balanceVersion: '' }, hidden: true, textContent: '' };
+    const versionOf = (html: string) => /data-balance data-provider="unode" data-balance-version="(\d+)"/.exec(html)?.[1];
+    const replies = () => (panel.posted as any[]).filter(msg => msg.command === 'balance');
+    const latestPatch = () => (panel.posted as any[]).findLast(msg => msg.command === 'providerSections');
+    const patch = () => latestPatch()?.sections.find((section: { key: string }) => section.key === 'provider:unode')?.html ?? '';
+    const page = bootWebviewScript(panel.webview.html, { document: {
+      querySelector: selector => selector === '[data-balance][data-provider="unode"]' ? slot : undefined,
+    } });
+    const paint = (msg: unknown) => { for (const listener of page.listeners.message ?? []) listener({ data: msg }); };
+    const request = (version?: string) => Promise.resolve(panel.receive?.({ command: 'requestBalance', providerId: 'unode',
+      ...(version ? { version: Number(version) } : {}) }));
+    const oldVersion = versionOf(panel.webview.html);
+    slot.dataset.balanceVersion = oldVersion ?? '';
+    await request(oldVersion);
+    paint(replies().at(-1));
+    expect(slot.textContent).toContain('rejected');
+    holdOld = true;
+    const late = request(oldVersion);
+    await vi.waitFor(() => expect(oldWaiting).toBe(true));
+    await panel.receive?.({ command: 'providerAction', cardId: 'provider:unode', action: 'saveProviderKey', clickId: 'balance-change', revision: 1 });
+    await vi.waitFor(() => {
+      expect(patch()).toContain('data-balance-version=');
+      expect(versionOf(patch())).not.toBe(oldVersion);
+    });
+    const newVersion = versionOf(patch())!;
+    slot.dataset.balanceVersion = newVersion;
+    slot.hidden = true;
+    slot.textContent = '';
+    await request(newVersion);
+    paint(replies().at(-1));
+    expect(slot.textContent).toContain('$10.00');
+    expect(slot.hidden).toBe(false);
+    const beforeLate = replies().length;
+    releaseOld();
+    await late;
+    expect(replies()).toHaveLength(beforeLate);
+    expect(slot.textContent).toContain('$10.00');
+    expect(balanceRequests).toEqual([`Bearer ${first}`, `Bearer ${second}`]);
+    const previousPatch = latestPatch();
+    secretChanged?.({ key: unodeRef });
+    await vi.waitFor(() => expect(latestPatch()).not.toBe(previousPatch));
+    expect(versionOf(patch())).toBe(newVersion);
+  } finally {
+    releaseOld();
+    fetchBalance.mockRestore();
+    context.secrets.store = originalStore;
+    SettingsPanel.current?.dispose();
+    vi.stubGlobal('fetch', fetchBefore);
     unodeKey = undefined;
   }
 });

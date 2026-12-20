@@ -2,7 +2,7 @@ import type { AgentRoute } from '../routes/RouteContracts';
 import { apiKeySecretNameForRoute, type ConnectionResolver } from '../routes/ConnectionRegistry';
 import { environmentValue, mergeEnvironment } from './mergeEnvironment';
 
-/** The only environment merge used for a request and its next-start credential display. */
+/** Shared by requests and the next-message credential display. */
 export async function resolveRequestEnvironment(route: AgentRoute, registry: ConnectionResolver,
   platform: NodeJS.Platform, inherited: NodeJS.ProcessEnv, configured: NodeJS.ProcessEnv | undefined,
   readSecret: (name: string) => Promise<string | undefined>): Promise<NodeJS.ProcessEnv> {

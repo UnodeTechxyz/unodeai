@@ -358,19 +358,20 @@ async function verifyDeferredProcesses(platform: 'win32' | 'darwin', restricted?
     await vi.waitFor(() => expect(readdirSync(join(history, 'events')).length, diagnostics.join('\n')).toBeGreaterThan(0),
       { timeout: 5_000 });
     expect(existsSync(join(workspace, '.unode', 'worktrees', 'legacy-lane'))).toBe(true);
-    // Let filesystem callbacks settle at the suspect boundaries as well as at the end of the full day.
+    // Let filesystem callbacks settle at the suspect boundaries as well as at the end of the full day, and check after
+    // each one: work that starts too early fails here at once, not after the whole day has been played.
     let elapsed = 0;
     for (const at of [30_000, 60_000, 2 * 60_000, 5 * 60_000, 25 * hour]) {
       await vi.advanceTimersByTimeAsync(at - elapsed);
       await wallDelay(30);
       elapsed = at;
+      expect(starts, `child processes before trusted input (${platform})`).toEqual([]);
+      expect(fetch).not.toHaveBeenCalled();
+      expect(writers()).toEqual([]);
+      expect(persistence.loadWorkflows(), 'retained workflow before trusted input').toEqual(retainedWorkflow);
+      expect(prompts, 'Full access confirmation before trusted input').not.toHaveBeenCalledWith(fullAccessQuestion, expect.anything(), expect.anything());
+      if (orphan) expect(existsSync(orphan)).toBe(true);
     }
-    expect(starts, `child processes before trusted input (${platform})`).toEqual([]);
-    expect(fetch).not.toHaveBeenCalled();
-    expect(writers()).toEqual([]);
-    expect(persistence.loadWorkflows(), 'retained workflow before trusted input').toEqual(retainedWorkflow);
-    expect(prompts, 'Full access confirmation before trusted input').not.toHaveBeenCalledWith(fullAccessQuestion, expect.anything(), expect.anything());
-    if (orphan) expect(existsSync(orphan)).toBe(true);
 
     for (const listener of events.get('trust') ?? []) listener();
     await vi.waitFor(() => expect(starts, `child processes before trusted input (${platform})`).toEqual([

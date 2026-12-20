@@ -85,7 +85,8 @@ function startupFunctions(persistence: PersistenceManager) {
     LEGACY_CUSTOM_PROVIDER_ID, LEGACY_CUSTOM_GATEWAY_MIGRATION_KEY: JOURNAL,
     LEGACY_CUSTOM_GATEWAY_TERMINAL_REPAIRS_KEY: 'unode.migration.legacyCustomGateway.terminalRepairs.v1',
     loadCustomGatewayRegistryOrFallback: vi.fn(async (): Promise<{ profiles: unknown[] }> => ({ profiles: [] })),
-    reloadEffectiveConnectionRegistry: vi.fn(), makeConfigStore: () => ({ get: () => 'unode' }),
+    reloadEffectiveConnectionRegistry: vi.fn(),
+    resolveDefaultProvider: vi.fn((_explicitOnly: boolean): string | undefined => undefined),
   };
   const js = ts.transpileModule(bodies.map((node) => node.getText(source)).join('\n'), {
     compilerOptions: { target: ts.ScriptTarget.ES2022 },
@@ -337,6 +338,7 @@ describe('T1a I1: invalid policy cannot abort the live startup restore path', ()
     seedLegacy([legacy]);
     await functions.migrateLegacySingletonCustomGateways();
     expect(saveAgents).toHaveBeenCalledTimes(1);
+    expect(host.resolveDefaultProvider).toHaveBeenCalledExactlyOnceWith(true);
     const migrated = applyLegacyCustomGatewayMigration(canonicalHost, plan);
     expect(saveAgents).toHaveBeenCalledWith(migrated);
     expect(manager.loadAgents()).toEqual(migrated.map(({ routeRepair: _derived, ...agent }) => agent));

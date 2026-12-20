@@ -1,14 +1,3 @@
-/*
- * v0.9.106 (setup guide, design §3 step 1 and §4.3): the readiness check and the three host repair operations of a
- * connection, taken out of the first-use dependencies so first use and the setup guide use the same ones. First use
- * keeps its behaviour: `runFirstUseRepair` answers exactly as the dependency did ('done' after a key or a CLI choice,
- * 'outside' after the login terminal and Settings), and the controller's transitions, cancellation and recheck are
- * unchanged. The setup guide asks the same operations for what actually happened, so it never reports a cancelled
- * choice as a success.
- *
- * Nothing here caches an answer: every check reads the registry, the secrets and the configuration through the probes
- * the host builds at the moment of the call. Nothing runs at construction.
- */
 import { firstUseReadiness, type FirstUseCli, type FirstUseReadiness, type FirstUseReadinessInput,
   type FirstUseReadinessProbes, type FirstUseRepairAction } from './firstUseReadiness';
 
@@ -20,6 +9,7 @@ export interface ReadinessServiceHost {
   probes: () => FirstUseReadinessProbes;
   /** The native key prompt and the one user-initiated storage boundary. True when a key was stored. */
   storeKey: (secretName: string) => Promise<boolean>;
+  storeFirstUseKey: (secretName: string) => Promise<boolean>;
   /**
    * v0.9.115 (A1a): the guided "Get a Unode key" steps, ending in the same storage boundary as storeKey. 'stored' only
    * when a key was stored.
@@ -40,11 +30,7 @@ export interface ReadinessService {
   chooseCli: (cli: FirstUseCli) => Promise<CliChoiceOutcome>;
   openLogin: (cli: FirstUseCli, command: string) => void;
   openProviders: () => Promise<void>;
-  /**
-   * First use's repair runner, as `firstUseDeps().runRepair` was: 'done' when the repair finished here, so first use
-   * checks again at once; 'outside' when the person finishes it elsewhere and presses Check again.
-   */
-  runFirstUseRepair: (action: FirstUseRepairAction) => Promise<'done' | 'outside'>;
+  runFirstUseRepair: (action: FirstUseRepairAction) => Promise<'done' | 'outside' | 'cancelled'>;
 }
 
 export function createReadinessService(host: ReadinessServiceHost): ReadinessService {
@@ -58,14 +44,10 @@ export function createReadinessService(host: ReadinessServiceHost): ReadinessSer
     runFirstUseRepair: async (action) => {
       switch (action.kind) {
         case 'set-api-key':
-          await service.setApiKey(action.secretName);
-          return 'done';
         case 'unode-onboarding':
-          await service.getUnodeKey(action.secretName);
-          return 'done';
+          return await host.storeFirstUseKey(action.secretName) ? 'done' : 'cancelled';
         case 'choose-cli':
-          await service.chooseCli(action.cli);
-          return 'done';
+          return await service.chooseCli(action.cli) === 'changed' ? 'done' : 'cancelled';
         case 'cli-login':
           service.openLogin(action.cli, action.command);
           return 'outside';

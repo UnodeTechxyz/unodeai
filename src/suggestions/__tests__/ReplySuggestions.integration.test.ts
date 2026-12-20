@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { RequestCeilingGate, type RequestCeilingDecision, type RequestLimits } from '../../host/RequestCeiling';
 import { RequestLimitMeter } from '../../host/RequestLimitMeter';
 import { SpendCoordinator } from '../../host/SpendCoordinator';
@@ -119,6 +119,7 @@ function setup(options: {
     claimRetryMs: 1,
   });
   const sent: Sent[] = [];
+  const sentSignals: Array<AbortSignal | undefined> = [];
   const factsAtSend: unknown[] = [];
   const egress: Array<{ url: string; scope: unknown; requester: string }> = [];
   let respond: (() => void) | undefined;
@@ -142,6 +143,7 @@ function setup(options: {
     },
     fetch: async (url, init) => {
       sent.push({ url, headers: init.headers, body: JSON.parse(init.body) });
+      sentSignals.push(init.signal);
       // What the parent's limit observed at the moment this request left.
       factsAtSend.push(structuredClone(gate.facts('r1')));
       if (holdResponse) {
@@ -179,7 +181,7 @@ function setup(options: {
     return service.suggest({ budget, agentId: 'dev', agentName: 'Developer', messages: conversation, signal }).finally(() => budget.release());
   };
   return {
-    service, gate, meter, spend, ledger, sent, egress, decisions, ask,
+    service, gate, meter, spend, ledger, sent, sentSignals, egress, decisions, ask,
     setModel: (next: MediaModel | undefined) => { model = next; revision += 1; },
     setConnection: (next: SuggestionConnection | undefined) => { connection = next; },
     factsAtSend,
@@ -364,13 +366,20 @@ function productionRevoke(h: ReturnType<typeof setup>, dismissed: string[]) {
 }
 
 function productionKeyChange(h: ReturnType<typeof setup>, dismissed: string[]) {
-  return productionSecretCallback({
+  let finishRefresh!: () => void;
+  const keyRefresh = new Promise<void>(resolve => { finishRefresh = resolve; });
+  const refreshDefaultKeys = vi.fn(() => keyRefresh);
+  const changed = productionSecretCallback({
     unodeCredentialRevision: 0, // synthetic counter used by the existing extracted callback
     effectiveConnectionRegistry: { profiles: [{ id: 'unode', apiKeySecretName: 'UNODE_API_KEY' }, { id: 'other', apiKeySecretName: 'OTHER_KEY' }] },
     spendHost: { credentialChanged() {} }, imageConnections: { invalidate() {} },
     SettingsPanel: { refreshProvidersCurrent() {} },
+    refreshDefaultKeys,
+    firstUseController: undefined,
+    SetupGuidePanel: { refreshCurrent() {} },
     replySuggestions: h.service, chatViewProvider: { dismissReplySuggestions: () => dismissed.push('dismissed') },
   }) as (event: { key: string }) => void;
+  return { changed, finishRefresh, refreshDefaultKeys };
 }
 
 const scope = { profileId: 'unode', destination: 'https://gateway.example:443', profileRevision: 3 };
@@ -420,11 +429,15 @@ describe('Codex audit F2: egress revocation and key changes end a suggestion now
     const dismissed: string[] = [];
     const pending = h.ask();
     await tick();
-    productionKeyChange(h, dismissed)({ key: 'UNODE_API_KEY' });
+    const change = productionKeyChange(h, dismissed);
+    change.changed({ key: 'UNODE_API_KEY' });
+    expect(change.refreshDefaultKeys).toHaveBeenCalledOnce();
+    expect(dismissed).toEqual(['dismissed']);
     lookedUp();
     expect(await pending).toMatchObject({ kind: 'none', reason: 'cancelled' });
     expect(h.sent).toEqual([]);
     expect(dismissed).toEqual(['dismissed']);
+    change.finishRefresh();
   });
 
   it('a key change while the request is out aborts it; a key change of another connection does not', async () => {
@@ -432,9 +445,18 @@ describe('Codex audit F2: egress revocation and key changes end a suggestion now
     h.holdResponses();
     const pending = h.ask();
     await tick(); await tick();
-    productionKeyChange(h, [])({ key: 'OTHER_KEY' });
-    productionKeyChange(h, [])({ key: 'UNODE_API_KEY' });
+    const dismissed: string[] = [];
+    const change = productionKeyChange(h, dismissed);
+    expect(h.sentSignals).toHaveLength(1);
+    change.changed({ key: 'OTHER_KEY' });
+    expect(h.sentSignals[0]?.aborted).toBe(false);
+    expect(dismissed).toEqual([]);
+    change.changed({ key: 'UNODE_API_KEY' });
+    expect(change.refreshDefaultKeys).toHaveBeenCalledTimes(2);
+    expect(h.sentSignals[0]?.aborted).toBe(true);
+    expect(dismissed).toEqual(['dismissed']);
     expect(await pending).toMatchObject({ kind: 'none', reason: 'cancelled' });
+    change.finishRefresh();
     // A new suggestion afterwards is a new operation and proceeds.
     const next = setup();
     expect(await next.ask()).toMatchObject({ kind: 'suggestion' });

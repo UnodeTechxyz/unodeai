@@ -6,20 +6,27 @@
  */
 import { expect } from 'vitest';
 import type { ActivatedHost } from './activatedVscode';
-import { flush, pumpWhile } from './activatedHarness';
+import { chatScreen, flush, pumpWhile } from './activatedHarness';
 import { bootWebviewScript, type WebviewBootResult } from '../../views/__tests__/support/webviewBoot';
 
 export type RecordedPanel = {
   viewType: string; title: string; showOptions: unknown; reveals: unknown[][]; posted: unknown[];
   receive?: (message: unknown) => unknown; webview: any; disposeListener?: () => void;
+  visible: boolean; setVisible(visible: boolean): void; dispose(): void;
 };
 
 /** Records every webview panel the extension opens; each one answers as a real panel would, without a window. */
 export function recordPanels(host: ActivatedHost): RecordedPanel[] {
   const panels: RecordedPanel[] = [];
   host.overrides['vscode.window.createWebviewPanel'] = (viewType: string, title: string, showOptions: unknown) => {
-    const panel: RecordedPanel = { viewType, title, showOptions, reveals: [], posted: [], webview: undefined };
     let deliver: ((message: unknown) => void) | undefined;
+    let viewStateChanged: (() => void) | undefined;
+    const panel: RecordedPanel = {
+      viewType, title, showOptions, reveals: [], posted: [], webview: undefined,
+      visible: true,
+      setVisible(visible) { panel.visible = visible; viewStateChanged?.(); },
+      dispose() { panel.disposeListener?.(); },
+    };
     panel.webview = {
       html: '', cspSource: 'test:', options: {}, asWebviewUri: (uri: unknown) => uri,
       postMessage: (message: unknown) => { panel.posted.push(message); deliver?.(message); return Promise.resolve(true); },
@@ -28,15 +35,29 @@ export function recordPanels(host: ActivatedHost): RecordedPanel[] {
     };
     Object.assign(panel, {
       onDidDispose: (listener: () => void) => { panel.disposeListener = listener; return { dispose() {} }; },
-      onDidChangeViewState: () => ({ dispose() {} }),
-      reveal: (...args: unknown[]) => { panel.reveals.push(args); },
-      dispose() { panel.disposeListener?.(); },
-      visible: true, viewColumn: 1,
+      onDidChangeViewState: (listener: () => void) => {
+        viewStateChanged = listener;
+        return { dispose: () => { viewStateChanged = undefined; } };
+      },
+      reveal: (...args: unknown[]) => { panel.reveals.push(args); if (!panel.visible) panel.setVisible(true); },
+      viewColumn: 1,
     });
     panels.push(panel);
     return panel;
   };
   return panels;
+}
+
+/** Boots the recorded Workbench and connects both directions of its chat protocol. */
+export function recordedChatScreen(panel: RecordedPanel, options?: Parameters<typeof chatScreen>[1]) {
+  return chatScreen({
+    resolveWebviewView(view: any) {
+      view.webview.html = panel.webview.html;
+      view.webview.onDidReceiveMessage(panel.receive);
+      for (const message of panel.posted) view.webview.postMessage(message);
+      panel.webview.connect((message: unknown) => view.webview.postMessage(message));
+    },
+  }, options);
 }
 
 const descendants = (node: any): any[] => (Array.isArray(node?.children) ? node.children : []).flatMap((child: any) => [child, ...descendants(child)]);

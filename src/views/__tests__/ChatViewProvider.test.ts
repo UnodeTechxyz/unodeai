@@ -637,7 +637,7 @@ describe('ChatViewProvider interject UI', () => {
     expect(html).toMatch(/body.container-workbench .session-summary {[^}]*align-items: center;/);
     const sidebar = (providerWith() as any).getHtml({ cspSource: 'test:' }, 'sidebar') as string;
     expect(sessionBar(sidebar)).not.toContain('id="ctxMeter"');
-    const aboveInput = sidebar.slice(sidebar.indexOf('<div class="composer-shell">'), sidebar.indexOf('<div class="approval-bar">'));
+    const aboveInput = sidebar.slice(sidebar.indexOf('<div class="composer-shell"'), sidebar.indexOf('<div class="approval-bar">'));
     expect(aboveInput).not.toContain('id="ctxMeter"');
     // v0.9.99 (Owner, 2026-10-27): the sidebar shows only the ring below the message box; the Workbench keeps
     // the text reading in its session bar, once.
@@ -1552,7 +1552,8 @@ describe('ChatViewProvider interject UI', () => {
     expect(match).toBeTruthy();
     const updateComposer = match![0].replace(/\r?\n\r?\n    function selectedIsRunning$/, '');
     const run = (runningAgentIds: string[], selectedAgent: ChatAgent = agent) => {
-      const input: any = {};
+      const inputLabels: Record<string, string> = {};
+      const input: any = { setAttribute: (k: string, v: string) => { inputLabels[k] = v; }, labels: inputLabels };
       const labels: Record<string, string> = {};
       const sendButton: any = { setAttribute: (k: string, v: string) => { labels[k] = v; }, labels };
       const stopButton: any = {};
@@ -1570,6 +1571,7 @@ describe('ChatViewProvider interject UI', () => {
     // so every state is asserted on both the glyph and the accessible name. An icon whose aria-label
     // still said "Send" while it steered would look right and read wrong.
     const idle = run([]);
+    expect(idle.input.labels['aria-label']).toBe(`Message ${agent.name} — @path to attach a file`);
     expect(idle.sendButton.textContent).toBe('↑');
     expect(idle.sendButton.labels['aria-label']).toBe('Send');
     expect(idle.steerHint.hidden).toBe(true);

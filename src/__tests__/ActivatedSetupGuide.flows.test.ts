@@ -15,6 +15,11 @@ const host = await vi.hoisted(async () => (await import('./support/activatedVsco
 
 const started = vi.hoisted(() => [] as string[]);
 configureActivatedCli(undefined, (method, command) => started.push(`${method} ${command}`));
+/**
+ * The programs started since `from`. On a busy machine the host's own process check, begun before the watch, can time
+ * out inside it and be ended with taskkill. That ends a program and starts none; one begun inside is listed itself.
+ */
+const programsSince = (from: number) => started.slice(from).filter((entry) => !/[\\/]taskkill\.exe$/i.test(entry));
 vi.mock('vscode', async () => (await import('./support/activatedVscode')).activatedVscodeModule(host));
 vi.mock('../host/postWriteDiagnosticsSettle', () => ({ POST_WRITE_DIAGNOSTICS_SETTLE_MS: 0 }));
 
@@ -156,8 +161,9 @@ describe('v0.9.106 the setup guide through activate()', () => {
     await pumpWhile(() => !chatProvider.currentState().firstUse?.active, () => screen.pump());
     await screen.pump();
     const link = descendants(screen.page().elements.get('transcript')).find((node) => node.dataset?.setupGuide === 'open');
-    expect(link?.textContent).toBe('Open the setup guide');
-    expect(screen.transcript()).toMatch(/Want to set everything up first\?\s+Open the setup guide$/);
+    expect(link?.textContent).toBe('More setup options');
+    expect(screen.transcript()).toMatch(/More setup options$/);
+    host.overrides['vscode.window.showQuickPick'] = vi.fn(async () => 'Open the setup guide');
     screen.page().dispatchElementEvent(link, 'click');
     await screen.pump();
     await pumpWhile(() => guides().length === 0, () => screen.pump());
@@ -239,7 +245,7 @@ describe('v0.9.106 the setup guide through activate()', () => {
     await new Promise((resolve) => setTimeout(resolve, 300));
     await guide.pump();
 
-    expect(started.slice(startedBefore)).toEqual([]);
+    expect(programsSince(startedBefore)).toEqual([]);
     expect(fetched.slice(fetchedBefore)).toEqual([]);
     expect(requests).toHaveLength(0);
     expect(guides()).toHaveLength(2);
@@ -541,12 +547,12 @@ describe('v0.9.106 the setup guide through activate()', () => {
     rows[0].children[2].value = 'pm-user-model';
     page.dispatchElementEvent(page.elements.get('save')!, 'click'); await editor.receive!(page.postedMessages.at(-1)); await editing;
     expect(agents()).toEqual([]); expect(guide.text()).toContain('pm-user-model'); expect(guide.text()).toContain('reviewer-user-model');
-    expect(started.slice(startedBefore)).toEqual([]); expect(fetched.slice(fetchedBefore)).toEqual([]);
+    expect(programsSince(startedBefore)).toEqual([]); expect(fetched.slice(fetchedBefore)).toEqual([]);
     await guide.click('create-team'); await guide.pump();
     expect(listed().find(agent => agent.role === 'pm')?.model).toBe('pm-user-model');
     expect(listed().find(agent => agent.role === 'reviewer')?.model).toBe('reviewer-user-model');
     expect(agents()).toHaveLength(4); expect(userMessages()).toEqual([]);
-    expect(started.slice(startedBefore)).toEqual([]); expect(fetched.slice(fetchedBefore)).toEqual([]);
+    expect(programsSince(startedBefore)).toEqual([]); expect(fetched.slice(fetchedBefore)).toEqual([]);
     expect(firstUseChoice()).toEqual(firstBefore);
     await emptyRoster();
   });

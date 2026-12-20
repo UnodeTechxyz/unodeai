@@ -126,17 +126,13 @@ export function versionStampViolations({ version, usage, wikiIndex, wikiReadme, 
       violations.push(`package-lock.json packages[""].version is ${self.version}, expected ${version}`);
     }
   }
-  // README.md is the Open VSX / Marketplace overview page. It drifted three releases behind
-  // (0.9.33 and 0.9.34 both shipped an overview headed "New in v0.9.32") precisely because it was
-  // the one release-facing document with no stamp here.
-  if (!readme.includes(`## New in v${version}`)) {
-    violations.push(`README.md must contain a "## New in v${version}" section (it is the store overview page)`);
+  // The README links to the changelog, which is the source of release notes.
+  if (!/(?<!!)\[[^\]\r\n]+\]\((?:\.\/)?CHANGELOG\.md(?:#[^()\s]+)?\)/.test(readme)) {
+    violations.push('README.md must link to CHANGELOG.md');
   }
-  // Owner rule: the store overview carries the latest THREE releases and nothing older. It drifted to five
-  // plus a stale catch-all section because the rule lived only in memory, so it lives here now.
-  const releaseSections = [...readme.matchAll(/^## (?:New in|Previously in|Earlier release)/gm)];
-  if (releaseSections.length !== 3) {
-    violations.push(`README.md must carry exactly 3 release sections (1 "New in" + 2 "Previously in"); found ${releaseSections.length}`);
+  const releaseHeading = /^ {0,3}#{1,6}[ \t]+(?:(?:new|previously)[ \t]+in\b|earlier[ \t]+releases?\b|release[ \t]+notes\b|what['’]s[ \t]+new\b|changelog\b|\[?v?\d+\.\d+\.\d+\b)/im;
+  if (releaseHeading.test(readme)) {
+    violations.push('README.md release sections belong in CHANGELOG.md');
   }
   if (!usage.includes(`Version covered: UnodeAi ${version}`)) {
     violations.push(`USAGE.md must contain "Version covered: UnodeAi ${version}"`);
@@ -181,7 +177,6 @@ function runSelfTest() {
   const requiredStampFailures = [
     'package-lock.json root version',
     'package-lock.json packages[""]',
-    'README.md must contain',
     'USAGE.md must contain',
     'docs/wiki/README.md must contain',
     'docs/wiki/index.html hero',
@@ -189,6 +184,18 @@ function runSelfTest() {
   ];
   if (!requiredStampFailures.every((expected) => violations.some((violation) => violation.includes(expected)))) {
     throw new Error('self-test failed: a planted package version bump did not fail every required stamp');
+  }
+
+  const withoutLink = versionStampViolations({ ...inputs, readme: '# UnodeAi\n\nSee CHANGELOG.md.\n' });
+  if (!withoutLink.includes('README.md must link to CHANGELOG.md')) {
+    throw new Error('self-test failed: a README without a changelog link was not rejected');
+  }
+  const withReleaseSection = versionStampViolations({
+    ...inputs,
+    readme: `${inputs.readme}\n## New in v${inputs.version}\n\n- A note.\n`,
+  });
+  if (!withReleaseSection.includes('README.md release sections belong in CHANGELOG.md')) {
+    throw new Error('self-test failed: release notes pasted into the README were not rejected');
   }
 
   const [major, minor, patch] = inputs.version.split('.').map(Number);
@@ -228,7 +235,7 @@ function runSelfTest() {
   if (!changelogViolations({ version: futureVersion, changelog: inputs.changelog }).some((violation) => violation.includes(`no entry for ${futureVersion}`))) {
     throw new Error('self-test failed: a package version without a CHANGELOG entry was not rejected');
   }
-  console.log('check:doc-version-stamps self-test passed (planted stamp, shipped-roadmap and CHANGELOG entry drift fail).');
+  console.log('check:doc-version-stamps self-test passed (planted stamp, shipped-roadmap, README and CHANGELOG entry drift fail).');
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

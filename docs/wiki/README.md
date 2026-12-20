@@ -1,45 +1,109 @@
-# UnodeAi Web Wiki
+# UnodeAi Wiki · AI teams for office work
 
-Version covered: UnodeAi 1.0.0
+Version covered: UnodeAi 1.0.1
 
-## Accountable AI Teams
+Use UnodeAi to analyze Excel and CSV files, draft and review Word documents, prepare PDF reports, and build PowerPoint decks with editable charts. Choose one agent for a small task or have a project manager coordinate a team for finance, marketing, sales, procurement, contracts and compliance, or business operations.
 
-**See what changed, what passed, and what still needs your call.**
+[Install UnodeAi for VS Code](https://marketplace.visualstudio.com/items?itemName=unode.unodeai) · [Open VSX](https://open-vsx.org/extension/unode/unodeai) · [User manual](../../USAGE.md)
 
-UnodeAi brings a team of AI agents to VS Code, Cursor, Devin Desktop, and other compatible IDEs.
+- [Install and run your first task](#quick-start)
+- [Turn Excel data into a PowerPoint chart](#turn-excel-data-into-a-powerpoint-chart)
+- [Choose an AI team for office work](#choose-an-ai-team-for-office-work)
+- [Setup questions](#setup-questions) · [Providers](#providers) · [Contact and support](#contact-and-support)
+- [Software workflow with Claude Code and Codex](#use-claude-code-and-codex-together-in-vs-code)
 
-- **Give the work a second set of eyes.** Put Codex on the fix and Claude on the review.
-- **See what actually ran.** Find recorded file changes, checks UnodeAi ran, and any open review findings.
-- **Start with the login you already have.** Use Claude Code, Codex, or your own API key. UnodeAi sends no telemetry.
+## Quick start
 
-You can approve or refuse what an agent asks to do, and stop it at any time.
+1. Open **Extensions** in desktop VS Code, search for `UnodeAi`, and install `unode.unodeai` from publisher `unode`. If your editor uses Open VSX, use its extensions view. If you need a VSIX file, download it from the [Open VSX page](https://open-vsx.org/extension/unode/unodeai) and run **Extensions: Install from VSIX…** from the Command Palette.
+2. Run **UnodeAi: Get Started** from the Command Palette to open the Workbench.
+3. **Connect.** Choose **Use Claude Code** or **Use Codex**. **Found** means UnodeAi detected the program. You may still need to choose the program or sign in. Choose a connection marked **Key saved** or **Key found**, or paste a key for **Unode**, **Roam** or **OpenRouter** under **I have a key**. UnodeAi saves pasted built-in keys without testing them. To sign up, choose **Unode** or **Roam** under **New here? Set up a provider**. For a custom gateway, choose **Other service…**. After you confirm **Create gateway**, the model picker can send the key to load the list if you’ve allowed access for model details. **More setup options** opens the connection picker or setup guide.
+4. **Choose a task.** Pick one of the three suggestions, or type your own and press Enter. Try “Use `sales.xlsx` to summarize sales by region and make a PowerPoint chart.”
+5. **Start.** Choose **Start with a team** or **Start with one agent**. **Change task** lets you edit the task. **Custom team…** opens the team picker. The Project Manager is your main contact on a team. You can message each agent directly.
+6. Open the files the agent produced and compare them with the source material. Read **Request summary** for Solo or **Job outcome** for a finished team task to see the recorded changes, checks, and review findings.
 
-[Quick start](../../README.md#quick-start) · [Code demo](../../README.md#fix-a-failing-test) ·
-[Office demo](../../README.md#turn-excel-data-into-slides) · [Privacy policy](../../PRIVACY.md) · [Support](#contact-and-support)
+You can connect before opening a project folder. To start a task, open a folder. Copy any task you typed first because opening a folder reloads the window. In an untrusted folder, **Manage Workspace Trust** opens VS Code’s trust controls. Chat can run in Restricted Mode with limited tools. With no folder, the **Open a project folder** card offers **Open Folder**.
+
+By default, the first Workbench opening in a project shows the UnodeAi sidebar if it’s hidden. While setup is open in the Workbench, sidebar **Chat** offers **Show Workbench**. Hide or close the Workbench to continue setup in Chat with the same draft. When you start a task from first-task setup, you can see **Your team is ready.** or **Solo is ready.**, with **Show sidebar**, **Open Settings**, and **Got it**. **Got it** dismisses the message for this editor profile.
+
+If you message a working agent, Chat shows whether it can take the message now or queue it for later. On Claude CLI and OpenAI-compatible connections, if the turn ends before the agent takes it, Chat quotes the beginning so you can send it again.
+
+## Turn Excel data into a PowerPoint chart
+
+1. Put a workbook such as `sales.xlsx` in your project folder. Include columns named `Region` and `Sales`.
+2. Ask **Solo** “Group `sales.xlsx` by Region, sum Sales, and save `regional-sales.pptx` with an editable bar chart using those totals.”
+3. Open `regional-sales.pptx` and compare the chart values with the workbook totals. If the source cells contain formulas, use a workbook with current saved results or request [formula recalculation](../../USAGE.md#office-documents-spreadsheets-and-presentations) first.
+
+The built-in tools create a `.pptx` without an Office installation. Opening the deck for review or editing requires an app that supports PowerPoint files.
+
+[Office demo](../../README.md#turn-excel-data-into-slides) · [Supported Office formats and limits](../../USAGE.md#office-documents-spreadsheets-and-presentations)
+
+## Choose an AI team for office work
+
+Run **UnodeAi: Create, Save or Open Team…** from the Command Palette, select a preset under **Knowledge Work**, and send the Project Manager a goal with the inputs and output you want.
+
+| Team preset | Example task |
+| --- | --- |
+| Financial Analysis | Compare two budget scenarios and write a Word brief that lists the assumptions and totals. |
+| Marketing | Use a research brief and customer notes to build a campaign plan. |
+| Sales | Summarize account notes and prepare a meeting brief with open questions. |
+| Contract & Compliance | Summarize a supplier agreement and draft tracked changes for the person who will review it. |
+| Hardware Procurement | Compare supplier quotes and build a workbook with price, delivery, and warranty terms. |
+| Business Operations | Turn a weekly metrics workbook into a PDF update with open decisions. |
+
+For independent review, use **Starter Team** or run **UnodeAi: Add Agent** and choose **Reviewer** for your team.
+
+Use **UnodeAi: Edit Team Rules** to see **Built-in protections**, change **Review by a different model**,
+or write and save **This project's rules**. See the [team rules guide](../../USAGE.md#9-team-rules-and-memory).
+
+[Create and manage teams](../../USAGE.md#3-create-save-or-open-team) · [Review what was recorded](#how-the-team-reports-results-and-boundaries)
+
+## Setup questions
+
+### How do I connect a model for office work?
+
+Choose a connection in the Workbench before picking a task. You can use a provider key or the sign-in for an installed Claude Code or Codex program. Usage depends on the provider or subscription, and a team task can make several requests. See [providers](#providers) and [models and pricing](https://www.unodetech.xyz/pricing?lang=en).
+
+### Which editors and operating systems have been tested?
+
+Previous releases were tested in VS Code, Cursor, and Devin Desktop. Platform testing covered Windows, macOS, and Ubuntu under WSL2. Native Linux desktop and Dev Containers are unverified. See [compatibility and limits](../../README.md#compatibility-and-limits).
+
+### Where do model requests go?
+
+Requests go to the provider configured for the selected agent. UnodeAi sends no telemetry. The [privacy policy](../../PRIVACY.md) and [security model](../../SECURITY.md) explain which data is sent and how permissions vary by connection.
+
+### How do I recommend UnodeAi to my project in VS Code?
+
+Add `unode.unodeai` to the `recommendations` array in your project's `.vscode/extensions.json`. Contributors can then find it under **Recommended** in Extensions. See [VS Code workspace recommendations](https://code.visualstudio.com/docs/configure/extensions/extension-marketplace#_workspace-recommended-extensions).
 
 ## Providers
 
 Open **UnodeAi: Open Settings** and select **Providers**. **Setup guide** at the top opens the guide.
 
-**Model services (API key).** Cards show **Key: set** or **Key: not set**. The default service adds **· ★ Default for new agents**. The **Prices** link appears where the service publishes prices. With no key, choose **Paste key…**, or **Get key** where available. With a key, choose **Test**, **Replace key…** or **Remove key**. Confirm removal in the dialog.
+**Model services (API key).** Cards show **Key: set**, **Key: from your environment** or **Key: not set**, with **set** in green when a key is saved. The default service adds **· ★ Default for new agents**. The **Prices** link appears where the service publishes prices. If no key is saved, choose **Paste key…** or **Get key** where available. When a key is saved, the card offers **Replace key…**, **Remove key** and **Test** where available. Confirm removal in the dialog.
 
-**Key checks.** After metadata consent, **Test** makes one model-list request to the service. A successful result looks like **Works - 42 models.** Saving a key from the card runs one test and can show **Saved. Works - 42 models.** Use **Report a problem** under a card after an error. Open **Details** to see the endpoint and masked **Active now:** and **Next start:** credentials where applicable.
+**Key checks.** **Test** requests the service’s model list after consent. Saving a key on the card also runs a test. Use **Report a problem** under the card if it fails. **Details** shows the endpoint and key masks under **Active now:** and **Next message:** where available. A turn keeps its key until it ends. The next turn uses a replacement key for built-in API connections and can use gateway key edits made in this window. Restart the agent if Chat asks after an edit in another window.
 
-**Custom gateways.** Choose **Add custom gateway** below the model service cards. Enter a name, direct HTTPS endpoint and key. Creating the gateway sends nothing. To add a missing key later, choose **Paste key…** on its card. On its card, **Edit…** opens the name and endpoint fields before the media capabilities picker. **Remove gateway** is available on the card. Move any agents, new-agent default or Smart Mode tiers that still use the gateway before removing it.
+**Provider refusals in Chat.** **Replace key** or **Open provider settings** opens the affected service card. To save a new key, choose **Replace key…** if the card has a saved key, or **Paste key…** if it doesn’t. For Unode, **Add funds** opens the top-up page for low account funds. **Open key page** opens key management when a key runs low on quota.
+
+**Custom gateways.** Choose **Add custom gateway** in **Settings > Providers**. Enter a name, direct HTTPS endpoint and key. Saving there sends nothing. Choose **Paste key…** to restore a missing key. Gateway key edits made in this window can apply on the next turn. If you change the endpoint with **Edit…**, restart affected agents. Before you can remove the gateway, move any agents, new-agent default or Smart Mode tiers that still use it.
+
+**Conversation summaries.** If a provider rejects a summary request, Chat shows the HTTP status and a short reason. It leaves out the provider’s reply, which could repeat a key.
 
 **Command-line tools.** On the **Claude CLI** or **Codex CLI** card, **Check** records the selected program's installed version. **Choose program…** opens the program picker. **Sign in…** fills in the login command. The card says **Type Enter in the terminal to sign in.** **Update…** appears when an update is available. Open **Details** for version observations and **Install help…** or **How to update…** where offered.
 
 **Managed Codex (Windows x64).** For existing managed installations, **Codex program:** can offer **My installed Codex** and **Managed copy (UnodeAi downloads and checks it)**. Use **Update now** or **Update automatically** when available. With **My installed Codex** selected, these controls are in **Details**. The card shows recovery actions for the current state. Look under **Details** for **Reset managed copy…** when available.
 
-**Defaults.** Use **New agents use** for newly created agents. Choose **Image generation**, **Transcription**, **Reply suggestions** or **Voice input** to change that default. A successful change shows **Saved.** After a successful **Test** of the current Unode key, **Use Unode where nothing is chosen** can fill unset choices for new agents, images and transcription.
+**Defaults.** **New agents use** sets the connection for new agents. If **New agents use** is unset, UnodeAi tries the Project Manager’s connection if available, or the first agent’s if there is no Project Manager. It then looks for a key for Unode, Roam, OpenRouter or another registered service, in that order. Next it looks for Claude Code, then Codex. If it finds no connection, it offers setup. The form also sets **Image generation**, **Transcription**, **Reply suggestions** and **Voice input**. A successful change shows **Saved.** After a successful Unode **Test**, **Use Unode where nothing is chosen** can fill unset choices for new agents, images and transcription.
 
 **Spend.** New and replacement keys start at coefficient **1 (list price)**. Use **Settings > Spend > Price coefficients > Edit…** to change the coefficient for a connection. Use **Update Unode reference prices**, **Update Roam reference prices** or **Automatic price refresh** on the **Spend** tab.
 
-## Chat, dictation and connection keys in 0.9.116
+<a id="chat-dictation-and-connection-keys-in-09116"></a>
+
+## Chat, dictation and connection keys
 
 - Chat stays in place while a member writes a file. Scroll up in Sidebar or Workbench to keep reading while progress updates arrive.
 - Live dictation batches audio while checking the selected connection. Slow credential checks on a busy computer can delay audio briefly. **Stop** releases the microphone and then waits for the final transcript.
-- A member uses the current key for its selected connection at Start. After replacing a key, restart the member.
+- Built-in API agents use the current key on their next message. Gateway key edits made in this window can apply on the next turn. Restart the agent if Chat asks after an edit in another window. To restore a missing gateway key, open **Settings > Providers** and choose **Paste key…** on its card.
 
 ## Contact and support
 
@@ -65,14 +129,12 @@ Restored API observations are historical, and current host receipts take precede
 Claude CLI's picker adds Opus, Sonnet and Haiku 5.5 and Fable 5.2, preserving aliases and older pins.
 New-team Claude CLI tiers use Claude 5.5; Roam economy now uses Haiku 5.5. Premium Roam, Unode and
 OpenRouter use Opus 5.5. Explicit choices and other provider defaults stay unchanged. Team cards omit
-inherited media lines. Providers shows masked Active now and Next start credentials (no reveal or copy)
+inherited media lines. Providers shows masked **Active now:** and **Next message:** credentials (no reveal or copy)
 and separately shows selected CLI, checked, installed, running, latest official and latest supported
 versions. Check and update instructions follow the selected installation; opening Settings starts no CLI.
 
 Use a direct API endpoint rather than an HTTP redirect. Both Chat Completions and Responses refuse
-redirects in streaming and buffered requests. The optional price coefficient question opens after
-an added or replaced custom gateway key is committed, so waiting or dismissing it does not lose the key.
-An answer given after another window replaced or removed that key is not applied to the newer key.
+redirects in streaming and buffered requests. New and replacement keys start at list price. Change the coefficient in **Settings > Spend > Price coefficients**.
 
 Roam rates now use supported model billing expressions, with base-tier estimates only. Unsupported
 expressions are unpriced unless you set your own rate; cache-write and audio terms are not counted.
@@ -87,9 +149,9 @@ are described as unavailable, not as a failed attempt.
 ## Media model selection in 0.9.112
 
 Choose a configured OpenAI-compatible connection and enter the exact model ID in **Agent Builder > Media models**
-or **Settings > Providers > Media defaults**. The standard request uses `/images/generations` or
-`/audio/transcriptions` under the selected connection's base. For custom request details, open the gateway's
-**Media capabilities…** in **Providers**.
+or under **Settings > Providers > Defaults**, in **Image generation** or **Transcription**. The standard request
+uses `/images/generations` or `/audio/transcriptions` under the selected connection's base. For custom request
+details, choose **Edit…** on the gateway card and continue to the media capabilities picker.
 
 For chat audio on Unode, pick **gemini-4-neon** under **Chat models that accept audio**. On an OpenAI-compatible
 chat audio route, `TRANSCRIPT:` introduces transcript text and `NO_AUDIO:` reports that the model received no
@@ -121,8 +183,9 @@ The chat says when an image is left out.
 **Saving by reference.** Fetched pages, search results, transcripts, PDF page ranges and attachments carry a result
 reference; `write_file` with `content_ref` writes exactly what the host kept.
 
-**Media capabilities.** A custom gateway's image or transcription model is declared under **Providers → Media
-capabilities…**. You can record which formats a transcription connection has accepted by sending a short sample of your own.
+**Media capabilities.** In **Settings > Providers**, choose **Edit…** on the custom gateway card and continue to
+the media capabilities picker. You can record which formats a transcription connection has accepted by sending a
+short sample of your own.
 
 **Codex native images.** Off by default; a switch in Agent Builder. UnodeAi does not approve each image request and has
 not verified any Codex version for it.
@@ -231,7 +294,7 @@ other platforms show only Automatic and Prefer LibreOffice.
 Native Word, PowerPoint and Excel automation, PDF-to-DOCX conversion and PDF/Office page images remain Windows-only.
 PDF export with LibreOffice and PDF font discovery now also work on macOS and Linux. Optional Word and PowerPoint
 helpers need Python 3.10 or newer (the macOS Command Line Tools python3 is 3.9); built-in Export PDF does not.
-macOS was checked with host tests on a real Mac; Linux host checks used WSL2 Ubuntu. Native Linux desktop and
+macOS was checked with host tests; Linux host checks used WSL2 Ubuntu. Native Linux desktop and
 Dev Containers are not verified; Linux LibreOffice export was fixture-tested.
 
 ## Previously in 0.9.107: Team panel order
@@ -303,21 +366,17 @@ A finding closes only when an independent reviewer rechecks the fixed version of
 outcome has a Review section; files nobody reviewed are listed as not independently reviewed. A rework sent back after
 its run ended now comes back to the project manager.
 
-**Start in the Workbench.** First use opens in the Workbench, the UnodeAi tab in the editor area. After a fresh install
-it opens once, without taking focus. With no agents, it shows "What do you want to get done?", up to three suggestions
-you can edit, the message box and Send, and nothing else. Write your goal first. Send checks your connection without a
-model request. If something is missing, one card says what (an API key, the Claude or Codex CLI sign-in, a gateway's
-model). Otherwise you choose **Start this task with the three-person team** (a project manager, a Generalist and an
-independent Reviewer, plus Solo) or **Start this task with Solo**. Only that button creates agents and sends the goal.
-The setup wizard is gone; **UnodeAi: Get Started** and the empty Team panel's **Start your first task** open the
-Workbench on this screen. After a reinstall your project's team comes back, and **Load your team** brings a saved one
-back in one click.
+**Start in the Workbench.** By default, the Workbench opens once on a fresh installation with no team, without taking focus.
+**UnodeAi: Get Started** and the empty Team panel’s **Start your first task** open the Workbench. For the current
+onboarding steps, see [Quick start](#quick-start). A workspace with a team opens with that team. In a workspace
+without agents, **Load your team: &lt;name&gt;** can bring back a saved team.
 
 **A setup guide.** **UnodeAi: Setup Guide** goes through the basic setup in six steps: connections, team, permissions
 and safety, folders, skills and MCP, and continuing in the Workbench. Open it from the Command Palette, **Team Actions…
-→ Setup guide…**, **Settings → Providers → Setup guide**, or the line under the first-task screen. Each step shows what
-is set now and opens the place where it is changed. It never sends a task and never loosens a permission. Checks run
-when you press them, and a sign-in command is typed into a terminal. If the chosen Codex CLI could not start, the
+→ Setup guide…**, **Settings → Providers → Setup guide**, or **More setup options** on the first-task screen. On
+**Connect**, choose **Open the setup guide** from that menu. Each step shows what
+is set now and opens the place where it is changed. It never sends a task and never loosens a permission. **Check readiness** checks the selected connection. For an API connection, it looks for a saved key or a key from your environment without contacting the provider.
+**Test** loads the model list with a saved key and permission to contact the provider. A sign-in command is typed into a terminal. If the chosen Codex CLI could not start, the
 guide shows the reason and says “Fix the problem it names, or choose another Codex CLI in Settings →
 Providers → Codex CLI → Choose program…” Use **Check readiness** or reselect the same program in
 **Choose program…** after fixing the problem. A successful task start also clears the earlier warning for that
@@ -784,13 +843,22 @@ After you trust the folder, an agent that can switch uses the trusted folder fro
 
 In a local desktop window, UnodeAi can move a temporary folder that an OpenAI-compatible agent’s own command made during the current request to the system trash without asking. The folder and its contents must still match what UnodeAi recorded. Write review set to **Ask**, a named input or output in the folder, or a folder UnodeAi cannot verify still brings up the usual confirmation.
 
-**Role Templates** is the same 53-role catalog that *Create a team* uses. **Your Agents** also includes agents
+**Role Templates** is the same 54-role catalog that *Create a team* uses. **Your Agents** also includes agents
 built by hand. It shows each agent's recorded origin, or *origin not recorded*. Role integration suggestions are
 for display only. Adding an Agent or team never installs, approves, mounts, or grants an integration.
 
 When a roster already exists, choosing a preset offers **Keep current team**, **Add to current team**, or
 **Replace current team**. Add keeps the current roster and appends the preset. Replace takes the normal pre-switch
 snapshot first.
+
+## Use Claude Code and Codex together in VS Code
+
+1. Install and sign in to both CLIs. In **UnodeAi: Open Settings** → **Providers** → **Command-line tools**, use **Check** on each CLI card. Use **Choose program…** or **Sign in…** if needed.
+2. Run **UnodeAi: Create, Save or Open Team…** from the Command Palette and choose **Starter Team**. In **Team connections & models**, assign the **Generalist** to **Codex CLI** and the **Reviewer** to **Claude CLI**. Choose **Create team**.
+3. Send the **Project Manager** a task like “Have Codex reproduce and fix the failing test. Ask Claude to review the diff for regressions and report any findings.” To have UnodeAi run your test command and record the result, set it in **UnodeAi Settings** → **Team** → **Completion checks**.
+4. In **Job outcome**, open **Changes** and **Checks** to see what was recorded. When **Review** appears, check which findings remain open before you merge.
+
+[Code review demo](../../README.md#fix-a-failing-test) · [Codex CLI permissions](#openai-codex-cli)
 
 ## OpenAI Codex CLI
 
@@ -897,11 +965,9 @@ is redacted and bound to the content. Opening only a subfolder of the repository
 Trust and load enables the project layer with a process-local trusted override. Continue without project automation
 disables that layer with an untrusted override. Neither choice edits the user's Codex config.
 
-The only scheduled network task is a daily price refresh. Roam and Unode have automatic-refresh toggles for each
-provider. Unbound `unode.pricingSources` has a separate global toggle. They are user-owned and on by default. The
+The only scheduled network task is a daily price refresh. In **Settings > Spend**, under **Automatic price refresh**, use **Unode automatic daily price refresh** or **Roam automatic daily price refresh**. Unbound `unode.pricingSources` has a separate global toggle. They are user-owned and on by default. The
 refreshes are coalesced, back off after failures, never run at activation, and can contact only a previously approved
-metadata host. Balance checks, model and Marketplace catalog loading, and custom-gateway model loading still run only
-when the user triggers them.
+metadata host. Settings can load balances from approved hosts when it displays or refreshes provider cards. Balance checks, model catalogs, Marketplace catalogs and custom gateway model loading have no daily schedule.
 
 ## How the team reports results and boundaries
 
@@ -1050,7 +1116,7 @@ were not fully observed stay explicitly unavailable.
 access, its activity reads **Waiting on your approval** rather than **Stalled**. This holds on Claude, Codex, and
 OpenAI-compatible routes. The waiting state closes when the approval surface resolves.
 
-**What your key actually pays.** A gateway publishes what a model costs. What *your key* is charged is settled internally and is often not reported. Both settings that cover this belong to the key, not the account. That is because two keys on one account can sit in different billing groups, with different prices and different models they can call. `unode.priceGroup` names the group for each connection. Where several groups exist and none is named, UnodeAi shows the **undiscounted** rate rather than guessing the cheapest, because an under-estimate takes money without warning. `unode.priceMultiplier` states what fraction of the published price the key pays. UnodeAi asks for it when you store a key. **Exactly one discount is applied**. A stated coefficient and a gateway-reported group ratio answer the same question. This is why a stated `1` deliberately suppresses a discount that the gateway would have applied. On a connection where no coefficient is set, the gateway answers. `0` is allowed and means that the key is free. An empty box and Esc both mean list price, never free.
+**Cost estimates for your key.** New and replacement keys start at list price. To enter a discount, go to **Settings > Spend > Price coefficients** and choose **Edit…**. A coefficient of `0.33` means a third of list price. `1` means list price and `0` means free. If you leave the coefficient unset, UnodeAi can use the gateway’s rate for the key’s group. Use `unode.priceGroup` to name the group. If several groups are available and no group is set for the key, UnodeAi shows list price.
 
 **Temporary task scope.** A coordinator can narrow a teammate's folder access for one assignment when the route supports it. Claude CLI and Codex CLI members use fixed-session permissions and cannot enforce a per-turn folder scope. The dispatch description and roster identify members by their current task-scope capability. Leave `contract.effects.write_scope` out only if a per-turn boundary is not required; otherwise select a member with task scope: per-turn (OpenAI-compatible). A scoped dispatch to an unsupported member is refused, not silently narrowed, substituted or stripped. Existing permissions and Folder Access still apply; mentioning paths in the objective grants nothing. The narrowed scope is intersected with the agent's configured Folder Access, so it can only be narrower, never wider. A read-only assignment also removes write and shell tools. The delegation card shows the temporary scope while it is active, and marks it as ended afterwards. This way, an agent that can normally write can be sent on a read-only audit without changing its saved configuration. A request inside the saved Folder Access but outside that assignment gets a bounded task-scope refusal. The agent may then continue with a granted action or report the gap. A request outside the saved Folder Access is still terminal. **The boundary has not relaxed:** no refused path is newly readable or writable. A real path escape still ends the turn. A command-line heuristic for out-of-root paths still blocks execution, but it lets the turn continue. An expired, unsupported, or unforwarded temporary asset stays unavailable, but useful work does not end.
 
@@ -1072,7 +1138,7 @@ Choose **Use for image generation** on **Unode** for a 1024×1024 PNG using `gpt
 
 Choose an audio model on a configured OpenAI-compatible connection in **Agent Builder > Media models** or **Settings > Providers > Defaults > Transcription**. Select a listed model or choose another model on that service. The **Transcription models** and **Chat models that accept audio** presets are hints. With **Enter model ID…**, choose **Transcription endpoint** or **As audio input to a chat model**. For custom multipart request details and sample verification, choose **Edit…** on the gateway card and continue to the media capabilities picker. Attach a recording or give the member a path it can already read. UnodeAi can send WAV, MP3, AAC in M4A or MP4, Opus in WebM or Ogg, Vorbis in Ogg, and FLAC under the usual upload permissions. If the connection refuses a format, the result names the file and format. Convert it to WAV or MP3 or choose another connection. UnodeAi remembers format refusals for that connection, model, method and format until the extension host reloads. An explicit chat audio request shape refusal triggers one attempt with the other shape. Each recording can be up to **25,000,000 bytes** and **1,500 seconds (25 minutes)**. Chat audio is also split when needed to keep each request within **14,000,000 audio bytes**. If it exceeds either limit, split it in an audio editor and submit each part separately. Keep each part within both limits. The result shows the file name, size, model, receiver and reported duration. The private operation receipt keeps metadata and usage. A recording longer than four minutes is sent in parts of at most four minutes, so a long transcript is complete; if a part fails, the result names the missing time range. UnodeAi saves the transcript itself, exactly as the service returned it, as `<name>.transcript.txt` next to the recording, or in `transcripts/` for an attachment, under the usual write approval. A default name never overwrites an existing file. If the file cannot be written, the full text still comes back, marked not saved. An agent may still write a copy of its own; that copy is the agent's.
 
-**Dictation.** The microphone icon in the Sidebar and Workbench composer opens Settings > Providers > Defaults > Voice input on first use. Choose Unode realtime on a supported local Windows x64 or macOS computer. Mac testing covered macOS 26 only. macOS asks for permission the first time your editor requests access to the microphone, before connecting to Unode. The composer shows the price estimate or “Price estimate unavailable” before Start. Audio streams to Unode as you speak. The words appear in grey at the cursor inside the message box and enter the draft only when final text replaces them. Use Stop to finish, or let dictation finish at 60 seconds. Use Cancel or press Escape to discard it. Only Send submits the draft. OS dictation shows the Win+H shortcut on a local Windows desktop. Choose Off to leave dictation off.
+**Dictation.** The microphone icon in the Sidebar and Workbench composer opens Settings > Providers > Defaults > Voice input on first use. Choose Unode realtime on a supported local Windows x64 or macOS computer. Previous testing covered macOS 26 only. macOS asks for permission the first time your editor requests access to the microphone, before connecting to Unode. The composer shows the price estimate or “Price estimate unavailable” before Start. Audio streams to Unode as you speak. The words appear in grey at the cursor inside the message box and enter the draft only when final text replaces them. Use Stop to finish, or let dictation finish at 60 seconds. Use Cancel or press Escape to discard it. Only Send submits the draft. OS dictation shows the Win+H shortcut on a local Windows desktop. Choose Off to leave dictation off.
 
 **Gateway content filter.** When UnodeAi recognizes a gateway content-filter refusal, it explains the refusal in chat and includes the gateway’s request ID when available. The refusal ends the request without an automatic retry.
 

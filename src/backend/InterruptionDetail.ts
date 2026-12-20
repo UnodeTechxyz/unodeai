@@ -1,5 +1,12 @@
 import { redactDiagnosticText } from '../security/diagnosticRedaction';
 
+export function credentialInterruptionDetail(error: unknown, ...keys: Array<string | undefined>): InterruptionDetail {
+  const secrets = keys.flatMap(key => key
+    ? [key, JSON.stringify(key).slice(1, -1), new URLSearchParams({ key }).toString().slice(4)] : [])
+    .sort((a, b) => b.length - a.length);
+  return interruptionDetail(error, secrets);
+}
+
 const NAMES = ['Error', 'TypeError', 'SyntaxError', 'RangeError', 'AbortError', 'TimeoutError', 'GatewayRedirectRefusedError'] as const;
 const CODES = ['ECONNRESET', 'EPIPE', 'ECONNABORTED', 'ENETRESET', 'UND_ERR_SOCKET', 'ETIMEDOUT',
   'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_BODY_TIMEOUT', 'ENOENT', 'EACCES', 'EPERM', 'ABORT_ERR'] as const;

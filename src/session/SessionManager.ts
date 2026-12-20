@@ -11,6 +11,7 @@ import { adminPolicyInstalled, refreshAdminPolicy } from '../settings/AuthorityS
  *--------------------------------------------------------------------------------------------*/
 
 import { restoredResultNote, type RestoredResultProvenance } from '../orchestration/restoredResultNote';
+import { customGatewayMissingKeyMessage } from '../connections/CustomGatewayHelp';
 import type { PmStopReceipt, PmTaskClosure, PmTaskTarget } from '../observability/PmTaskClosure';
 import { EventEmitter } from 'events';
 import * as path from 'path';
@@ -169,7 +170,7 @@ export type SessionToolEvent =
  * Typed payloads per event, so listeners get real types instead of `any`.
  * `fire()` always emits a SessionEvent; `data` is narrowed by the event key here.
  */
-type ReportConnection = Pick<ConnectionProfile, 'kind' | 'billingKind'>;
+type ReportConnection = Pick<ConnectionProfile, 'kind' | 'billingKind'> & { id?: string; label?: string };
 
 export interface LiveTurnReport {
   readonly connection?: ReportConnection;
@@ -400,6 +401,7 @@ const REQUEST_EFFECTS_IDLE_MS = 10 * 60_000;
 export interface SpendSessionPort {
   beginRequest(requestId: string, rootAgentId: string): void;
   beginUsageUnit(unit: { usageUnitId: string; requestId: string; agentId: string; modelId: string; runId?: string }): void;
+  refreshUnsentUsagePrice?(usageUnitId: string): void;
   noteModelRequest(usageUnitId: string): void;
   noteUsageProgress(usageUnitId: string, progress: Omit<Extract<BackendEvent, { kind: 'usage_progress' }>, 'kind'>): void;
   settleUsageUnit(usageUnitId: string, usage: TurnUsage | undefined): {
@@ -1451,7 +1453,7 @@ export class SessionManager {
       : undefined;
     if (customProfile?.billingKind === 'custom-account' && !customProfile.apiKeySecretName) {
       // Stop before launch preparation for a gateway that cannot authenticate.
-      const error = new Error(`Custom gateway "${customProfile.presentation.displayName}" has no API key. In UnodeAi Settings > Providers, choose Paste key… on its card.`);
+      const error = new Error(customGatewayMissingKeyMessage(customProfile.presentation.displayName));
       this.failBackendStart(info, error);
       throw error;
     }
@@ -1597,7 +1599,10 @@ export class SessionManager {
     const diagnosticRoute = runConfig.backend ?? defaultBackendKind(runConfig, launchResolver);
     this.backendLaunchRoutes.set(backend, diagnosticRoute === 'openai-compat' ? 'openai-compatible' : diagnosticRoute);
     const reportProfile = connectionProfileForAgent(runConfig, launchResolver);
-    if (reportProfile) this.backendReportConnections.set(backend, { kind: reportProfile.kind, billingKind: reportProfile.billingKind });
+    if (reportProfile) this.backendReportConnections.set(backend, {
+      kind: reportProfile.kind, billingKind: reportProfile.billingKind,
+      id: reportProfile.id, label: reportProfile.presentation.displayName,
+    });
     this.backendDisposers.set(sessionId, backend.onEvent((evt) => this.onBackendEvent(info, backend, evt)));
 
     // L2 recovery: seed the backend with its prior conversation (before start) so a restart/crash
@@ -5282,6 +5287,8 @@ export class SessionManager {
     if (!unit || unit.backend !== backend) return;
     if (evt.kind === 'model_request') {
       this.spendCall((spend) => spend.noteModelRequest(unit.usageUnitId));
+    } else if (evt.kind === 'turn_credential_captured') {
+      this.spendCall((spend) => spend.refreshUnsentUsagePrice?.(unit.usageUnitId));
     } else if (evt.kind === 'usage_progress') {
       this.spendCall((spend) => spend.noteUsageProgress(unit.usageUnitId, evt));
     }

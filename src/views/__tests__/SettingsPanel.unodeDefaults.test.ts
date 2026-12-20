@@ -41,7 +41,7 @@ describe('Unode defaults offer', () => {
       promptAndStoreSecret: async () => false, openTeamFile: () => {}, useUnodeDefaults,
       getNewWorkDefaults: async () => ({ canUseUnode, rows: [] }),
     });
-    await vi.waitFor(() => expect(state.html).toContain('Key: set'));
+    await vi.waitFor(() => expect(state.html).toContain('Key: <span class="provider-key-set">set</span>'));
     expect(state.html.includes('Use Unode where nothing is chosen')).toBe(canUseUnode);
     expect(state.html).toContain('<h3 title="Services you use with your own key.">Model services (API key)</h3>');
     expect(state.html.includes('title="Fills unset agent/media choices."')).toBe(canUseUnode);

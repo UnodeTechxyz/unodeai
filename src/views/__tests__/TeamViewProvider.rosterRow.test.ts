@@ -72,6 +72,15 @@ function resolve(provider: TeamViewProvider) {
 }
 
 describe('TeamViewProvider roster row', () => {
+  it.each([
+    [undefined, 'Your main contact'],
+    ['Review changes', 'on Review changes'],
+  ])('draws one subline for the main contact with task %s', (currentTask, line) => {
+    const { provider } = makeProvider({ ...SESSION, currentTask, config: { ...SESSION.config, role: 'pm' } });
+    const html = resolve(provider).html();
+    expect([...html.matchAll(/<span class="session-task">([^<]*)<\/span>/g)].map(match => match[1])).toEqual([line]);
+    expect(html).toMatch(/aria-label="Backend Dev,[^"]*Your main contact"/);
+  });
   // v0.9.100 (the Owner, 2026-10-30): Autonomy is shown only in the chat input's menu. The roster shows no Autonomy
   // text, no Custom label and no native Codex badge, on the full card, the compact card or the tooltip, even when
   // the host still hands it a Codex permission summary.

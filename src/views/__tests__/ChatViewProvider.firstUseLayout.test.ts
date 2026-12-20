@@ -17,7 +17,7 @@ import { bootWebviewScript } from './support/webviewBoot';
  * The rendered layout at 170, 300, 420 and 900px is checked in headless Edge; here the rules and the box's measuring.
  */
 const GOAL_VIEW = {
-  active: true, text: 'A long goal', revision: 1, phase: 'idle',
+  active: true, text: 'A long goal', revision: 1, phase: 'task',
   suggestions: ['One', 'Two', 'Three'],
 };
 

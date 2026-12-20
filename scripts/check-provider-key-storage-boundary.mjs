@@ -63,7 +63,8 @@ function checkCustomGatewayCompletion(customStore) {
   for (const [name, connectionId] of [['add', 'connectionId'], ['replaceApiKey', 'current.connectionId']]) {
     const body = bodyOf(tree, ts.isMethodDeclaration, name);
     const statements = body?.statements ?? [];
-    const transaction = statements.at(-2);
+    const replace = name === 'replaceApiKey';
+    const transaction = statements.at(replace ? -3 : -2);
     const declaration = transaction && ts.isVariableStatement(transaction)
       && transaction.declarationList.declarations.length === 1
       ? transaction.declarationList.declarations[0] : undefined;
@@ -71,12 +72,14 @@ function checkCustomGatewayCompletion(customStore) {
     const leaseCall = initializer && ts.isAwaitExpression(initializer) && ts.isCallExpression(initializer.expression)
       ? initializer.expression : undefined;
     const callback = leaseCall?.arguments[0];
-    if (compact(declaration?.name) !== '{snapshot,identity}'
+    const transition = replace ? 'current,next,' : '';
+    if (compact(declaration?.name) !== `{snapshot,${transition}identity}`
       || compact(leaseCall?.expression) !== 'this.lock.runExclusive'
       || !callback || !ts.isArrowFunction(callback) || !ts.isBlock(callback.body)
       || !callback.body.statements.some((statement) => compact(statement) === 'awaitthis.storeStagedSecretOrCleanUp(lease,secretRef,apiKey);')
       || compact(callback.body.statements.at(-2)) !== 'registry=awaitthis.finishRegistryWrittenOperation(registry,lease);'
-      || compact(callback.body.statements.at(-1)) !== `return{snapshot:this.snapshotOf(registry),identity:{connectionId:${connectionId},secretName:secretRef}};`
+      || compact(callback.body.statements.at(-1)) !== `return{snapshot:this.snapshotOf(registry),${transition}identity:{connectionId:${connectionId},secretName:secretRef}};`
+      || (replace && compact(statements.at(-2)) !== 'if(snapshot.profiles.some(profile=>profile.connectionId===current.connectionId&&profile.secretRef===next.secretRef)){this.options.onKeyRevisionCommitted?.(current,next);}')
       || compact(statements.at(-1)) !== 'returnthis.completeCommittedKey(snapshot,identity,onFollowUpIncomplete);') {
       fail(`custom gateway ${name} must stage within the awaited lease and return through the committed-key boundary after it.`);
     }
@@ -127,8 +130,8 @@ function checkHostCompletion(extension, store) {
   const callback = nodes(host, (node) => ts.isPropertyAssignment(node) && compact(node.name) === 'storeUserInitiatedProviderKey');
   const persist = bodyOf(host, ts.isFunctionDeclaration, 'persistUserInitiatedProviderKey');
   if (callback.length !== 1
-    || compact(callback[0]?.initializer) !== '(secretName,value,connectionId)=>persistUserInitiatedProviderKey({secretName,value,connectionId,storeSecret:async()=>{awaitkeyGuard?.beforeStore();awaitsecrets.set(secretName,value);keyGuard?.onStored(value);},})'
-    || compact(persist) !== '{awaitqueueProviderKeyUpdate(()=>storeUserInitiatedProviderKey({...input,...providerKeyFollowUpPorts()}));}') {
+    || compact(callback[0]?.initializer) !== '(secretName,value,connectionId)=>persistUserInitiatedProviderKey({secretName,value,connectionId,storeSecret:async()=>{awaitkeyGuard?.beforeStore();awaitsecrets.set(secretName,value);keyGuard?.onStored(value);},},options.localKeySave)'
+    || compact(persist) !== '{awaitqueueProviderKeyUpdate(()=>storeUserInitiatedProviderKey({...input,...providerKeyFollowUpPorts(localOnly)}));}') {
     fail('extension.ts ordinary credential write must remain a callback into persistUserInitiatedProviderKey.');
   }
 
@@ -219,9 +222,16 @@ if (!existsSync(SOURCE_ROOT)) {
     /storeKey\s*:\s*\(\s*secretName\s*\)\s*=>\s*dialogs\.promptAndStoreProviderKey\s*\(\s*dialogDeps\(\)\s*,\s*secretName\s*\)/,
     'the first-task screen and the setup guide do not use the provider-key prompt and storage boundary.',
   );
+  // First use has two key prompts: the readiness repair and the paste cards. Both go through one function.
+  requireMatch(extension, /function\s+storeFirstUseKey\s*\(secretName: string\)\s*:\s*Promise<boolean>\s*\{\s*return\s+dialogs\.promptAndStoreProviderKey\(dialogDeps\(\{ localKeySave: true \}\), secretName\);\s*\}/,
+    'First-use paste must use the shared key prompt with its local follow-up.');
+  requireMatch(extension, /\n\s*storeFirstUseKey,\n/,
+    "First use's key repair must use the shared first-use key prompt.");
+  requireMatch(extension, /pasteKey\s*:\s*async\s*\(id\)\s*=>\s*\{[^}]*return\s+!!profile\?\.apiKeySecretName\s*&&\s*storeFirstUseKey\(profile\.apiKeySecretName\);/,
+    "First use's paste cards must use the shared first-use key prompt.");
   requireMatch(
     sources.get('firstUse/readinessService.ts') ?? '',
-    /case\s+'set-api-key'\s*:\s*await\s+service\.setApiKey\s*\(\s*action\.secretName\s*\)/,
+    /case\s+'set-api-key'\s*:\s*case\s+'unode-onboarding'\s*:\s*return\s+await\s+host\.storeFirstUseKey\s*\(\s*action\.secretName\s*\)/,
     "the first-task screen's key repair does not use the readiness service's key prompt.",
   );
 

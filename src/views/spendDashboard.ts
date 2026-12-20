@@ -6,6 +6,7 @@
  *  Provenance classes stay in separate rows: nothing is collapsed into one unlabelled dollar figure.
  *--------------------------------------------------------------------------------------------*/
 
+import { referenceProviderDisplayName } from '../routes/connectionNames';
 import type { CounterView, SpendViewModel } from '../host/SpendCoordinator';
 import { formatUsd } from '../models/spend/Money';
 import { esc, escAttr } from './webviewSecurity';
@@ -74,14 +75,14 @@ function counterCard(view: CounterView): string {
 export function renderSpendSection(view: SpendViewModel | undefined): string {
   if (!view) return '';
   const catalogs = view.catalogs.map((catalog) => {
-    const name = catalog.provider === 'unode' ? 'Unode' : 'Roam';
+    const name = referenceProviderDisplayName(catalog.provider);
     return `${name} reference captured ${esc(catalog.capturedAt.slice(0, 10))}${catalog.stale ? ' (<b>stale</b>)' : ''}`;
   }).join(' · ');
   const mode = view.referenceMode === 'unselected'
     ? 'Reference prices are shown for comparison; dollar reminders use only billed or exact account prices until you choose a reference.'
     : view.referenceMode === 'token-only'
       ? 'Token reminders only: reference dollars are shown but never used for a reminder.'
-      : `Dollar reminders may use the ${view.referenceMode === 'unode' ? 'Unode' : 'Roam'} reference estimate when no billed or exact account price exists.`;
+      : `Dollar reminders may use the ${referenceProviderDisplayName(view.referenceMode)} reference estimate when no billed or exact account price exists.`;
   const warnings = [
     view.remindersPaused ? 'Spend tracking needs repair; reminders are paused. Work is not affected. <a href="command:unode.repairSpendTracking">Repair spend tracking…</a>' : '',
     view.openUnits > 0 ? `Usage updating: ${view.openUnits} turn(s) still running.` : '',
@@ -108,7 +109,7 @@ export function renderSpendSection(view: SpendViewModel | undefined): string {
       <a class="cmd-link" href="command:unode.changeSpendTarget">Change target</a>
       <a class="cmd-link secondary" href="command:unode.resetSpendCounter">Reset counter…</a>
       <a class="cmd-link secondary" href="command:unode.updateUnodeReferencePrices">Update Unode reference prices</a>
-      <a class="cmd-link secondary" href="command:unode.updateRoamReferencePrices">Update Roam reference prices</a>
+      <a class="cmd-link secondary" href="command:unode.updateRoamReferencePrices">Update ${referenceProviderDisplayName('roam')} reference prices</a>
     </div>
     ${warnings.map((line) => `<div class="spend-warn">${line}</div>`).join('')}
     <div class="spend-note">${catalogs ? `${catalogs}. ` : ''}${esc(mode)}</div>

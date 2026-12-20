@@ -24,6 +24,8 @@ export function parseTeamUseRecord(raw: unknown): TeamUseRecord | undefined {
 
 export interface ReturningTeamChoice {
   ref: TeamLibraryRef;
+  teamLabel: string;
+  sourceVersion?: string;
   label: string;
   detail: string;
 }
@@ -38,19 +40,20 @@ const time = (value: string): number => {
  * otherwise the newest automatic snapshot. Undefined when the library is empty.
  */
 export function returningTeamChoice(entries: readonly TeamLibraryEntry[], used: ReadonlyArray<TeamUseRecord | undefined>): ReturningTeamChoice | undefined {
+  const offer = (entry: TeamLibraryEntry, detail: string, label = `Load your team: ${entry.label}`): ReturningTeamChoice =>
+    ({ ref: { scope: entry.scope, slug: entry.slug }, teamLabel: entry.label, sourceVersion: entry.sourceVersion, label, detail });
   const byUse = used.filter((record): record is TeamUseRecord => !!record).sort((a, b) => time(b.at) - time(a.at));
   for (const record of byUse) {
     const entry = entries.find((candidate) => candidate.scope === record.scope && candidate.slug === record.slug);
-    if (entry) return { ref: { scope: entry.scope, slug: entry.slug }, label: `Load your team: ${entry.label}`, detail: 'The saved team you opened last.' };
+    if (entry) return offer(entry, 'The saved team you opened last.');
   }
   const newest = (automatic: boolean) => entries.filter((entry) => !!entry.automatic === automatic)
     .sort((a, b) => time(b.savedAt) - time(a.savedAt))[0];
   const saved = newest(false);
-  if (saved) return { ref: { scope: saved.scope, slug: saved.slug }, label: `Load your team: ${saved.label}`, detail: 'Your most recently saved team.' };
+  if (saved) return offer(saved, 'Your most recently saved team.');
   const snapshot = newest(true);
   if (snapshot) {
-    return { ref: { scope: snapshot.scope, slug: snapshot.slug }, label: 'Restore your previous team',
-      detail: `Saved automatically before it was replaced: ${snapshot.label}.` };
+    return offer(snapshot, `Saved automatically before it was replaced: ${snapshot.label}.`, 'Restore your previous team');
   }
   return undefined;
 }

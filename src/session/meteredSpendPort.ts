@@ -20,6 +20,7 @@ export function meteredSpendPort(spend: SpendSessionPort, meter: RequestLimitMet
       meter.noteModelRequest(usageUnitId);
       spend.noteModelRequest(usageUnitId);
     },
+    refreshUnsentUsagePrice: (usageUnitId) => spend.refreshUnsentUsagePrice?.(usageUnitId),
     noteUsageProgress: (usageUnitId, progress) => {
       meter.noteUsageProgress(usageUnitId, progress);
       spend.noteUsageProgress(usageUnitId, progress);

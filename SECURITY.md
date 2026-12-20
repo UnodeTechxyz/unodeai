@@ -5,7 +5,14 @@ network. Use the source at the public release tag to review its security
 controls. The release record links the source commit to the SHA-256 of the
 extension package.
 
-**Current review (1.0.0, 2026-12-18).** The audit log records the offline security delta review.
+**Latest completed release review (1.0.1, 2026-12-19).** See the [audit log](#audit-log).
+
+## Supported versions
+
+| Version | Security support |
+| --- | --- |
+| 1.0.1 | Current release |
+| 1.0.0 | Update to 1.0.1 |
 
 **Command permission fix in 1.0.0.** From 0.9.97 through 0.9.116, foreground commands from OpenAI-compatible
 agents missed a final check before they started. The initial policy and consent checks still ran. If the working
@@ -30,19 +37,27 @@ Claude CLI. Native CLIs use their own account configuration and still control th
 
 **Per-assignment scope.** The dispatch and roster descriptions derive the limitation from the same route capability used for admission. A confirmed fixed-session CLI member can accept an optional write scope on a contract dispatch; its existing Folder Access and permissions govern the attempt. The host retains the requested scope in the contract but does not install it as an enforced scope or grant access from it. The coordinator, task row and evidence distinguish this from per-turn enforcement. For isolation choose a per-turn member. Unconfirmed capability and direct requests for unsupported scope enforcement still refuse; other admission checks and exact-member selection remain in force. A coordinator brief is a claim, not an access grant.
 
-**Credential selection at Start.** The extension uses the selected host-registered connection to resolve both
-the request destination and the credential reference from one registry revision. An old member record cannot
-choose which key is read. A named gateway whose key is removed stays visible. Use **Paste key…** on its card in
-**Settings > Providers**. Chat sends to the configured endpoint and refuses HTTP redirects. **Details** on the
-service card shows the running member's masked credential under **Active now:** and the configured one under **Next start:**.
+**Credential selection for each turn.** API chat reads the connection’s key when a turn starts and keeps it for that turn’s model requests and retries. Built-in API Chat uses the saved key first, then a key from the environment. **Test** and balance checks use saved keys. **Remove key** tells you when an environment key takes over. A named gateway remains visible after you remove its key. Choose **Paste key…** on its card in **Settings > Providers** to use it again. Gateway key edits made in this window can apply on the next turn. Restart affected agents after an endpoint edit, or if Chat asks after an edit in another window.
 
-**Checking API keys.** **Test** sends a model-list GET using the selected service's stored key. It sends no workspace content. Pasting or replacing a key on a service card runs Test after storage. Adding a custom gateway leaves it untested. Each request, including a redirect, requires consent for its destination host. Test sends the key only to the original origin. **Remove key** asks for confirmation. A new key starts at list price. Edit its coefficient in **Settings > Spend > Price coefficients**.
+The registered connection supplies the endpoint and the key identity. Chat refuses redirects. A separate conversation summary reads its own key for the same connection and checks permission to send the summary request. **Details** shows masked credentials under **Active now:** and **Next message:** where available.
+
+**Checking API keys.** Pasting a built-in key during first-task setup saves it locally without testing it. Confirming **Create gateway** there opens the model picker. With permission, the picker can send the key to load the list before you choose a model. Creating a gateway in **Settings > Providers** saves its key locally. **Paste key…**, **Replace key…** and **Test** on eligible provider cards can request the model list without sending workspace content. Each destination host needs permission, including after a redirect. Only the original origin receives the key. **Remove key** asks for confirmation.
+
+**First-task checks.** The extension checks that Connect and Start come from the current visible Chat page. Start must also match the current offer on that page. The extension cannot independently tell whether someone clicked the button. Connect can run local checks for Claude Code or Codex. Start can send the displayed task under the connection’s existing permissions.
+
+**Provider refusals in Chat.** **Replace key** or **Open provider settings** opens the affected service card. For Unode, **Add funds** opens the top-up page for low account funds. **Open key page** opens key management when a key runs low on quota. After fixing the problem, you can send the task again.
+
+**Failed conversation summaries.** If a provider rejects a summary request, the notice shows the HTTP status and a
+short reason. It leaves out the provider’s reply, which could repeat a key.
+
+**Messages to a running agent.** A message accepted into an OpenAI-compatible agent’s turn stays with that turn.
+If the turn ends before it takes the message, Chat quotes the beginning so you can send it again.
 
 **Copying report cards.** The clipboard receives Markdown built from the same redacted, bounded view data as the card, including its collapsed details. It does not retrieve unredacted content, read a file again or expand the card's retained limits. Shortened fields carry the `(shortened by UnodeAi)` marker; the copy is not a new evidence observation. The VS Code clipboard write is scoped to the currently visible Chat webview and its current page. The host cannot verify a user gesture, so script execution inside that page could write to the clipboard. Review copied text before sharing.
 
 **Gateway metadata and errors.** The balance lookup is available only for the built-in Unode and Roam gateway connections and uses that connection and its existing metadata consent, with its key in the authorization header, not workspace content. A validated balance response separates account funds, remaining key quota, usable balance and expiry. HTTP 429 and 5xx enter a cooldown and leave the balance unavailable, with a dated last-known value where retained, not zero. The legacy billing route is used only when the new endpoint returns 404 or 405 without a recognized gateway error code. Guidance is based on recognized structured error codes and the corresponding HTTP status (code alone for realtime events), not inferred from error prose. An explicitly empty code with HTTP 401 or 403 receives general key or access guidance. On the new balance endpoint, HTTP 401 or 403 uses the structured guidance where available, otherwise general guidance to check the key in Settings > Providers (401) or contact the gateway administrator (403). A rejection from the legacy billing endpoints instead gives general key-check guidance. A diagnostic request ID, if included, is bounded and screened against credential forms. When UnodeAi recognizes a gateway content-filter refusal, it explains the refusal in chat and includes the gateway’s request ID when available. The refusal ends the request without an automatic retry. Its diagnostic uses fixed guidance and the screened ID. Other Chat Completions failures and unknown realtime failures can show bounded, redacted provider text. The filters can remove known credential forms and recognizable tokens, with no guarantee for arbitrary sensitive text. Realtime closes or errors before a confirmed result are failures, not final text; a disconnect can leave usage uncertain and no automatic paid retry follows.
 
-**Live dictation.** Choose Unode realtime on supported local Windows x64 and macOS computers in Settings > Providers > Defaults > Voice input. Mac testing covered macOS 26 only. The composer microphone icon shows the disclosure and price estimate or “Price estimate unavailable” before Start. Audio streams to Unode while the person speaks. Grey words appear at the cursor in the message box and enter the draft only when the final text replaces them. Stop releases the microphone before waiting for the transcript. Audio is checked in batches, with a fresh credential check for each queued batch and a current authority check before each packet is submitted. The queue is bounded and its buffers are cleared after submission or cancellation. Cancel and Escape discard the dictation. The universal package contains the Windows voice child, pinned Windows x64 module and macOS recorder, and their manifests. The extension checks installed integrity and the local platform and architecture before opening the microphone. On macOS it settles microphone permission and checks for a default input before connecting to the gateway. OS dictation only shows the local Windows Win+H hint, with no synthetic keystroke, speech API or extension microphone access. No browser microphone API, audio, key, transport URL or raw WebSocket messages enter the chat webview; its transient provisional and completed text is bounded and redacted by the host. No extension recording is written to disk. The private child pipe is bounded by a 60-second cap, lease, cancellation and release/exit proof; a new acquisition is refused while release is unconfirmed. Independent model-egress and audio-transcription grants, effect checks and the standalone paid-request ceiling precede transport and capture. Receipts contain no audio or transcript content; missing terminal usage or price is represented as coverage uncertainty, not free usage. Live dictation requires direct connectivity. Windows WPAD auto-detect alone does not initiate discovery. macOS uses the CFNetwork HTTPS proxy result and bypass entries. An automatic proxy configuration or discovery blocks connection. PAC content is never fetched or evaluated. The pinned ws dependency is bundled in pure JavaScript with optional native acceleration disabled; dependency and notice audit is part of release qualification.
+**Live dictation.** Choose Unode realtime on supported local Windows x64 and macOS computers in Settings > Providers > Defaults > Voice input. Previous testing covered macOS 26 only. The composer microphone icon shows the disclosure and price estimate or “Price estimate unavailable” before Start. Audio streams to Unode while the person speaks. Grey words appear at the cursor in the message box and enter the draft only when the final text replaces them. Stop releases the microphone before waiting for the transcript. Audio is checked in batches, with a fresh credential check for each queued batch and a current authority check before each packet is submitted. The queue is bounded and its buffers are cleared after submission or cancellation. Cancel and Escape discard the dictation. The universal package contains the Windows voice child, pinned Windows x64 module and macOS recorder, and their manifests. The extension checks installed integrity and the local platform and architecture before opening the microphone. On macOS it settles microphone permission and checks for a default input before connecting to the gateway. OS dictation only shows the local Windows Win+H hint, with no synthetic keystroke, speech API or extension microphone access. No browser microphone API, audio, key, transport URL or raw WebSocket messages enter the chat webview; its transient provisional and completed text is bounded and redacted by the host. No extension recording is written to disk. The private child pipe is bounded by a 60-second cap, lease, cancellation and release/exit proof; a new acquisition is refused while release is unconfirmed. Independent model-egress and audio-transcription grants, effect checks and the standalone paid-request ceiling precede transport and capture. Receipts contain no audio or transcript content; missing terminal usage or price is represented as coverage uncertainty, not free usage. Live dictation requires direct connectivity. Windows WPAD auto-detect alone does not initiate discovery. macOS uses the CFNetwork HTTPS proxy result and bypass entries. An automatic proxy configuration or discovery blocks connection. PAC content is never fetched or evaluated. The pinned ws dependency is bundled in pure JavaScript with optional native acceleration disabled; dependency and notice audit is part of release qualification.
 
 **No voice capture, refused chat redirects, masked credentials and the key saved first (v0.9.114).**
 - **In v0.9.114, no voice capture shipped.** The record-then-transcribe voice input developed during that release was off. The host
@@ -54,14 +69,11 @@ service card shows the running member's masked credential under **Active now:** 
 - **Chat requests refuse redirects.** Streaming and buffered Chat Completions refuse HTTP redirects, as Responses
   already did. A recognized redirect refusal is not retried, not resent in another format and not sent to a fallback
   model. Model-list, connection-test, price and balance requests keep their earlier policy.
-- **Masked credentials.** Settings > Providers shows a masked **Active now** and **Next start** credential: nothing
+- **Masked credentials.** Settings > Providers shows a masked **Active now:** and **Next message:** credential: nothing
   for a key under 20 characters, at most four trailing characters, and four leading characters only from 40
   characters. Within each length band the mask has a fixed width; it has no reveal or copy action and makes no
   request. Equal masks do not prove equal keys.
-- **A custom gateway key is saved first.** Adding or replacing a custom gateway key now commits the key before the
-  optional price coefficient question opens. Since 0.9.58, answering that question slowly could lose the new key.
-  The answer is written under the registry lock only while its key is still the connection's current key; an answer
-  for a key another window replaced or removed is not applied, and the person is told.
+- **A custom gateway key is saved first.** New and replacement keys start at list price. Change the coefficient in **Settings > Spend > Price coefficients**.
 - **The selected key is removed from transcription results.** On every transcription transport, the person's own
   selected key (raw, URL-encoded or JSON-escaped) is removed from a successful transcript, its segments and the joined
   multipart text, and a language or request ID containing it is dropped, before anything is shown or recorded.
@@ -2014,7 +2026,7 @@ predicate and once inlined -- and the proof was attached to the copy; mutating t
 every consumer, including the coordinator self-execution site that had survived every mutation since v0.9.62.
 The contract-managed anti-redelegation rule, which had one enforcement point and no test at all, now has one.
 
-**Runbook 4a was re-run on this tree.** Its results and the survivor count are recorded with the release.
+**The authority mutation check was re-run on this tree.** Its results and the survivor count are recorded with the release.
 
 **v0.9.70 task-truth and prose-removal review:** this release **adds one new read-only tool and one
 off-by-default policy, deletes three host judgements over natural language, and moves two enforcement points
@@ -2085,7 +2097,7 @@ text when off. **It does not claim that two reported identities prove two differ
 that a review was good. Team Rules now renders built-in protections as display-only, and every rendered
 protection is mapped to a test whose removal fails.
 
-**Runbook 4a was re-run in full on this tree: twelve mutations, eleven kill.** The twelfth is the
+**The authority mutation check was re-run in full on this tree: twelve mutations, eleven kill.** The twelfth is the
 coordinator-liveness survivor recorded before this release, unchanged and not repaired here. **The two
 families this release rewrote are not in that table**, so they were mutation-proved separately: five
 per-action Workspace Trust mutations all kill, and the converged approver check kills both a ledger test and
@@ -2156,7 +2168,7 @@ that tests already walk is the enforcement point, so adding it anywhere in an ex
 **It deliberately does not claim that two agents ran different models**, which the host cannot observe; it
 records what the route reported.
 
-**Runbook 4a was re-run in full on this tree** -- eleven mutations across both `delegate-required` branches,
+**The authority mutation check was re-run in full on this tree** -- eleven mutations across both `delegate-required` branches,
 read- and write-root intersection, hook approval origin binding, content-grant attempt liveness, contract
 attempt exclusivity, recorded-file `realpath`, firm-retry contract carriage, task-scope input containment and
 coordinator liveness. **Ten kill. The eleventh is the coordinator-liveness survivor already recorded before
@@ -2211,7 +2223,7 @@ it**, so it cannot become content an agent authored. It neither retries, blocks,
 turn. Charging the approval wait to the turn, or starting the clock at emission instead of enqueue, each
 fails a test.
 
-**Runbook 4a was re-run in full on this tree** — eleven mutations across coordinator fallback, command-mode
+**The authority mutation check was re-run in full on this tree** — eleven mutations across coordinator fallback, command-mode
 narrowing, task-scope preflight, grant liveness, single live attempt, all three Solo/`delegate-required`
 enforcement sites, recorded-file `realpath`, firm-retry contract carriage and hook approval digest. **All
 eleven kill.** For a release that deletes enforcement, that table is not a formality: **it is the evidence
@@ -2248,7 +2260,7 @@ plainly is the point of this entry.
 
 **No new authority, and the removal grants none.** The agent still cannot name a path, still cannot reach a
 receipt from another turn, and still receives no capability it lacked. The content it publishes is content
-the host had already read under the agent's existing read authority. **Runbook 4a was re-run in full on this
+the host had already read under the agent's existing read authority. **The authority mutation check was re-run in full on this
 tree and all eleven mutations kill.**
 
 **One property is asserted end to end rather than at a boundary**, deliberately: a 15.8 KB document must
@@ -2302,7 +2314,7 @@ capped `detail` is the card's preview, while the full `output` is what the model
 preview says nothing about whether the reply contains the content. Verified in code before the criterion was
 removed.
 
-**Runbook 4a was re-run in full on this tree** — eleven mutations across coordinator fallback, command-mode
+**The authority mutation check was re-run in full on this tree** — eleven mutations across coordinator fallback, command-mode
 narrowing, task-scope preflight, grant liveness, single live attempt, all three Solo/`delegate-required`
 enforcement sites, recorded-file `realpath`, firm-retry contract carriage and hook approval digest. **All
 eleven kill.**
@@ -2362,7 +2374,7 @@ real count, not `settledButUndisposed === 0`, which is also true when nothing se
 cancelled, and when the only event was a refused dispatch. A mutation replacing the count with the settled
 total fails a test.
 
-**Runbook 4a was re-run in full on this tree** — eleven mutations across coordinator fallback, command-mode
+**The authority mutation check was re-run in full on this tree** — eleven mutations across coordinator fallback, command-mode
 narrowing, task-scope preflight, grant liveness, single live attempt, all three Solo/`delegate-required`
 enforcement sites, recorded-file `realpath`, firm-retry contract carriage and hook approval digest. **All
 eleven kill.**
@@ -2477,7 +2489,7 @@ fails its test.
 **One canary survived, and the survival was informative rather than alarming.** The task-scope property had
 moved to a stronger check — `preflightTaskScope` inside the candidate filter — and re-running the mutation
 in its new location killed it. **A surviving mutant after a refactor is a question about where the property
-went, not a verdict that it is gone**, and answering it is now part of the release runbook.
+went, not a verdict that it is gone**, and we now investigate it for each release.
 
 **One guard was genuinely missing, and it predates this release.** Dropping either the declared files or the
 task contract from a firm retry failed no test. Production behaviour was correct — both are passed — but the
@@ -2923,7 +2935,7 @@ Daily price refresh has its own controls. Provider-owned Roam and Unode price so
 separate, user-owned **Automatic daily price refresh** toggles; unbound `unode.pricingSources` entries have a
 global toggle. Both default on to preserve existing behaviour. A repository cannot enable them. Scheduled
 requests coalesce, back off after failure, never run at activation, never prompt, and still cannot contact an
-unapproved host. Balance, model-catalog and Marketplace requests remain user-triggered.
+unapproved host. Settings can load balances from approved hosts when it displays or refreshes provider cards. Balance checks, model catalogs, Marketplace catalogs and custom gateway model loading have no daily schedule.
 
 **What the source-level assurance rests on.** [`src/__tests__/noPhoneHome.smoke.test.ts`](src/__tests__/noPhoneHome.smoke.test.ts)
 scans for known activation-time fetch paths. That test is a **lint, not a packet capture** — it proves the
@@ -3469,6 +3481,9 @@ agent's built-in tools and Claude native tools, not what an approved MCP server 
 
 ## 4. VS Code Workspace Trust
 
+On the first-task screen, **Open Folder** opens VS Code’s folder picker. **Manage Workspace Trust** opens
+the editor’s trust controls, where you decide whether to trust the folder.
+
 UnodeAi declares `capabilities.untrustedWorkspaces: "limited"`. In an **untrusted** workspace its agents run
 **read-only**: agents can chat, plan, read, and search, but shell commands, file writes/edits/deletes, native
 Office and PDF steps (including `view_pdf_pages` and a values-only `recalculate_workbook`), Claude native worktree/external-effect tools, MCP servers, and the verify command are all disabled until you
@@ -3515,17 +3530,17 @@ are never used (see "Image generation (v0.9.107)" in §1).
 
 Named Custom gateways are machine-local, versioned profiles under VS Code global storage. Their immutable
 `custom:<opaque-id>` is the only route identity; an agent route does not persist an endpoint, API key, or
-secret reference. The extension host derives the canonical HTTPS endpoint and current SecretStorage reference
-from the effective registry for every model request. A workspace/team file or forged webview message therefore
+secret reference. The extension host derives the canonical HTTPS endpoint and SecretStorage reference from the
+registered gateway when a turn starts and checks the route before each model request. A workspace/team file or forged webview message therefore
 cannot redirect a profile's key to another host or another connection's secret.
 
 Every custom key set/replace uses a host-generated SecretStorage generation. The durable registry records only
 the opaque reference, never the key value; the VS Code adapter stores the key value under that reference in the
-extension's private SecretStorage namespace. Endpoint/key/archive changes advance the profile revision. Before each model egress,
-the backend compares its construction snapshot with the current profile and denies stale, missing, tombstoned,
-endpoint-changed, or credential-identity-changed connections before a prompt request is sent.
+extension's private SecretStorage namespace. Key changes made in this window can take effect at the next turn if the
+gateway and endpoint are still the same. Before each model request, UnodeAi checks that the selected route still
+matches the registered gateway. It blocks stale routes and routes to missing, removed or changed gateways.
 
-**Model loading and connection testing.** Both can start a model-list request at the selected custom gateway's registered HTTPS endpoint. They use that gateway's key when available and send no prompts or workspace files. Model loading can also request a configured curated catalog without sending the gateway key. Setup Guide can include that catalog host in the consent prompt for a connection test. The **Test** button in **Settings > Providers** asks only about the gateway's model endpoint. Metadata redirects follow §1. Custom profiles use their own endpoints and keys. Unknown custom prices and balances stay unknown.
+**Model loading and connection testing.** Both can start a model-list request at the selected custom gateway's registered HTTPS endpoint. They use that gateway's key when available and send no prompts or workspace files. Model loading can also request a configured curated catalog without sending the gateway key. In Setup Guide, **Check readiness** looks for a key without contacting the provider. Setup Guide can include that catalog host in the consent prompt for **Test**. The **Test** button in **Settings > Providers** asks only about the gateway's model endpoint. Metadata redirects follow §1. Custom profiles use their own endpoints and keys. Unknown custom prices and balances stay unknown.
 
 The retired singleton Custom configuration is migration input only. In an untrusted workspace, it remains a
 non-runnable repair and no legacy key is read. In a trusted workspace, each legacy agent's endpoint comes from its
@@ -3758,6 +3773,9 @@ packaged recorder for your platform. See the [payload inventory](#payload-invent
 ---
 
 ## 8. Dependency audit
+
+**1.0.1 (2026-12-19).** Dependencies are unchanged from 1.0.0. On 2026-12-19, `npm audit` and
+`npm audit --omit=dev` both reported zero vulnerabilities.
 
 **1.0.0 (2026-12-16).** The development dependency @vscode/vsce changes from ^4.0.0 to ^4.1.1 in the
 manifest and the lockfile’s project entry. The lockfile moves it from 4.0.0 to 4.1.1 and its
@@ -4028,14 +4046,21 @@ bytes differ because `extension/images/icon.png` carries Windows mode `-rw-rw-rw
 `-rw-r--r--`. We do not normalise ZIP file modes or post-process a completed VSIX: that would create another
 byte-changing release path near a Marketplace freeze without improving the frozen-hash protection.
 
-The release flow is: retrieve the artifact from the tagged CI run, compare its SHA-256 with the value CI
-recorded, run `npm run publish:frozen -- --file <artifact.vsix> --sha256 <recorded-hash> --dry-run`, then
-have an owner run the same existing `publish:frozen` command without `--dry-run` only after authorization.
-The command rebuilds nothing and hashes the bytes again immediately before upload.
+The release flow is: the tagged run in the public repository passes its tests, builds the VSIX and records its
+SHA-256. That file is downloaded, its hash is compared with the recorded one, and
+`npm run publish:frozen -- --file <artifact.vsix> --sha256 <recorded-hash> --audit <release-audit.json>
+--run <run-id> --dry-run` checks the file, the independent audit and the run together. After the installed checks, the
+owner approves the protected `release` environment with the accepted hash. Only then does the publish job of the same
+run upload the same file. It rebuilds nothing, checks the hash and the release evidence again, and uploads exactly the
+bytes it checked.
 
-**Credential boundary:** `.ovsx-pat` never enters CI. CI builds and records evidence; a human publishes. The
-workflow has no Open VSX or Marketplace publishing credential, and no CI step uploads an extension to either
-registry.
+**Credential boundary:** The Open VSX token is a secret of the `release` environment. Only the publish job, after the
+owner's approval, can read it; builds, tests and pull requests have no publishing credential. The repository holds no
+Marketplace token: the owner uploads the same file to the Visual Studio Marketplace by hand.
+
+| Version | Source tag and commit | Canonical VSIX |
+| --- | --- | --- |
+| 1.0.1 | Tag `v1.0.1` | SHA-256 checked by the release workflow |
 
 ---
 
@@ -4062,6 +4087,12 @@ in a security advisory.
 ---
 
 ## Audit log
+
+- **2026-12-19. 1.0.1 release security review (offline).** Reviewed product changes since 1.0.0: first-task setup,
+  default connections, key replacement and removal, environment keys, provider refusals and conversation summaries.
+  The fixes were checked again. The limit on proving a click, described above, remains. Creating a custom gateway in setup now says that the next step can send its key to load models.
+  Starting a task uses the connection shown on screen. Failed summaries leave out the provider’s reply.
+  Installed Windows checks covered first-task setup, a refused key, its replacement, one provider chat and key removal.
 
 - **2026-12-18. 1.0.0 release security delta review (offline).** Reviewed `e922a417f..9a13cbc6` and passed.
   Coverage included Providers, credentials, metadata consent, Workspace Trust, CLI processes, MCP and problem reports.
@@ -6667,7 +6698,7 @@ recorded in the release summaries at the top of this file, and the log resumes w
   **The artifact-review policy is off by default**, host-stored, changed only through a human event path,
   adds no prompt text when off, and claims only a difference in *reported* identity.
 
-  **Runbook 4a: twelve mutations, eleven kill.** The twelfth is the pre-existing coordinator-liveness
+  **The authority mutation check: twelve mutations, eleven kill.** The twelfth is the pre-existing coordinator-liveness
   survivor, unchanged and not repaired. The two rewritten families were mutation-proved separately.
 
 - **2026-08-29 -- v0.9.69 pre-release re-audit: one new read path, one new dependency, four rules deleted.**
@@ -6703,7 +6734,7 @@ recorded in the release summaries at the top of this file, and the log resumes w
   absent from prompts, tool results, roster and portable evidence, with the existing key-allowlist walk as
   the enforcement point.
 
-  **Runbook 4a: eleven mutations, ten kill.** The eleventh is the pre-existing coordinator-liveness survivor,
+  **The authority mutation check: eleven mutations, ten kill.** The eleventh is the pre-existing coordinator-liveness survivor,
   unchanged and not repaired here.
 
 - **2026-08-28 — v0.9.68 pre-release re-audit: five behavioural mechanisms deleted, and two of them were a
@@ -6733,7 +6764,7 @@ recorded in the release summaries at the top of this file, and the log resumes w
   the parser and the schema the model sees.** The first pass proved only the parser; a rule can be
   under-proved on the way out as easily as on the way in.
 
-  **Runbook 4a: eleven mutations, all kill.** For a release that deletes enforcement, that is the evidence
+  **The authority mutation check: eleven mutations, all kill.** For a release that deletes enforcement, that is the evidence
   it deleted the right enforcement.
 
 - **2026-08-28 — v0.9.67 pre-release re-audit: a constraint removed, and the removal closes the hole more
@@ -6756,7 +6787,7 @@ recorded in the release summaries at the top of this file, and the log resumes w
   guard that traps a correct agent is an availability defect with a safety-shaped justification**, and this
   audit records it as one.
 
-  **No new authority; runbook 4a's eleven mutations all still kill.**
+  **No new authority; the authority mutation check's eleven mutations all still kill.**
 
 - **2026-08-28 — v0.9.66 pre-release re-audit: a delivery claim the host can refuse.**
 
@@ -6781,7 +6812,7 @@ recorded in the release summaries at the top of this file, and the log resumes w
 
   **One design correction during review prevented false refusals**: a truncated tool-card preview does not
   imply the reply lacks the content, because the capped `detail` is the card while the full `output` goes to
-  the model. Runbook 4a's eleven mutations all still kill.
+  the model. The authority mutation check's eleven mutations all still kill.
 
 - **2026-08-27 — v0.9.65 pre-release re-audit: a scope that moved the floor, and a receipt that denied a
   read.**
@@ -6805,7 +6836,7 @@ recorded in the release summaries at the top of this file, and the log resumes w
   copied onto a grant. A Windows canary defect surfaced here too: `JSON.stringify` backslash escaping let a
   leaking mutant survive a serialised-form assertion, now replaced with a structured check.
 
-  **Authority did not widen**, and runbook 4a's eleven mutations all still kill.
+  **Authority did not widen**, and the authority mutation check's eleven mutations all still kill.
 
 - **2026-08-27 — v0.9.64 pre-release re-audit: new host actions, and the first widened export vocabulary.**
 
@@ -6852,7 +6883,7 @@ recorded in the release summaries at the top of this file, and the log resumes w
   shipped correct and untested** — recorded as a structural question, not patched a third time and
   forgotten.
 
-  **The full authority canary table was re-run** (runbook step 4a). Every property still fails its mutation, including the task-scope property in its
+  **The full authority canary table was re-run.** Every property still fails its mutation, including the task-scope property in its
   stronger home. One mutation of the per-agent command allowlist intersection survived and was traced rather
   than reported: the live global policy has the last word on every command, so that intersection is
   defence-in-depth with no independent effect, not a missing guard.
@@ -6870,7 +6901,7 @@ recorded in the release summaries at the top of this file, and the log resumes w
   **The one real gap was inherited, not introduced.** A firm retry could drop its declared files or its task
   contract without failing a test; the same mutation survives at the `v0.9.61` tag and `TeamTools.ts` is
   untouched here. Behaviour was correct; the guard was not. Closed before release, and re-running the canary
-  table became a runbook step for every release — **a canary loses its power in the release that rewrites
+  table became a required step for every release — **a canary loses its power in the release that rewrites
   the code it guards, which is the release least likely to re-run it.**
 
 - **2026-08-25 — v0.9.61 pre-release re-audit: authority bound to an attempt, and an invariant that shipped

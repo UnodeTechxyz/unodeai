@@ -1,3 +1,4 @@
+import { ROAM_DISPLAY_NAME } from './routes/connectionNames';
 import { UNODE_BUILD_ORIGIN } from './routes/BuiltinUnodeEndpoint';
 /*---------------------------------------------------------------------------------------------
  *  UnodeAi - Dialogs (extracted from extension.ts, P1#8)
@@ -7,6 +8,7 @@ import { UNODE_BUILD_ORIGIN } from './routes/BuiltinUnodeEndpoint';
  *--------------------------------------------------------------------------------------------*/
 
 import * as vscode from 'vscode';
+import { environmentValue } from './host/mergeEnvironment';
 import { memberInstructionsLabel, openMemberInstructions, showMemberAddedNotice } from './views/MemberInstructionsAction';
 import { AgentConfig, AgentBackendKind, ContextWindowMeasurement, Message, ProviderRef } from './types';
 import { SessionManager } from './session/SessionManager';
@@ -80,6 +82,7 @@ export interface DialogDeps {
    * secret, asks for a connection's price coefficient, then invalidates credential-derived data.
    */
   storeUserInitiatedProviderKey: (secretName: string, value: string, connectionId?: string) => Promise<void>;
+  removedProviderKeyNotice?: (secretName: string) => string | undefined;
   /** Ask (once per host, user-initiated only) for the metadata hosts THIS provider's picker will contact. */
   ensureModelPickerConsent: (providerId: string, baseUrl?: string) => Promise<void>;
   defaultBackendKind: (c: AgentConfig) => AgentBackendKind;
@@ -100,7 +103,7 @@ export interface DialogDeps {
   suppressInteractivePostCreatePrompts?: boolean;
   /** Fixtures clear the roster explicitly and must not wait for the confirmation modal if it rehydrates. */
   skipExistingTeamWarning?: boolean;
-  /** Fixtures use the saved default connection instead of a QuickPick that has no human respondent. */
+  /** Fixtures use the supplied default connection without opening a picker. */
   useDefaultConnection?: boolean;
   /**
    * v0.9.106 (first use, design §3.2): the connection of this one call, chosen for the person's first goal. No
@@ -123,8 +126,6 @@ export interface DialogDeps {
   teamSaveIcon?: vscode.Uri;
   /** Open the automatic-snapshot browser without exposing every snapshot in the main picker. */
   restorePreviousTeam?: () => Promise<AgentConfig[]>;
-  /** Validate the configured creation route only after the user chooses a system preset. */
-  assertCanCreateTeam?: () => void;
 }
 
 /** A team-unique agent name: returns `base`, or `base 2`, `base 3`… if already taken. */
@@ -228,7 +229,7 @@ function initialModelForConnection(
   // The static role tier table intentionally has no entries for custom:<opaque-id>; never let its
   // legacy Roam fallback route a new gateway selection to an unrelated model list.
   return selection.connectionId.startsWith('custom:')
-    ? selection.profile.catalogModels[0]?.id ?? template.model
+    ? selection.profile.catalogModels[0]?.id ?? ''
     : tierModel;
 }
 
@@ -308,7 +309,7 @@ function modelCatalogBaseUrl(providerKey: string, resolver: ConnectionResolver):
 
 function priceProviderLabel(providerId?: string): string {
   const id = providerId?.trim().toLowerCase();
-  const known: Record<string, string> = { roam: 'Roam', unode: 'Unode', openai: 'OpenAI', openrouter: 'OpenRouter', anthropic: 'Anthropic' };
+  const known: Record<string, string> = { roam: ROAM_DISPLAY_NAME, unode: 'Unode', openai: 'OpenAI', openrouter: 'OpenRouter', anthropic: 'Anthropic' };
   return (id && known[id]) || (providerId?.trim() || 'Default');
 }
 
@@ -567,7 +568,7 @@ async function finishTeamCreation(d: DialogDeps, providerKey: string, label: str
   // drawing on the user's Pro/Max plan — so never prompt for a CLI-auth provider.
   if (!d.suppressInteractivePostCreatePrompts) {
     const secretName = apiKeySecretNameForProvider(providerKey, d.connectionResolver ?? BUILTIN_CONNECTION_REGISTRY);
-    const needsKey = secretName && !(await d.secrets.has(secretName));
+    const needsKey = secretName && !(await hasProviderKey(d, secretName));
     if (!isCurrent()) return;
     if (needsKey) {
       const choice = await vscode.window.showInformationMessage(
@@ -753,9 +754,6 @@ export async function createTeamFromPreset(d: DialogDeps, selectedAction?: TeamA
     return d.restorePreviousTeam?.() ?? [];
   }
 
-  // Validate the configured creation route after selection but before confirmation or roster mutation.
-  d.assertCanCreateTeam?.();
-
   let replacing = currentCount === 0;
   if (currentCount > 0) {
     const choice = await vscode.window.showWarningMessage(
@@ -890,7 +888,7 @@ export async function createSoloAgent(d: DialogDeps): Promise<AgentConfig | unde
 
   const secretName = apiKeySecretNameForProvider(providerKey, d.connectionResolver ?? BUILTIN_CONNECTION_REGISTRY);
   // v0.9.106: the first-use path checked the connection before creating; it asks nothing after.
-  if (!d.suppressInteractivePostCreatePrompts && secretName && !(await d.secrets.has(secretName))) {
+  if (!d.suppressInteractivePostCreatePrompts && secretName && !(await hasProviderKey(d, secretName))) {
     const choice = await vscode.window.showInformationMessage(
       'Solo agent created. Set your provider API key to start working.', 'Set API Key'
     );
@@ -969,7 +967,8 @@ export async function showAddAgentDialog(d: DialogDeps): Promise<AgentConfig | u
   } else {
     const models = selection.profile.catalogModels;
     const modelPick = await vscode.window.showQuickPick(
-      models.map((model) => ({ label: model.id, description: model.name })),
+      [...models].sort((a, b) => Number(b.id === config.model) - Number(a.id === config.model))
+        .map((model) => ({ label: model.id, description: model.name })),
       {
         title: `UnodeAi — Model available on ${selection.profile.presentation.displayName}`,
         placeHolder: `${selection.profile.presentation.runtimeLabel} · ${selection.profile.presentation.billingLabel}`,
@@ -987,7 +986,7 @@ export async function showAddAgentDialog(d: DialogDeps): Promise<AgentConfig | u
   }
 
   const secretName = apiKeySecretNameForProvider(providerKey, d.connectionResolver ?? BUILTIN_CONNECTION_REGISTRY);
-  if (secretName && !(await d.secrets.has(secretName))) {
+  if (secretName && !(await hasProviderKey(d, secretName))) {
     const choice = await vscode.window.showInformationMessage(
       `Agent "${config.name}" added. No API key stored for ${secretName}.`,
       'Set API Key', memberInstructionsLabel({ agentId: config.id, name: config.name })
@@ -1001,6 +1000,10 @@ export async function showAddAgentDialog(d: DialogDeps): Promise<AgentConfig | u
     showMemberAddedNotice(`Agent "${config.name}" added to your team`, { agentId: config.id, name: config.name });
   }
   return config;
+}
+
+async function hasProviderKey(d: DialogDeps, secretName: string): Promise<boolean> {
+  return !!environmentValue(process.env, secretName, process.platform) || await d.secrets.has(secretName);
 }
 
 /**
@@ -1413,25 +1416,28 @@ export async function promptAndStoreProviderKey(d: DialogDeps, secretName: strin
   return true;
 }
 
-export async function showSetApiKeyDialog(d: DialogDeps): Promise<void> {
+export async function showSetApiKeyDialog(d: DialogDeps, localOnly = false): Promise<string | undefined> {
   const resolver = d.connectionResolver ?? BUILTIN_CONNECTION_REGISTRY;
-  // Same order as every other connection picker. This list was the one surface W7 missed, so a user
-  // who was told "Unode first, Roam second" everywhere else met the opposite here, in the dialog that
-  // decides which account they are about to pay for.
-  const secretNames = stableProviderSort(
+  // Same order as every other connection picker, with the secret name available for search.
+  const providers = stableProviderSort(
     resolver.profiles.filter((profile) => profile.authKind === 'api-key' && !isDynamicCustomConnection(profile.id)),
     (profile) => profile.id,
-  ).flatMap((profile) => profile.apiKeySecretName ? [profile.apiKeySecretName] : []);
+  );
   // QuickPickItem objects with an explicit `custom` flag — more robust than comparing the returned
   // label against an emoji string constant (that equality silently failed for some users, skipping the
   // name step and dropping them straight into the value box).
   const items: SecretPick[] = [
-    ...secretNames.map((n) => ({ label: n, secretName: n })),
-    { label: '➕ Custom secret name…', detail: 'e.g. GITHUB_TOKEN for an MCP server', custom: true },
+    ...providers.flatMap((profile) => profile.apiKeySecretName ? [{
+      label: profile.presentation.displayName,
+      description: profile.apiKeySecretName,
+      secretName: profile.apiKeySecretName,
+    }] : []),
+    ...(localOnly ? [] : [{ label: '➕ Custom secret name…', detail: 'e.g. GITHUB_TOKEN for an MCP server', custom: true }]),
   ];
   const pick = await vscode.window.showQuickPick(items, {
     placeHolder: 'Which key/secret do you want to set?',
     title: 'UnodeAi — Set Provider API Key',
+    matchOnDescription: true,
   });
   if (!pick) { return; }
 
@@ -1470,7 +1476,8 @@ export async function showSetApiKeyDialog(d: DialogDeps): Promise<void> {
     if (!action) { return; }
     if (action === CLEAR) {
       await d.secrets.delete(secretName);
-      showResultNotice('information', `${secretName} removed from this machine. Agents on that connection will ask for it again.`);
+      showResultNotice('information', d.removedProviderKeyNotice?.(secretName)
+        ?? `${secretName} removed from this machine. Agents on that connection will ask for it again.`);
       return;
     }
   }
@@ -1489,9 +1496,10 @@ export async function showSetApiKeyDialog(d: DialogDeps): Promise<void> {
     value.trim(),
     connectionId,
   );
-  showResultNotice('information', connectionId
+  showResultNotice('information', connectionId && !localOnly
     ? `Stored ${secretName} in SecretStorage. Prices and the model list were refreshed for this connection.`
     : `Stored ${secretName} in SecretStorage.`);
+  return secretName;
 }
 
 /**

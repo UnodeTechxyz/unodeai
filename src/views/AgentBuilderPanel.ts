@@ -264,6 +264,7 @@ export interface AgentBuilderViewModel {
    * setting up with Roam or Claude Headless and then building an agent silently handed you a different one.
    */
   defaultProviderId?: string;
+  defaultModel?: string;
   roles: AgentBuilderRoleOption[];
   providers: AgentBuilderProviderOption[];
   capabilities: AgentBuilderCapabilityOption[];
@@ -1422,8 +1423,11 @@ ${smartCompactionGroup(view.smartCompaction, view.focus === 'smart-compaction')}
         } else {
           roleTemplateAdopted = false;
         }
-        if (role.providerId) { byId('provider').value = role.providerId; }
-        if (role.model) { selectedModel = role.model; byId('model').value = role.model; }
+        if (role.providerId) {
+          selectedModel = role.model || (byId('provider').value === role.providerId ? selectedModel : '');
+          byId('provider').value = role.providerId;
+          byId('model').value = selectedModel;
+        }
         // Tools: check exactly this role's capability skills.
         const want = new Set(role.skillIds || []);
         selectedSkills.clear();
@@ -3098,7 +3102,7 @@ function initialFormState(view: AgentBuilderViewModel): Omit<Required<AgentBuild
   // The default provider is the one the user chose in Setup, NOT whichever happens to sit first in the list.
   const defaultProvider = view.providers.find((p) => p.id === view.defaultProviderId) ?? firstProvider;
   const providerId = agent?.providerId ?? defaultProvider?.id ?? 'roam';
-  const model = agent?.model ?? defaultProvider?.models[0]?.id ?? '';
+  const model = agent?.model ?? view.defaultModel ?? defaultProvider?.models[0]?.id ?? '';
   return {
     id: agent?.id ?? '',
     name: agent?.name ?? '',

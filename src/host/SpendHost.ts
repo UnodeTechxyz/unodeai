@@ -18,6 +18,7 @@ import { AccountPriceSnapshots, ReferenceCatalogStore, routeCandidatesFor } from
 import { FileSpendLedger, MemorySpendLedger, type SpendLedger } from '../state/SpendStore';
 import { workspaceRootIdentity, type WorkspaceRootBinding } from '../state/WorkspaceRootIdentity';
 import { catalogIsStale, lookupCatalogModel, type ReferenceProvider } from '../models/spend/PriceCatalog';
+import { ROAM_DISPLAY_NAME, referenceProviderDisplayName } from '../routes/connectionNames';
 import { isStoredReferencePriceMode, type StoredReferencePriceMode } from '../models/spend/PriceResolver';
 import {
   MAX_BUDGET_FILE_BYTES,
@@ -156,6 +157,7 @@ export class SpendHost implements vscode.Disposable {
         repairNeeded: (detail) => this.notifyRepairNeeded(detail),
       },
       resolveRoute: (agentId, modelId) => deps.resolveRoute(agentId, modelId),
+      accountPriceGeneration: connectionId => this.accountPrices.generation(connectionId),
       routeCandidates: (route, modelId) => {
         const snapshot = this.accountPrices.snapshot(route.connectionId);
         return routeCandidatesFor({
@@ -385,23 +387,25 @@ export class SpendHost implements vscode.Disposable {
       return !!catalog && lookupCatalogModel(catalog, context.modelId) !== undefined;
     });
     if (priced.length === 0) {
-      this.deps.log(`[spend] No reference-price choice was offered for ${context.modelId}: neither the Unode nor the Roam reference has a price for it.`);
+      this.deps.log(`[spend] No reference-price choice was offered for ${context.modelId}: neither the Unode nor the ${ROAM_DISPLAY_NAME} reference has a price for it.`);
       return;
     }
     const state = this.deps.context.globalState;
     const last = Date.parse(state.get<string>(REFERENCE_CHOICE_OFFERED_KEY) ?? '');
     if (Number.isFinite(last) && Date.now() - last < REFERENCE_CHOICE_REOFFER_MS) return;
     await state.update(REFERENCE_CHOICE_OFFERED_KEY, new Date().toISOString());
-    const name = (provider: ReferenceProvider) => provider === 'unode' ? 'Unode' : 'Roam';
     const date = (provider: ReferenceProvider) => catalogs[provider]?.capturedAt.slice(0, 10) ?? 'unknown date';
     const captured = priced.length === 2
-      ? `The Unode reference was captured ${date('unode')}, the Roam reference ${date('roam')}.`
-      : `The ${name(priced[0])} reference was captured ${date(priced[0])}. `
-        + `The ${name(priced[0] === 'unode' ? 'roam' : 'unode')} reference has no price for this model, so it is not offered.`;
+      ? `The Unode reference was captured ${date('unode')}, the ${ROAM_DISPLAY_NAME} reference ${date('roam')}.`
+      : `The ${referenceProviderDisplayName(priced[0])} reference was captured ${date(priced[0])}. `
+        + `The ${referenceProviderDisplayName(priced[0] === 'unode' ? 'roam' : 'unode')} reference has no price for this model, so it is not offered.`;
     // Token reminders only keeps showing the Unode figure, which exists only when the Unode reference has the model.
     const tokenOnly = priced.includes('unode')
       ? 'Token reminders only still shows the dated Unode estimate but never uses it for a dollar reminder.'
       : 'Token reminders only never uses an estimate for a dollar reminder.';
+    const tokenOnlyChoice = 'Use token reminders only';
+    const unodeChoice = 'Use Unode estimate for dollar reminders';
+    const roamChoice = 'Use Roam estimate for dollar reminders'; // The modal safety check resolves literal button labels.
     const choice = await vscode.window.showInformationMessage(
       `${context.connectionName} did not report a price for ${context.modelId}, and no account price is set for this key. May dollar reminders use a dated estimate for later turns?`,
       {
@@ -412,13 +416,13 @@ export class SpendHost implements vscode.Disposable {
           + `Tokens are always counted. ${captured} A reference is an estimate, not your bill. ${tokenOnly} `
           + 'If this key pays a discounted rate, set its coefficient (unode.priceMultiplier) or group (unode.priceGroup) instead; an account price always wins. Change this any time in Settings → Spend.',
       },
-      'Use token reminders only',
-      ...(priced.includes('unode') ? ['Use Unode estimate for dollar reminders'] : []),
-      ...(priced.includes('roam') ? ['Use Roam estimate for dollar reminders'] : []),
+      tokenOnlyChoice,
+      ...(priced.includes('unode') ? [unodeChoice] : []),
+      ...(priced.includes('roam') ? [roamChoice] : []),
     );
-    if (choice === 'Use Unode estimate for dollar reminders' || choice === 'Use Roam estimate for dollar reminders' || choice === 'Use token reminders only') {
-      const mode: StoredReferencePriceMode = choice === 'Use Unode estimate for dollar reminders' ? 'unode'
-        : choice === 'Use Roam estimate for dollar reminders' ? 'roam' : 'token-only';
+    if (choice === unodeChoice || choice === roamChoice || choice === tokenOnlyChoice) {
+      const mode: StoredReferencePriceMode = choice === unodeChoice ? 'unode'
+        : choice === roamChoice ? 'roam' : 'token-only';
       await this.deps.writeUserSetting('spend.referencePriceMode', mode);
       this.scheduleViewRefresh();
     }
@@ -455,7 +459,7 @@ export class SpendHost implements vscode.Disposable {
     const last = Date.parse(reminded[catalog.catalogId] ?? '');
     if (Number.isFinite(last) && Date.now() - last < STALE_REMINDER_INTERVAL_MS) return;
     void state.update(STALE_REMINDED_KEY, { ...reminded, [catalog.catalogId]: new Date().toISOString() });
-    const name = provider === 'unode' ? 'Unode' : 'Roam';
+    const name = referenceProviderDisplayName(provider);
     const action = `Update ${name} reference prices`;
     void vscode.window.showInformationMessage(
       `The ${name} reference prices UnodeAi shows were captured ${catalog.capturedAt.slice(0, 10)} and are now stale. Update them to keep estimates current.`,
@@ -594,7 +598,7 @@ export class SpendHost implements vscode.Disposable {
   }
 
   private async updateReference(provider: ReferenceProvider): Promise<void> {
-    const name = provider === 'unode' ? 'Unode' : 'Roam';
+    const name = referenceProviderDisplayName(provider);
     const url = this.deps.pricingUrl(provider);
     if (!url) {
       void showResultNotice('warning', `${name} has no pricing endpoint configured, so its reference cannot be updated.`);

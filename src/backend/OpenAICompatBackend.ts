@@ -37,6 +37,7 @@ import {
   TurnResult,
   TurnVerbatim,
   delegationReceiptEvent,
+  unreadSteerNotice,
 } from './AgentBackend';
 import { WorkspaceTools, CommandApprover, CheckpointRecorder, WriteApprover, MemoryWriter, ToolSpec } from './WorkspaceTools';
 import { imageActivityInput } from '../image/ImageTools';
@@ -77,7 +78,7 @@ import {
   refusedRequestFields, RejectedRequestFields, requestRefusal, responsesProtocolRefusal,
   type CompletedResponsesOutput, type ResponsesReplayEntry, type ResponsesTerminal,
 } from './ResponsesTransport';
-import { interruptionDetail } from './InterruptionDetail';
+import { credentialInterruptionDetail } from './InterruptionDetail';
 import type { ResponseRetry } from './ResponseRetry';
 import { EmptyReplyTracker } from './EmptyReplyTracker';
 import { OPENROUTER_METADATA_HEADER, openRouterSelectedProvider, requestsOpenRouterMetadata } from './openRouterMetadata';
@@ -233,6 +234,10 @@ export interface BackendNetworkOptions {
   onRequestBoundary?: RequestBoundary;
   /** Load-bearing route assertion, invoked immediately before each model-content HTTP request. */
   assertResolvedRoute?: () => void;
+  /** Read the credential for this backend's pinned connection before a new turn. */
+  resolveCredential?: () => Promise<string>;
+  /** Custom gateway key edits update the pinned revision only when the next turn leaves the queue. */
+  prepareCredentialRoute?: () => number;
   /** Host-owned registry snapshot used for route, endpoint, and SecretStorage ownership resolution. */
   connectionResolver?: ConnectionResolver;
   /** Session-only capability observations. This is deliberately not a durable profile writer. */
@@ -582,6 +587,7 @@ export class OpenAICompatBackend implements AgentBackend {
   /** Reference count keeps one completed approval from hiding another approval that is still open. */
   /** G-001: user messages to fold into the running turn at the next safe point (top of the tool loop). */
   private interjections: string[] = [];
+  private steeringClosed = false;
   /** v0.9.100: host notices this turn has accepted and will read at the next safe point. */
   private hostNotices: string[] = [];
   /** v0.9.100: the turn is past its last check for queued input, so an accepted notice would go unread. */
@@ -613,6 +619,7 @@ export class OpenAICompatBackend implements AgentBackend {
   private responsesReplayContext?: string;
   private responsesTurn?: { model: string; shape: ResponsesShape; context: string; committed: boolean; pendingIndex?: number; used: Set<string> };
   private apiKey = '';
+  private previousApiKey = '';
   private credentialGeneration = 0;
 
   /** Host-only display of the actual captured request key; never the configured replacement. */
@@ -714,6 +721,8 @@ export class OpenAICompatBackend implements AgentBackend {
   /** Request limit boundary (see BackendNetworkOptions.onRequestBoundary). */
   private readonly onRequestBoundary?: RequestBoundary;
   private readonly assertResolvedRoute?: () => void;
+  private readonly resolveCredential?: () => Promise<string>;
+  private readonly prepareCredentialRoute?: () => number;
   private readonly connectionResolver: ConnectionResolver;
   /** Never shared across backend instances; observations cannot silently become global configuration. */
   private readonly capabilityOverlays = new Map<string, SessionCapabilityOverlay>();
@@ -874,6 +883,8 @@ export class OpenAICompatBackend implements AgentBackend {
       this.team?.setRequestBoundary?.(turnBoundary);
     }
     this.assertResolvedRoute = net.assertResolvedRoute;
+    this.resolveCredential = net.resolveCredential;
+    this.prepareCredentialRoute = net.prepareCredentialRoute;
     this.connectionResolver = net.connectionResolver ?? BUILTIN_CONNECTION_REGISTRY;
     this.contextWindow = resolveContextWindow(config);
     this.tokenCounter = new TokenCounter(this.contextWindow.tokens);
@@ -934,13 +945,30 @@ export class OpenAICompatBackend implements AgentBackend {
 
   async start(env: NodeJS.ProcessEnv): Promise<void> {
     const route = this.config.route ?? agentRouteFromLegacyConfig(this.config, this.connectionResolver);
-    const secretName = apiKeySecretNameForRoute(route, this.connectionResolver);
     const key = requestCredential(route, this.connectionResolver, env, process.platform);
     const endpointBase = resolveOpenAICompatBaseUrl(route, this.connectionResolver);
     const profileRevision = connectionProfile(route.connectionId, this.connectionResolver)!.revision;
+    this.captureCredential({ connectionId: route.connectionId, profileRevision, endpointBase }, key);
+    this.requireCredential();
+
+    // Seed the system message only if the conversation doesn't already have one (a restored
+    // snapshot keeps its system message, so we must not add a duplicate).
+    const hasSystem = this.history.some((m) => m.role === 'system');
+    if (!hasSystem) {
+      const system = { role: 'system' as const, content: this.systemBase() };
+      this.history.unshift(system);
+      this.conversationRecord.unshift(structuredClone(system));
+    }
+
+    this.alive = true;
+    this.emit({ kind: 'ready', model: this.config.model });
+  }
+
+  private captureCredential(route: Omit<ResponsesRoute, 'model'>, key: string): void {
     const previous = this.resolvedResponsesRoute;
-    if (previous && (previous.connectionId !== route.connectionId || previous.profileRevision !== profileRevision
-      || previous.endpointBase !== endpointBase || key !== this.apiKey)) {
+    if (previous?.connectionId === route.connectionId && previous.profileRevision === route.profileRevision
+      && previous.endpointBase === route.endpointBase && key === this.apiKey) return;
+    if (previous) {
       this.chatCompatibilityByModel.clear();
       this.capabilityOverlays.clear();
       this.statedOutputLimits.clear();
@@ -958,28 +986,25 @@ export class OpenAICompatBackend implements AgentBackend {
       this.currentModel = undefined;
       this.selectContextWindow(this.config.model);
     }
-    this.resolvedResponsesRoute = { connectionId: route.connectionId, profileRevision, endpointBase };
+    this.resolvedResponsesRoute = route;
+    if (this.apiKey && key !== this.apiKey) this.previousApiKey = this.apiKey;
     this.apiKey = key;
-    this.baseUrl = endpointBase;
+    this.baseUrl = route.endpointBase;
+    this.credentialGeneration = ++nextCredentialGeneration;
+  }
 
+  private requireCredential(): void {
     if (!this.apiKey) {
+      const route = this.config.route ?? agentRouteFromLegacyConfig(this.config, this.connectionResolver);
+      const secretName = apiKeySecretNameForRoute(route, this.connectionResolver);
       throw new Error(
         `No API key for ${secretName ?? route.connectionId}. Run "UnodeAi: Set Provider API Key".`
       );
     }
+  }
 
-    // Seed the system message only if the conversation doesn't already have one (a restored
-    // snapshot keeps its system message, so we must not add a duplicate).
-    const hasSystem = this.history.some((m) => m.role === 'system');
-    if (!hasSystem) {
-      const system = { role: 'system' as const, content: this.systemBase() };
-      this.history.unshift(system);
-      this.conversationRecord.unshift(structuredClone(system));
-    }
-
-    this.credentialGeneration = ++nextCredentialGeneration;
-    this.alive = true;
-    this.emit({ kind: 'ready', model: this.config.model });
+  private credentialDiagnostic(error: unknown) {
+    return credentialInterruptionDetail(error, this.apiKey, this.previousApiKey);
   }
 
   snapshot(): ConversationSnapshot {
@@ -1570,7 +1595,6 @@ export class OpenAICompatBackend implements AgentBackend {
    * host's too, and only the person's Stop may cancel them (SessionManager calls cancelDelegations for it first).
    */
   abort(): void {
-    this.interjections = []; // an explicit abort discards any pending steering
     this.hostNotices = [];
     if (!this.busy) {
       return;
@@ -1596,13 +1620,22 @@ export class OpenAICompatBackend implements AgentBackend {
     if (!t) {
       return true; // nothing to deliver; not a loss
     }
-    if (!this.busy) {
+    if (!this.busy || this.cancelRequested || this.steeringClosed) {
       return false; // caller must deliver it as a normal turn — never drop it
     }
     this.tools.noteTemporaryFolderReference(t);
     this.interjections.push(t);
     this.emit({ kind: 'log', stream: 'stderr', line: `interjection queued (${this.interjections.length} pending).` });
     return true;
+  }
+
+  unreadSteers(): string[] {
+    this.steeringClosed = true;
+    return this.interjections.splice(0);
+  }
+
+  private reportUnreadSteering(): void {
+    for (const text of this.unreadSteers()) this.emit({ kind: 'runtime_notice', text: unreadSteerNotice(text) });
   }
 
   /** Accepted only while this turn can still read it. The completion checks run after its last look at queued input. */
@@ -1636,19 +1669,42 @@ export class OpenAICompatBackend implements AgentBackend {
       return;
     }
     this.busy = true;
+    this.cancelRequested = false;
+    this.steeringClosed = false;
+    this.turnRequestOrdinal = 0;
     const workflowDispatch = next.attachments?.workflowDispatch;
     this.handoffAttempt = next.attachments?.handoff ? new HandoffTransportAttempt(next.attachments.handoff) : undefined;
     this.handoffFirstResponse = !!this.handoffAttempt;
     try {
+      this.team?.beginTurnContentReceipts?.();
+      if (this.resolveCredential) {
+        const profileRevision = this.prepareCredentialRoute?.() ?? this.resolvedResponsesRoute!.profileRevision;
+        this.assertResolvedRoute?.();
+        const key = await this.resolveCredential();
+        if (this.cancelRequested || !this.alive) {
+          this.reportUnreadSteering();
+          this.finishHandoffTransport();
+          this.emit({ kind: 'turn_complete', result: { text: '[Stopped by user]', isError: true,
+            responseOutcome: { kind: 'stopped' }, workflowDispatch } });
+          return;
+        }
+        this.assertResolvedRoute?.();
+        // Every model request in this turn, including retries, uses this capture.
+        this.captureCredential({ ...this.resolvedResponsesRoute!, profileRevision }, key);
+      }
+      this.requireCredential();
+      if (this.resolveCredential) this.emit({ kind: 'turn_credential_captured' });
       const result = await this.runTurn(next.instruction, next.attachments);
       // Before the event below: the session saves this conversation as it handles it.
+      this.reportUnreadSteering();
       this.finishHandoffTransport();
       this.settleAnsweredRequests();
       this.emitDelegationReceipt();
       this.emit({ kind: 'turn_complete', result: { ...result, workflowDispatch } });
     } catch (err) {
+      this.reportUnreadSteering();
       this.finishHandoffTransport();
-      const diagnostic = interruptionDetail(err, [this.apiKey]);
+      const diagnostic = this.credentialDiagnostic(err);
       const message = diagnostic.message ?? 'The turn ended with an error.';
       this.emitDelegationReceipt();
       const interruption = this.turnRequestOrdinal > 0 && !this.cancelRequested && !isEgressConsentDeclined(err)
@@ -1710,7 +1766,6 @@ export class OpenAICompatBackend implements AgentBackend {
     this.turnVerificationCommand = attachments?.verificationEligibility
       ? attachments.verificationEligibility.kind === 'ready' ? attachments.verificationEligibility.command : undefined
       : this.verificationCommand;
-    this.cancelRequested = false;
     this.managedToolAbortController = new AbortController();
     this.toolCallIds.reset();
     // A task scope is host-resolved before it reaches the backend. Reset on every turn so a previous
@@ -1722,7 +1777,6 @@ export class OpenAICompatBackend implements AgentBackend {
     this.tools.setWorkflowBranchLabels(attachments?.workflowBranchLabels, attachments?.workflowDispatch?.dispatchId);
     const workflowBranchSelector = this.tools.captureWorkflowBranchSelector();
     this.turnContentDelivery.beginTurn();
-    this.team?.beginTurnContentReceipts?.();
     this.tools.setDelegationContentSources(attachments?.delegationContentSources);
     this.tools.setTaskAttempt(attachments?.taskAttempt);
     // Older/mocked TeamTools implementations do not expose the optional handoff surface.
@@ -1741,7 +1795,6 @@ export class OpenAICompatBackend implements AgentBackend {
     this.imageNoticesThisTurn.clear();
     this.currentProjectContext = projectContextBlock(attachments?.projectContext ?? '').trim();
     this.currentRestoreNote = this.restoreNotePending ? RESTORE_STALENESS_NOTE : '';
-    this.turnRequestOrdinal = 0;
     this.turnAttributedResponses = 0;
     this.turnUsageReconstructed = false;
     this.turnUsagePartial = false;
@@ -2042,7 +2095,7 @@ export class OpenAICompatBackend implements AgentBackend {
         if (err instanceof TurnContextStop || responseBudget.attempts > 0 || this.responsesTurn?.committed) {
           // Do not discard prior completed responses or observed partial usage when retries ultimately fail.
           // The Session adds only its frozen turn-local facts; raw diagnostics never become its summary.
-          const diagnostic = interruptionDetail(err, [this.apiKey]);
+          const diagnostic = this.credentialDiagnostic(err);
           const message = diagnostic.message ?? 'The provider request ended with an error.';
           const interruption = !(err instanceof TurnContextStop) && !isEgressConsentDeclined(err)
             && !isRequestBoundaryStopped(err) && !(err instanceof PostToolProgressExpiredError)
@@ -2621,7 +2674,7 @@ export class OpenAICompatBackend implements AgentBackend {
         this.emit({
           kind: 'log',
           stream: 'stderr',
-          line: `forced safety-stop closeout failed: ${error instanceof Error ? error.message : String(error)}`,
+          line: `forced safety-stop closeout failed: ${this.credentialDiagnostic(error).message ?? 'Unknown error'}`,
         });
       } finally {
         this.history = durableHistory;
@@ -4276,7 +4329,7 @@ export class OpenAICompatBackend implements AgentBackend {
         this.emit({
           kind: 'log',
           stream: 'stderr',
-          line: `streaming request failed before content; falling back to non-streaming chat: ${err instanceof Error ? err.message : String(err)}`,
+          line: `streaming request failed before content; falling back to non-streaming chat: ${this.credentialDiagnostic(err).message ?? 'Unknown error'}`,
         });
         return this.chat(tools, budget);
       }
@@ -5032,7 +5085,7 @@ export class OpenAICompatBackend implements AgentBackend {
       if (res.ok) this.observeWorkbookRequest(body, 'payload-submitted');
       phase = 'reading-response';
       const reportHttpFailure = res.ok ? undefined : {
-        status: res.status, requestId: reportGatewayRequestId(url, res, this.apiKey),
+        status: res.status, requestId: reportGatewayRequestId(url, res, this.apiKey, this.previousApiKey),
       };
       let text: string;
       try { text = await res.text(); }
@@ -5040,7 +5093,7 @@ export class OpenAICompatBackend implements AgentBackend {
         if (this.cancelRequested || controller.signal.aborted) throw err;
         throw bindReportHttpFailure(bodyReadInterruption(err), reportHttpFailure);
       }
-      const requestId = res.ok ? undefined : gatewayRequestId(res.headers, text, this.apiKey);
+      const requestId = res.ok ? undefined : gatewayRequestId(res.headers, text, this.apiKey, this.previousApiKey);
       const report = reportHttpFailure && reportableHttpFailure(res.status, reportHttpFailure.requestId, text);
       if (res.ok) this.reportTurnInputDelivered();
       else if (isGatewayContentFilter(res.status, text)) throw bindReportHttpFailure(providerContentFilterInterruption(requestId), report);
@@ -5141,14 +5194,14 @@ export class OpenAICompatBackend implements AgentBackend {
       this.observeOfficeVisualResponse(body, res.ok);
       if (res.ok) this.observeWorkbookRequest(body, 'payload-submitted');
       if (!res.ok) {
-        const reportRequestId = reportGatewayRequestId(url, res, this.apiKey);
+        const reportRequestId = reportGatewayRequestId(url, res, this.apiKey, this.previousApiKey);
         let text: string;
         try { text = res.text ? await res.text() : ''; }
         catch (error) {
           if (error instanceof Error) bindReportHttpFailure(error, { status: res.status, requestId: reportRequestId });
           throw error;
         }
-        const requestId = gatewayRequestId(res.headers, text, this.apiKey);
+        const requestId = gatewayRequestId(res.headers, text, this.apiKey, this.previousApiKey);
         const report = reportableHttpFailure(res.status, reportRequestId, text);
         if (isGatewayContentFilter(res.status, text)) throw bindReportHttpFailure(providerContentFilterInterruption(requestId), report);
         if (requestBody && 'input' in requestBody) throw bindReportHttpFailure(new ResponsesHttpError(res.status, text, 'before-response', requestId), report);

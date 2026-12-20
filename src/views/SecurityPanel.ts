@@ -353,7 +353,7 @@ export function renderSecurityHtml(
       : '<li class="muted">No agents configured.</li>';
 
     const provList = s.providers.length
-      ? s.providers.map((p) => `<li><code title="${esc(p.providerId)}">${esc(displayNameForProviderId(p.providerId))}</code> — ${p.hasApiKey ? good('key set') : '<span class="muted">no key</span>'}</li>`).join('')
+      ? s.providers.map((p) => `<li><code title="${esc(p.providerId)}">${esc(displayNameForProviderId(p.providerId))}</code> — ${p.hasApiKey ? good('key set') : '<span class="muted">no stored key</span>'}</li>`).join('')
       : '<li class="muted">No providers configured.</li>';
 
     return `<!DOCTYPE html>

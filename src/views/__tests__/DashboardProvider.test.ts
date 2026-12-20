@@ -10,11 +10,11 @@ import { WorktreeReview } from '../WorktreePanel';
  * The fixed dependency fixture used to capture Dashboard's pre-shell body at 6feb05d.
  * Keep it independent of incidental live SessionManager state so a shell diff has one cause.
  */
-function dashboardFixture(): DashboardProvider {
+function dashboardFixture(sessions = [session()]): DashboardProvider {
   return new DashboardProvider(
     {} as never,
     {
-      getAll: () => [session()],
+      getAll: () => sessions,
       getCostTimeline: () => [],
       getRecentTaskTokens: () => [],
     } as never,
@@ -52,6 +52,16 @@ function session(overrides: Partial<SessionInfo> = {}): SessionInfo {
 }
 
 describe('Dashboard agent lanes', () => {
+  it('shows one Roam usage bar for the current id and the legacy display label', async () => {
+    const current = session();
+    const legacy = session({ id: 'legacy', config: { ...current.config, id: 'legacy',
+      provider: { providerId: 'Roam', apiKeySecretName: 'ROAM_API_KEY' } } });
+    const body = documentBody(await dashboardFixture([current, legacy]).getDashboardHtml({ cspSource: 'test:' } as never));
+    expect(body.match(/<span class="bar-label" title="Roam">[^<]+<\/span>/g)).toEqual([
+      '<span class="bar-label" title="Roam">Roam</span>',
+    ]);
+  });
+
   it('uses distinct semantic theme tokens for working, done, and verification states', async () => {
     const html = await dashboardFixture().getDashboardHtml({ cspSource: 'test:' } as never);
 

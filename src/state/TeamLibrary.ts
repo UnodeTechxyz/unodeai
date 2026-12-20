@@ -37,6 +37,8 @@ export interface TeamLibraryEntry {
   label: string;
   savedAt: string;
   memberCount: number;
+  /** Host-only version of the bytes behind a first-use offer. */
+  sourceVersion?: string;
   /** True when the host wrote this automatically before replacing a roster. */
   automatic?: boolean;
 }

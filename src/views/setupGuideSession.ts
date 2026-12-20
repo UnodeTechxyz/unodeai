@@ -28,10 +28,9 @@ export interface SetupGuideConnection {
   id: string;
   name: string;
   kind: SetupGuideConnectionKind;
-  /** Usable for a new team: a stored key, a CLI program UnodeAi finds, or a custom gateway that exists. */
+  /** Usable for a new team: a key, a CLI program UnodeAi finds, or a custom gateway that exists. */
   configured: boolean;
-  /** Whether SecretStorage holds a key; never the key. */
-  hasKey: boolean;
+  keySource?: 'saved' | 'environment';
   /** A built-in key connection: the native key prompt. A custom gateway's key is changed in Settings → Providers. */
   canSetKey: boolean;
   /** What is known without starting anything. */
@@ -150,7 +149,7 @@ const LOGIN_STEPS = [
 
 const CHECK_EXPLAINED = 'Check readiness checks the connection chosen below for a new team. For a CLI it runs the program to '
   + 'check its version and sign-in. For an external Codex CLI it also checks that the App Server starts. '
-  + 'For an API key it only looks for the stored key. Nothing is sent to a model.';
+  + 'For an API key it only looks for a key, saved or in your environment. Nothing is sent to a model.';
 
 /** A role id as words: `pm` is the project manager, `custom` a role of its own; others read as written. */
 function roleLabel(role: string): string {
@@ -168,8 +167,10 @@ export class SetupGuideSession {
   private step: SetupGuideStep = 'connections';
   /** The guide's creation choice, when the person made one here. Without it a team uses the default connection. */
   private choice?: SetupGuideCreationChoice;
-  /** `program`: the CLI program the snapshot named when the check ran, so its version is never shown for another. */
-  private check?: SetupGuideCreationChoice & { result: FirstUseReadiness; outside: boolean; checkedAt: number; program?: string };
+  /** The result applies to the program or key source in the snapshot when the check ran. */
+  private check?: SetupGuideCreationChoice & {
+    result: FirstUseReadiness; outside: boolean; checkedAt: number; program?: string; keySource?: SetupGuideConnection['keySource'];
+  };
   private note?: { text: string; tone: 'info' | 'warning' };
   private loginOpened = new Set<FirstUseCli>();
   private running = false;
@@ -305,7 +306,7 @@ export class SetupGuideSession {
         return;
       }
       case 'test-connection': {
-        const connection = this.connection(snapshot, id, (candidate) => (candidate.kind === 'api-key' || candidate.kind === 'custom-gateway') && candidate.hasKey);
+        const connection = this.connection(snapshot, id, (candidate) => candidate.keySource === 'saved');
         await this.host.testConnection(connection.id);
         this.note = { text: `${connection.name} answered a model list request.`, tone: 'info' };
         return;
@@ -350,16 +351,16 @@ export class SetupGuideSession {
       case 'create-solo': {
         if (snapshot.agents.length > 0) throw new Refused('agents exist already');
         const choice = this.effectiveChoice(snapshot);
-        const connection = this.connection(snapshot, choice.connectionId, () => true);
+        const connection = snapshot.connections.find(candidate => candidate.id === choice.connectionId);
         const creation = action === 'create-solo' && choice.roleConnections ? { ...choice,
           roleConnections: choice.roleConnections.filter(row => row.roleKey === 'solo').map(row => ({ ...row, roleIndex: 0 })) } : choice;
         const members = await this.host.createTeam(action === 'create-team' ? 'starter' : 'solo', creation);
         if (members.length > 0) {
           this.note = { text: choice.roleConnections?.length
             ? `Created: ${members.map((member) => member.name).join(', ')}. Each role keeps its chosen connection and model. No task was sent.`
-            : `Created on ${connection.name}: ${members.map((member) => member.name).join(', ')}. No task was sent.`, tone: 'info' };
+            : `Created${connection ? ` on ${connection.name}` : ''}: ${members.map((member) => member.name).join(', ')}. No task was sent.`, tone: 'info' };
         } else {
-          this.note = connection.kind === 'custom-gateway' && !choice.model
+          this.note = connection?.kind === 'custom-gateway' && !choice.model
             ? { text: 'Cancelled: no model was chosen, so no agents were created.', tone: 'info' }
             : { text: 'No agents were created.', tone: 'warning' };
         }
@@ -425,7 +426,7 @@ export class SetupGuideSession {
         return;
       }
       result = await this.host.readiness.check({
-        connectionId: choice.connectionId,
+        connectionId: choice.connectionId || 'unode',
         ...(choice.model ? { model: choice.model } : {}),
         implicitDefault: !this.choice && !snapshot.defaultExplicit,
       });
@@ -436,7 +437,7 @@ export class SetupGuideSession {
         action: { kind: 'open-providers', label: 'Open Settings → Providers' },
       } };
     }
-    this.check = { ...choice, result, outside: false, checkedAt: Date.now(), ...(program ? { program } : {}) };
+    this.check = { ...choice, result, outside: false, checkedAt: Date.now(), ...(program ? { program } : {}), keySource: connection?.keySource };
   }
 
   /** The card's action (design §3 step 1 table). A recheck follows only a repair that finished here. */
@@ -509,7 +510,8 @@ export class SetupGuideSession {
 
   private checkFor(choice: SetupGuideCreationChoice, connection: SetupGuideConnection | undefined) {
     const check = this.check;
-    if (!check || check.connectionId !== choice.connectionId || check.model !== choice.model || check.program !== connection?.program) return undefined;
+    if (!check || check.connectionId !== choice.connectionId || check.model !== choice.model
+      || check.program !== connection?.program || check.keySource !== connection?.keySource) return undefined;
     if (connection?.startupFailureAt && Date.parse(connection.startupFailureAt) > check.checkedAt) return undefined;
     return check;
   }
@@ -546,13 +548,13 @@ export class SetupGuideSession {
       const isDefault = connection.id === snapshot.defaultConnectionId;
       const buttons: SetupGuideButton[] = [];
       let steps: string[] | undefined;
-      if (connection.canSetKey) buttons.push({ label: connection.hasKey ? 'Replace API key' : 'Set API key', action: 'set-key', id: connection.id });
+      if (connection.canSetKey) buttons.push({ label: connection.keySource === 'saved' ? 'Replace API key' : 'Set API key', action: 'set-key', id: connection.id });
       if (connection.kind === 'claude-cli' || connection.kind === 'codex-cli') {
         buttons.push({ label: 'Choose program…', action: 'choose-cli', id: connection.id });
         buttons.push({ label: 'Open a terminal to sign in', action: 'open-login', id: connection.id });
         if (this.loginOpened.has(connection.kind)) steps = LOGIN_STEPS;
       }
-      if ((connection.kind === 'api-key' || connection.kind === 'custom-gateway') && connection.hasKey) {
+      if (connection.keySource === 'saved') {
         buttons.push({ label: 'Test', action: 'test-connection', id: connection.id });
       }
       if (!isDefault) buttons.push({ label: 'Use for new agents', action: 'set-default', id: connection.id, link: true });
@@ -622,9 +624,10 @@ export class SetupGuideSession {
       return blocks;
     }
     if (check.result.ready) {
+      const keyNote = connection?.keySource ? check.result.note : undefined;
       blocks.push({
-        kind: 'card', tone: 'ready', title: connection?.hasKey ? `${name}: API key saved` : `${name} is ready`,
-        detail: check.result.note ?? 'Nothing was sent to a model.',
+        kind: 'card', tone: 'ready', title: keyNote ? `${name}: ${keyNote}` : `${name} is ready`,
+        detail: keyNote ? 'Nothing was sent to a model.' : check.result.note ?? 'Nothing was sent to a model.',
         buttons: [{ label: 'Check readiness', action: 'check', link: true }],
       });
       return blocks;

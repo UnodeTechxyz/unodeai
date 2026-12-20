@@ -10,7 +10,7 @@ import {
   stableMutationId,
 } from './mutation-runtime.mjs';
 import { readFileSync } from 'node:fs';
-import { costPartition, PROOF_COSTS_SCHEMA, validateProofCosts } from './mutation-partition.mjs';
+import { costPartition, PROOF_COSTS_SCHEMA, unmeasuredCases, validateProofCosts } from './mutation-partition.mjs';
 
 const cases = mutationCases('main', [
   { name: 'alpha' },
@@ -87,7 +87,7 @@ assert.match(
   assert.throws(() => validateProofCosts(table({})), /names no proof file/);
   assert.throws(() => validateProofCosts(table({ 'src/a.test.ts': 0 })), /positive whole number/);
   assert.throws(() => validateProofCosts(table({ 'src/a.test.ts': 1.5 })), /positive whole number/);
-  assert.throws(() => validateProofCosts(table({ '../a.test.ts': 1 })), /src\/ test file/);
+  assert.throws(() => validateProofCosts(table({ '../a.test.ts': 1 })), /src\/ or scripts\/ test file/);
   assert.throws(() => validateProofCosts(table({ 'src/a.test.ts': 1 }, { sensors: -1 })), /auxiliary sensors/);
   assert.equal(validateProofCosts(table({ 'src/a.test.ts': 10, 'src/b.test.ts': 30, 'src/c.test.ts': 20 })).medianPerCaseMs, 20);
 
@@ -114,6 +114,14 @@ assert.match(
   // A proof file the table does not name costs the median per case.
   const unknown = costPartition([...items('src/new.test.ts', 3)], { count: 1, costs });
   assert.deepEqual(unknown.estimatedMs, [costs.medianPerCaseMs * 4]);
+  assert.equal(unmeasuredCases([...population, ...items('src/new.test.ts', 3)], costs), 3);
+  // A build script's test is a proof file too; any other path is not.
+  assert.equal(validateProofCosts(table({ 'scripts/a.test.mjs': 5 })).perCaseMs['scripts/a.test.mjs'], 5);
+  for (const file of ['scripts/a.mjs', 'scripts/../a.test.mjs', 'src/x/../../a.test.ts', 'src/./a.test.ts', 'src//a.test.ts',
+    'scripts/..\\a.test.mjs', 'src\\a.test.ts', 'src/C:/a.test.ts', '/src/a.test.ts', 'src/a.test.ts\n']) {
+    assert.throws(() => validateProofCosts(table({ [file]: 5 })), /must be a src\/ or scripts\/ test file/, file);
+    assert.throws(() => validateProofCosts({ ...table({ 'src/a.test.ts': 5 }), baselineMs: { [file]: 5 } }), /baseline/, file);
+  }
   assert.throws(() => costPartition(population, { count: 0, costs }), /positive integer/);
   // Each file's own measured time decides where it goes (Codex's audit of e1d73139: the checks above still passed when
   // every file was priced at the median). Four files of four cases; the one measured at 10 s a case goes alone, and

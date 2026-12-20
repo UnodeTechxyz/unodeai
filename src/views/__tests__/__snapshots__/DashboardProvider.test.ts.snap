@@ -91,7 +91,7 @@ exports[`Dashboard agent lanes > keeps the body equal to the snapshot re-capture
       <h3>Provider Distribution</h3>
 
         <div class="bar-row">
-          <span class="bar-label" title="roam">roam</span>
+          <span class="bar-label" title="Roam">Roam</span>
           <span class="bar-track"><span class="bar-fill tok" style="width:100.0%"></span></span>
           <span class="bar-value">100%</span>
         </div>

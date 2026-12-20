@@ -61,7 +61,7 @@ describe('TEAM_RULES_PRESETS', () => {
     for (const p of TEAM_RULES_PRESETS) {
       expect(p.label.length).toBeGreaterThan(0);
       expect(p.body).toMatch(/# Team guidance/);
-      expect(p.body).toMatch(/Advisory/);
+      expect(p.body).toContain('Advisory working preferences supplied to the crew. Host protections and selected team policy remain authoritative.');
     }
   });
 });
@@ -90,7 +90,9 @@ describe('defaultTeamRules — starter template matches the team kind', () => {
 describe('truthful Team Rules zones', () => {
   it('shows only the five removal-proved built-in protections and no paperwork/close guard', () => {
     expect(BUILT_IN_PROTECTIONS).toHaveLength(5);
-    expect(BUILT_IN_PROTECTIONS.join('\n')).toMatch(/delegate-required/i);
+    expect(BUILT_IN_PROTECTIONS[0]).toContain('When a task must go to a teammate');
+    expect(BUILT_IN_PROTECTIONS[1]).toContain('Some connections can only apply the agent’s file permissions.');
+    expect(BUILT_IN_PROTECTIONS[2]).toContain('MCP tools provided by UnodeAi');
     expect(BUILT_IN_PROTECTIONS.join('\n')).not.toMatch(/read_files|close_assignment|effect description/i);
   });
 

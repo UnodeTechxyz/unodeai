@@ -91,6 +91,9 @@ describe('reference catalogs', () => {
     const failing: PriceFetch = async () => ({ ok: false, status: 401, text: async () => '' });
     await expect(reloaded.refresh('roam', 'https://ai.weroam.xyz/api/pricing', failing)).rejects.toThrow(/requires sign-in/);
     expect(reloaded.catalogs().roam?.catalogId).toBe(catalog.catalogId);
+    const signIn: PriceFetch = async () => ({ ok: false, status: 403, text: async () => '' });
+    await expect(reloaded.refresh('roam', 'https://ai.weroam.xyz/api/pricing', signIn)).rejects.toThrow('Roam now requires sign-in');
+    expect(reloaded.catalogs().roam?.catalogId).toBe(catalog.catalogId);
     await expect(store.refresh('unode', 'http://www.unodetech.xyz/api/pricing', ok)).rejects.toThrow(/HTTPS/);
   });
 

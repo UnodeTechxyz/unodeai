@@ -1,7 +1,7 @@
 /*
  * v0.9.106 (first use, design §3.2): whether the connection chosen for a first goal can take a task, judged before any
  * agent exists, from the existing local checks only. Nothing here sends a model request or reads a credential file:
- * an API key is "configured" when SecretStorage holds it, the Codex CLI passes its preflight (path, version,
+ * an API key is "configured" when SecretStorage or the environment holds it, the Codex CLI passes its preflight (path, version,
  * `codex login status`), and the Claude CLI starts, reports its version and, where it has one, answers
  * `claude auth status`. When something is missing the result names the real condition and one real action.
  */
@@ -57,7 +57,7 @@ export class ClaudeCliCheckError extends Error {
 
 export interface FirstUseReadinessProbes {
   profile: (connectionId: string) => ConnectionProfile | undefined;
-  hasSecret: (secretName: string) => Promise<boolean>;
+  keySource: (secretName: string) => Promise<'saved' | 'environment' | undefined>;
   /**
    * Resolves when the selected Codex CLI passes its preflight, with the version it reported when known; throws
    * CodexPreflightError otherwise.
@@ -67,9 +67,9 @@ export interface FirstUseReadinessProbes {
   claudeCheck: () => Promise<ClaudeCliCheck>;
   /** CLIs found on this computer without starting them, most useful first. */
   detectedClis: () => FirstUseCli[];
+  cliAvailable?: (cli: FirstUseCli) => boolean;
   /**
-   * v0.9.115 (A1a): available API-key connections whose key SecretStorage already holds, in registry order. Presence
-   * only, like hasSecret. Absent means none are known.
+   * Available API-key connections with a stored or environment key, in registry order. Absent means none are known.
    */
   configuredKeyConnections?: () => Promise<string[]>;
 }
@@ -80,6 +80,7 @@ export interface FirstUseReadinessInput {
   model?: string;
   /** True when nobody chose this connection: neither the first-use record nor an explicit default setting names it. */
   implicitDefault: boolean;
+  localOnly?: boolean;
 }
 
 const CLI_NAME: Record<FirstUseCli, string> = { 'claude-cli': 'Claude CLI', 'codex-cli': 'Codex CLI' };
@@ -128,6 +129,12 @@ export async function firstUseReadiness(input: FirstUseReadinessInput, probes: F
       },
     };
   }
+  if (input.localOnly && (profile.authKind === 'codex-cli' || profile.authKind === 'claude-cli')) {
+    const cli = profile.authKind;
+    if (probes.cliAvailable?.(cli)) return { ready: true };
+    return { ready: false, repair: chooseCliRepair(cli, `The ${CLI_NAME[cli]} program is unavailable`,
+      'Choose the program or reconnect to another provider. Your task is kept.') };
+  }
   if (profile.authKind === 'codex-cli') {
     try {
       const version = await probes.codexPreflight();
@@ -164,15 +171,17 @@ export async function firstUseReadiness(input: FirstUseReadinessInput, probes: F
       return { ready: false, repair: chooseCliRepair('claude-cli', 'The Claude CLI did not report its version', message) };
     }
   }
-  // API-key connections: SecretStorage holding the key means configured, not that the account can run a task.
+  // Key presence establishes configuration. The first task confirms the account can run it.
   const custom = profile.id.startsWith('custom:');
-  if (profile.apiKeySecretName && !(await probes.hasSecret(profile.apiKeySecretName))) {
-    if (custom) {
+  const secretName = profile.apiKeySecretName;
+  const keySource = secretName ? await probes.keySource(secretName) : undefined;
+  if (!keySource) {
+    if (custom || !secretName) {
       return {
         ready: false,
         repair: {
           title: `${profile.presentation.displayName} has no API key`,
-          detail: 'Add the key of this gateway in Settings → Providers, then press Check again.',
+          detail: `Add the key of this ${custom ? 'gateway' : 'connection'} in Settings → Providers, then press Check again.`,
           action: { kind: 'open-providers', label: 'Open Settings → Providers' },
         },
       };
@@ -188,7 +197,7 @@ export async function firstUseReadiness(input: FirstUseReadinessInput, probes: F
           ready: false,
           repair: {
             title: 'Choose how UnodeAi reaches a model',
-            detail: `${otherProfile.presentation.displayName} already has an API key saved. ${profile.presentation.displayName}, the default, needs an API key first.`,
+            detail: `${otherProfile.presentation.displayName} already has an API key configured. ${profile.presentation.displayName}, the default, needs an API key first.`,
             action: { kind: 'use-connection', label: `Use ${otherProfile.presentation.displayName}`, connectionId: other },
           },
         };
@@ -206,7 +215,7 @@ export async function firstUseReadiness(input: FirstUseReadinessInput, probes: F
             'Top up your account: API use needs account funds.',
             'Paste the key here.',
           ],
-          action: { kind: 'unode-onboarding', label: 'Get a Unode key', secretName: profile.apiKeySecretName },
+          action: { kind: 'unode-onboarding', label: 'Get a Unode key', secretName },
         },
       };
     }
@@ -215,7 +224,7 @@ export async function firstUseReadiness(input: FirstUseReadinessInput, probes: F
       repair: {
         title: `${profile.presentation.displayName} needs an API key`,
         detail: 'UnodeAi keeps the key in VS Code\'s secure storage. A stored key shows the connection is set up; the first task shows the account can run it.',
-        action: { kind: 'set-api-key', label: 'Set the API key', secretName: profile.apiKeySecretName },
+        action: { kind: 'set-api-key', label: 'Set the API key', secretName },
       },
     };
   }
@@ -229,7 +238,7 @@ export async function firstUseReadiness(input: FirstUseReadinessInput, probes: F
       },
     };
   }
-  return { ready: true, ...(profile.apiKeySecretName ? { note: 'API key saved.' } : {}) };
+  return { ready: true, note: keySource === 'saved' ? 'API key saved.' : 'Using the key from your environment.' };
 }
 
 /**

@@ -131,10 +131,12 @@ export const WEBVIEW_TRANSCRIPT_RENDERER_SOURCE = String.raw`
       } else if (!items.length) {
         const sel = selectedAgent();
         const solo = (state.agents || []).find((a) => a.role === 'solo');
-        const soloId = sel && sel.role === 'pm' && solo && solo.id !== sel.id ? solo.id : null;
-        tailKey = JSON.stringify([state.selectedAgentId, soloId]);
+        const pm = typeof mainContact === 'function' ? mainContact() : undefined;
+        tailKey = JSON.stringify([state.selectedAgentId, sel?.name, solo?.id, pm?.id, pm?.name]);
         if (tailKey !== transcriptTailKey) {
-          transcriptTail = soloId ? pmSoloHint(soloId) : empty('No messages with this agent yet.');
+          transcriptTail = pm && sel?.id === pm.id ? pmSoloHint(solo?.id)
+            : pm && sel && sel.role !== 'solo' ? teammateHint(sel, pm)
+            : empty('No messages with this agent yet.');
         }
         ordered.push(transcriptTail);
       }

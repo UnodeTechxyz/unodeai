@@ -66,13 +66,14 @@ export function gatewayResponseGuidance(status: number, code: unknown): string |
 }
 
 /** A request ID is diagnostic only. Never include credential text or an unbounded header. */
-export function gatewayRequestId(headers: { get(name: string): string | null } | undefined, detail: string, secret: string): string | undefined {
+export function gatewayRequestId(headers: { get(name: string): string | null } | undefined, detail: string, ...secrets: string[]): string | undefined {
   let message: unknown;
   try { message = JSON.parse(detail)?.error?.message; } catch { /* Not a structured envelope. */ }
   const fromMessage = typeof message === 'string' ? /\(request id: ([A-Za-z0-9_.:-]{1,256})\)/i.exec(message)?.[1] : undefined;
   const id = headers?.get?.('x-oneapi-request-id') ?? headers?.get?.('x-request-id') ?? fromMessage;
   if (!id || !/^[A-Za-z0-9_.:-]{1,256}$/.test(id) || /^sk-/i.test(id)) return undefined;
-  const forms = [secret, encodeURIComponent(secret), new URLSearchParams({ k: secret }).toString().slice(2), JSON.stringify(secret).slice(1, -1)];
+  const forms = secrets.flatMap(secret => [secret, encodeURIComponent(secret),
+    new URLSearchParams({ k: secret }).toString().slice(2), JSON.stringify(secret).slice(1, -1)]);
   return forms.some(form => form && id.includes(form)) ? undefined : id;
 }
 
@@ -83,11 +84,11 @@ export interface GatewayResponseIdentity {
 }
 
 /** A followed redirect does not expose its chain, even if it ended at the original host. */
-export function reportGatewayRequestId(requestUrl: string, response: GatewayResponseIdentity, secret: string): string | undefined {
+export function reportGatewayRequestId(requestUrl: string, response: GatewayResponseIdentity, ...secrets: string[]): string | undefined {
   if (!requestUrl.startsWith(`${UNODE_PRODUCTION_BASE}/`) || response.url !== requestUrl || response.redirected !== false) return;
   const id = response.headers?.get('x-oneapi-request-id');
   if (!id || /^\d{23}[0-9A-Za-z]{8,16}$/.exec(id)?.[0] !== id) return;
-  try { return gatewayRequestId({ get: () => id }, '', secret); } catch { return undefined; }
+  try { return gatewayRequestId({ get: () => id }, '', ...secrets); } catch { return undefined; }
 }
 
 export interface ReportableHttpFailure {

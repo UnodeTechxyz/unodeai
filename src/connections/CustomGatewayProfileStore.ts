@@ -124,6 +124,8 @@ export interface CustomGatewayProfileStoreOptions extends CustomGatewayProfileLo
   onDegradedRead?: (error: unknown) => void;
   /** Host follow-up after Add/Replace has committed and released the lease; legacy import stays silent. */
   onUserInitiatedProviderKeyCommitted?: (identity: CommittedCustomGatewayKey) => Promise<void | readonly string[]>;
+  /** Reports only locally committed Replace/Paste and Remove transactions. */
+  onKeyRevisionCommitted?: (previous: CustomGatewayProfileV1, next: CustomGatewayProfileV1) => void;
 }
 
 export interface CommittedCustomGatewayKey {
@@ -609,7 +611,7 @@ export class CustomGatewayProfileStore {
 
   async replaceApiKey(input: ChangeCustomGatewayKeyInput, onFollowUpIncomplete?: (steps: readonly string[]) => void): Promise<CustomGatewayRegistrySnapshot> {
     const apiKey = requireNonEmptyApiKey(input.apiKey);
-    const { snapshot, identity } = await this.lock.runExclusive(async (lease) => {
+    const { snapshot, current, next, identity } = await this.lock.runExclusive(async (lease) => {
       let registry = await this.readAndRecover(lease);
       assertExpectedRegistryRevision(registry, input.expectedRegistryRevision);
       const current = findActiveProfile(registry, input.connectionId);
@@ -638,8 +640,11 @@ export class CustomGatewayProfileStore {
       registry = this.applyOperationTarget(registry, registry.operation!);
       await this.writeRegistry(registry, lease);
       registry = await this.finishRegistryWrittenOperation(registry, lease);
-      return { snapshot: this.snapshotOf(registry), identity: { connectionId: current.connectionId, secretName: secretRef } };
+      return { snapshot: this.snapshotOf(registry), current, next, identity: { connectionId: current.connectionId, secretName: secretRef } };
     });
+    if (snapshot.profiles.some(profile => profile.connectionId === current.connectionId && profile.secretRef === next.secretRef)) {
+      this.options.onKeyRevisionCommitted?.(current, next);
+    }
     return this.completeCommittedKey(snapshot, identity, onFollowUpIncomplete);
   }
 
@@ -655,7 +660,7 @@ export class CustomGatewayProfileStore {
   }
 
   async clearApiKey(input: ClearCustomGatewayKeyInput): Promise<CustomGatewayRegistrySnapshot> {
-    return this.lock.runExclusive(async (lease) => {
+    const { snapshot, current, next } = await this.lock.runExclusive(async (lease) => {
       let registry = await this.readAndRecover(lease);
       assertExpectedRegistryRevision(registry, input.expectedRegistryRevision);
       const current = findActiveProfile(registry, input.connectionId);
@@ -681,8 +686,10 @@ export class CustomGatewayProfileStore {
       registry = this.applyOperationTarget(registry, operation);
       await this.writeRegistry(registry, lease);
       registry = await this.finishRegistryWrittenOperation(registry, lease);
-      return this.snapshotOf(registry);
+      return { snapshot: this.snapshotOf(registry), current, next };
     });
+    this.options.onKeyRevisionCommitted?.(current, next);
+    return snapshot;
   }
 
   async archive(input: ArchiveCustomGatewayInput): Promise<CustomGatewayRegistrySnapshot> {

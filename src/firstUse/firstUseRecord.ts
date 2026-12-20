@@ -25,11 +25,13 @@ export interface FirstUseStart {
   model?: string;
   /** The revision of the goal text this start sends. Only this revision is retired when the task is accepted. */
   textRevision: number;
-  /** When the start began (ISO). A user message of the receiver at or after it with the goal's text is its admission. */
+  /** When the start began (ISO). */
   startedAt: string;
   receiverAgentId?: string;
   /** Derived from the start id; the one request this start admits. */
   requestId?: string;
+  /** This start reached admission with the ready strip available. */
+  readyStripEligible?: true;
 }
 
 /** An unsent goal handed to an agent's message box once a roster exists, until a chat page reports the outcome. */
@@ -44,10 +46,11 @@ export interface FirstUseHandover {
 export interface FirstUseRecord {
   text: string;
   revision: number;
-  /** The connection chosen with "Use a different connection". Absent means the current default connection. */
+  /** The last connection that completed Connect. */
   connectionId?: string;
   /** The model chosen for a custom gateway connection. */
   model?: string;
+  step?: 'task' | 'start';
   start?: FirstUseStart;
   handover?: FirstUseHandover;
 }
@@ -72,6 +75,7 @@ export function parseFirstUseRecord(raw: unknown): FirstUseRecord {
   if (connectionId) record.connectionId = connectionId;
   const model = shortString(value.model);
   if (model) record.model = model;
+  if (value.step === 'task' || value.step === 'start') record.step = value.step;
   const start = parseStart(value.start);
   if (start) record.start = start;
   const handover = parseHandover(value.handover);
@@ -95,6 +99,7 @@ function parseStart(raw: unknown): FirstUseStart | undefined {
   if (receiverAgentId) start.receiverAgentId = receiverAgentId;
   const requestId = shortString(value.requestId, 200);
   if (requestId) start.requestId = requestId;
+  if (value.readyStripEligible === true) start.readyStripEligible = true;
   return start;
 }
 
@@ -119,7 +124,7 @@ export function startInProgress(record: FirstUseRecord): boolean {
 /** The text after its accepted revision is retired: only that revision goes, so text typed later is kept. */
 export function retireAcceptedText(record: FirstUseRecord, acceptedRevision: number): FirstUseRecord {
   if (record.revision !== acceptedRevision) return record;
-  return { ...record, text: '', revision: record.revision + 1, handover: undefined };
+  return { ...record, text: '', revision: record.revision + 1, step: undefined, handover: undefined };
 }
 
 /** Who receives an unsent goal when a roster appears without a start: the PM, otherwise the first agent. */
@@ -148,6 +153,7 @@ export function recoverFirstUseStart(
       return { ...retireAcceptedText(record, start.textRevision), start: { ...start, phase: 'accepted' } };
     }
     const { start: _ended, ...rest } = record;
+    if (rest.handover?.revision === record.revision) return rest;
     return record.text.trim() ? { ...rest, handover: { agentId: receiver, revision: record.revision } } : rest;
   }
   const { start: _ended, ...rest } = record;

@@ -81,6 +81,29 @@ afterEach(() => {
 });
 
 describe('SettingsPanel default provider', () => {
+  it('colors just the positive key status and keeps the status in one text phrase', async () => {
+    const registry = new EffectiveConnectionRegistry();
+    const providers = ['roam', 'openai', 'unode'].map((id) => {
+      const profile = registry.connectionProfile(id)!;
+      return { providerId: id, name: profile.presentation.displayName, authKind: profile.authKind,
+        presentation: profile.presentation, hasApiKey: id === 'roam' };
+    });
+    SettingsPanel.createOrShow({} as any, {
+      bridge: { getSnapshot: async () => ({ providers, mcpServers: [] }) } as any,
+      promptAndStoreSecret: async () => false, openTeamFile: () => {},
+      environmentKeyAvailable: providerId => providerId === 'unode',
+    });
+    await vi.waitFor(() => expect(state.panel.webview.html).toContain('Key: <span'));
+    const html = state.panel.webview.html;
+    expect([...html.matchAll(/<p class="meta">(Key: .*?)(?: · |<\/p>)/g)].map((match) => match[1])).toEqual([
+      'Key: from your environment',
+      'Key: <span class="provider-key-set">set</span>',
+      'Key: not set',
+    ]);
+    expect(html).toContain('.provider-key-set { color: var(--vscode-terminal-ansiBrightGreen, #4ade80); font-weight: 600; }');
+    expect(html).toMatch(/\.vscode-light \.provider-key-set, \.vscode-high-contrast-light \.provider-key-set \{\s+color: var\(--vscode-terminal-ansiGreen, #166534\);/);
+  });
+
   it('refreshes actual application detection only through its Documents & images control, without app launch or supplied commands', async () => {
     const queried: string[] = [];
     const catalog = new LocalApplicationCatalog({ platform: 'win32', env: {}, resolveExecutable: () => { throw Error('not installed'); },
@@ -410,7 +433,7 @@ describe('SettingsPanel default provider', () => {
     const actionRow = html.match(/<div class="actions" style="margin-top:10px">([^]*?)<\/div>/)?.[1] ?? '';
     expect(Array.from(actionRow.matchAll(/data-command="([^"]+)"/g), match => match[1])).toEqual(actions);
     expect(html).toContain(`data-provider-section="provider:${customId}"`);
-    expect(html).toContain('Key: set');
+    expect(html).toContain('Key: <span class="provider-key-set">set</span>');
     expect(html).toContain(`data-credential-display="${customId}">Checking credential…</div>`);
     expect(html).toContain('Endpoint: https://gateway.example/v1');
     expect(html).not.toContain('Load models');
@@ -629,6 +652,7 @@ describe('Providers result and refresh contract', () => {
         return { id: 'fixture-details', open: false };
       }
       const content = {
+        querySelector: () => undefined,
         set innerHTML(value: string) {
           if (buttons.includes(active)) active = undefined;
           markup = value;
@@ -1143,7 +1167,7 @@ describe('S5 credential display boundary', () => {
       expect(row('roam').active.credential).toEqual(maskCredential(active));
       expect(row('roam').nextStart).toEqual(maskCredential(first));
       deliver();
-      expect(rendered).toEqual(['Active now: prev••••-old · Next start: fake••••-end']);
+      expect(rendered).toEqual(['Active now: prev••••-old · Next message: fake••••-end']);
       const prior = updates().at(-1).generation;
       resolveSlow([{ nextStart: maskCredential('stale-' + 'invented'.repeat(5) + 'BAD!') }]);
       await new Promise(resolve => setTimeout(resolve, 10));
@@ -1165,13 +1189,13 @@ describe('S5 credential display boundary', () => {
       expect(row('roam').active).toBeUndefined();
       expect(row('openai').nextStart).toEqual(maskCredential(replacement));
       deliver();
-      expect(rendered).toEqual(['Next start: Not configured']);
+      expect(rendered).toEqual(['Next message: Not configured']);
       failLookup = true;
       SettingsPanel.refreshProvidersCurrent();
       await vi.waitFor(() => expect(updates()).toHaveLength(5));
       expect(row('roam')).toEqual({ nextStart: { kind: 'identity-unavailable' } });
       deliver();
-      expect(rendered).toEqual(['Next start: Credential identity unavailable']);
+      expect(rendered).toEqual(['Next message: Credential identity unavailable']);
       expect(state.panel.webview.html).toContain('CLI-managed sign-in');
       const boundaries = JSON.stringify([state.panel.webview.html, state.panel.webview.postMessage.mock.calls, snapshots,
         store.mock.calls, log.mock.calls, warn.mock.calls, error.mock.calls]);

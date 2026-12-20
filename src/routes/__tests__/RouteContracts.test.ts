@@ -50,6 +50,17 @@ function envelope(connectionId: string, modelId = 'model-a') {
 }
 
 describe('E0 route contracts', () => {
+  it('shows Roam for a saved Roam route while keeping its key and endpoint', () => {
+    const route = agentRouteFromLegacyConfig({
+      provider: { providerId: 'roam', apiKeySecretName: 'ROAM_API_KEY' }, model: 'model-a', backend: 'openai-compat',
+    } as Parameters<typeof agentRouteFromLegacyConfig>[0]);
+    expect(route.connectionId).toBe('roam');
+    expect(displayNameForProviderId(route.connectionId)).toBe('Roam');
+    expect(connectionProfile(route.connectionId)?.presentation.billingLabel).toBe('Your Roam connection');
+    expect(apiKeySecretNameForRoute(route)).toBe('ROAM_API_KEY');
+    expect(resolveOpenAICompatBaseUrl(route)).toBe('https://ai.weroam.xyz/v1');
+  });
+
   it('uses the registry display name for known provider ids and retains an unknown id for repair', () => {
     const resolver = customGatewayResolver({ displayName: 'Personal Gateway' });
     expect(displayNameForProviderId(CUSTOM_GATEWAY_ID, resolver)).toBe('Personal Gateway');

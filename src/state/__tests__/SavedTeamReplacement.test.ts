@@ -37,9 +37,13 @@ import { toAgentConfig, mountSkillPlaybooks } from '../../marketplace/install';
 import type { AgentCatalogEntry } from '../../marketplace/catalog';
 import { roleTemplateCatalogEntries } from '../../marketplace/roleTemplateCatalog';
 import { createTeam, modelForRole } from '../../roles/RoleConfig';
-import { routeForConnectionId } from '../../routes/ConnectionRegistry';
+import {
+  BUILTIN_CONNECTION_REGISTRY, connectionIdForProviderId, connectionProfile, legacyProviderIdForConnectionId,
+  routeForConnectionId, type ConnectionResolver,
+} from '../../routes/ConnectionRegistry';
+import { connectionProfileForAgent } from '../../routes/CapabilityGuard';
+import { LEGACY_CUSTOM_PROVIDER_ID } from '../../connections/LegacyCustomGatewayMigration';
 import { ModelCatalog } from '../../models/ModelCatalog';
-import { BUILTIN_CONNECTION_REGISTRY, type ConnectionResolver } from '../../routes/ConnectionRegistry';
 import { CUSTOM_GATEWAY_ID, customGatewayResolver } from '../../routes/__tests__/customGatewayFixture';
 
 const target = '/workspace/.unode/team.json';
@@ -118,34 +122,50 @@ beforeEach(() => {
   vi.mocked(vscode.window.showInformationMessage).mockReset(); vi.mocked(vscode.window.showWarningMessage).mockReset();
 });
 
-function marketplaceFixture(options: { defaultProvider?: string; entry?: AgentCatalogEntry; resolver?: ConnectionResolver } = {}) {
+function marketplaceFixture(options: {
+  defaultProvider?: string; entry?: AgentCatalogEntry; resolver?: ConnectionResolver;
+  connectionAvailable?: boolean; pickedModel?: string;
+} = {}) {
   const h = fixture({ ...document('old'), completionVerification: { mode: 'command', command: 'npm run old-check' } });
   const entry: AgentCatalogEntry = options.entry ?? { id: 'new-analyst', name: 'New Analyst', role: 'custom', summary: 'Test preset',
     skills: ['documentation'], model: 'test-model', tier: 'premium', systemPrompt: 'Review the work.' };
   const defaultProvider = options.defaultProvider ?? 'unode';
   const resolver = options.resolver ?? BUILTIN_CONNECTION_REGISTRY;
+  const connectionId = connectionIdForProviderId(defaultProvider, resolver)!;
+  const picker = vi.fn(async () => undefined);
+  const pickModel = vi.fn(async () => options.pickedModel ? { id: options.pickedModel } : undefined);
   const host = { agentRosterEdits: h.editor, sessionManager: h.sessions, persistence: h.persistence,
     hostShutdown: { started: false }, firstWorkspaceRoot: () => '/workspace',
     get teamRosterRevision() { return h.revision(); }, set teamRosterRevision(value) { h.setRevision(value); },
-    defaultBackendKind: () => 'openai-compat', effectiveConnectionRegistry: {}, TeamReplacementRecoveryError,
+    defaultBackendKind: () => 'openai-compat', effectiveConnectionRegistry: resolver, TeamReplacementRecoveryError,
     workflowEngine: { getActiveWorkflows: () => [], cancel: vi.fn() }, worktreeCoordinator: undefined,
     SettingsPanel: { refreshTeamCurrent: vi.fn() }, teamViewProvider: { refresh: vi.fn() }, chatViewProvider: { refresh: vi.fn() },
     snapshotRosterBeforeReplace: vi.fn(async () => true),
     loadMarketplaceCatalog: vi.fn(async () => ({ agents: [entry], skills: [] })),
     // v0.9.105 S3: the real connection resolution of a new agent (dialogs), on the default connection.
-    dialogs: { uniqueAgentName: (_deps: unknown, name: string) => name,
+    dialogs: { uniqueAgentName: (_deps: unknown, name: string) => name, pickModel,
       newAgentConnection: dialogs.newAgentConnection, applyNewAgentConnection: dialogs.applyNewAgentConnection },
+    secrets: { get: async () => 'synthetic-gateway-key' },
     dialogDeps: () => ({ connectionResolver: resolver, defaultProvider: () => defaultProvider }),
-    resolveDefaultProvider: () => defaultProvider, ROLE_TEMPLATES,
+    readExplicitUserAuthoritySetting: (): undefined => undefined,
+    defaultKeysRead: undefined, refreshDefaultClis: () => [], defaultClis: [],
+    connectionsWithKeys: new Map(options.connectionAvailable === false ? [] : [[connectionId, 'saved']]),
+    defaultTeamMember: () => h.sessions.getAll()[0]?.config,
+    connectionIdForProviderId, connectionProfile, connectionProfileForAgent, legacyProviderIdForConnectionId,
+    LEGACY_CUSTOM_PROVIDER_ID, ROLE_TEMPLATES,
     toAgentConfig, mountSkillPlaybooks, distinctAgentIcon: (icon: string) => icon, rosterIcons: () => [],
-    capabilityViolations: vi.fn((): { message: string }[] => []), vscode,
+    capabilityViolations: vi.fn((): { message: string }[] => []),
+    vscode: { ...vscode, workspace: { getConfiguration: () => ({}) }, window: { ...vscode.window, showQuickPick: picker } },
     // v0.9.106: openSavedTeam records which saved team was opened last.
     recordTeamUse: vi.fn(async () => {}),
   };
+  for (const name of ['resolveDefaultProvider', 'waitForDefaultKeys', 'connectionForCreation', 'chooseModelForConnection']) {
+    Object.assign(host, { [name]: actualExtensionFunction(name, host) });
+  }
   const restore = actualExtensionFunction('restoreTeamDocument', host);
   const replace = vi.fn((incoming: TeamFileDocument, current: () => boolean) => restore(incoming, current));
   const install = actualExtensionFunction('handleMarketplaceInstall', host);
-  return { ...h, host, replace, install: (target: 'new-team' | 'current-team' = 'new-team') =>
+  return { ...h, host, replace, picker, install: (target: 'new-team' | 'current-team' = 'new-team') =>
     install({ kind: 'agent', entryId: entry.id, target }, {}, replace) };
 }
 
@@ -179,16 +199,32 @@ describe('Marketplace installs a role on the default connection, with the templa
     expect(member.model).toBe(override);
   });
 
-  it('on a custom gateway: that gateway, and the first model of its own list, never a Roam model', async () => {
+  it('on a custom gateway: that gateway and the model chosen from its list, never a Roam model', async () => {
     const resolver = customGatewayResolver({});
-    const member = await installedMember(marketplaceFixture({ defaultProvider: CUSTOM_GATEWAY_ID, entry: techWriter(), resolver }));
+    const pickedModel = 'fixture-gateway-first-model';
+    const h = marketplaceFixture({ defaultProvider: CUSTOM_GATEWAY_ID, entry: techWriter(), resolver, pickedModel });
+    const member = await installedMember(h);
     expect(member.route?.connectionId ?? member.provider.providerId).toBe(CUSTOM_GATEWAY_ID);
-    expect(member.model).toBe(resolver.connectionProfile(CUSTOM_GATEWAY_ID)!.catalogModels[0]?.id ?? ROLE_TEMPLATES['tech-writer'].model);
+    expect(h.host.dialogs.pickModel).toHaveBeenCalledExactlyOnceWith(expect.any(Object), CUSTOM_GATEWAY_ID, '',
+      resolver.connectionProfile(CUSTOM_GATEWAY_ID)!.presentation.endpointDefault, 'synthetic-gateway-key');
+    expect(member.model).toBe(pickedModel);
     expect(member.model).not.toBe(ROLE_TEMPLATES['tech-writer'].modelOverride?.roam);
   });
 });
 
 describe('Marketplace roster entry uses the existing saved-team transaction', () => {
+  it('leaves the roster and saved team intact when connection selection is dismissed', async () => {
+    const h = marketplaceFixture({ connectionAvailable: false });
+    const roster = structuredClone(h.sessions.getAll().map(session => session.config));
+    const saved = Buffer.from(disk.files.get(target)!);
+
+    expect(await h.install()).toEqual({ ok: false, message: 'No agent was added.' });
+    expect(h.picker).toHaveBeenCalledWith(expect.any(Array), { title: 'Connect an AI first' });
+    expect(h.replace).not.toHaveBeenCalled();
+    expect(h.sessions.getAll().map(session => session.config)).toEqual(roster);
+    expect(disk.files.get(target)).toEqual(saved);
+    expect(h.update).not.toHaveBeenCalled();
+  });
   it('the actual saved-team load lane offers no single-member instructions action', async () => {
     const h = marketplaceFixture(); const action = vi.fn(); Object.assign(h.host, { showMemberAddedNotice: action });
     expect(await h.replace(document('loaded'), h.editor.capture())).toBe(true); expect(h.sessions.get('loaded')).toBeDefined(); expect(action).not.toHaveBeenCalled();
@@ -334,7 +370,8 @@ describe('saved-team policy and roster replacement through real persistence/sess
       defaultBackendKind: () => 'openai-compat', effectiveConnectionRegistry: {}, TeamReplacementRecoveryError,
       workflowEngine: { getActiveWorkflows: () => [], cancel: vi.fn() }, snapshotRosterBeforeReplace: vi.fn(async () => true),
       worktreeCoordinator: undefined, SettingsPanel: { refreshTeamCurrent: vi.fn() }, teamViewProvider: { refresh: vi.fn() }, chatViewProvider: { refresh: vi.fn() },
-      dialogs, pickCreateOrLoadTeamAction: async () => action, assertDefaultProviderCanCreateAgents: vi.fn(),
+      dialogs, pickCreateOrLoadTeamAction: async () => action,
+      connectionForCreation: async (): Promise<{ providerKey: string }> => ({ providerKey: 'unode' }),
       context: { extensionMode: 3 }, vscode: { ...vscode, ExtensionMode: { Test: 3 } }, syncTeamRulesOnRosterChange: vi.fn(),
       dialogDeps: () => ({ sessionManager: h.sessions, defaultProvider: () => 'unode', defaultBackendKind: () => 'openai-compat',
         secrets: { has: async () => true }, output: { info: vi.fn() }, commandPolicy: { approvalMode: 'none' }, reloadCommandPolicy: vi.fn(),

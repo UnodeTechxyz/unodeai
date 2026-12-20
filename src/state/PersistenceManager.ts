@@ -1466,12 +1466,12 @@ export class PersistenceManager {
   }
 
   /** Every saved team, newest first. A file that no longer validates is skipped, never silently repaired. */
-  async listSavedTeams(): Promise<TeamLibraryEntry[]> {
-    const scoped = await Promise.all((['workspace', 'global'] as const).map((scope) => this.listSavedTeamsInScope(scope)));
+  async listSavedTeams(options: { includeSourceVersion?: boolean } = {}): Promise<TeamLibraryEntry[]> {
+    const scoped = await Promise.all((['workspace', 'global'] as const).map((scope) => this.listSavedTeamsInScope(scope, options.includeSourceVersion)));
     return scoped.flat().sort((a, b) => b.savedAt.localeCompare(a.savedAt));
   }
 
-  private async listSavedTeamsInScope(scope: TeamLibraryScope): Promise<TeamLibraryEntry[]> {
+  private async listSavedTeamsInScope(scope: TeamLibraryScope, includeSourceVersion?: boolean): Promise<TeamLibraryEntry[]> {
     const dir = this.teamsDir(scope);
     if (!dir) { return []; }
     // v0.9.99: project saves are validated against the bound project root, the same one their folder is in.
@@ -1488,7 +1488,8 @@ export class PersistenceManager {
       if (type !== vscode.FileType.File || !name.endsWith('.json')) { continue; }
       const slug = name.slice(0, -'.json'.length);
       try {
-        const bytes = await vscode.workspace.fs.readFile(vscode.Uri.joinPath(dir, name));
+        const uri = vscode.Uri.joinPath(dir, name);
+        const bytes = await vscode.workspace.fs.readFile(uri);
         const parsed = JSON.parse(Buffer.from(bytes).toString('utf8')) as Record<string, unknown>;
         const document = validateTeamFile(
           parsed,
@@ -1503,6 +1504,7 @@ export class PersistenceManager {
           label: typeof parsed.label === 'string' && parsed.label.trim() ? parsed.label : slug,
           savedAt: typeof parsed.savedAt === 'string' ? parsed.savedAt : '',
           memberCount: document.members.length,
+          ...(includeSourceVersion ? { sourceVersion: savedTeamSourceVersion(uri.fsPath, bytes) } : {}),
           ...(scope === 'workspace' && isAutomaticSnapshotSlug(slug) ? { automatic: true } : {}),
         });
       } catch (err) {

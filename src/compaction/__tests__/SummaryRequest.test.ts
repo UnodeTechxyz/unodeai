@@ -102,6 +102,7 @@ it('accounts for a refused Responses summary and its fallback on the selected ro
   const host = {
     ...protocol, sendSummaryRequest, summaryCompletionUsage, summaryEgressScope, requestCredential: vi.fn(requestCredential),
     effectiveConnectionRegistry: BUILTIN_CONNECTION_REGISTRY, outputChannel: { warn: () => {} }, summaryRouteRefusals: new WeakMap(),
+    resolvedModelCredentials: new Map(),
     connectionProfileForAgent: () => ({ id: 'unode', revision: 2 }),
     agentRouteFromLegacyConfig, apiKeySecretNameForRoute,
     resolveEnv: vi.fn(async () => {

@@ -3,6 +3,7 @@
  *  Full webview dashboard showing team overview, message stats, workflow status, and mission lanes.
  *--------------------------------------------------------------------------------------------*/
 
+import { ROAM_DISPLAY_NAME, spendConnectionId } from '../routes/connectionNames';
 import * as vscode from 'vscode';
 import { SessionManager, TaskTokenRecord } from '../session/SessionManager';
 import { MessageBus } from '../bus/MessageBus';
@@ -483,7 +484,8 @@ export class DashboardProvider {
     for (const s of sessions) {
       const tok = (s.usage?.inputTokens ?? 0) + (s.usage?.outputTokens ?? 0);
       if (tok > 0) {
-        byProvider.set(s.config.provider.providerId, (byProvider.get(s.config.provider.providerId) ?? 0) + tok);
+        const providerId = spendConnectionId(s.config.provider.providerId);
+        byProvider.set(providerId, (byProvider.get(providerId) ?? 0) + tok);
       }
     }
     const rows = [...byProvider.entries()].sort((a, b) => b[1] - a[1]);
@@ -492,7 +494,8 @@ export class DashboardProvider {
     }
     const totalTok = rows.reduce((sum, [, t]) => sum + t, 0);
     return rows
-      .map(([provider, tok]) => {
+      .map(([providerId, tok]) => {
+        const provider = providerId === 'roam' ? ROAM_DISPLAY_NAME : providerId;
         const pct = (tok / totalTok) * 100;
         return `
         <div class="bar-row">

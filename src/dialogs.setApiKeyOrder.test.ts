@@ -35,17 +35,16 @@ function depsWithStoredKey(stored: Set<string>) {
  * account you are about to pay for listed them in registry order instead.
  */
 describe('Set Provider API Key — picker order', () => {
-  it('lists Unode first and Roam second, like every other connection picker', async () => {
+  it('lists Unode first and Roam second with the existing secret names', async () => {
     showQuickPick.mockClear();
     await showSetApiKeyDialog({} as never);
 
-    const labels = (showQuickPick.mock.calls[0][0] as Array<{ label: string }>).map((item) => item.label);
-    const unode = labels.indexOf('UNODE_API_KEY');
-    const roam = labels.indexOf('ROAM_API_KEY');
-
-    expect(unode).toBeGreaterThanOrEqual(0);
-    expect(roam).toBeGreaterThanOrEqual(0);
-    expect(unode).toBeLessThan(roam);
+    const [items, options] = showQuickPick.mock.calls[0];
+    expect(items.slice(0, 2)).toEqual([
+      { label: 'Unode', description: 'UNODE_API_KEY', secretName: 'UNODE_API_KEY' },
+      { label: 'Roam', description: 'ROAM_API_KEY', secretName: 'ROAM_API_KEY' },
+    ]);
+    expect(options.matchOnDescription).toBe(true);
   });
 
   it('still offers the custom secret escape hatch last', async () => {
@@ -83,6 +82,7 @@ describe('Set Provider API Key — clearing a stored key', () => {
     // reset that also deletes the team file and reloads the window, so "take my key off this machine"
     // cost the user their roster. The value box refuses an empty string, by design.
     const stored = new Set(['UNODE_API_KEY']);
+    showInformationMessage.mockClear();
     showQuickPick
       .mockResolvedValueOnce({ label: 'UNODE_API_KEY', secretName: 'UNODE_API_KEY' })
       .mockResolvedValueOnce('Clear the stored value');
@@ -90,6 +90,7 @@ describe('Set Provider API Key — clearing a stored key', () => {
     await showSetApiKeyDialog(depsWithStoredKey(stored));
 
     expect(stored.has('UNODE_API_KEY')).toBe(false);
+    expect(showInformationMessage).toHaveBeenCalledWith('UNODE_API_KEY removed from this machine. Agents on that connection will ask for it again.');
   });
 
   it('does not ask when there is nothing stored — the common path stays one step', async () => {

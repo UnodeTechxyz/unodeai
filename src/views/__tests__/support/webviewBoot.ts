@@ -382,6 +382,7 @@ export function bootWebviewScript(html: string, options: WebviewBootOptions = {}
     querySelector: (selector: string) => options.document?.querySelector?.(selector) ?? makeElement(),
     querySelectorAll: (selector: string) => options.document?.querySelectorAll?.(selector) ?? [],
     createElement: (tag: string) => options.document?.createElement?.(tag) ?? makeElement(),
+    createElementNS: (_namespace: string, tag: string) => options.document?.createElement?.(tag) ?? makeElement(),
     createTextNode: (text: string) => (recording ? makeElement(String(text)) : makeElement()),
     // Under `liveRows` a fragment says it is one (nodeType 11), so a reader can take its children as the parent's.
     createDocumentFragment: () => (options.liveRows ? Object.assign(makeElement(), { nodeType: 11 }) : makeElement()),

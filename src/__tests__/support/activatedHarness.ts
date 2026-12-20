@@ -186,20 +186,24 @@ export const lastToolResult = (request: ModelRequest): string | undefined => {
  * The chat on screen: the real ChatViewProvider activation registered, resolved in a sidebar view, its page booted
  * from the HTML it serves, every post delivered both ways.
  * ------------------------------------------------------------------------------------------------------------------- */
-export function chatScreen(provider: { resolveWebviewView(view: unknown, ...rest: unknown[]): void }, options: { readable?: boolean } = {}) {
+export function chatScreen(provider: { resolveWebviewView(view: unknown, ...rest: unknown[]): void }, options: { readable?: boolean; visible?: boolean } = {}) {
   let page: WebviewBootResult | undefined;
   const queued: unknown[] = [];
   let fromPage: ((message: unknown) => void) | undefined;
+  let visibilityChanged: (() => void) | undefined;
   const deliver = (message: unknown) => { for (const listener of page?.listeners.message ?? []) listener({ data: message }); };
   const view = {
-    visible: true,
+    visible: options.visible ?? true,
     webview: {
       cspSource: 'test:', html: '', options: {},
       asWebviewUri: (uri: unknown) => uri,
       postMessage: (message: unknown) => { if (page) deliver(message); else queued.push(message); return Promise.resolve(true); },
       onDidReceiveMessage: (listener: (message: unknown) => void) => { fromPage = listener; return { dispose() {} }; },
     },
-    onDidChangeVisibility: () => ({ dispose() {} }),
+    onDidChangeVisibility: (listener: () => void) => {
+      visibilityChanged = listener;
+      return { dispose: () => { visibilityChanged = undefined; } };
+    },
     onDidDispose: () => ({ dispose() {} }),
     show() {},
   };
@@ -219,6 +223,7 @@ export function chatScreen(provider: { resolveWebviewView(view: unknown, ...rest
   const text = (node: any): string => [node?.textContent, ...(Array.isArray(node?.children) ? node.children.map(text) : [])].filter(Boolean).join(' ');
   return {
     page: () => page!,
+    setVisible: (visible: boolean) => { view.visible = visible; visibilityChanged?.(); },
     pump,
     footers: () => descendants(page!.elements.get('transcript')).filter((node) => node.className === 'turn-footer').map(text),
     transcript: () => text(page!.elements.get('transcript')),
@@ -397,8 +402,9 @@ export const repositorySettingLayers = { workspace: new Map<string, unknown>(), 
 export function installActivatedExtension(
   activatedHost: ActivatedHost,
   ready: (chat: { chatProvider: any; screen: ReturnType<typeof chatScreen> }) => void,
-  /** v0.9.106: the roster saved before the window opens; the PM, Dev and Writer when absent, none for a first use. */
-  options: { agents?: AgentConfig[]; withoutWorkspace?: boolean } = {},
+  /** The roster saved before the window opens; the PM, Dev and Writer when absent, none for a first use.
+   *  Use 'stored' to load an existing fixture without rewriting it. */
+  options: { agents?: AgentConfig[] | 'stored'; withoutWorkspace?: boolean; sidebarInitiallyVisible?: boolean } = {},
 ): void {
   host = activatedHost;
   // Activation measured 3–6 s on base and 6–8 s with H1; match testTimeout for load margin.
@@ -442,7 +448,7 @@ export function installActivatedExtension(
     for (const [method, list] of [['showWarningMessage', host.warnings], ['showInformationMessage', host.infos], ['showErrorMessage', host.warnings]] as const) {
       host.overrides[`vscode.window.${method}`] = vi.fn(async (text: string) => { list.push(String(text)); return undefined; });
     }
-    if (!options.withoutWorkspace) await new PersistenceManager(context as never, undefined, () => workspace, undefined, undefined,
+    if (!options.withoutWorkspace && options.agents !== 'stored') await new PersistenceManager(context as never, undefined, () => workspace, undefined, undefined,
       new RootScopedWorkspaceState(context.workspaceState as never, workspace)).saveAgents(options.agents ?? [
       agent('pm', 'pm', 'PM', 'pm-model'),
       agent('senior-dev', 'dev', 'Dev', 'dev-model'),
@@ -454,7 +460,7 @@ export function installActivatedExtension(
     const chat = host.views.get('unode.chat') as Parameters<typeof chatScreen>[0];
     expect(chat, 'activation registers the chat view').toBeDefined();
     chatProvider = chat;
-    screen = chatScreen(chat);
+    screen = chatScreen(chat, { visible: options.sidebarInitiallyVisible });
     await screen.pump();
     ready({ chatProvider, screen });
   }, 30_000);

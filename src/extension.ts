@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { BUILTIN_UNODE_ENDPOINT } from './routes/BuiltinUnodeEndpoint';
+import { referenceProviderDisplayName } from './routes/connectionNames';
 import { captureAuditSnapshot, runAuditExport } from './observability/AuditExportCommand';
 import { isDeepStrictEqual } from 'node:util';
 import { VoiceInputHost } from './media/voice/VoiceInputHost';
@@ -58,6 +59,8 @@ import type { ConversationIdentity } from './backend/AgentBackend';
 import { meteredSpendPort } from './session/meteredSpendPort';
 import { agentExecutionChanged, pureModelEdit } from './session/agentExecutionChange';
 import { EgressConsentDeclinedError } from './backend/AgentBackend';
+import { STATUS_CODES } from 'node:http';
+import { credentialInterruptionDetail } from './backend/InterruptionDetail';
 import { isCoordinator } from './session/CoordinatorIdentity';
 import { createEffectiveExecutionIdentity, type EffectiveExecutionIdentity } from './session/EffectiveExecutionIdentity';
 import { assertNoFolderAccessWorktreeConflict } from './session/folderAccessWorktreeConflict';
@@ -238,7 +241,7 @@ import { OrchestrationProgressTracker } from './views/orchestrationProgress';
 import { summarizeArchive } from './views/chatArchive';
 import { registerUnodeChatParticipant } from './chat/UnodeChatParticipant';
 import { WorkflowEditor } from './views/WorkflowEditor';
-import { FirstUseController, type FirstUseConnectionChoice, type FirstUseControllerDeps } from './firstUse/FirstUseController';
+import { FirstUseController, type FirstUseConnectionChoice, type FirstUseConnectionOption, type FirstUseControllerDeps, type FirstUseProviderPage } from './firstUse/FirstUseController';
 import { FIRST_USE_RECORD_KEY } from './firstUse/firstUseRecord';
 import {
   ClaudeCliCheckError, hasInheritedCredential, parseClaudeAuthStatus, type ClaudeCliCheck, type FirstUseCli,
@@ -396,6 +399,7 @@ import {
   assertActiveConnectionProfile,
   authIdentityRefForRoute,
   captureActiveConnectionProfile,
+  type ActiveConnectionProfile,
   connectionIdForProviderId,
   connectionProfile,
   displayNameForProviderId,
@@ -405,7 +409,6 @@ import {
   legacyProviderIdForConnectionId,
   providerRefForConnectionId,
   routeForConnectionId,
-  resolveAvailableDefaultProviderId,
 } from './routes/ConnectionRegistry';
 import { hasUnavailableConnectionRepair, migrateAgentConfigOrRepair, RouteMigrationError } from './routes/RouteMigration';
 import {
@@ -644,10 +647,11 @@ import { loadCustomGatewayRegistryFailClosed } from './connections/CustomGateway
 import { legacyMigrationRosterSignature } from './connections/LegacyMigrationRosterSignature';
 import { PersistentLegacyCustomMigrationDeclines } from './connections/PersistentLegacyCustomMigrationDeclines';
 import { isCustomGatewayEditBlockedStatus, whenCustomGatewayTurnsEnd } from './connections/CustomGatewayEditGuard';
-import { customGatewayEditWaitingMessage, customGatewayRemoveBlockedMessage } from './connections/CustomGatewayHelp';
+import { CustomGatewayKeyRevisions } from './connections/CustomGatewayKeyRevisions';
+import { customGatewayEditWaitingMessage, customGatewayMissingKeyMessage, customGatewayRemoveBlockedMessage } from './connections/CustomGatewayHelp';
 import { StaleConnectionTestError, testApiKeyConnection, type ConnectionTestFailure } from './connections/ConnectionTest';
 import { DEFAULT_ROWS, planUnodeDefaults, rowUnchanged } from './firstUse/unodeDefaults';
-import { runUnodeOnboarding, UNODE_KEY_STORED_NOTE } from './firstUse/unodeOnboarding';
+import { runUnodeOnboarding, UNODE_KEY_STORED_NOTE, UNODE_ONBOARDING_URLS } from './firstUse/unodeOnboarding';
 import {
   assertCustomGatewayRegistryWatchCurrent,
   CustomGatewayRegistryWatchSupervisor,
@@ -965,6 +969,8 @@ let orchestrationProgress: OrchestrationProgressTracker;
 /** v0.9.102: publishes each PM's live strip; set once the session manager and the chat exist. */
 let pmLive: ReturnType<typeof connectPmLive> | undefined;
 let secrets: SecretsManager;
+const storedModelCredentials = new Map<string, string>();
+const resolvedModelCredentials = new Map<string, { current: string; previous?: string }>();
 let persistence: PersistenceManager;
 let teamVerificationEditor: TeamVerificationEditor;
 let teamRosterRevision = 0;
@@ -1764,8 +1770,8 @@ let firstUseController: FirstUseController | undefined;
 /** v0.9.106 (first use, §3.5): what this profile held before this activation wrote anything. */
 let installCohort: Promise<InstallCohort> | undefined;
 /** v0.9.106 (first use, §3.8): the guarded saved-team open path, for the direct "Load your team" action. */
-let openSavedTeamForFirstUse: ((ref: TeamLibraryRef) => Promise<AgentConfig[]>) | undefined;
-const warnedUnsupportedDefaultProviderIds = new Set<string>();
+class SavedTeamOfferChangedError extends Error {}
+let openSavedTeamForFirstUse: ((offer: ReturningTeamChoice) => Promise<AgentConfig[]>) | undefined;
 const consentGrants = new ConsentGrantRegistry();
 /** v0.9.99: destinations the person revoked or declined; only these are asked about again before sending. */
 const consentDeclines = new ConsentDeclines();
@@ -2268,7 +2274,7 @@ async function mediaEgressGate(
  * finished starting. That is a phone-home on install: it contradicted this extension's own published promise
  * ("no telemetry, no other network destinations"; billing endpoints "only if a key is stored"), and
  * install→unsolicited-vendor-beacon is precisely the behavioural signature that gets an extension classified
- * as unwanted software — the most plausible explanation we have for the 0.9.8 takedown.
+ * as unwanted software.
  *
  * Model-egress consent implies metadata consent (code is strictly more than a price query). Never the
  * reverse. (Codex, v0.9.29 Marketplace review.)
@@ -2449,7 +2455,7 @@ function applyReferencePricesToPicker(table: ModelPricing): void {
       ...(row.cachedInputNanoUsdPerMillion !== undefined ? { cachedInput: perMillion(row.cachedInputNanoUsdPerMillion) } : {}),
     };
   }
-  table.setReference(rows, `${provider === 'unode' ? 'Unode' : 'Roam'} reference ${catalog.capturedAt.slice(0, 10)}${catalogIsStale(catalog, Date.now()) ? ', stale' : ''}`);
+  table.setReference(rows, `${referenceProviderDisplayName(provider)} reference ${catalog.capturedAt.slice(0, 10)}${catalogIsStale(catalog, Date.now()) ? ', stale' : ''}`);
 }
 
 function getLivePrices(): LivePriceService {
@@ -2980,6 +2986,8 @@ async function activateWithAdminPolicy(
   }));
 
   secrets = new SecretsManager(context.secrets);
+  storedModelCredentials.clear();
+  resolvedModelCredentials.clear();
   localApplications = new LocalApplicationCatalog({ resolveExecutable: resolveHostProgram });
   nativeOfficeRenderer = new NativeOfficeRenderer({ catalog: localApplications, stagingLedger: path.join(context.globalStorageUri.fsPath, 'native-staging-v1') });
   pdfSignatures = new PdfSignatureStore(path.join(context.globalStorageUri.fsPath, 'signature'));
@@ -2987,9 +2995,11 @@ async function activateWithAdminPolicy(
   await nativeOfficeRenderer.recoverStaging();
   // v0.9.108: recalculation stages share the native staging ledger, so the same recovery reclaims them.
   workbookRecalcEngine = new WorkbookRecalcEngine({ catalog: localApplications, stagingLedger: path.join(context.globalStorageUri.fsPath, 'native-staging-v1') });
+  const gatewayKeyRevisions = new CustomGatewayKeyRevisions();
   customGatewayProfileStore = createVSCodeCustomGatewayProfileStore(context, {
     reservedDisplayNames: CONNECTION_PROFILES.map((profile) => profile.presentation.displayName),
     onUserInitiatedProviderKeyCommitted: completeCommittedCustomGatewayKey,
+    onKeyRevisionCommitted: (previous, next) => gatewayKeyRevisions.record(previous, next),
     // Visible but non-fatal: an orphaned secret we could not delete is unreferenced by any profile, so it
     // cannot route anything. Surfacing it in the log keeps the retry loop observable without blocking start.
     onOrphanCleanupFailed: (secretRef, error) => {
@@ -3007,6 +3017,7 @@ async function activateWithAdminPolicy(
   });
   customGatewayRegistryPath = path.join(context.globalStorageUri.fsPath, CUSTOM_GATEWAY_REGISTRY_FILE_NAME);
   securityControlLocations = createSecurityControlLocationAdapter(context);
+  refreshDefaultClis();
   await reloadEffectiveConnectionRegistry();
   watchCustomGatewayRegistry(context);
   const runOwnershipActivatedAt = new Date().toISOString();
@@ -3908,7 +3919,9 @@ async function activateWithAdminPolicy(
     // re-intersects saved selections on every check, including after a global allowlist shrinks.
     const agentCommandPolicy = createAgentCommandPolicy(commandPolicy, scopedConfig,
       () => sessionManager.get(config.id)?.config ?? config, autonomyForAgent);
-    const routeBoundary = makeRouteBoundaryAssert(
+    let credentialRegistry = registry;
+    let credentialPin: ActiveConnectionProfile | undefined;
+    const assertRoute = makeRouteBoundaryAssert(
       scopedConfig,
       kind,
       kind === 'openai-compat' ? (scopedConfig.baseUrl || OPENAI_COMPAT_DEFAULT_BASE_URL)
@@ -3917,6 +3930,7 @@ async function activateWithAdminPolicy(
       selectedRoute,
       registry,
     );
+    const routeBoundary = () => assertRoute(credentialPin);
     const trustedWriteRoots = writeRootsForTrust(effectiveRoots.writeRoots, launchTrusted);
     const agentCwd = scopedConfig.workingDirectory || workspaceRoot();
     const currentAutonomy = () => agentAutonomyPolicy(sessionManager.get(config.id)?.config ?? config);
@@ -4202,7 +4216,9 @@ async function activateWithAdminPolicy(
       profileId: selectedConnection.id,
       profileRevision: selectedConnection.revision,
     };
-    const approveModelEgress = (url: string) => egressGate(url, undefined, egressRequester, modelEgressScope, approvalOrigin);
+    const approveModelEgress = (url: string) => egressGate(url, undefined, egressRequester, {
+      ...modelEgressScope, profileRevision: credentialPin?.revision ?? modelEgressScope.profileRevision,
+    }, approvalOrigin);
     const mediaConnectionId = selectedRoute.connectionId;
     const declaredMediaCapability = (modelId: string, mediaClass: 'image' | 'audio'): boolean | undefined => {
       // v0.9.58 routes only image assets. No transcription implementation may infer audio support from a
@@ -4237,6 +4253,24 @@ async function activateWithAdminPolicy(
       const net = {
         onBeforeEgress: approveModelEgress,
         assertResolvedRoute: routeBoundary,
+        prepareCredentialRoute: selectedRoute.connectionId.startsWith('custom:') ? () => {
+          const next = gatewayKeyRevisions.registryForTurn(selectedRoute.connectionId, credentialRegistry, effectiveConnectionRegistry);
+          if (next !== credentialRegistry) {
+            credentialPin = captureActiveConnectionProfile(selectedRoute, next);
+            credentialRegistry = next;
+          }
+          if (credentialPin && !credentialPin.apiKeySecretName) {
+            assertCustomGatewayRegistryWatchCurrent(selectedRoute.connectionId, customGatewayRegistryWatchSupervisor);
+            assertActiveConnectionProfile(credentialPin, selectedRoute, effectiveConnectionRegistry);
+            const gateway = effectiveConnectionRegistry.connectionProfile(selectedRoute.connectionId)!;
+            throw new Error(customGatewayMissingKeyMessage(gateway.presentation.displayName));
+          }
+          return credentialPin?.revision ?? selectedConnection.revision;
+        } : undefined,
+        resolveCredential: async () => {
+          const env = await resolveEnv(scopedConfig, credentialRegistry);
+          return requestCredential(selectedRoute, credentialRegistry, env, process.platform);
+        },
         connectionResolver: registry,
         mediaCapabilityCache,
         declaredMediaCapability,
@@ -4693,7 +4727,11 @@ async function activateWithAdminPolicy(
     let suggestionInvalidated = false;
     for (const id of owners) suggestionInvalidated = replySuggestions?.invalidateConnection(id) === true || suggestionInvalidated;
     if (suggestionInvalidated) chatViewProvider?.dismissReplySuggestions();
-    SettingsPanel.refreshProvidersCurrent(owners.length > 0);
+    if (owners.length > 0) void refreshDefaultKeys().then(() => {
+      SettingsPanel.refreshProvidersCurrent(true);
+      void firstUseController?.refreshConnectionOptions();
+      SetupGuidePanel.refreshCurrent();
+    });
   }));
 
   // v0.9.102: kept with the rest of this folder's state, as every other record of its agents is.
@@ -4996,6 +5034,8 @@ async function activateWithAdminPolicy(
     for (const provider of ['claude-cli', 'codex-cli'] as const) {
       if (event.affectsConfiguration(provider === 'claude-cli' ? 'unode.claudeCliPath' : 'unode.codexCliPath')) {
         cliGenerations[provider].invalidate();
+        refreshDefaultClis();
+        void firstUseController?.refreshConnectionOptions();
         SettingsPanel.refreshCurrent();
       }
     }
@@ -5335,6 +5375,23 @@ async function activateWithAdminPolicy(
   });
   const reportProblem = new ReportProblemPanel(context);
   context.subscriptions.push(reportProblem);
+  const sidebarOfferedKey = 'unode.workbench.sidebarOffered';
+  const sidebarWorkspaceState = firstWorkspaceRoot() ? rootWorkspaceState : undefined;
+  let sidebarOfferedInWindow = false;
+  const offerWorkbenchSidebar = (sidebarChatVisible: boolean) => {
+    if (sidebarOfferedInWindow || sidebarWorkspaceState?.get(sidebarOfferedKey) === true) return;
+    if (hostShutdown.started || workspaceBinding.isStale() || !configuredSetting('workbench.autoOpen', true)) return;
+    sidebarOfferedInWindow = true;
+    void sidebarWorkspaceState?.update(sidebarOfferedKey, true).then(undefined, (error) => {
+      outputChannel.warn(`[workbench] could not save the sidebar offer: ${String(error)}`);
+    });
+    if (sidebarChatVisible || teamViewProvider.isVisible() || messageLogProvider.isVisible()) return;
+    // The generated view command accepts Focus Options. This also preserves focus if the user switches tabs
+    // or closes the Workbench while VS Code is opening the view.
+    void Promise.resolve(vscode.commands.executeCommand(`${TeamViewProvider.viewType}.focus`, { preserveFocus: true })).catch((error) => {
+      outputChannel.warn(`[workbench] could not show the sidebar: ${String(error)}`);
+    });
+  };
   chatViewProvider = new ChatViewProvider(context.extensionUri, {
     bindProblemReport: fields => reportProblem.bindFailure(fields),
     voiceInput: voiceInputHost,
@@ -5611,6 +5668,7 @@ async function activateWithAdminPolicy(
       suggest: (request) => replySuggestions!.suggest(request),
     } } : {}),
     shuttingDown: () => hostShutdown.started,
+    onWorkbenchVisible: offerWorkbenchSidebar,
     // The roster is restored below, after the views are registered and VS Code may already have restored them.
     waitForRoster: true,
     state: rootWorkspaceState,
@@ -5661,20 +5719,23 @@ async function activateWithAdminPolicy(
       if (!session) {
         return 'no-team';
       }
-      const profile = connectionProfileForAgent(session.config, effectiveConnectionRegistry);
+      const registry = effectiveConnectionRegistry;
+      const profile = connectionProfileForAgent(session.config, registry);
       if (!profile || profile.availability !== 'available') {
         return 'missing-connection';
       }
-      // A CLI-backed profile owns its login flow and is therefore the runnable route. API-key routes
-      // are usable only once their SecretStorage reference resolves; neither a key nor its name leaves
-      // this host callback.
+      // A CLI-backed profile owns its login flow. For API-key routes, use the backend's credential
+      // resolution and send only the repair state to Chat.
       if (profile.authKind !== 'api-key') {
         return undefined;
       }
       if (!profile.apiKeySecretName) {
         return 'missing-connection';
       }
-      return await secrets.get(profile.apiKeySecretName) ? undefined : 'missing-credential';
+      const route = session.config.route ?? agentRouteFromLegacyConfig(session.config, registry);
+      const env = await resolveRequestEnvironment(route, registry, process.platform, process.env, session.config.env,
+        name => secrets.get(name));
+      return requestCredential(route, registry, env, process.platform) ? undefined : 'missing-credential';
     },
     runRepairAction: (state) => {
       if (state === 'no-team') {
@@ -5684,16 +5745,25 @@ async function activateWithAdminPolicy(
       void vscode.commands.executeCommand('unode.openSettings');
     },
     firstUse: {
-      view: () => firstUseController?.view(),
+      view: () => {
+        const view = firstUseController?.view();
+        if (view?.active) view.workspace = !firstWorkspaceRoot() ? 'folder' : !vscode.workspace.isTrusted ? 'trust' : undefined;
+        return view;
+      },
       draft: (text) => { void firstUseController?.draft(text); },
-      action: (action, revision) => { void guard(async () => {
+      action: (action, offerId, connectionId, text) => { void guard(async () => {
         await handleTrustedInteraction();
-        await firstUseController?.action(action, revision);
+        await firstUseController?.action(action, offerId, connectionId, text);
       }); },
       handoverResult: (revision, applied) => { void firstUseController?.handoverResult(revision, applied); },
     },
+    openGatewayRepair: (id, page) => {
+      if (page) return openFirstUseProviderPage(id, page);
+      const providerId = legacyProviderIdForConnectionId(id, effectiveConnectionRegistry);
+      return vscode.commands.executeCommand('unode.openSettings', 'providers', providerId);
+    },
   });
-  firstUseController = new FirstUseController(firstUseDeps());
+  firstUseController = new FirstUseController(firstUseDeps(context.globalState));
   // One sound when a prompt starts waiting on the user (v0.9.88 §5.11), played by one visible chat view.
   attentionSignal = new AttentionSignal({
     enabled: attentionSoundSetting,
@@ -6351,23 +6421,48 @@ async function resolveHandoffSecrets(configs: readonly AgentConfig[]): Promise<s
   return [...values];
 }
 
+async function readStoredModelCredential(name: string): Promise<string | undefined> {
+  let value: string | undefined;
+  try { value = await secrets.get(name); }
+  catch { throw new Error('Could not read the provider API key from Secret Storage.'); }
+  if (value !== storedModelCredentials.get(name)) {
+    if (value === undefined) storedModelCredentials.delete(name);
+    else storedModelCredentials.set(name, value);
+    // A turn can read the new key before this window receives the change event.
+    const owners = effectiveConnectionRegistry.profiles.filter(profile => profile.apiKeySecretName === name);
+    spendHost?.credentialChanged(owners.map(profile => profile.id));
+    summaryRouteRefusals = new WeakMap();
+  }
+  return value;
+}
+
 /** Resolve the environment from the same registry revision as the starting backend. */
 async function resolveEnv(config: AgentConfig, registry: ConnectionResolver = effectiveConnectionRegistry): Promise<NodeJS.ProcessEnv> {
   const route = config.route ?? agentRouteFromLegacyConfig(config, registry);
-  const env = await resolveRequestEnvironment(route, registry, process.platform, process.env, config.env, name => secrets.get(name));
+  const env = await resolveRequestEnvironment(route, registry, process.platform, process.env, config.env, readStoredModelCredential);
+  const name = apiKeySecretNameForRoute(route, registry);
+  const key = name && environmentValue(env, name, process.platform);
+  if (name && key) {
+    const prior = resolvedModelCredentials.get(name)?.current;
+    if (key !== prior) resolvedModelCredentials.set(name, { current: key, previous: prior });
+  }
   return mergeEnvironment<string | undefined>(process.platform, env, { ROAM_AGENT_ID: config.id, ROAM_AGENT_ROLE: config.role });
 }
 
-async function providerCredentialDisplays(connectionId: string): Promise<CredentialDisplayRow[]> {
-  const registry = effectiveConnectionRegistry;
-  const members = sessionManager.getAll().flatMap(session => {
+function connectionCredentialMembers(connectionId: string, registry: ConnectionResolver) {
+  return sessionManager.getAll().flatMap(session => {
     try {
       const route = session.config.route ?? agentRouteFromLegacyConfig(session.config, registry);
       return route.connectionId === connectionId ? [{ session, route }] : [];
     } catch { return []; }
   });
+}
+
+async function providerCredentialDisplays(connectionId: string): Promise<CredentialDisplayRow[]> {
+  const registry = effectiveConnectionRegistry;
+  const members = connectionCredentialMembers(connectionId, registry);
   const configured = (route: AgentRoute, env?: NodeJS.ProcessEnv) =>
-    configuredCredentialDisplay(route, registry, process.platform, process.env, env, name => secrets.get(name));
+    configuredCredentialDisplay(route, registry, process.platform, process.env, env, readStoredModelCredential);
   if (members.length === 0) {
     try {
       const route = routeForConnectionId(connectionId, 'credential-display', registry);
@@ -6392,13 +6487,13 @@ function makeRouteBoundaryAssert(
   endpointBase: string,
   selectedRoute: AgentRoute,
   registry: ConnectionResolver,
-): () => void {
+): (activeProfile?: ActiveConnectionProfile) => void {
   const activeProfileAtConstruction = captureActiveConnectionProfile(selectedRoute, registry);
-  return () => {
+  return (activeProfile = activeProfileAtConstruction) => {
     // A healthy watcher is only a UI optimization. If it fails, deny custom gateway egress rather
     // than trusting this process's cached endpoint/key snapshot.
     assertCustomGatewayRegistryWatchCurrent(selectedRoute.connectionId, customGatewayRegistryWatchSupervisor);
-    assertActiveConnectionProfile(activeProfileAtConstruction, selectedRoute, effectiveConnectionRegistry);
+    assertActiveConnectionProfile(activeProfile, selectedRoute, effectiveConnectionRegistry);
     const runtimeRoute = agentRouteFromLegacyConfig({ ...config, backend: backendKind }, effectiveConnectionRegistry);
     const selected = config.route ? selectedRoute : { ...selectedRoute, modelId: runtimeRoute.modelId } as AgentRoute;
     const selectedProfile = connectionProfile(selected.connectionId, effectiveConnectionRegistry);
@@ -6573,6 +6668,7 @@ async function summaryChatCompletion(
   if (!apiKey) {
     throw new Error(`No API key for ${secretName ?? selectedRoute.connectionId}.`);
   }
+  const previousKey = secretName && resolvedModelCredentials.get(secretName)?.previous;
 
   const route = { connectionId: scope.profileId, profileRevision: scope.profileRevision, endpointBase, model };
   const routeKey = responseRouteKey(route);
@@ -6594,18 +6690,31 @@ async function summaryChatCompletion(
       apiKey, body, scope, signal, onRequestSent: () => onRequestSent?.(previousUsage),
     }, {
       approveEgress: (url, egressScope) => egressGate(url, undefined, requester, egressScope, { agentId: config.id, sessionId: config.id }),
-      fetch: oneTextRequestFetch,
+      fetch: async (url, init) => {
+        try {
+          const response = await oneTextRequestFetch(url, init);
+          const text = await response.text();
+          return { ok: response.ok, status: response.status, text: async () => text };
+        } catch {
+          throw new Error('Could not read the provider response while summarizing history.');
+        }
+      },
       requestBoundary: async (boundarySignal) => {
         const decision = await requestBoundaryFor(config.id)('provider-request', boundarySignal ? { signal: boundarySignal } : {});
         assertRoute();
         return decision;
       },
     });
-    const failure = textProtocolFailure(protocol, result);
-    if (!failure) {
-      const { text, data } = textProtocolCompletion(protocol, result.text);
-      const usage = summaryCompletionUsage(data);
-      return { text, ...(usage ? { usage } : {}), ...(typeof data.id === 'string' ? { responseId: data.id } : {}) };
+    let failure: ReturnType<typeof textProtocolFailure>;
+    try {
+      failure = textProtocolFailure(protocol, result);
+      if (!failure) {
+        const { text, data } = textProtocolCompletion(protocol, result.text);
+        const usage = summaryCompletionUsage(data);
+        return { text, ...(usage ? { usage } : {}), ...(typeof data.id === 'string' ? { responseId: data.id } : {}) };
+      }
+    } catch {
+      throw new Error('The provider returned an invalid summary response.');
     }
     const endpointRefused = protocol === 'responses' && responsesProtocolRefusal(failure.status, failure.text) === 'endpoint';
     const field = refusedRequestField(failure.status, failure.text, ['temperature']);
@@ -6616,7 +6725,9 @@ async function summaryChatCompletion(
       refusals.fields[protocol].remember(field, body[field]);
       outputChannel.warn(`${model} refused ${field} for summarization. Retrying without it.`);
     } else {
-      throw new Error(`HTTP ${failure.status} while summarizing history: ${failure.text.slice(0, 300)}`);
+      const reason = STATUS_CODES[failure.status] ?? 'Provider request failed';
+      const detail = credentialInterruptionDetail(new Error(reason), apiKey, previousKey).message;
+      throw new Error(`HTTP ${failure.status} while summarizing history: ${detail}`);
     }
     previousUsage = result.ok ? summaryCompletionUsage({ usage: responsesUsage(JSON.parse(result.text)) }) : undefined;
   }
@@ -10481,6 +10592,7 @@ async function loadCustomGatewayRegistryOrFallback() {
 /** Re-read the machine-local registry after recovery, mutation, or a cross-window file event. */
 async function reloadEffectiveConnectionRegistry(): Promise<boolean> {
   const snapshot = await loadCustomGatewayRegistryOrFallback();
+  await refreshDefaultKeys();
   if (snapshot) metadataRedirectSlots.retain(new Set(effectiveConnectionRegistry.profiles
     .filter(profile => profile.availability === 'available').map(profile => profile.id)));
   if (sessionManager && taskHistory) for (const info of sessionManager.getAll()) {
@@ -10557,37 +10669,103 @@ function makeConfigStore(): ConfigStore {
   };
 }
 
-/**
- * The provider new agents are created with (`unode.defaultProvider`), written by the setup wizard and the
- * Settings → Providers → New agents use. An unknown/unsupported value normally falls back to
- * 'unode', except the retired singleton Custom setting: that remains an explicit repair so a new
- * agent is never silently sent to another gateway.
- * This MUST be the single read site — the setting was previously written-only, so choosing Claude Headless
- * in setup silently still produced Unode agents.
- */
-function resolveDefaultProvider(): string {
-  const configured = makeConfigStore().get<string>('defaultProvider', 'unode');
-  const resolved = resolveAvailableDefaultProviderId(configured, effectiveConnectionRegistry);
-  if (!resolved.repairMessage) {
-    return resolved.providerId;
-  }
-  // These historic schema values never had a runtime implementation. Make the repair visible once;
-  // silently preserving an unsupported default only postpones the failure until Add Agent.
-  if (!warnedUnsupportedDefaultProviderIds.has(configured)) {
-    warnedUnsupportedDefaultProviderIds.add(configured);
-    void showResultNotice('warning', `UnodeAi: ${resolved.repairMessage} ${resolved.providerId === LEGACY_CUSTOM_PROVIDER_ID
-        ? 'Choose a named gateway in Settings before creating new agents.'
-        : 'New agents will use Unode until you choose another available connection.'}`);
-  }
-  return resolved.providerId;
+type ConnectionKeySource = 'saved' | 'environment';
+let defaultClis: FirstUseCli[] = [];
+let connectionsWithKeys = new Map<string, ConnectionKeySource>();
+let defaultKeysRead: Promise<void> | undefined;
+
+async function readConnectionKeySources(): Promise<Map<string, ConnectionKeySource>> {
+  const profiles = effectiveConnectionRegistry.profiles.filter(profile => profile.availability === 'available' && profile.authKind === 'api-key');
+  const entries = await Promise.all(profiles.map(async (profile): Promise<[string, ConnectionKeySource] | undefined> => {
+    const name = profile.apiKeySecretName;
+    if (!name) return undefined;
+    if (await secrets.get(name).catch(() => undefined)) return [profile.id, 'saved'];
+    if (environmentValue(process.env, name, process.platform)) return [profile.id, 'environment'];
+  }));
+  return new Map(entries.filter(entry => entry !== undefined));
 }
 
-function assertDefaultProviderCanCreateAgents(): void {
-  const configured = makeConfigStore().get<string>('defaultProvider', 'unode');
-  const resolved = resolveAvailableDefaultProviderId(configured, effectiveConnectionRegistry);
-  if (resolved.providerId === LEGACY_CUSTOM_PROVIDER_ID && resolved.repairMessage) {
+function refreshDefaultKeys(): Promise<void> {
+  const read = readConnectionKeySources().then(sources => {
+    if (defaultKeysRead === read) connectionsWithKeys = sources;
+  });
+  return defaultKeysRead = read;
+}
+
+function defaultTeamMember(): AgentConfig | undefined {
+  const agents = sessionManager?.getAll();
+  return (agents?.find(agent => agent.config.role === 'pm') ?? agents?.[0])?.config;
+}
+
+/** The single read site for the explicit setting and the connection used by default for new agents. */
+function resolveDefaultProvider(explicitOnly = false): string | undefined {
+  const configured = readExplicitUserAuthoritySetting<string>(vscode.workspace.getConfiguration('unode'), 'defaultProvider');
+  if (explicitOnly) return configured;
+  if (configured !== undefined) {
+    if (configured.trim().toLowerCase() === LEGACY_CUSTOM_PROVIDER_ID) return LEGACY_CUSTOM_PROVIDER_ID;
+    return legacyProviderIdForConnectionId(connectionIdForProviderId(configured, effectiveConnectionRegistry) ?? '', effectiveConnectionRegistry)
+      ?? configured;
+  }
+  const member = defaultTeamMember();
+  const teamConnection = member && connectionProfileForAgent(member, effectiveConnectionRegistry)?.id;
+  const usable = (id: string) => connectionsWithKeys.has(id) || defaultClis.some(cli => cli === id);
+  const picked = teamConnection && usable(teamConnection) ? teamConnection
+    : ['unode', 'roam', 'openrouter'].find(id => connectionsWithKeys.has(id)) ?? connectionsWithKeys.keys().next().value ?? defaultClis[0];
+  return picked && legacyProviderIdForConnectionId(picked, effectiveConnectionRegistry);
+}
+
+/** Wait for any presence read already underway before choosing an implicit creation route. */
+async function waitForDefaultKeys(): Promise<void> {
+  let read: Promise<void> | undefined;
+  do {
+    read = defaultKeysRead;
+    await read;
+  } while (read !== defaultKeysRead);
+}
+
+async function connectionForCreation(current = agentRosterEdits.capture()): Promise<{ providerKey: string; picked?: true } | undefined> {
+  await waitForDefaultKeys();
+  if (!current()) return undefined;
+  refreshDefaultClis();
+  const providerKey = resolveDefaultProvider();
+  if (providerKey === LEGACY_CUSTOM_PROVIDER_ID) {
     throw new Error('Legacy Custom is still the default provider. Complete migration, then choose a named gateway in Settings > Providers before creating new agents.');
   }
+  if (providerKey !== undefined) {
+    const id = connectionIdForProviderId(providerKey, effectiveConnectionRegistry);
+    if (!id || connectionProfile(id, effectiveConnectionRegistry)?.availability !== 'available') {
+      throw new Error('The default connection is unavailable. Choose a connection in Settings > Providers.');
+    }
+    return { providerKey };
+  }
+  if (!sessionManager.getAll().length) {
+    await firstUseController?.showConnect();
+    await vscode.commands.executeCommand('unode.openChat');
+    return undefined;
+  }
+  const action = await vscode.window.showQuickPick(['Sign up for Unode', 'I have a key', 'Other connection...'], { title: 'Connect an AI first' });
+  if (!action || !current()) return undefined;
+  if (action === 'Sign up for Unode') {
+    await openFirstUseProviderPage('unode', 'signup');
+    if (current() && await storeFirstUseKey('UNODE_API_KEY') && current()) return { providerKey: 'unode', picked: true };
+  } else if (action === 'I have a key') {
+    if (await dialogs.showSetApiKeyDialog(dialogDeps({ localKeySave: true }), true) && current()) {
+      await refreshDefaultKeys();
+      const saved = resolveDefaultProvider();
+      if (saved && current()) return { providerKey: saved, picked: true };
+    }
+  } else {
+    const picked = await dialogDeps().chooseConnection?.(dialogs.connectionChoiceItems('', effectiveConnectionRegistry), 'Connection / Pay through');
+    if (!picked || !current()) return undefined;
+    const profile = connectionProfile(picked.connectionId, effectiveConnectionRegistry);
+    if (!profile || profile.availability !== 'available') return undefined;
+    if (profile.authKind === 'api-key' && profile.apiKeySecretName && (connectionsWithKeys.has(profile.id) || await storeFirstUseKey(profile.apiKeySecretName))) {
+      if (current()) return { providerKey: picked.providerKey, picked: true };
+    } else {
+      await vscode.commands.executeCommand('unode.openSettings', 'providers', picked.providerKey);
+    }
+  }
+  return undefined;
 }
 
 /** A persisted path remains authoritative; auto-detection runs only after an explicit user action. */
@@ -10734,7 +10912,7 @@ function customGatewayReferences(connectionId: string): string[] {
   const references = sessionManager.getAll()
     .filter((session) => (session.config.route?.connectionId ?? connectionIdForProviderId(session.config.provider.providerId, effectiveConnectionRegistry)) === connectionId)
     .map((session) => session.config.name || session.config.id);
-  const defaultConnection = connectionIdForProviderId(resolveDefaultProvider(), effectiveConnectionRegistry);
+  const defaultConnection = connectionIdForProviderId(resolveDefaultProvider(true) ?? '', effectiveConnectionRegistry);
   if (defaultConnection === connectionId) {
     references.push('default provider');
   }
@@ -10786,8 +10964,7 @@ async function offerCustomGatewayRebind(connectionId: string, error: CustomGatew
 
 /**
  * v0.9.99: wait until no agent using this gateway is mid-turn, then let the edit be saved. The person is told once
- * that the change waits and how to apply it now; nothing is refused. Agents restart before their next request on
- * the changed profile, as before.
+ * that the change waits and how to apply it now. An endpoint edit requires a restart before the next request.
  */
 function customGatewayTurnsEnded(connectionId: string, gatewayName: string): Promise<void> {
   const busyAgentNames = () => sessionManager.getAll().filter((session) => {
@@ -10814,7 +10991,10 @@ function customGatewayTurnsEnded(connectionId: string, gatewayName: string): Pro
  * Native-only custom-gateway creation shared by Settings and onboarding. The only value returned
  * to a caller is the new opaque connection id; the API key never leaves this host flow.
  */
-async function addCustomGateway(onFollowUpIncomplete?: (steps: ReadonlySet<string>) => void): Promise<string | undefined> {
+async function addCustomGateway(options: {
+  firstUse?: boolean;
+  onFollowUpIncomplete?: (steps: ReadonlySet<string>) => void;
+} = {}): Promise<string | undefined> {
   const registryRevision = effectiveConnectionRegistry.revision;
   const displayName = await promptCustomGatewayName('Add custom gateway');
   if (!displayName) { return; }
@@ -10826,7 +11006,8 @@ async function addCustomGateway(onFollowUpIncomplete?: (steps: ReadonlySet<strin
     `Create ${displayName} at ${endpointBase}?`,
     {
       modal: true,
-      detail: 'Saving sends nothing and allows no background requests. Models, balances and other metadata load only when you ask. Not tested yet. Click Test after saving.',
+      detail: options.firstUse ? 'UnodeAi will next ask this gateway for its models and send your key.'
+        : 'Saving sends nothing and allows no background requests. Models, balances and other metadata load only when you ask. Not tested yet. Click Test after saving.',
     },
     'Not now',
     'Create gateway',
@@ -10844,7 +11025,7 @@ async function addCustomGateway(onFollowUpIncomplete?: (steps: ReadonlySet<strin
     throw new Error('Custom gateway creation did not return the created profile.');
   }
   if (!await reloadCommittedCustomGatewayRegistry()) incomplete.add('registry reload');
-  if (incomplete.size) onFollowUpIncomplete?.(incomplete);
+  if (incomplete.size) options.onFollowUpIncomplete?.(incomplete);
   return profile.connectionId;
 }
 
@@ -10857,13 +11038,16 @@ async function editCustomGateway(
   const profile = currentProviderCardProfile(provider);
   if (!profile) return STALE_PROVIDER_ACTION;
   const registryRevision = effectiveConnectionRegistry.revision;
-  const displayName = await promptCustomGatewayName('Edit custom gateway name', profile.presentation.displayName);
+  const snapshot = await customGatewayProfileStore.load();
+  const saved = snapshot.profiles.find((item) => item.connectionId === id);
+  if (!saved || saved.revision !== profile.revision || snapshot.registryRevision !== registryRevision) return STALE_PROVIDER_ACTION;
+  const displayName = await promptCustomGatewayName('Edit custom gateway name', saved.displayName);
   if (!displayName) return CANCELLED_PROVIDER_ACTION;
   const endpointBase = await promptCustomGatewayEndpoint('Edit custom gateway endpoint', profile.presentation.endpointDefault);
   if (!endpointBase) return CANCELLED_PROVIDER_ACTION;
 
   const changesEndpoint = endpointBase !== profile.presentation.endpointDefault;
-  const changesProfile = changesEndpoint || displayName !== profile.presentation.displayName;
+  const changesProfile = changesEndpoint || displayName !== saved.displayName;
   if (changesProfile) {
     const affected = changesEndpoint ? customGatewayReferences(id) : [];
     const detail = affected.length > 0 ? ` Known local references: ${affected.join(', ')}.` : '';
@@ -12051,8 +12235,8 @@ async function pricingSources(): Promise<Array<{ providerId?: string; url: strin
   // group (group_ratio); keys are NOT sent to third-party pricingSources. Roam = weroam, Unode = unodetech.
   const roamKeyName = connectionProfile('roam', effectiveConnectionRegistry)?.apiKeySecretName;
   const unodeKeyName = connectionProfile('unode', effectiveConnectionRegistry)?.apiKeySecretName;
-  const roamKey = roamKeyName ? await secrets.get(roamKeyName) : undefined;
-  const unodeKey = unodeKeyName ? await secrets.get(unodeKeyName) : undefined;
+  const roamKey = roamKeyName ? await readStoredModelCredential(roamKeyName) : undefined;
+  const unodeKey = unodeKeyName ? await readStoredModelCredential(unodeKeyName) : undefined;
   return [
     { providerId: 'roam', url: roamBase, apiKey: roamKey, group: priceGroupFor('roam') },
     { providerId: 'unode', url: unodeBase, apiKey: unodeKey, group: priceGroupFor('unode') },
@@ -12236,10 +12420,10 @@ async function refreshPrices(opts: {
       const revisionAtStart = providerId ? effectiveConnectionRegistry.connectionProfile(providerId)?.revision : undefined;
       // Sources were collected before consent. A key or profile can change while the approval is visible.
       const liveSourceCurrent = async () => {
-        if (providerId !== 'unode') return true;
+        if (providerId !== 'unode' && providerId !== 'roam') return true;
         const profile = effectiveConnectionRegistry.connectionProfile(providerId);
         return profile?.revision === revisionAtStart && providerEndpoint(providerId) === url
-          && !!profile?.apiKeySecretName && await secrets.get(profile.apiKeySecretName) === apiKey
+          && !!profile?.apiKeySecretName && (await readStoredModelCredential(profile.apiKeySecretName)) === apiKey
           && spendHost?.accountPrices.generation(providerId) === generationAtStart;
       };
       if (!await liveSourceCurrent()) continue;
@@ -12490,7 +12674,7 @@ function wireEvents(): void {
   };
 
   sessionManager.on('session.created', () => {
-    SettingsPanel.refreshProvidersCurrent();
+    SettingsPanel.refreshProvidersCurrent(true);
     teamRosterRevision++;
     SettingsPanel.refreshTeamCurrent();
     if (orchestrationProgress.refreshNames()) publishDelegationProgress();
@@ -12502,7 +12686,7 @@ function wireEvents(): void {
     scheduleTeamRulesOnRosterChange();
   });
   sessionManager.on('session.removed', (e) => {
-    SettingsPanel.refreshProvidersCurrent();
+    SettingsPanel.refreshProvidersCurrent(true);
     // v0.9.99: a message to a removed agent that is still being prepared is never submitted.
     userRequestPreparations.cancel(e.sessionId);
     // v0.9.101 (H2a): a removed coordinator's waiting work ends; a later grant on its items starts nothing.
@@ -14074,9 +14258,10 @@ function registerCommands(context: vscode.ExtensionContext, reportProblem: Repor
         ? target
         : typeof target?.agentId === 'string' ? target.agentId : undefined;
       const focus = typeof target === 'object' && (target?.focus === 'smart-compaction' || target?.focus === 'instructions') ? target.focus : undefined;
-      if (!agentId) { assertDefaultProviderCanCreateAgents(); }
+      const creation = agentId ? undefined : await connectionForCreation();
+      if (!agentId && !creation) return;
       return AgentBuilderPanel.createOrShow(context.extensionUri, {
-      getViewModel: (id) => agentBuilderViewModel(context.extensionUri, id),
+      getViewModel: (id) => agentBuilderViewModel(context.extensionUri, id, creation?.providerKey),
       listModels: (providerId, baseUrl, discovery) => agentBuilderListModels(providerId, baseUrl, 'Agent Builder model picker', discovery),
       chooseMediaModel: pickMemberMediaModel,
       setNativeImageSwitch: async (on) => { await nativeImageSwitch?.set(on); },
@@ -14117,9 +14302,9 @@ function registerCommands(context: vscode.ExtensionContext, reportProblem: Repor
 
   reg('unode.addMcpServer', () => guard(() => guidedAddMcpServer()));
 
-  reg('unode.addAgent', () => guard(() => {
-    assertDefaultProviderCanCreateAgents();
-    return dialogs.showAddAgentDialog(dialogDeps());
+  reg('unode.addAgent', () => guard(async () => {
+    const creation = await connectionForCreation();
+    if (creation) return dialogs.showAddAgentDialog(dialogDeps({ creation }));
   }));
   // D1 UI: pick a team preset (software crew or a knowledge-work team) and create it.
   /**
@@ -14587,17 +14772,18 @@ function registerCommands(context: vscode.ExtensionContext, reportProblem: Repor
     ));
   }
 
-  async function openSavedTeam(ref: TeamLibraryRef): Promise<AgentConfig[]> {
+  async function openSavedTeam(ref: TeamLibraryRef, offer?: ReturningTeamChoice): Promise<AgentConfig[]> {
     const currentTarget = agentRosterEdits.capture();
-    const entries = await persistence.listSavedTeams();
-    if (entries.length === 0) {
+    const entries = offer ? undefined : await persistence.listSavedTeams();
+    if (entries?.length === 0) {
       void showResultNotice('information', 'No saved teams yet. Open "UnodeAi: Create, Save or Open Team…" to save the current team.');
       return [];
     }
     // Read the name from the file before anything replaces the roster, so the confirmation quotes what the
     // user typed rather than the slug it was filed under.
-    const label = entries.find((entry) => entry.scope === ref.scope && entry.slug === ref.slug)?.label ?? ref.slug;
+    const label = offer?.teamLabel ?? entries?.find((entry) => entry.scope === ref.scope && entry.slug === ref.slug)?.label ?? ref.slug;
     const loaded = await persistence.loadSavedTeamWithTrust(ref);
+    if (offer && (!offer.sourceVersion || loaded?.sourceVersion !== offer.sourceVersion)) throw new SavedTeamOfferChangedError();
     let document = loaded?.document;
     if (!loaded || !document || document.members.length === 0) {
       void showResultNotice('error', 'That saved team could not be read. It is left on disk unchanged.');
@@ -14627,10 +14813,15 @@ function registerCommands(context: vscode.ExtensionContext, reportProblem: Repor
         return preference?.preference === 'deny' ? { ...member, executePreference: 'deny' as const, builtinToolDefaultsRevision: 1 as const } : member;
       }) };
     }
-    if (!currentTarget() || !await persistence.savedTeamSourceMatches(ref, loaded.sourceVersion)) {
+    const sourceCurrent = async () => {
+      const matches = await persistence.savedTeamSourceMatches(ref, loaded.sourceVersion);
+      if (offer && !matches) throw new SavedTeamOfferChangedError();
+      return matches;
+    };
+    if (!currentTarget() || !await sourceCurrent()) {
       void showResultNotice('warning', 'The selected saved team changed. Reopen the picker; no team was loaded.'); return [];
     }
-    if (!await restoreTeamDocument(document, currentTarget, () => persistence.savedTeamSourceMatches(ref, loaded.sourceVersion), ref,
+    if (!await restoreTeamDocument(document, currentTarget, sourceCurrent, ref,
       ref.scope === 'global' || restoreSavedPermissions ? loaded.permissionSource : undefined)) return [];
     const warnings = filterReviewedPermissionWarnings(document.validationWarnings ?? [], loaded.fingerprintMatched, false,
       restoreSavedPermissions && !!loaded.permissionSource);
@@ -14673,7 +14864,7 @@ function registerCommands(context: vscode.ExtensionContext, reportProblem: Repor
     void recordTeamUse(ref);
     return sessionManager.getAll().map((session) => session.config);
   }
-  openSavedTeamForFirstUse = openSavedTeam;
+  openSavedTeamForFirstUse = offer => openSavedTeam(offer.ref, offer);
 
   async function restorePreviousTeam(): Promise<AgentConfig[]> {
     const automatic = (await persistence.listSavedTeams()).filter((entry) => entry.automatic);
@@ -14698,16 +14889,17 @@ function registerCommands(context: vscode.ExtensionContext, reportProblem: Repor
     if (action.action === 'restore') {
       return restorePreviousTeam();
     }
+    const creation = await connectionForCreation();
+    if (!creation) return [];
     // Stage the complete preset before the same guarded transaction used by saved-team loading.
     const result = await dialogs.createTeamFromPreset({
-      ...dialogDeps(),
+      ...dialogDeps({ creation }),
       captureRosterTarget: () => agentRosterEdits.capture(),
       replacePresetTeam: restoreTeamDocument,
       listSavedTeams: () => persistence.listSavedTeams(),
       openSavedTeam,
       saveCurrentTeam,
       restorePreviousTeam,
-      assertCanCreateTeam: assertDefaultProviderCanCreateAgents,
     }, action);
     if (result.length && context.extensionMode !== vscode.ExtensionMode.Test) {
       void syncTeamRulesOnRosterChange();
@@ -14719,11 +14911,14 @@ function registerCommands(context: vscode.ExtensionContext, reportProblem: Repor
   reg('unode.openSavedTeam', () => guard(createOrLoadTeam));
   reg('unode.createTeamPreset', () => guard(createOrLoadTeam));
   reg('unode.createDefaultTeam', (options?: unknown) => guard(async () => {
-    assertDefaultProviderCanCreateAgents();
+    const fixture = isE2EFixtureRequest(extensionContext?.extensionMode, options);
+    const creation = fixture ? { providerKey: 'unode' } : await connectionForCreation();
+    if (!creation) return [];
     const result = await dialogs.createDefaultTeam(dialogDeps({
-      suppressInteractivePostCreatePrompts: isE2EFixtureRequest(extensionContext?.extensionMode, options),
-      skipExistingTeamWarning: isE2EFixtureRequest(extensionContext?.extensionMode, options),
-      useDefaultConnection: isE2EFixtureRequest(extensionContext?.extensionMode, options),
+      creation,
+      suppressInteractivePostCreatePrompts: fixture,
+      skipExistingTeamWarning: fixture,
+      useDefaultConnection: fixture,
     }));
     // Prompt for team rules on real user-driven creation only — never in headless e2e (a modal
     // would break the test), and don't block/alter the command's return value (the created agents).
@@ -14750,7 +14945,12 @@ function registerCommands(context: vscode.ExtensionContext, reportProblem: Repor
       }
       return solo.config; // Solo is the first/only agent — stay on it
     }
-    const config = await dialogs.createSoloAgent(dialogDeps());
+    let config = solo?.config;
+    if (!config) {
+      const creation = await connectionForCreation();
+      if (!creation) return undefined;
+      config = await dialogs.createSoloAgent(dialogDeps({ creation }));
+    }
     if (!config) { return undefined; } // user cancelled
     teamViewProvider?.refresh();
     chatViewProvider?.refresh();
@@ -15136,7 +15336,7 @@ function registerCommands(context: vscode.ExtensionContext, reportProblem: Repor
 
   reg('unode.openDocumentSettings', () => vscode.commands.executeCommand('unode.openSettings', 'more'));
   regPassive('unode.reportProblem', () => reportProblem.showLastFailure());
-  regImmediate('unode.openSettings', (tab?: unknown) => {
+  regImmediate('unode.openSettings', (tab?: unknown, providerId?: unknown) => {
     const testProvider = (provider: ProviderStatus, expectedKey?: string) =>
       testProviderConnection(provider, facts => reportProblem.bindFailure(reportProblemFields(facts)), expectedKey);
     SettingsPanel.createOrShow(context.extensionUri, {
@@ -15173,7 +15373,7 @@ function registerCommands(context: vscode.ExtensionContext, reportProblem: Repor
       promptAndStoreSecret: (secretName, displayName) => dialogs.promptAndStoreProviderKey(dialogDeps(), secretName, displayName),
       addCustomGateway: () => runGatewayCardAction(async () => {
         let incomplete: ReadonlySet<string> = new Set();
-        const id = await addCustomGateway(steps => { incomplete = steps; });
+        const id = await addCustomGateway({ onFollowUpIncomplete: steps => { incomplete = steps; } });
         return id ? gatewayFollowUpResult({ kind: 'ok', text: 'Gateway added.', refresh: true }, incomplete) : CANCELLED_PROVIDER_ACTION;
       }),
       getProviderKey: provider => saveBuiltInProviderKey(provider, testProvider, true),
@@ -15315,12 +15515,15 @@ function registerCommands(context: vscode.ExtensionContext, reportProblem: Repor
       listModels: (providerId, baseUrl) => agentBuilderListModels(providerId, baseUrl, 'Settings Smart picker'),
       // Host-only billing lookup, scoped to providers that advertise these endpoints. Only quota status and numbers cross to the view.
       getMetadataRedirect: (connectionId) => metadataRedirectSlots.get(connectionId),
-      getProviderBalance: async (providerId: string) => {
+      getBalanceKey: async (providerId) => {
         const connectionId = connectionIdForProviderId(providerId, effectiveConnectionRegistry);
         const provider = connectionId ? connectionProfile(connectionId, effectiveConnectionRegistry) : undefined;
         if (!provider || !provider.presentation.balanceAvailable || !provider.apiKeySecretName) { return undefined; }
-        const apiKey = await secrets.get(provider.apiKeySecretName);
+        return secrets.get(provider.apiKeySecretName);
+      },
+      getProviderBalance: async (providerId, apiKey) => {
         if (!apiKey) { return undefined; }
+        const connectionId = connectionIdForProviderId(providerId, effectiveConnectionRegistry);
         const base = providerEndpoint(providerId);
         if (!base) { return undefined; }
         // Same rule as the price refresh: a balance lookup rides on an approved host, it never opens one.
@@ -15341,6 +15544,11 @@ function registerCommands(context: vscode.ExtensionContext, reportProblem: Repor
       },
       getUnodeKey: () => getUnodeKey(),
       getDefaultProvider: resolveDefaultProvider,
+      environmentKeyAvailable: providerId => {
+        const id = connectionIdForProviderId(providerId, effectiveConnectionRegistry);
+        const name = id && connectionProfile(id, effectiveConnectionRegistry)?.apiKeySecretName;
+        return !!(name && environmentValue(process.env, name, process.platform));
+      },
       setDefaultProvider: (providerId, expected) => saveDefaultProvider(providerId, undefined, expected),
       logProviderActionError: error => outputChannel.error(`Settings Providers action failed: ${String(error)}`),
       // v0.9.89 Settings → Spend: host-validated, User Settings only, no secret in the view model.
@@ -15369,7 +15577,8 @@ function registerCommands(context: vscode.ExtensionContext, reportProblem: Repor
           case 'openSpend': await vscode.commands.executeCommand('unode.openSpend'); return;
         }
       },
-    }, tab === 'account' ? 'account' : tab === 'spend' ? 'spend' : tab === 'more' ? 'more' : 'providers', tab === 'voice');
+    }, tab === 'account' ? 'account' : tab === 'spend' ? 'spend' : tab === 'more' ? 'more' : 'providers', tab === 'voice',
+    tab === 'providers' && typeof providerId === 'string' ? providerId : undefined);
     // Opening the product panel must not depend on a best-effort write to the editor's User Settings.
     // Cursor rejects configuration updates while settings.json has an error/warning; awaiting this repair
     // before createOrShow made the command visibly do nothing. The panel is already open now, and the repair
@@ -15739,7 +15948,7 @@ function readInstallCohort(context: vscode.ExtensionContext): Promise<InstallCoh
 async function settleFirstUsePresentation(context: vscode.ExtensionContext, rosterRestored: boolean): Promise<void> {
   const cohort = await (installCohort ?? Promise.resolve<InstallCohort>('unknown'));
   const entries = await persistence.listSavedTeams().catch(() => []);
-  const root = workspaceRoot();
+  const root = firstWorkspaceRoot();
   const returning = isReturningUser(cohort, {
     savedTeams: entries.some((entry) => !entry.automatic),
     automaticSnapshots: entries.some((entry) => entry.automatic),
@@ -15755,7 +15964,7 @@ async function settleFirstUsePresentation(context: vscode.ExtensionContext, rost
   outputChannel.info(`[first-use] install cohort ${cohort}; returning user ${returning}; reveal ${decision}.`);
   if (decision === 'none') return;
   await context.globalState.update(FIRST_USE_REVEAL_HANDLED_KEY, true);
-  if (decision !== 'reveal') return;
+  if (decision !== 'reveal' || !configuredSetting('workbench.autoOpen', true)) return;
   try {
     // The Workbench, in the editor area (the Owner, 2026-11-18); the focus stays where the person has it.
     openFirstUseWorkbench(true);
@@ -15788,7 +15997,7 @@ async function recordTeamUse(ref: TeamLibraryRef): Promise<void> {
 }
 
 async function currentReturningTeamChoice(): Promise<ReturningTeamChoice | undefined> {
-  const entries = await persistence.listSavedTeams();
+  const entries = await persistence.listSavedTeams({ includeSourceVersion: true });
   return returningTeamChoice(entries, [
     parseTeamUseRecord(rootWorkspaceState.get<unknown>(TEAM_LAST_USED_KEY)),
     parseTeamUseRecord(extensionContext?.globalState.get<unknown>(TEAM_LAST_USED_KEY)),
@@ -15878,21 +16087,35 @@ async function firstUseClaudeEnvironment(): Promise<NodeJS.ProcessEnv> {
   }
 }
 
-/** CLIs found on this computer without starting them, for a person who has not chosen a connection. */
-function detectedFirstUseClis(): FirstUseCli[] {
+function firstUseCliAvailable(cli: FirstUseCli): boolean {
+  try {
+    const executable = cli === 'claude-cli' ? currentClaudeLaunch().executable : configuredCodexCliPath();
+    return !!executable && existsSync(executable);
+  } catch {
+    return false;
+  }
+}
+
+/** Refresh the shared CLI presence used for defaults and first-use options, without launching a program. */
+function refreshDefaultClis(): FirstUseCli[] {
   const found: FirstUseCli[] = [];
-  try { currentClaudeLaunch(); found.push('claude-cli'); } catch { /* not found */ }
+  const claudePath = configuredSetting<string>('claudeCliPath', '').trim();
+  if (firstUseCliAvailable('claude-cli') || (!claudePath && discoverClaudeCliCandidates(process.env).length > 0)) found.push('claude-cli');
   try {
     const configured = configuredCodexCliPath();
     if (configured ? existsSync(configured) : discoverCodexCliCandidates(process.env).length > 0) found.push('codex-cli');
   } catch { /* not found */ }
+  defaultClis = found;
   return found;
 }
 
 function firstUseReadinessProbes(): FirstUseReadinessProbes {
   return {
     profile: (connectionId) => connectionProfile(connectionId, effectiveConnectionRegistry),
-    hasSecret: async (secretName) => !!(await secrets.get(secretName)),
+    keySource: async (secretName) => {
+      if (await secrets.get(secretName)) return 'saved';
+      if (environmentValue(process.env, secretName, process.platform)) return 'environment';
+    },
     codexPreflight: async () => {
       const program = configuredCodexCliPath();
       if (program && isPosixCodexNpmEntry(program)) {
@@ -15902,15 +16125,9 @@ function firstUseReadinessProbes(): FirstUseReadinessProbes {
       return verifyCodexCli(program, process.env);
     },
     claudeCheck: checkClaudeCliForFirstUse,
-    detectedClis: detectedFirstUseClis,
-    configuredKeyConnections: async () => {
-      const found: string[] = [];
-      for (const profile of effectiveConnectionRegistry.profiles) {
-        if (profile.availability !== 'available' || profile.authKind !== 'api-key' || !profile.apiKeySecretName) continue;
-        if (await secrets.get(profile.apiKeySecretName)) found.push(profile.id);
-      }
-      return found;
-    },
+    detectedClis: refreshDefaultClis,
+    cliAvailable: firstUseCliAvailable,
+    configuredKeyConnections: async () => [...(await readConnectionKeySources()).keys()],
   };
 }
 
@@ -15977,8 +16194,8 @@ function saveDefaultProvider(
       if (profile?.availability !== 'available' || profile.id !== expected.connectionId || profile.revision !== expected.revision) {
         return 'stale' as const;
       }
-      const current = configuredSetting('defaultProvider', 'unode');
-      if (connectionIdForProviderId(current, effectiveConnectionRegistry) === profile.id) return 'no-change' as const;
+      const current = resolveDefaultProvider(true);
+      if (current !== undefined && connectionIdForProviderId(current, effectiveConnectionRegistry) === profile.id) return 'no-change' as const;
     }
     if (!profile || profile.availability !== 'available') {
       throw new Error(profile?.availabilityMessage ?? 'Unsupported default connection.');
@@ -16088,6 +16305,7 @@ function connectionReadiness(): ReadinessService {
   connectionReadinessService ??= createReadinessService({
     probes: firstUseReadinessProbes,
     storeKey: (secretName) => dialogs.promptAndStoreProviderKey(dialogDeps(), secretName),
+    storeFirstUseKey,
     unodeOnboarding: getUnodeKey,
     chooseCli: chooseCliExecutable,
     openLoginTerminal: openCliLoginTerminal,
@@ -16126,6 +16344,11 @@ async function chooseTeamRoleModel(connectionId: string): Promise<string | undef
  * consent questions and every later permission stay as they are. Returns the members actually created.
  */
 async function createTeamOnConnection(preset: 'starter' | 'solo', choice: SetupGuideCreationChoice): Promise<AgentConfig[]> {
+  if (!choice.connectionId || !connectionProfile(choice.connectionId, effectiveConnectionRegistry)) {
+    const creation = await connectionForCreation();
+    if (!creation) return [];
+    choice = { connectionId: connectionIdForProviderId(creation.providerKey, effectiveConnectionRegistry)! };
+  }
   const roles = preset === 'starter' ? TEAM_PRESETS.starter.roles : ['solo' as const];
   const created = await dialogs.instantiateTeam({
     ...dialogDeps({ suppressInteractivePostCreatePrompts: true }),
@@ -16153,32 +16376,39 @@ const SETUP_GUIDE_CLI_STATUS_NONE = 'No program found. Use Choose program.';
 
 /**
  * v0.9.106 (setup guide, design §3): what the guide shows, read without starting a program or making a request: the
- * key-presence booleans of the Settings snapshot, the CLI program UnodeAi finds and what was last measured about it,
+ * key sources, the CLI program UnodeAi finds and what was last measured about it,
  * the default connection, the roster and the permissions in effect. Never a key or a raw MCP configuration.
  */
 async function setupGuideSnapshot(): Promise<SetupGuideSnapshot> {
+  await waitForDefaultKeys();
   const settings = await settingsBridge.getSnapshot();
-  const defaultConnectionId = connectionIdForProviderId(resolveDefaultProvider(), effectiveConnectionRegistry) ?? 'unode';
+  const foundClis = refreshDefaultClis();
+  const defaultProvider = resolveDefaultProvider() ?? '';
+  const defaultConnectionId = connectionIdForProviderId(defaultProvider, effectiveConnectionRegistry) ?? defaultProvider;
   const connections = settings.providers.flatMap((provider): SetupGuideConnection[] => {
     const id = provider.connectionId ?? connectionIdForProviderId(provider.providerId, effectiveConnectionRegistry);
     if (!id || provider.availability !== 'available') return [];
     if (provider.authKind === 'claude-cli' || provider.authKind === 'codex-cli') {
       const runtime = cliRuntimeStatus(id);
       const measured = runtime?.version ? `version ${runtime.version}, checked ${String(runtime.checkedAt ?? '').slice(0, 10)}` : 'version not checked yet';
+      const found = foundClis.some(cli => cli === id);
       return [{
-        id, name: provider.name, kind: provider.authKind, configured: !!runtime?.program, hasKey: false, canSetKey: false,
-        status: runtime?.program ? `${runtime.program} (${measured})` : runtime?.problem ?? SETUP_GUIDE_CLI_STATUS_NONE,
+        id, name: provider.name, kind: provider.authKind, configured: !!runtime?.program || found, canSetKey: false,
+        status: runtime?.program ? `${runtime.program} (${measured})`
+          : found ? 'Program found. Version not checked yet.' : runtime?.problem ?? SETUP_GUIDE_CLI_STATUS_NONE,
         ...(runtime?.program ? { program: runtime.program } : {}),
         ...(runtime?.startupFailure ? { startupFailure: runtime.startupFailure, startupFailureAt: runtime.startupFailureAt } : {}),
       }];
     }
     const custom = id.startsWith('custom:');
+    const keySource = connectionsWithKeys.get(id);
     return [{
       id, name: provider.name, kind: custom ? 'custom-gateway' : 'api-key',
-      configured: custom || provider.hasApiKey,
-      hasKey: provider.hasApiKey,
+      configured: custom || keySource !== undefined,
+      keySource,
       canSetKey: !custom && provider.canManageApiKey && !!provider.apiKeySecretName,
-      status: provider.hasApiKey ? 'API key set' : 'No API key',
+      status: keySource === 'saved' ? 'API key set'
+        : keySource === 'environment' ? 'API key from your environment' : 'No API key',
     }];
   });
   const configSettings = vscode.workspace.getConfiguration('unode');
@@ -16189,7 +16419,7 @@ async function setupGuideSnapshot(): Promise<SetupGuideSnapshot> {
   return {
     connections,
     defaultConnectionId,
-    defaultExplicit: isUserExplicitAuthoritySetting(vscode.workspace.getConfiguration('unode'), 'defaultProvider'),
+    defaultExplicit: resolveDefaultProvider(true) !== undefined,
     agents: sessionManager.getAll().map((session) => {
       const config = session.config;
       const policy = policyRead ? agentAutonomyPolicy(config) : undefined;
@@ -16258,23 +16488,65 @@ function setupGuideHost(): SetupGuideHost {
     testConnection,
     setDefault: setDefaultConnection,
     createTeam: async (preset, choice) => (await createTeamOnConnection(preset, choice)).map((member) => ({ name: member.name, role: member.role })),
-    configureRoles: choice => chooseTeamConnections(dialogs.teamConnectionForm(TEAM_PRESETS.starter.roles,
-      legacyProviderIdForConnectionId(choice.connectionId, effectiveConnectionRegistry) ?? resolveDefaultProvider(), effectiveConnectionRegistry, choice),
-      'Use these choices', agentRosterEdits.capture(), chooseTeamRoleModel),
+    configureRoles: async choice => {
+      const current = agentRosterEdits.capture();
+      const providerKey = legacyProviderIdForConnectionId(choice.connectionId, effectiveConnectionRegistry)
+        ?? (await connectionForCreation(current))?.providerKey;
+      if (!providerKey || !current()) return undefined;
+      return chooseTeamConnections(dialogs.teamConnectionForm(TEAM_PRESETS.starter.roles, providerKey,
+        effectiveConnectionRegistry, choice.connectionId ? choice : undefined), 'Use these choices', current, chooseTeamRoleModel);
+    },
     run: async (command, ...args) => vscode.commands.executeCommand(command, ...args),
     log: (line) => outputChannel.info(line),
   };
 }
 
-function firstUseDeps(): FirstUseControllerDeps {
+async function firstUseConnectionOptions(preferred?: string): Promise<FirstUseConnectionOption[]> {
+  const found = new Set<string>(refreshDefaultClis());
+  const keySources = await readConnectionKeySources();
+  const ids = new Set([...(preferred ? [preferred] : []), ...keySources.keys(), 'claude-cli', 'codex-cli', 'unode', 'roam', 'openrouter']);
+  const options: FirstUseConnectionOption[] = [];
+  for (const id of ids) {
+    const profile = connectionProfile(id, effectiveConnectionRegistry);
+    if (!profile || profile.availability !== 'available') continue;
+    options.push({
+      id,
+      label: id === 'claude-cli' ? 'Claude Code' : id === 'codex-cli' ? 'Codex' : profile.presentation.displayName,
+      status: found.has(id) ? 'found' : keySources.get(id),
+      preferred: id === preferred,
+      ...(profile.presentation.setup?.kind === 'cli' ? { installCommand: profile.presentation.setup.installCommand } : {}),
+      website: id === 'unode' || id === 'roam',
+    });
+  }
+  return options;
+}
+
+async function openFirstUseProviderPage(connectionId: string, page: FirstUseProviderPage): Promise<void> {
+  const url = connectionId === 'unode'
+    ? UNODE_ONBOARDING_URLS[page === 'signup' ? 'register' : page === 'create-key' ? 'createKey' : 'topUp']
+    : connectionId === 'roam' && page === 'signup'
+      ? connectionProfile('roam', effectiveConnectionRegistry)?.presentation.signupUrl
+      : undefined;
+  if (url) await vscode.env.openExternal(vscode.Uri.parse(url));
+}
+
+/** Every key entered during first use is saved without a request to its provider. */
+function storeFirstUseKey(secretName: string): Promise<boolean> {
+  return dialogs.promptAndStoreProviderKey(dialogDeps({ localKeySave: true }), secretName);
+}
+
+function firstUseDeps(profileState: vscode.Memento): FirstUseControllerDeps {
   return {
     state: rootWorkspaceState,
+    folderless: !firstWorkspaceRoot(),
     listAgents: () => sessionManager.getAll().map((session) => ({ id: session.config.id, role: session.config.role })),
-    defaultConnectionId: () => connectionIdForProviderId(resolveDefaultProvider(), effectiveConnectionRegistry) ?? 'unode',
-    defaultExplicit: () => {
-      return isUserExplicitAuthoritySetting(vscode.workspace.getConfiguration('unode'), 'defaultProvider');
+    defaultConnectionId: () => {
+      const provider = resolveDefaultProvider();
+      return provider === undefined ? 'unode' : connectionIdForProviderId(provider, effectiveConnectionRegistry) ?? provider;
     },
-    connectionLabel: (connectionId) => connectionProfile(connectionId, effectiveConnectionRegistry)?.presentation.displayName,
+    defaultExplicit: () => resolveDefaultProvider(true) !== undefined,
+    connectionLabel: (connectionId) => connectionId === 'claude-cli' ? 'Claude Code' : connectionId === 'codex-cli' ? 'Codex'
+      : connectionProfile(connectionId, effectiveConnectionRegistry)?.presentation.displayName,
     connectionAdvisory: (connectionId) => cliRuntimeStatus(connectionId)?.startupFailure,
     readiness: (input) => connectionReadiness().check(input),
     chooseConnection: async (current) => {
@@ -16288,6 +16560,15 @@ function firstUseDeps(): FirstUseControllerDeps {
       return picked?.connectionId;
     },
     chooseModel: chooseModelForConnection,
+    connectionOptions: firstUseConnectionOptions,
+    addGateway: () => addCustomGateway({ firstUse: true }),
+    openProviderPage: openFirstUseProviderPage,
+    pasteKey: async (id) => {
+      const profile = connectionProfile(id, effectiveConnectionRegistry);
+      return !!profile?.apiKeySecretName && storeFirstUseKey(profile.apiKeySecretName);
+    },
+    readyStripSeen: () => profileState.get('unode.firstUseReadySeen') === true,
+    markReadyStripSeen: () => profileState.update('unode.firstUseReadySeen', true),
     runRepair: (action) => connectionReadiness().runFirstUseRepair(action),
     createTeam: createFirstUseTeam,
     createSolo: createFirstUseSolo,
@@ -16296,14 +16577,15 @@ function firstUseDeps(): FirstUseControllerDeps {
     selectAgent: (agentId) => chatViewProvider.selectAgent(agentId),
     insertIntoComposer: (agentId, text) => { chatViewProvider.insertIntoComposer(agentId, text); },
     openCustomTeam: async () => { await vscode.commands.executeCommand('unode.createTeamPreset'); },
-    returningOffer: async () => {
-      const choice = await currentReturningTeamChoice();
-      return choice ? { label: choice.label, detail: choice.detail } : undefined;
-    },
-    loadReturningTeam: async () => {
-      const choice = await currentReturningTeamChoice();
-      if (!choice || !openSavedTeamForFirstUse) return;
-      await openSavedTeamForFirstUse(choice.ref);
+    returningOffer: currentReturningTeamChoice,
+    loadReturningTeam: async (choice) => {
+      if (!openSavedTeamForFirstUse) return;
+      try {
+        await openSavedTeamForFirstUse(choice);
+      } catch (error) {
+        if (error instanceof SavedTeamOfferChangedError) return 'changed';
+        throw error;
+      }
       teamViewProvider?.refresh();
     },
     openOtherSavedTeams: async () => { await vscode.commands.executeCommand('unode.openSavedTeam'); },
@@ -16376,6 +16658,18 @@ async function saveBuiltInProviderKey(
   return savedProviderTest(await test(provider, savedKey));
 }
 
+function removedProviderKeyNotice(secretName: string): string | undefined {
+  const registry = effectiveConnectionRegistry;
+  const profile = registry.profiles.find(profile => !profile.id.startsWith('custom:') && profile.apiKeySecretName === secretName);
+  if (!profile) return;
+  const members = connectionCredentialMembers(profile.id, registry);
+  const hasEnvironmentKey = (configured?: NodeJS.ProcessEnv) =>
+    !!environmentValue(mergeEnvironment(process.platform, process.env, configured), secretName, process.platform);
+  if (members.length ? members.some(({ session }) => hasEnvironmentKey(session.config.env)) : hasEnvironmentKey()) {
+    return `Key removed. UnodeAi now uses ${secretName} from your environment.`;
+  }
+}
+
 async function removeBuiltInProviderKey(provider: ProviderStatus): Promise<ProviderActionOutcome> {
   const profile = currentProviderCardProfile(provider);
   const secretName = profile?.apiKeySecretName;
@@ -16387,7 +16681,7 @@ async function removeBuiltInProviderKey(provider: ProviderStatus): Promise<Provi
     if (!currentProviderCardProfile(provider) || await secrets.get(secretName) !== key) return STALE_PROVIDER_ACTION;
     await settingsBridge.deleteApiKey(secretName);
     invalidateCredentialDerivedData(secretName, profile.id);
-    return { kind: 'ok', text: 'Key removed.', refresh: true };
+    return { kind: 'ok', text: removedProviderKeyNotice(secretName) ?? 'Key removed.', refresh: true };
   });
 }
 
@@ -16447,16 +16741,21 @@ function queueProviderKeyUpdate<T>(update: () => Promise<T>): Promise<T> {
   return result;
 }
 
-function providerKeyFollowUpPorts() {
+async function handleFirstUseKeySaved(secretName: string, connectionId?: string): Promise<void> {
+  invalidateCredentialDerivedData(secretName, connectionId);
+  SetupGuidePanel.refreshCurrent();
+}
+
+function providerKeyFollowUpPorts(localOnly = false) {
   return {
     promptForPriceMultiplier: (connectionId: string) => writeConnectionPriceCoefficient(connectionId, 1),
-    onCredentialChanged: handleCredentialChanged,
+    onCredentialChanged: localOnly ? handleFirstUseKeySaved : handleCredentialChanged,
   };
 }
 
 /** The ordinary provider-key write boundary; migration and fixtures stay silent. */
-async function persistUserInitiatedProviderKey(input: StoredUserProviderKey): Promise<void> {
-  await queueProviderKeyUpdate(() => storeUserInitiatedProviderKey({ ...input, ...providerKeyFollowUpPorts() }));
+async function persistUserInitiatedProviderKey(input: StoredUserProviderKey, localOnly = false): Promise<void> {
+  await queueProviderKeyUpdate(() => storeUserInitiatedProviderKey({ ...input, ...providerKeyFollowUpPorts(localOnly) }));
 }
 
 function reportCommittedGatewayFollowUpFailure(step: string): void {
@@ -16509,7 +16808,9 @@ function teamSaveIconUri(): vscode.Uri | undefined {
 }
 
 function dialogDeps(
-  options: Pick<DialogDeps, 'suppressInteractivePostCreatePrompts' | 'skipExistingTeamWarning' | 'useDefaultConnection'> = {},
+  options: Pick<DialogDeps, 'suppressInteractivePostCreatePrompts' | 'skipExistingTeamWarning' | 'useDefaultConnection'> & {
+    localKeySave?: boolean; creation?: { providerKey: string; picked?: true };
+  } = {},
   keyGuard?: ProviderKeyPromptGuard,
 ): DialogDeps {
   return {
@@ -16523,6 +16824,7 @@ function dialogDeps(
     pricing: getPricing(),
     output: outputChannel,
     commandPolicy, projectCommandApprovals, reloadCommandPolicy, refreshPrices, ensureModelPickerConsent,
+    removedProviderKeyNotice,
     storeUserInitiatedProviderKey: (secretName, value, connectionId) => persistUserInitiatedProviderKey({
       secretName,
       value,
@@ -16532,14 +16834,14 @@ function dialogDeps(
         await secrets.set(secretName, value);
         keyGuard?.onStored(value);
       },
-    }),
+    }, options.localKeySave),
     defaultBackendKind: (config) => defaultBackendKind(config, effectiveConnectionRegistry),
-    defaultProvider: resolveDefaultProvider,
+    defaultProvider: () => options.creation?.providerKey ?? resolveDefaultProvider() ?? '',
     connectionResolver: effectiveConnectionRegistry,
     currentConnectionResolver: () => effectiveConnectionRegistry,
     chooseTeamConnections: options.useDefaultConnection || options.suppressInteractivePostCreatePrompts ? undefined : (roles, providerKey) =>
       chooseTeamConnections(dialogs.teamConnectionForm(roles, providerKey, effectiveConnectionRegistry), 'Create team', agentRosterEdits.capture(), chooseTeamRoleModel),
-    chooseConnection: options.useDefaultConnection ? undefined : (items, title) => vscode.window.showQuickPick(items, {
+    chooseConnection: options.useDefaultConnection || options.creation?.picked ? undefined : (items, title) => vscode.window.showQuickPick(items, {
       title,
       placeHolder: 'Select connection and billing path',
       matchOnDescription: true,
@@ -16718,7 +17020,7 @@ async function saveCompactionProfileTable(
   return { ok: true, message: 'Saved the team work-profile table in .unode/team.json. Smart agents use it from their next turn.' };
 }
 
-async function agentBuilderViewModel(extensionUri: vscode.Uri, agentId?: string): Promise<AgentBuilderViewModel> {
+async function agentBuilderViewModel(extensionUri: vscode.Uri, agentId?: string, creationProvider?: string): Promise<AgentBuilderViewModel> {
   const catalog = await loadMarketplaceCatalog(extensionUri);
   const agent = agentId ? sessionManager.get(agentId)?.config : undefined;
   const subagentsForcedOff = !!agent && (await persistence.loadTeamConfig())?.members.some(
@@ -16733,17 +17035,12 @@ async function agentBuilderViewModel(extensionUri: vscode.Uri, agentId?: string)
       isTrusted: vscode.workspace.isTrusted,
     }).issues
     : [];
-  const tiers = resolveModelTiers(
-    configuredSetting<Partial<Record<ModelTier, Record<string, string>>>>('modelTiers', {})
-  );
-  // The provider the user actually chose in the Setup Guide or Providers — NOT a hardcoded one. This was the
-  // exact bug `resolveDefaultProvider`'s doc-comment warns about ("MUST be the single read site"): the Agent
-  // Builder was the read site that got missed, so it pinned every role to 'roam' regardless. A user who set
-  // up on Unode or Claude Headless got a Roam agent the moment they picked a role.
-  const defaultProviderId = resolveDefaultProvider();
-  const defaultConnectionId = connectionIdForProviderId(defaultProviderId, effectiveConnectionRegistry) ?? 'unode';
+  const defaultProviderId = creationProvider ?? resolveDefaultProvider() ?? '';
+  const defaultConnectionId = connectionIdForProviderId(defaultProviderId ?? '', effectiveConnectionRegistry) ?? '';
   const defaultProfile = connectionProfile(defaultConnectionId, effectiveConnectionRegistry);
   const defaultCatalogModels = staticCatalogModels(defaultConnectionId);
+  const customTierModel = defaultProfile?.id.startsWith('custom:') ? modelForTier('standard', defaultProviderId,
+    resolveModelTiers(configuredSetting<Partial<Record<ModelTier, Record<string, string>>>>('modelTiers', {}))) : undefined;
   const roles = Object.entries(ROLE_TEMPLATES).map(([id, template]) => ({
     id,
     name: template.name,
@@ -16757,15 +17054,10 @@ async function agentBuilderViewModel(extensionUri: vscode.Uri, agentId?: string)
     tier: template.tier,
     commandToolDefaults: { deniedTools: template.deniedTools ?? [] },
     providerId: defaultProviderId,
-    // Fall back through the default provider's own catalog before the built-in Roam model, so a role on a
-    // provider that has no mapping still opens on a model that provider can actually serve.
-    model: (defaultProfile?.id.startsWith('custom:') ? undefined : modelForRole(template, defaultProviderId))
-      ?? modelForTier('standard', defaultProviderId, tiers)
-      ?? (defaultConnectionId === 'codex-cli'
-        ? cachedCodexAccountModels().find((candidate) => candidate.isDefault)?.id
-        : undefined)
+    model: (defaultProfile && !defaultProfile.id.startsWith('custom:') && defaultProviderId ? modelForRole(template, defaultProviderId) : undefined)
+      ?? customTierModel
       ?? defaultCatalogModels[0]?.id
-      ?? template.model,
+      ?? '',
   }));
   const providers = effectiveConnectionRegistry.profiles.flatMap((profile) => {
     const id = legacyProviderIdForConnectionId(profile.id, effectiveConnectionRegistry);
@@ -16843,6 +17135,7 @@ async function agentBuilderViewModel(extensionUri: vscode.Uri, agentId?: string)
     nativeImageUnavailable: nativeImageSwitch?.on() ? undefined : nativeImageOfferReason(),
     nativeImageSwitchOn: nativeImageSwitch?.on() === true,
     defaultProviderId,
+    defaultModel: customTierModel,
     agent: agent ? {
       id: agent.id,
       name: agent.name,
@@ -17422,10 +17715,10 @@ function spendSettingsView() {
           : { state: 'proposed' as const }
       : decision?.mode === 'ignore-project' ? { state: 'ignored' as const } : { state: 'none' as const };
   const priceSources: string[] = [];
-  for (const connectionId of ['unode', 'roam']) {
+  for (const connectionId of ['unode', 'roam'] as const) {
     const snapshot = spendHost?.accountPrices.snapshot(connectionId);
     if (!snapshot) continue;
-    const name = connectionId === 'unode' ? 'Unode' : 'Roam';
+    const name = referenceProviderDisplayName(connectionId);
     priceSources.push(`${name}: account price list loaded ${snapshot.capturedAt.slice(0, 16).replace('T', ' ')} UTC${snapshot.fresh ? '' : ' (stale; display only until refreshed)'}.`);
   }
   return {
@@ -17954,14 +18247,18 @@ async function handleMarketplaceInstall(
     // No cwd: the runtime resolves the working root per session — don't pin it onto the installed config.
     // v0.9.105 (S3): the default connection and that connection's model for the role, with the template's own
     // per-provider override, resolved as Add Agent resolves them; no longer always Roam.
+    const creation = await connectionForCreation(rosterCurrent);
+    if (!creation) return { ok: false, message: 'No agent was added.' };
     const installDeps = dialogDeps();
     const shippedTemplate = entry.roleTemplateKey && Object.hasOwn(ROLE_TEMPLATES, entry.roleTemplateKey)
       ? ROLE_TEMPLATES[entry.roleTemplateKey] : undefined;
-    const connection = dialogs.newAgentConnection(installDeps, resolveDefaultProvider(), shippedTemplate ?? { tier: entry.tier, model: entry.model });
+    const connection = dialogs.newAgentConnection(installDeps, creation.providerKey, shippedTemplate ?? { tier: entry.tier, model: entry.model });
+    const model = connection.model || await chooseModelForConnection(connection.selection.connectionId);
+    if (!model || !rosterCurrent()) return { ok: false, message: 'No agent was added.' };
     const config = toAgentConfig(entry, {
       name: dialogs.uniqueAgentName(installDeps, entry.name),
       provider: connection.selection.provider,
-      model: connection.model,
+      model,
     });
     dialogs.applyNewAgentConnection(config, connection.selection, installDeps);
     // A marketplace entry ships a preferred icon like a role template does, and lands in a roster that
@@ -18654,7 +18951,7 @@ async function migrateLegacySingletonCustomGateways(): Promise<void> {
       await persistence.updateTeamConfig((current) => ({ ...current!, members: migrated }), teamConfig.members);
     }
     await persistence.saveAgents(migrated);
-    const configuredDefault = makeConfigStore().get<string>('defaultProvider', 'unode').trim().toLowerCase();
+    const configuredDefault = resolveDefaultProvider(true)?.trim().toLowerCase();
     if (configuredDefault === LEGACY_CUSTOM_PROVIDER_ID && state.plan.entries.length === 1) {
       await makeConfigStore().update('defaultProvider', state.plan.entries[0].connectionId);
     } else if (configuredDefault === LEGACY_CUSTOM_PROVIDER_ID) {

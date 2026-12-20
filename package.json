@@ -1,8 +1,8 @@
 {
   "name": "unodeai",
   "displayName": "UnodeAi — Accountable AI Teams",
-  "description": "See what changed, which checks ran, and what the reviewer flagged. Put one AI model on the work and another on the review in VS Code, Cursor, or Devin Desktop.",
-  "version": "1.0.0",
+  "description": "A team of AI agents in your editor. Give them a task: one does the work, another can review it, and you see what changed and which checks ran. For VS Code, Cursor, and Devin Desktop. Opens its Workbench and sidebar on first use.",
+  "version": "1.0.1",
   "publisher": "unode",
   "license": "MIT",
   "icon": "images/icon.png",
@@ -1064,7 +1064,7 @@
           "type": "string",
           "default": "unode",
           "scope": "application",
-          "description": "Default connection for new agents. It starts as Unode."
+          "description": "Default connection for new agents. When unset, uses the team's connection if available, then an API key (Unode, Roam, OpenRouter, then other services), then Claude Code or Codex."
         },
         "unode.verifyCommand": {
           "type": "string",

@@ -24,8 +24,12 @@ const host = vi.hoisted(() => {
         if (!cache.has(prop)) cache.set(prop, stub(key));
         return cache.get(prop);
       },
-      // A configuration read answers its default; every other call answers another stand-in.
-      apply(_target, _this, args) { return path.endsWith('.get') ? args[1] : stub(`${path}()`); },
+      // The fixture has no explicit settings. Configuration reads answer their supplied defaults.
+      apply(_target, _this, args) {
+        if (path.endsWith('.get')) return args[1];
+        if (path.endsWith('.inspect')) return undefined;
+        return stub(`${path}()`);
+      },
       construct() { return stub(`new ${path}`) as object; },
     });
   }
@@ -86,6 +90,7 @@ import { RootScopedWorkspaceState } from '../RootScopedWorkspaceState';
 import { AgentConfigBuilder } from '../../roles/RoleConfig';
 import { defaultBackendKind } from '../../backend/backendKind';
 import { BUILTIN_CONNECTION_REGISTRY } from '../../routes/ConnectionRegistry';
+import { secretStorageKey } from '../../secrets/secretStorageKey';
 
 // These flow tests run real persistence, sessions, backends and commands, taking about 0.5-3 s each here and
 // several times that on CI. The warm mutation worker keeps Vitest's 5 s default, so the suite's own 30 s budget
@@ -102,7 +107,10 @@ const context = {
   subscriptions: [] as { dispose(): void }[], globalState: memento(), workspaceState: memento(),
   extensionUri: { fsPath: process.cwd() }, extensionPath: process.cwd(), globalStorageUri: { scheme: 'vscode-userdata', fsPath: '/global' },
   storageUri: { fsPath: '/storage' }, logUri: { fsPath: '/log' }, extensionMode: 3, extension: { packageJSON: {}, extensionKind: 2 },
-  secrets: { get: async () => undefined, store: async () => {}, delete: async () => {}, onDidChange: () => ({ dispose() {} }) },
+  secrets: {
+    get: async (key: string) => key === secretStorageKey('UNODE_API_KEY') ? 'synthetic-unode-key' : undefined,
+    store: async () => {}, delete: async () => {}, onDidChange: () => ({ dispose() {} }),
+  },
   asAbsolutePath: (value: string) => value, environmentVariableCollection: { replace() {}, clear() {} },
 };
 
@@ -261,8 +269,8 @@ describe('Hardware Procurement through the registered team picker', () => {
 
       const made = await host.commands.get('unode.createTeamPreset')!() as AgentConfig[] | undefined;
       const expected = ['pm', 'procurement-analyst', 'hardware-technical-analyst', 'financial-analyst', 'contract-analyst', 'solo'];
-      expect(made?.map(agent => agent.roleTemplateKey)).toEqual(expected);
       expect(notices.filter(notice => notice.kind === 'error')).toEqual([]);
+      expect(made?.map(agent => agent.roleTemplateKey)).toEqual(expected);
       const saved = byId(persistedRoster());
       for (const agent of made!) {
         expect(saved.get(agent.id)).toMatchObject({ roleTemplateKey: agent.roleTemplateKey, name: agent.name });

@@ -102,7 +102,7 @@ describe('SettingsPanel Unode Account hub', () => {
     await vi.waitFor(() => expect(state.panel.webview.html).toContain('data-account-state="no-key"'));
 
     const body = state.panel.webview.html.slice(state.panel.webview.html.lastIndexOf('</style>'));
-    expect(body).toContain('No Unode API key configured');
+    expect(body).toContain('No Unode API key saved');
     expect(body).toContain('Connect an API key');
     expect(body).toContain('Create account / sign in');
     expect(body).not.toContain('Connected with an API key.');

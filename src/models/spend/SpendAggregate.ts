@@ -7,6 +7,7 @@
  *  loop divides it exactly once. Nothing reconstructed, partial or API-equivalent carries reminder authority.
  *--------------------------------------------------------------------------------------------*/
 
+import { spendConnectionId } from '../../routes/connectionNames';
 import { parseNanoUsd } from './Money';
 import {
   CostBasis,
@@ -231,7 +232,7 @@ export function aggregateSpend(events: readonly StoredSpendEvent[]): AggregateRe
       usageUnitId,
       requestId: start.requestId,
       agentId: start.agentId,
-      connectionId: start.connectionId,
+      connectionId: spendConnectionId(start.connectionId),
       modelId: start.modelId,
       providerAttempts: start.providerAttempts,
       state,

@@ -20,7 +20,7 @@ it('derives the same live policy rows in the existing Permissions step without s
 it.each(['starter', 'solo'] as const)('stages role choices without any readiness or network action and forwards the right %s rows only on Create', async preset => {
   const snapshot: SetupGuideSnapshot = { defaultConnectionId: 'unode', defaultExplicit: true, agents: [], mcpServers: [],
     connections: ['unode', 'claude-cli', 'codex-cli'].map(id => ({ id, name: id, kind: id === 'unode' ? 'api-key' : id as 'claude-cli' | 'codex-cli',
-      configured: true, hasKey: id === 'unode', canSetKey: id === 'unode', status: 'Configured, not tested here' })),
+      configured: true, keySource: id === 'unode' ? 'saved' : undefined, canSetKey: id === 'unode', status: 'Configured, not tested here' })),
     permissions: { commandSetting: 'none', commandExplicit: true, projectEnabled: false, commandEffective: 'none', writeApproval: 'ask',
       autonomyDefault: 'workspace', webAccess: 'off', trusted: true } };
   const createTeam = vi.fn(async () => [{ name: 'Created', role: preset === 'starter' ? 'pm' : 'solo' }]);

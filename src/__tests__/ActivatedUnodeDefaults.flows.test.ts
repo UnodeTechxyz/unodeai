@@ -376,9 +376,13 @@ it('saves each Group C control through User Settings and rolls back image change
     const customInput = vi.fn().mockResolvedValueOnce('Fixture Gateway').mockResolvedValueOnce('https://fixture.invalid/v1')
       .mockResolvedValueOnce('fixture-custom-key');
     host.overrides[inputKey] = customInput;
-    host.overrides['vscode.window.showInformationMessage'] = vi.fn().mockResolvedValue('Create gateway');
+    const confirmGateway = vi.fn().mockResolvedValue('Create gateway');
+    host.overrides['vscode.window.showInformationMessage'] = confirmGateway;
     await panel.receive?.({ command: 'providerAction', action: 'addCustomGateway', cardId: 'add-gateway', revision: 0, clickId: 'add-fixture' });
     expect(panel.posted.findLast((message: any) => message.clickId === 'add-fixture')).toMatchObject({ kind: 'ok' });
+    expect(confirmGateway).toHaveBeenCalledWith(expect.stringContaining('Create Fixture Gateway at'), expect.objectContaining({
+      detail: 'Saving sends nothing and allows no background requests. Models, balances and other metadata load only when you ask. Not tested yet. Click Test after saving.',
+    }), 'Not now', 'Create gateway');
     expect(customInput).toHaveBeenNthCalledWith(2, expect.objectContaining({
       prompt: 'API address, usually ending in /v1. https only.', placeHolder: 'https://api.example.com/v1',
     }));

@@ -17,7 +17,7 @@ import { AUXILIARY_GROUPS, runAuxiliaryGroup } from './mutation-auxiliary.mjs';
 import { FOCUSED_GROUPS, loadFocusedGroup } from './mutation-expected-population.mjs';
 import { MUTATION_RECEIPT_SCHEMA_V3, planForTopology, validateMutationPlan, validateMutationReceipt } from './mutation-receipts.mjs';
 import { compiledWorkersWarning, mutationResult, replaceExactlyOnce } from './mutation-runtime.mjs';
-import { costPartition, validateProofCosts } from './mutation-partition.mjs';
+import { costPartition, unmeasuredCases, validateProofCosts } from './mutation-partition.mjs';
 import { EPOCH_CASE_LIMIT, killTree, resolveNodeModules, runWarmEngine, WARM_ENGINE } from './mutation-warm-engine.mjs';
 import { assertReleaseRunnerIntegrity } from './release-runner-integrity.mjs';
 
@@ -95,6 +95,11 @@ function partitionShare(items, job, coordinators) {
   }
   const { shares, estimatedMs } = costPartition(items, { count, costs, preloadMs });
   console.log(`partition estimate (s): ${estimatedMs.map((ms, slot) => `${slot + 1}/${count} ${Math.round(ms / 1000)}`).join(', ')}`);
+  const unmeasured = unmeasuredCases(items, costs);
+  if (unmeasured * 20 > items.length) {
+    console.log(`::warning::${unmeasured} of ${items.length} cases have no measured time, so the shares may finish far apart. `
+      + 'Rebuild the table from this run\'s receipts: node scripts/mutation-proof-costs.mjs <receipt of each coordinator>');
+  }
   return shares[index - 1];
 }
 

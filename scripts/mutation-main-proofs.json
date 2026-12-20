@@ -27000,6 +27000,76 @@
         "testFile": "src/host/managedCli/__tests__/currentReleaseUpdater.test.ts",
         "testName": "Providers manual managed Codex update keeps the click bound to its consent decision when grant-superseded"
       }
+    },
+    {
+      "id": "main-v101-turn-uses-startup-key",
+      "boundary": "The active model turn keeps the stale startup key after replacement",
+      "sourceFile": "src/backend/OpenAICompatBackend.ts",
+      "proof": {
+        "kind": "vitest",
+        "testFile": "src/__tests__/ActivatedFirstUse.gateway.flows.test.ts",
+        "testName": "starts one team for Unode 401 invalid_api_key and shows \"Unode rejected the key.\" with Replace key"
+      }
+    },
+    {
+      "id": "main-v101-turn-sends-with-removed-key",
+      "boundary": "A turn runs after the stored API key was removed",
+      "sourceFile": "src/backend/OpenAICompatBackend.ts",
+      "proof": {
+        "kind": "vitest",
+        "testFile": "src/backend/__tests__/OpenAICompatBackend.test.ts",
+        "testName": "turn credential refuses a removed key before egress and recovers with the same conversation"
+      }
+    },
+    {
+      "id": "main-v101-key-removal-omits-environment-notice",
+      "boundary": "Omit the environment key notice when removing the stored key in Settings",
+      "sourceFile": "src/extension.ts",
+      "proof": {
+        "kind": "vitest",
+        "testFile": "src/__tests__/ActivatedAuditFixes.flows.test.ts",
+        "testName": "announces and uses the environment key after Settings removal and after reload"
+      }
+    },
+    {
+      "id": "main-v101-steering-leaks-after-key-read",
+      "boundary": "Keep unread steering on the backend after a key lookup throws",
+      "sourceFile": "src/backend/OpenAICompatBackend.ts",
+      "proof": {
+        "kind": "vitest",
+        "testFile": "src/backend/__tests__/OpenAICompatBackend.test.ts",
+        "testName": "turn credential keeps steering from a rejected key lookup out of the next task"
+      }
+    },
+    {
+      "id": "main-v101-compaction-raw-provider-error",
+      "boundary": "Copy the raw provider body into the compaction notice",
+      "sourceFile": "src/extension.ts",
+      "proof": {
+        "kind": "vitest",
+        "testFile": "src/__tests__/ActivatedAuditFixes.flows.test.ts",
+        "testName": "shows only a safe provider failure in the manual compaction notice after key rotation"
+      }
+    },
+    {
+      "id": "main-v101-custom-gateway-stale-key-revision",
+      "boundary": "Leave a started custom gateway bound to its stale key revision",
+      "sourceFile": "src/extension.ts",
+      "proof": {
+        "kind": "vitest",
+        "testFile": "src/__tests__/ActivatedCustomGatewayKey.flows.test.ts",
+        "testName": "recovers from a custom gateway 401 on the next message with the same conversation"
+      }
+    },
+    {
+      "id": "main-v101-custom-gateway-key-only-authority",
+      "boundary": "Rebind a custom gateway without comparing the profile authority",
+      "sourceFile": "src/connections/CustomGatewayKeyRevisions.ts",
+      "proof": {
+        "kind": "vitest",
+        "testFile": "src/connections/__tests__/CustomGatewayKeyRevisions.test.ts",
+        "testName": "keeps a pin when the endpoint, API kind, or other profile authority differs"
+      }
     }
   ]
 }

@@ -64,6 +64,7 @@ describe('Unode onboarding through the readiness service', () => {
     const h = {
       probes: vi.fn(),
       storeKey: vi.fn(async () => true),
+      storeFirstUseKey: vi.fn(async () => outcome === 'stored'),
       unodeOnboarding: vi.fn(async () => outcome),
       chooseCli: vi.fn(async () => 'unchanged' as const),
       openLoginTerminal: vi.fn(),
@@ -72,12 +73,14 @@ describe('Unode onboarding through the readiness service', () => {
     return h as typeof h & ReadinessServiceHost;
   }
 
-  it('the first-use repair runs the guided steps and checks again whatever they ended with', async () => {
+  it('first-use paste uses the local prompt and leaves the guide on its own path', async () => {
     for (const outcome of ['stored', 'cancelled'] as const) {
       const h = host(outcome);
       const service = createReadinessService(h);
-      expect(await service.runFirstUseRepair({ kind: 'unode-onboarding', label: 'Get a Unode key', secretName: 'UNODE_API_KEY' })).toBe('done');
-      expect(h.unodeOnboarding).toHaveBeenCalledWith('UNODE_API_KEY');
+      expect(await service.runFirstUseRepair({ kind: 'unode-onboarding', label: 'Paste your Unode key', secretName: 'UNODE_API_KEY' }))
+        .toBe(outcome === 'stored' ? 'done' : 'cancelled');
+      expect(h.storeFirstUseKey).toHaveBeenCalledWith('UNODE_API_KEY');
+      expect(h.unodeOnboarding).not.toHaveBeenCalled();
       expect(h.storeKey).not.toHaveBeenCalled();
       expect(h.openProviders).not.toHaveBeenCalled();
       expect(await service.getUnodeKey('UNODE_API_KEY')).toBe(outcome);

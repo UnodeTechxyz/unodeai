@@ -92,6 +92,8 @@ export class TeamViewProvider implements vscode.WebviewViewProvider {
 
   rosterSettled(): void { this.rosterOrder.rosterSettled(); this.refresh(); }
 
+  isVisible(): boolean { return this._view?.visible === true; }
+
   resolveWebviewView(
     webviewView: vscode.WebviewView,
     _context: vscode.WebviewViewResolveContext,
@@ -305,11 +307,13 @@ export class TeamViewProvider implements vscode.WebviewViewProvider {
       ? `<button class="spend-badge" data-command="openSpend" title="${escAttr('Spend target exceeded. Reminders don’t stop work. Click to open Spend.')}">`
         + `⚠ ${esc(spend.badgeText ?? 'Over spend target')}</button>`
       : '';
+    const managers = sessions.filter(session => session.config.role === 'pm');
+    const mainContactId = managers.length === 1 ? managers[0].config.id : undefined;
     const agentCards = sessions.length === 0
       ? this._renderEmptyState()
       : sessions.map((s) => compact
-        ? this._renderCompactCard(s)
-        : this._renderSidebarRow(s, changedFilesByAgent.get(s.config.id) ?? [])
+        ? this._renderCompactCard(s, s.config.id === mainContactId)
+        : this._renderSidebarRow(s, changedFilesByAgent.get(s.config.id) ?? [], s.config.id === mainContactId)
       ).join('');
 
     // v0.9.106 quiet first screen: the Status key explains the members' statuses, so it appears with the first member.
@@ -1077,17 +1081,17 @@ export class TeamViewProvider implements vscode.WebviewViewProvider {
 
   /** Compact chip: just the agent's icon + a status-colored dot; click starts work with that agent.
    *  Name/role/status live in the tooltip. Frees vertical space for New Task. */
-  private _renderCompactCard(session: SessionInfo): string {
+  private _renderCompactCard(session: SessionInfo, mainContact = false): string {
     const config = session.config;
     const status = this._statusView(session);
     const id = escAttr(config.id);
     const row = toConsoleRows([session])[0];
     const meta = [row?.contextLabel, row?.costLabel, row?.turnsLabel].filter(Boolean).join(' · ');
     const media = this.mediaOverrideLabels(config);
-    const tip = `${config.name} - ${config.role} - ${status.label}${status.detail ? ` - ${status.detail}` : ''}${meta ? ` - ${meta}` : ''}${media.length ? ` - ${media.join(' - ')}` : ''}`;
+    const tip = `${config.name} - ${config.role}${mainContact ? ' - Your main contact' : ''} - ${status.label}${status.detail ? ` - ${status.detail}` : ''}${meta ? ` - ${meta}` : ''}${media.length ? ` - ${media.join(' - ')}` : ''}`;
     return /* html */`
       <button class="compact-card status-${status.key}" data-command="${status.key === 'consent-required' ? 'focusApproval' : 'chatAgent'}" data-agent-id="${id}"
-              aria-label="${escAttr(`${config.name}, ${config.role}, ${status.label}${status.detail ? `, ${status.detail}` : ''}`)}"
+              aria-label="${escAttr(`${config.name}, ${config.role}, ${status.label}${status.detail ? `, ${status.detail}` : ''}${mainContact ? ', Your main contact' : ''}`)}"
               title="${escAttr(tip)}">
         ${renderAgentIcon(config.icon, 'compact-icon', 'RC')}
         <span class="status-dot"></span>
@@ -1099,12 +1103,13 @@ export class TeamViewProvider implements vscode.WebviewViewProvider {
   /** UX3 roster row: one line of navigation + status. The member's full detail (model, provider,
    *  live cost/turns/context, skills) and its controls expand in place, so the sidebar stays a roster
    *  while nothing about a team member is more than one click away. */
-  private _renderSidebarRow(session: SessionInfo, changedFiles: ChangedFileSummary[] = []): string {
+  private _renderSidebarRow(session: SessionInfo, changedFiles: ChangedFileSummary[] = [], mainContact = false): string {
     const config = session.config;
     const status = this._statusView(session);
     const isWaiting = status.key === 'consent-required';
     const command = isWaiting ? 'focusApproval' : 'chatAgent';
-    const responsibility = status.detail || (session.currentTask ? `on ${session.currentTask}` : config.role);
+    const activity = status.detail || (session.currentTask ? `on ${session.currentTask}` : undefined);
+    const responsibility = activity ?? config.role;
     const statusClass = isWaiting ? 'waiting' : status.key === 'consent-timed-out' ? 'timed-out' : '';
     const providerName = this.displayNameForProviderId(config.provider.providerId);
     const id = escAttr(config.id);
@@ -1157,7 +1162,7 @@ export class TeamViewProvider implements vscode.WebviewViewProvider {
         <div class="session-row">
           <div class="session-open" role="button" tabindex="0" data-command="${command}" data-agent-id="${id}"
                   aria-keyshortcuts="Alt+ArrowUp Alt+ArrowDown" aria-description="Drag to reorder, or press Alt+Up or Alt+Down."
-                  aria-label="${escAttr(`${config.name}, ${status.label}, ${responsibility}`)}"
+                  aria-label="${escAttr(`${config.name}, ${status.label}, ${responsibility}${mainContact ? ', Your main contact' : ''}`)}"
                   title="${escAttr(`${config.name} — ${status.label}${status.detail ? ` — ${status.detail}` : ''} — ${isWaiting ? (status.decision ? 'open the decision in Chat' : 'open the inline approval') : `open in the Workbench (${providerName})`}`)}">
             <span class="session-avatar">
               ${renderAgentIcon(config.icon, 'agent-icon', 'RC')}
@@ -1166,7 +1171,7 @@ export class TeamViewProvider implements vscode.WebviewViewProvider {
             </span>
             <span class="session-main">
               <span class="session-name">${esc(config.name)}</span>
-              <span class="session-task">${esc(responsibility)}</span>
+              <span class="session-task">${esc(mainContact && !activity ? 'Your main contact' : responsibility)}</span>
             </span>
           </div>
           <span class="session-trail">

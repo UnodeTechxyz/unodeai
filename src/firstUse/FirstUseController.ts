@@ -1,30 +1,31 @@
-/*
- * v0.9.106 (first use, Owner 2026-11-17; design §3.2–§3.8): the host side of the first goal. With no agent, the Chat
- * shows a goal box; Send checks the connection chosen for the goal, and then either one repair card or the two start
- * buttons appear, never both. A start button is the one action that creates the agents and sends the goal; nothing
- * else does. The goal lives in the workspace-scoped first-use record, apart from the roster, and one start identity
- * spans creating the agents and admitting the task, so a repeated click or a reload never creates or sends twice.
- *
- * VS Code is reached only through the injected dependencies, so the whole flow runs in unit tests as it runs in the
- * extension host.
- */
 import {
   FIRST_USE_RECORD_KEY, FIRST_USE_TEXT_LIMIT, type FirstUseRecord, type FirstUseStart, type FirstUseStartKind,
   firstUseRequestId, handoverReceiver, parseFirstUseRecord, recoverFirstUseStart, retireAcceptedText, startInProgress,
 } from './firstUseRecord';
 import type { FirstUseReadiness, FirstUseReadinessInput, FirstUseRepair, FirstUseRepairAction } from './firstUseReadiness';
+import type { ReturningTeamChoice } from './returningTeam';
 
-/** Up to three editable suggestions. A click only fills the goal box. */
 export const FIRST_USE_SUGGESTIONS: readonly string[] = Object.freeze([
   'Explain how this project is organised and where I should start.',
   'Find one bug in this project, fix it, and show me how you checked the fix.',
-  'Write a short README section that explains how to run this project.',
+  'Total the numbers in a spreadsheet in this project and make a PowerPoint slide with an editable chart. Ask me which file to use if it is not clear.',
 ]);
 
-export type FirstUsePhase = 'compose' | 'checking' | 'repair' | 'choose' | 'starting';
+export type FirstUsePhase = 'connect' | 'task' | 'start';
+export type FirstUseProviderPage = 'signup' | 'create-key' | 'add-funds';
 
-/** The saved team a returning person can load in one click (§3.8). */
+export interface FirstUseConnectionOption {
+  id: string;
+  label: string;
+  status?: 'found' | 'saved' | 'environment';
+  preferred?: boolean;
+  installCommand?: string;
+  website?: boolean;
+}
+
+/** The saved team a returning person can load in one click. */
 export interface FirstUseReturningOffer {
+  id: string;
   /** The button's text, e.g. "Load your team: Release crew". */
   label: string;
   /** Why this team: used last, or saved most recently when there is no record of use. */
@@ -38,8 +39,17 @@ export interface FirstUseView {
   text: string;
   revision: number;
   phase: FirstUsePhase;
+  startOfferId?: string;
+  checking?: boolean;
+  starting?: boolean;
+  connections?: readonly FirstUseConnectionOption[];
+  unodeKeyLinks?: boolean;
+  pasteKey?: { id: string; label: string };
+  installCli?: string;
+  readyStrip?: FirstUseStartKind;
+  workspace?: 'folder' | 'trust';
   connection?: { label: string; note?: string };
-  repair?: { title: string; detail: string; steps?: string[]; actionLabel: string; equalChoices?: boolean };
+  repair?: { title: string; detail: string; steps?: string[]; actionLabel: string };
   error?: string;
   returning?: FirstUseReturningOffer;
   suggestions: readonly string[];
@@ -51,7 +61,9 @@ export interface FirstUseView {
 
 export type FirstUseAction =
   | 'continue' | 'start-team' | 'start-solo' | 'custom-team' | 'repair' | 'change-connection' | 'load-team'
-  | 'other-teams' | 'move-unsent';
+  | 'other-teams' | 'move-unsent' | 'connect' | 'more-connections' | 'other-service' | 'change-task'
+  | 'provider-website' | 'create-key-page' | 'add-funds-page' | 'paste-key' | 'choose-program' | 'check-program'
+  | 'dismiss-ready';
 
 export interface FirstUseConnectionChoice {
   connectionId: string;
@@ -61,11 +73,19 @@ export interface FirstUseConnectionChoice {
 export interface FirstUseControllerDeps {
   /** Workspace-scoped state (the bound-root namespace). */
   state: { get<T>(key: string): T | undefined; update(key: string, value: unknown): PromiseLike<void> };
+  /** Without a project store, setup can proceed in memory until the task is ready to start. */
+  folderless?: boolean;
   listAgents: () => ReadonlyArray<{ id: string; role: string }>;
-  /** The current default connection id (`unode.defaultProvider`, resolved). */
+  /** The current default connection, resolved at display time. */
   defaultConnectionId: () => string;
   /** True when the person set `unode.defaultProvider` themselves. */
   defaultExplicit: () => boolean;
+  connectionOptions: (preferred?: string) => Promise<FirstUseConnectionOption[]>;
+  addGateway: () => Promise<string | undefined>;
+  openProviderPage: (connectionId: string, page: FirstUseProviderPage) => Promise<void>;
+  pasteKey?: (connectionId: string) => Promise<boolean>;
+  readyStripSeen?: () => boolean;
+  markReadyStripSeen?: () => PromiseLike<void>;
   connectionLabel: (connectionId: string) => string | undefined;
   connectionAdvisory?: (connectionId: string) => string | undefined;
   readiness: (input: FirstUseReadinessInput) => Promise<FirstUseReadiness>;
@@ -74,10 +94,9 @@ export interface FirstUseControllerDeps {
   /** The existing model picker of a custom gateway; undefined when cancelled. */
   chooseModel: (connectionId: string) => Promise<string | undefined>;
   /**
-   * Runs one repair. 'done' when the repair finished here (a key stored, a CLI chosen), so the connection is checked
-   * again at once; 'outside' when the person finishes it elsewhere (a terminal, Settings) and presses Check again.
+   * Outside repairs need a separate recheck. A cancelled prompt leaves Connect open.
    */
-  runRepair: (action: FirstUseRepairAction) => Promise<'done' | 'outside'>;
+  runRepair: (action: FirstUseRepairAction) => Promise<'done' | 'outside' | 'cancelled'>;
   /** Create the starter team on exactly this connection; returns the PM's id, or undefined when nothing was created. */
   createTeam: (connection: FirstUseConnectionChoice) => Promise<string | undefined>;
   /** Create Solo on exactly this connection; returns its id, or undefined when nothing was created. */
@@ -94,8 +113,8 @@ export interface FirstUseControllerDeps {
   /** Append a goal to an agent's message box, on the person's own action. */
   insertIntoComposer: (agentId: string, text: string) => void;
   openCustomTeam: () => Promise<void>;
-  returningOffer: () => Promise<FirstUseReturningOffer | undefined>;
-  loadReturningTeam: () => Promise<void>;
+  returningOffer: () => Promise<ReturningTeamChoice | undefined>;
+  loadReturningTeam: (choice: ReturningTeamChoice) => Promise<'changed' | void>;
   openOtherSavedTeams: () => Promise<void>;
   /** The chat page that should take a hand-over now, or undefined when none is visible. */
   handoverContainer: () => 'sidebar' | 'workbench' | undefined;
@@ -108,7 +127,10 @@ export interface FirstUseControllerDeps {
 export class FirstUseController {
   private record: FirstUseRecord;
   private rosterReady = false;
-  private phase: FirstUsePhase = 'compose';
+  private options: FirstUseConnectionOption[] = [];
+  private pendingChoice?: FirstUseConnectionChoice;
+  private connectBusy = false;
+  private signupOpening?: Promise<void>;
   private repair?: FirstUseRepair;
   /** The repair's action was taken and is finished elsewhere: the card's one action is now Check again. */
   private repairOutside = false;
@@ -116,8 +138,12 @@ export class FirstUseController {
   private error?: string;
   private checking = 0;
   private starting?: Promise<void>;
-  private offer?: FirstUseReturningOffer;
+  private offer?: { id: string; choice: ReturningTeamChoice };
+  private startOffer?: { id: string; connectionId: string };
   private writes: Promise<void> = Promise.resolve();
+  private pasteKey?: FirstUseConnectionOption;
+  private installCli?: string;
+  private readyStripDismissed = false;
 
   constructor(private readonly deps: FirstUseControllerDeps) {
     this.record = parseFirstUseRecord(deps.state.get(FIRST_USE_RECORD_KEY));
@@ -143,8 +169,8 @@ export class FirstUseController {
     if (!this.rosterReady || this.starting) return;
     const agents = this.deps.listAgents();
     if (agents.length > 0) {
-      this.phase = 'compose';
-      this.repair = undefined;
+      this.resetConnect();
+      this.offer = undefined;
       this.error = undefined;
       const receiver = handoverReceiver(agents);
       const handover = this.record.handover;
@@ -158,7 +184,8 @@ export class FirstUseController {
         const { handover: _gone, ...rest } = this.record;
         await this.save(rest);
       }
-      this.offer = await this.deps.returningOffer().catch(() => undefined);
+      await this.refreshReturningOffer();
+      await this.loadOptions();
     }
     this.deps.changed();
   }
@@ -168,7 +195,11 @@ export class FirstUseController {
     const agents = this.deps.listAgents();
     const record = this.record;
     if (agents.length > 0) {
+      const readyStrip = record.start?.phase === 'accepted' && record.start.readyStripEligible
+        && agents.some(a => a.id === record.start?.receiverAgentId)
+        && !this.readyStripDismissed && !this.deps.readyStripSeen?.() ? record.start.kind : undefined;
       const handover = record.handover;
+      if (readyStrip) return { ...this.baseView(false), readyStrip };
       if (!handover || !record.text.trim() || handover.revision !== record.revision) return undefined;
       if (handover.kept) return { ...this.baseView(false), unsent: { agentId: handover.agentId, text: record.text, revision: record.revision } };
       const container = this.deps.handoverContainer();
@@ -177,19 +208,29 @@ export class FirstUseController {
         : undefined;
     }
     const view = this.baseView(true);
-    const connectionId = this.connectionId();
+    const connectionId = this.pendingChoice?.connectionId ?? this.connectionId();
     const note = this.deps.connectionAdvisory?.(connectionId) ?? this.note;
     view.connection = { label: this.deps.connectionLabel(connectionId) ?? connectionId, ...(note ? { note } : {}) };
-    if (this.phase === 'repair' && this.repair) {
+    if (view.phase === 'connect') {
+      view.connections = this.options;
+      if (this.pasteKey) view.pasteKey = { id: this.pasteKey.id, label: this.pasteKey.label };
+      view.installCli = this.installCli;
+      if (this.pasteKey?.id === 'unode' || this.repair?.action.kind === 'unode-onboarding') view.unodeKeyLinks = true;
+    }
+    if (view.phase === 'connect' && this.repair) {
       view.repair = {
         title: this.repair.title,
         detail: this.repair.detail,
         ...(this.repair.steps ? { steps: this.repair.steps } : {}),
-        actionLabel: this.repairOutside ? 'Check again' : this.repair.action.label,
-        ...(this.repair.action.kind === 'unode-onboarding' && !this.repairOutside ? { equalChoices: true } : {}),
+        actionLabel: this.repairOutside ? 'Check again' : this.repair.action.kind === 'unode-onboarding'
+          ? 'Paste your Unode key' : this.repair.action.label,
       };
     }
-    if (this.offer) view.returning = this.offer;
+    if (view.phase === 'start') view.startOfferId = this.startOfferId(connectionId);
+    if (this.offer) {
+      const { label, detail } = this.offer.choice;
+      view.returning = { id: this.offer.id, label, detail };
+    }
     return view;
   }
 
@@ -198,7 +239,9 @@ export class FirstUseController {
       active,
       text: this.record.text,
       revision: this.record.revision,
-      phase: this.starting ? 'starting' : this.phase,
+      phase: this.record.step ?? 'connect',
+      ...(this.connectBusy ? { checking: true } : {}),
+      ...(this.starting ? { starting: true } : {}),
       suggestions: FIRST_USE_SUGGESTIONS,
       ...(this.error ? { error: this.error } : {}),
     };
@@ -211,22 +254,82 @@ export class FirstUseController {
     if (next === this.record.text) return;
     this.error = undefined;
     await this.save({ ...this.record, text: next, revision: this.record.revision + 1 });
-    if (!next.trim() && this.phase !== 'compose') {
-      this.phase = 'compose';
-      this.repair = undefined;
-    }
     this.deps.changed();
   }
 
-  async action(action: FirstUseAction, revision?: number): Promise<void> {
+  async action(action: FirstUseAction, offerId?: string, connectionId?: string, text?: string): Promise<void> {
     switch (action) {
-      case 'continue': return this.check();
-      case 'start-team': return this.start('team', revision);
-      case 'start-solo': return this.start('solo', revision);
+      case 'dismiss-ready':
+        if (!this.view()?.readyStrip) return;
+        this.readyStripDismissed = true;
+        this.deps.changed();
+        await this.deps.markReadyStripSeen?.();
+        return;
+      case 'continue': return this.selectTask(text);
+      case 'choose-program':
+      case 'check-program': {
+        const cli = this.installCli;
+        if (cli !== 'claude-cli' && cli !== 'codex-cli') return;
+        return this.connect(async () => this.connectionChoice(cli),
+          action === 'choose-program' ? { kind: 'choose-cli', cli, label: 'Choose program…' } : undefined);
+      }
+      case 'paste-key': {
+        const id = connectionId;
+        const paste = this.deps.pasteKey;
+        if (!this.connectBusy && paste && id && ['unode', 'roam', 'openrouter'].includes(id) && this.options.some(option => option.id === id)) {
+          return this.connect(async () => {
+            const choice = this.connectionChoice(id);
+            this.selectConnection(choice);
+            return await paste(id) ? choice : undefined;
+          });
+        }
+        return;
+      }
+      case 'connect':
+      case 'provider-website': {
+        if (!this.idle() || this.record.step) return;
+        const option = this.options.find(option => option.id === connectionId);
+        if (!option) return;
+        if (action === 'provider-website') {
+          if (!option.website || this.signupOpening) return;
+          this.resetConnect();
+          this.selectConnection(this.connectionChoice(option.id));
+          this.pasteKey = option;
+          this.deps.changed();
+          await (this.signupOpening = this.deps.openProviderPage(option.id, 'signup')).finally(() => {
+            this.signupOpening = undefined;
+          });
+          return;
+        }
+        if (option.installCommand && option.status !== 'found') {
+          this.resetConnect();
+          this.selectConnection(this.connectionChoice(option.id));
+          this.installCli = option.id;
+          this.deps.changed();
+          return;
+        }
+        return this.connect(async () => this.connectionChoice(option.id));
+      }
+      case 'more-connections': return this.pickConnection(() => this.deps.chooseConnection(this.connectionId()));
+      case 'other-service': return this.pickConnection(this.deps.addGateway);
+      case 'create-key-page':
+      case 'add-funds-page':
+        if (this.idle() && !this.record.step && (this.pasteKey?.id === 'unode' || this.repair?.action.kind === 'unode-onboarding')) {
+          await this.deps.openProviderPage('unode', action === 'create-key-page' ? 'create-key' : 'add-funds');
+        }
+        return;
+      case 'change-task':
+        if (this.idle() && this.record.step === 'start') {
+          await this.save({ ...this.record, step: 'task' });
+          this.deps.changed();
+        }
+        return;
+      case 'start-team': return this.start('team', offerId);
+      case 'start-solo': return this.start('solo', offerId);
       case 'repair': return this.runRepair();
       case 'change-connection': return this.changeConnection();
       case 'custom-team': if (this.idle()) await this.deps.openCustomTeam(); return;
-      case 'load-team': if (this.idle()) await this.deps.loadReturningTeam(); return;
+      case 'load-team': return this.loadReturningTeam(offerId);
       case 'other-teams': if (this.idle()) await this.deps.openOtherSavedTeams(); return;
       case 'move-unsent': return this.moveUnsent();
     }
@@ -246,105 +349,231 @@ export class FirstUseController {
   }
 
   private idle(): boolean {
-    return !this.starting && this.deps.listAgents().length === 0;
+    return this.rosterReady && !this.starting && this.deps.listAgents().length === 0;
   }
 
   private connectionId(): string {
     return this.record.connectionId ?? this.deps.defaultConnectionId();
   }
 
-  private connectionChoice(): FirstUseConnectionChoice {
-    const connectionId = this.connectionId();
+  private connectionChoice(connectionId = this.connectionId()): FirstUseConnectionChoice {
     return { connectionId, ...(this.record.model && this.record.connectionId === connectionId ? { model: this.record.model } : {}) };
   }
 
-  /** Send in the goal box: check the chosen connection, then show its repair card or the start buttons. */
-  private async check(): Promise<void> {
-    if (!this.idle() || !this.record.text.trim()) return;
-    const seq = ++this.checking;
-    this.phase = 'checking';
-    this.error = undefined;
-    this.deps.changed();
-    const choice = this.connectionChoice();
-    let result: FirstUseReadiness;
-    try {
-      result = await this.deps.readiness({
-        connectionId: choice.connectionId,
-        model: choice.model,
-        implicitDefault: !this.record.connectionId && !this.deps.defaultExplicit(),
-      });
-    } catch (error) {
-      result = { ready: false, repair: {
-        title: 'UnodeAi could not check this connection',
-        detail: error instanceof Error ? error.message : String(error),
-        action: { kind: 'open-providers', label: 'Open Settings → Providers' },
-      } };
+  private async refreshReturningOffer(): Promise<void> {
+    const choice = await this.deps.returningOffer().catch(() => undefined);
+    const previous = this.offer;
+    if (!choice) {
+      this.offer = undefined;
+      return;
     }
-    if (seq !== this.checking || this.starting) return;
-    if (result.ready) {
-      this.phase = 'choose';
+    const sameTeam = previous?.choice.sourceVersion === choice.sourceVersion
+      && previous?.choice.ref.scope === choice.ref.scope && previous.choice.ref.slug === choice.ref.slug;
+    this.offer = { id: sameTeam ? previous.id : this.deps.newId(), choice };
+  }
+
+  private async loadReturningTeam(id: string | undefined): Promise<void> {
+    if (!this.idle()) return;
+    const offer = this.offer;
+    if (!offer || id !== offer.id || await this.deps.loadReturningTeam(offer.choice) === 'changed') {
+      await this.refreshReturningOffer();
+      if (this.idle()) this.error = 'That saved team changed. Choose it again.';
+      this.deps.changed();
+    }
+  }
+
+  private selectConnection(choice: FirstUseConnectionChoice): void {
+    if (this.pendingChoice?.connectionId !== choice.connectionId) {
+      this.pasteKey = undefined;
+      this.installCli = undefined;
       this.repair = undefined;
-      this.note = result.note;
-    } else {
-      this.phase = 'repair';
-      this.repair = result.repair;
+      this.repairOutside = false;
       this.note = undefined;
     }
-    this.repairOutside = false;
+    this.pendingChoice = choice;
+  }
+
+  async refreshConnectionOptions(): Promise<void> {
+    if (!this.idle() || this.record.step) return;
+    await this.loadOptions();
     this.deps.changed();
   }
 
-  private async runRepair(): Promise<void> {
-    const repair = this.repair;
-    if (!this.idle() || this.phase !== 'repair' || !repair) return;
-    if (this.repairOutside) return this.check();
-    const action = repair.action;
-    if (action.kind === 'use-connection') {
-      await this.chooseConnection(action.connectionId);
-      return this.check();
-    }
-    if (action.kind === 'choose-model') {
-      const connectionId = this.connectionId();
-      const model = await this.deps.chooseModel(connectionId);
-      if (!model) return; // cancelled: the goal and the card stay
-      await this.save({ ...this.record, connectionId, model });
-      return this.check();
-    }
-    const outcome = await this.deps.runRepair(action);
-    if (outcome === 'done') return this.check();
-    this.repairOutside = true;
-    this.deps.changed();
+  async showConnect(): Promise<void> {
+    if (this.record.step) await this.changeConnection();
+    else await this.refreshConnectionOptions();
+  }
+
+  private async loadOptions(): Promise<void> {
+    const preferred = this.record.connectionId ?? (this.deps.defaultExplicit() ? this.deps.defaultConnectionId() : undefined);
+    this.options = await this.deps.connectionOptions(preferred).catch(() => []);
+  }
+
+  private resetConnect(): void {
+    ++this.checking;
+    this.connectBusy = false;
+    this.pendingChoice = undefined;
+    this.repair = undefined;
+    this.repairOutside = false;
+    this.note = undefined;
+    this.installCli = undefined;
+    this.pasteKey = undefined;
   }
 
   private async changeConnection(): Promise<void> {
     if (!this.idle()) return;
-    const picked = await this.deps.chooseConnection(this.connectionId());
-    if (!picked) return;
-    await this.chooseConnection(picked);
-    if (this.phase !== 'compose') await this.check();
-    else this.deps.changed();
+    this.resetConnect();
+    this.error = undefined;
+    await this.save({ ...this.record, step: undefined });
+    await this.loadOptions();
+    this.deps.changed();
   }
 
-  /** The connection of this goal only: the global default is never rewritten. */
-  private async chooseConnection(connectionId: string): Promise<void> {
-    const { model: _model, ...rest } = this.record;
-    await this.save({ ...rest, connectionId, ...(this.record.connectionId === connectionId && this.record.model ? { model: this.record.model } : {}) });
+  private async selectTask(text = this.record.text): Promise<void> {
+    if (!this.idle() || this.record.step !== 'task') return;
+    const goal = text.slice(0, FIRST_USE_TEXT_LIMIT);
+    if (!goal.trim()) return;
+    const revision = goal === this.record.text ? this.record.revision : this.record.revision + 1;
+    this.error = undefined;
+    await this.save({ ...this.record, text: goal, revision, step: 'start' });
+    this.deps.changed();
+  }
+
+  private pickConnection(pick: () => Promise<string | undefined>): Promise<void> {
+    return this.connect(async () => {
+      const picked = await pick();
+      return picked ? this.connectionChoice(picked) : undefined;
+    });
+  }
+
+  private checkChoice(choice: FirstUseConnectionChoice, localOnly = false): Promise<FirstUseReadiness> {
+    return this.deps.readiness({ ...choice, implicitDefault: false, localOnly });
+  }
+
+  private async connect(
+    pick: () => Promise<FirstUseConnectionChoice | undefined>,
+    repairAction?: FirstUseRepairAction,
+    checkAgain = false,
+  ): Promise<void> {
+    if (!this.idle() || this.record.step) return;
+    const seq = ++this.checking;
+    const current = () => seq === this.checking && this.idle() && !this.record.step;
+    this.connectBusy = true;
+    this.error = undefined;
+    this.deps.changed();
+    try {
+      let choice = await pick();
+      if (!choice || !current()) return;
+      this.selectConnection(choice);
+      if (!repairAction) this.repair = undefined;
+      this.repairOutside = false;
+      this.deps.changed();
+      if (!checkAgain && repairAction && (repairAction.kind === 'cli-login' || repairAction.kind === 'choose-cli' || repairAction.kind === 'open-providers')) {
+        const outcome = await this.deps.runRepair(repairAction);
+        if (!current() || outcome === 'cancelled') return;
+        if (outcome === 'outside') {
+          this.repairOutside = true;
+          return;
+        }
+      }
+      if (!current()) return;
+      let result = await this.checkChoice(choice);
+      if (!current()) return;
+      if (!result.ready && !checkAgain) {
+        const action = result.repair.action;
+        if (action.kind === 'choose-model' || action.kind === 'set-api-key' || action.kind === 'unode-onboarding') {
+          this.repair = result.repair;
+          if (action.kind === 'choose-model') {
+            const model = await this.deps.chooseModel(choice.connectionId);
+            if (!model || !current()) return;
+            choice = { ...choice, model };
+          } else {
+            const outcome = await this.deps.runRepair(action);
+            if (!current() || outcome !== 'done') return;
+          }
+          result = await this.checkChoice(choice);
+          if (!current()) return;
+        }
+      }
+      if (result.ready) {
+        this.note = result.note;
+        this.repair = undefined;
+        this.pendingChoice = undefined;
+        this.installCli = undefined;
+        this.pasteKey = undefined;
+        await this.save({ ...this.record, ...choice, model: choice.model, step: 'task' });
+      } else if (!result.ready) {
+        this.repair = result.repair;
+        if (result.repair.action.kind !== 'choose-cli') this.installCli = undefined;
+      }
+    } catch (error) {
+      if (current()) this.error = `UnodeAi could not check this connection: ${describe(error)}`;
+    } finally {
+      if (seq === this.checking) {
+        this.connectBusy = false;
+        this.deps.changed();
+      }
+    }
+  }
+
+  private runRepair(): Promise<void> {
+    const action = this.repair?.action;
+    const choice = this.pendingChoice;
+    if (!action || !choice || this.connectBusy) return Promise.resolve();
+    return this.connect(async () => action.kind === 'use-connection' ? this.connectionChoice(action.connectionId) : choice,
+      action, this.repairOutside);
   }
 
   /**
    * A start button. The one action that creates the agents and sends the goal. A second click while a start runs, or a
-   * click for a revision this page no longer shows, does nothing.
+   * click for an offer that has expired, cannot start the task.
    */
-  private async start(kind: FirstUseStartKind, revision: number | undefined): Promise<void> {
-    if (this.starting) return this.starting;
-    if (!this.idle() || this.phase !== 'choose' || !this.record.text.trim()) return;
-    if (revision !== undefined && revision !== this.record.revision) return;
-    this.starting = this.runStart(kind).finally(() => { this.starting = undefined; this.deps.changed(); });
+  private async start(kind: FirstUseStartKind, offerId: string | undefined): Promise<void> {
+    if (!this.idle() || this.record.step !== 'start' || !this.record.text.trim()) {
+      this.deps.changed();
+      return;
+    }
+    const choice = this.connectionChoice();
+    if (offerId !== this.startOfferId(choice.connectionId)) {
+      this.deps.changed();
+      return;
+    }
+    this.starting = this.runStart(kind, choice).finally(async () => {
+      this.starting = undefined;
+      if (this.deps.listAgents().length > 0 && this.record.text.trim() && !this.record.handover) {
+        await this.rosterChanged();
+      } else {
+        this.deps.changed();
+      }
+    });
+    this.deps.changed();
     return this.starting;
   }
 
-  private async runStart(kind: FirstUseStartKind): Promise<void> {
-    const choice = this.connectionChoice();
+  private startOfferId(connectionId: string): string {
+    if (this.startOffer?.connectionId !== connectionId) this.startOffer = { id: this.deps.newId(), connectionId };
+    return this.startOffer.id;
+  }
+
+  private async runStart(kind: FirstUseStartKind, choice: FirstUseConnectionChoice): Promise<void> {
+    if (this.deps.folderless) {
+      this.error = 'Open a project folder first. The window reloads, so copy your task before you open it.';
+      return;
+    }
+    try {
+      const result = await this.checkChoice(choice, true);
+      if (!result.ready) {
+        this.pendingChoice = choice;
+        this.repair = result.repair;
+        await this.save({ ...this.record, step: undefined });
+        await this.loadOptions();
+        return;
+      }
+    } catch (error) {
+      this.error = `UnodeAi could not check this connection: ${describe(error)}`;
+      return;
+    }
+    if (this.deps.listAgents().length > 0) return;
     const startId = this.deps.newId();
     const start: FirstUseStart = {
       startId, kind, phase: 'creating', connectionId: choice.connectionId, textRevision: this.record.revision,
@@ -358,7 +587,6 @@ export class FirstUseController {
       await this.persist({ ...this.record, start });
     } catch (error) {
       this.record = before;
-      this.phase = 'choose';
       this.error = `The task was not started: UnodeAi could not save its start (${describe(error)}). Your goal is kept here.`;
       this.deps.log?.(`[first-use] start ${startId} was not saved, so nothing was created: ${describe(error)}`);
       return;
@@ -374,15 +602,16 @@ export class FirstUseController {
     if (!receiver) {
       const { start: _ended, ...rest } = this.record;
       await this.save(rest);
-      this.phase = 'choose';
       this.error = failure ?? 'No agents were created. Your goal is kept here.';
       this.deps.log?.(`[first-use] start ${startId} created nothing: ${this.error}`);
       return;
     }
-    const sending: FirstUseStart = { ...start, phase: 'sending', receiverAgentId: receiver, requestId: firstUseRequestId(startId) };
+    const sending: FirstUseStart = {
+      ...start, phase: 'sending', receiverAgentId: receiver, requestId: firstUseRequestId(startId), readyStripEligible: true,
+    };
     let admitted: true | string;
     try {
-      // The request identity is durable before the task is admitted under it.
+      // Save the identity and strip eligibility together so recovery can show the strip if admission succeeds.
       await this.persist({ ...this.record, start: sending });
       admitted = this.deps.admit(receiver, this.record.text, sending.requestId!);
     } catch (error) {
@@ -391,15 +620,13 @@ export class FirstUseController {
     if (admitted !== true) {
       // The agents exist; the goal goes into the receiver's message box, where the person's Send starts it.
       const { start: _ended, ...rest } = this.record;
-      await this.save({ ...rest, handover: { agentId: receiver, revision: this.record.revision } });
+      await this.save({ ...rest, step: undefined, handover: { agentId: receiver, revision: this.record.revision } });
       this.deps.selectAgent(receiver);
-      this.phase = 'compose';
       this.error = admitted;
       this.deps.log?.(`[first-use] start ${startId}: the task was not admitted: ${admitted}`);
       return;
     }
     await this.save({ ...retireAcceptedText(this.record, start.textRevision), start: { ...sending, phase: 'accepted' } });
-    this.phase = 'compose';
     this.deps.log?.(`[first-use] start ${startId}: ${kind} created on ${choice.connectionId}; the task was admitted to ${receiver}.`);
   }
 
@@ -417,7 +644,7 @@ export class FirstUseController {
    * record held in memory is already `next`.
    */
   private persist(next: FirstUseRecord): Promise<void> {
-    this.record = next;
+    this.setRecord(next);
     const write = this.writes.then(() => this.deps.state.update(FIRST_USE_RECORD_KEY, next));
     this.writes = write.then(() => undefined, () => undefined);
     return Promise.resolve(write);
@@ -425,12 +652,23 @@ export class FirstUseController {
 
   /** A write whose failure is shown and logged, and stops nothing else: the goal stays held in memory. */
   private async save(next: FirstUseRecord): Promise<void> {
+    if (this.deps.folderless) {
+      this.setRecord(next);
+      return;
+    }
     try {
       await this.persist(next);
     } catch (error) {
       this.error = `UnodeAi could not save your goal (${describe(error)}). It stays here until the window closes.`;
       this.deps.log?.(`[first-use] the record could not be saved: ${describe(error)}`);
     }
+  }
+
+  private setRecord(next: FirstUseRecord): void {
+    const previous = this.record;
+    if (previous.step !== next.step || previous.revision !== next.revision
+      || previous.connectionId !== next.connectionId || previous.model !== next.model) this.startOffer = undefined;
+    this.record = next;
   }
 
   /** Test seam and diagnostics: the record as held now. */

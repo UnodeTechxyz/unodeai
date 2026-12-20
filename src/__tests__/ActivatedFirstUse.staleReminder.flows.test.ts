@@ -51,6 +51,9 @@ describe('v0.9.106 a window that opens with no agent: the stale reference-price 
   it('stays quiet when the first task starts with Solo before the delayed check runs, and records no cooldown', async () => {
     await pumpWhile(() => !chatProvider.currentState().firstUse?.active, () => screen.pump());
     expect(agents()).toEqual([]);
+    await pumpWhile(() => !actionButton('connect'), () => screen.pump());
+    page().dispatchElementEvent(actionButton('connect'), 'click');
+    await pumpWhile(() => (page().elements.get('input') as any).disabled, () => screen.pump());
     const goal = 'Summarise this folder before the reminder check.';
     scripts.set(DEFAULT_MODEL_TIERS.standard.unode, () => ({ text: 'Here is the summary.' }));
     const input = page().elements.get('input') as any;

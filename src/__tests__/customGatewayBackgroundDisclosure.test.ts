@@ -1,17 +1,18 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
+import ts from 'typescript';
 import { describe, expect, it } from 'vitest';
 
-const source = readFileSync(resolve(process.cwd(), 'src', 'extension.ts'), 'utf8');
+const file = resolve(process.cwd(), 'src', 'extension.ts');
+const source = ts.createSourceFile(file, readFileSync(file, 'utf8'), ts.ScriptTarget.Latest);
 
 describe('custom gateway background-request disclosure', () => {
   it('states the actual background policy in the final modal before the profile is saved', () => {
-    const start = source.indexOf('async function addCustomGateway(');
-    const end = source.indexOf('\n}', start) + 2;
-    const body = source.slice(start, end);
+    const declaration = source.statements.find((statement): statement is ts.FunctionDeclaration =>
+      ts.isFunctionDeclaration(statement) && statement.name?.text === 'addCustomGateway');
 
-    expect(start).toBeGreaterThanOrEqual(0);
-    expect(end).toBeGreaterThan(start);
+    expect(declaration?.body).toBeDefined();
+    const body = declaration!.body!.getText(source);
     expect(body).toContain('modal: true');
     expect(body).toContain('Saving sends nothing and allows no background requests.');
     expect(body).toContain('Models, balances and other metadata load only when you ask. Not tested yet. Click Test after saving.');

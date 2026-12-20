@@ -11,6 +11,8 @@ import type { FirstUseAction } from '../firstUse/FirstUseController';
 /** v0.9.106 (first use): every action the goal box can name. */
 const FIRST_USE_ACTIONS: readonly FirstUseAction[] = [
   'continue', 'start-team', 'start-solo', 'custom-team', 'repair', 'change-connection', 'load-team', 'other-teams', 'move-unsent',
+  'connect', 'more-connections', 'other-service', 'change-task', 'provider-website', 'create-key-page', 'add-funds-page',
+  'paste-key', 'choose-program', 'check-program', 'dismiss-ready',
 ];
 
 /**
@@ -21,6 +23,8 @@ const FIRST_USE_ACTIONS: readonly FirstUseAction[] = [
 export type ChatWebviewInboundMessage =
   | { command: 'copyChatText'; page: string; id: number; text: string }
   | { command: 'reportLiveError'; page: string; id: string }
+  | { command: 'repairLiveError'; page: string; id: string }
+  | { command: 'firstUseShowSidebar' | 'firstUseShowWorkbench' | 'firstUseOpenSettings' | 'firstUseOpenFolder' | 'firstUseManageTrust' | 'firstUseSetupGuide'; page: string }
   | { command: 'voiceStart'; generation: string; attempt: number; agentId: string }
   | { command: 'voiceVisible'; generation: string; sessionId?: string }
   | { command: 'voiceHeartbeat'; generation: string; sessionId: string }
@@ -149,11 +153,10 @@ export type ChatWebviewInboundMessage =
   /** v0.9.106 (first use): the goal box's text, while no agent exists. Bounded like a draft; never a send. */
   | { command: 'firstUseDraft'; text: string }
   /** v0.9.106 (first use): one action of the goal box. The host decides what it means and whether it applies. */
-  | { command: 'firstUseAction'; action: FirstUseAction; revision?: number }
+  | { command: 'firstUseAction'; page: string; action: FirstUseAction; offerId?: string; connectionId?: string; text?: string }
   /** v0.9.106 (first use): what the page did with an unsent goal handed to an agent's message box. */
   | { command: 'firstUseHandover'; revision: number; applied: boolean }
   /** v0.9.106 (setup guide, the Owner's Q1): the one-line link under the first-task screen. It only opens the guide. */
-  | { command: 'firstUseSetupGuide' }
   | { command: 'transcriptSnapshotRequest'; page: string; selection: number }
   | { command: 'accessibilityFocus'; focused: boolean }
   /** The webview's receipt for one attention chime: whether Web Audio actually started playing it. */
@@ -331,6 +334,12 @@ const TEXT_MAX = 1_000_000;
 const INBOUND_FIELDS: Record<string, readonly string[]> = {
   copyChatText: ['command', 'page', 'id', 'text'],
   reportLiveError: ['command', 'page', 'id'],
+  repairLiveError: ['command', 'page', 'id'],
+  firstUseShowSidebar: ['command', 'page'],
+  firstUseShowWorkbench: ['command', 'page'],
+  firstUseOpenSettings: ['command', 'page'],
+  firstUseOpenFolder: ['command', 'page'],
+  firstUseManageTrust: ['command', 'page'],
   voiceStart: ['command', 'generation', 'attempt', 'agentId'],
   voiceVisible: ['command', 'generation', 'sessionId'],
   voiceHeartbeat: ['command', 'generation', 'sessionId'],
@@ -381,9 +390,9 @@ const INBOUND_FIELDS: Record<string, readonly string[]> = {
   replySuggestionAccepted: ['command', 'opId', 'composerRevision'],
   replySuggestionDismiss: ['command', 'reason'],
   firstUseDraft: ['command', 'text'],
-  firstUseAction: ['command', 'action', 'revision'],
+  firstUseAction: ['command', 'page', 'action', 'offerId', 'connectionId', 'text'],
   firstUseHandover: ['command', 'revision', 'applied'],
-  firstUseSetupGuide: ['command'],
+  firstUseSetupGuide: ['command', 'page'],
   accessibilityFocus: ['command', 'focused'],
   attentionResult: ['command', 'id', 'audioState', 'started'],
   transcriptSnapshotRequest: ['command', 'page', 'selection'],
@@ -403,6 +412,16 @@ export function parseChatWebviewInboundMessage(value: unknown): ChatWebviewInbou
   }
 
   switch (command) {
+    case 'firstUseShowSidebar':
+    case 'firstUseShowWorkbench':
+    case 'firstUseOpenSettings':
+    case 'firstUseOpenFolder':
+    case 'firstUseManageTrust':
+    case 'firstUseSetupGuide': {
+      const page = stringField(value.page, 512, 'page');
+      return page.ok ? accept({ command, page: page.value }) : page;
+    }
+    case 'repairLiveError':
     case 'reportLiveError': {
       const page = stringField(value.page, 512, 'page');
       const id = stringField(value.id, 36, 'id');
@@ -658,7 +677,6 @@ export function parseChatWebviewInboundMessage(value: unknown): ChatWebviewInbou
     case 'reviewHandoff':
     case 'pmLiveReview':
     case 'pmLiveShowAll':
-    case 'firstUseSetupGuide':
       return accept({ command });
     case 'composerInsertionApplied': {
       const revision = nonNegativeSafeInteger(value.revision, 'revision');
@@ -684,11 +702,31 @@ export function parseChatWebviewInboundMessage(value: unknown): ChatWebviewInbou
         ? accept({ command, text: value.text })
         : reject('the goal must be a bounded string');
     case 'firstUseAction': {
+      const page = stringField(value.page, 512, 'page');
+      if (!page.ok) return page;
       const action = FIRST_USE_ACTIONS.find((candidate) => candidate === value.action);
       if (!action) return reject('action is not a first-use action');
-      if (value.revision === undefined) return accept({ command, action });
-      const revision = nonNegativeSafeInteger(value.revision, 'revision');
-      return revision.ok ? accept({ command, action, revision: revision.value }) : revision;
+      const request = { command, page: page.value, action } as const;
+      if (action === 'start-team' || action === 'start-solo' || action === 'load-team') {
+        if (value.connectionId !== undefined || value.text !== undefined) return reject('unexpected first-use fields');
+        const offerId = stringField(value.offerId, CHAT_WEBVIEW_PROTOCOL_LIMITS.opaqueId, 'offerId');
+        return offerId.ok ? accept({ ...request, offerId: offerId.value }) : offerId;
+      }
+      if (value.offerId !== undefined) return reject('unexpected first-use offer');
+      if (action === 'continue') {
+        return value.connectionId === undefined
+          && typeof value.text === 'string' && value.text.length <= FIRST_USE_TEXT_LIMIT
+          ? accept({ ...request, text: value.text })
+          : reject('invalid first-use goal');
+      }
+      if (value.text !== undefined) return reject('unexpected first-use goal');
+      if (action === 'connect' || action === 'provider-website' || action === 'paste-key') {
+        if (typeof value.connectionId !== 'string'
+          || value.connectionId.length === 0 || value.connectionId.length > 400) return reject('invalid connection choice');
+        return accept({ ...request, connectionId: value.connectionId });
+      }
+      if (value.connectionId !== undefined) return reject('unexpected connection choice');
+      return accept(request);
     }
     case 'firstUseHandover': {
       const revision = nonNegativeSafeInteger(value.revision, 'revision');

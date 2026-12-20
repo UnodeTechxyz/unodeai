@@ -1,7 +1,9 @@
-import { beforeEach, describe, expect, it } from 'vitest';
+import { tmpdir } from 'node:os';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { SessionManager, SpendSessionPort } from '../SessionManager';
 import { MessageBus } from '../../bus/MessageBus';
 import { AgentBackend, BackendEvent, BackendEventHandler, TurnAttachments, TurnUsage } from '../../backend/AgentBackend';
+import { OpenAICompatBackend, type FetchFn } from '../../backend/OpenAICompatBackend';
 import { AgentConfig } from '../../types';
 import { createTurnContextManifest } from '../TurnContextManifest';
 
@@ -41,6 +43,7 @@ class RecordingSpend implements SpendSessionPort {
     this.calls.push(['beginUsageUnit', unit.usageUnitId, unit.requestId, unit.agentId, unit.modelId]);
   }
   noteModelRequest(usageUnitId: string): void { this.calls.push(['noteModelRequest', usageUnitId]); }
+  refreshUnsentUsagePrice(usageUnitId: string): void { this.calls.push(['refreshUnsentUsagePrice', usageUnitId]); }
   noteUsageProgress(usageUnitId: string, progress: { attempt: number }): void { this.calls.push(['noteUsageProgress', usageUnitId, progress.attempt]); }
   settleUsageUnit(usageUnitId: string, usage: TurnUsage | undefined) {
     this.calls.push(['settleUsageUnit', usageUnitId, usage?.inputTokens]);
@@ -102,6 +105,54 @@ describe('SessionManager spend identity', () => {
     expect(devRequests).toHaveLength(2);
     expect(devRequests[1]).toBe(request);
     expect(devRequests[0]).not.toBe(request);
+  });
+
+  it('reads a replacement key when an already started teammate takes the PM assignment from its inbox', async () => {
+    let key = 'invented-before';
+    let releaseFirstReply!: () => void;
+    const firstReply = new Promise<void>(resolve => { releaseFirstReply = resolve; });
+    const fetch = vi.fn<FetchFn>(async () => {
+      if (fetch.mock.calls.length === 1) await firstReply;
+      return new Response(JSON.stringify({
+        choices: [{ message: { role: 'assistant', content: 'Done.' }, finish_reason: 'stop' }],
+        usage: { prompt_tokens: 5, completion_tokens: 1 },
+      }));
+    });
+    const started = new Map<string, AgentBackend>();
+    const teamBus = new MessageBus();
+    const teamSpend = new RecordingSpend();
+    const sessions = new SessionManager(5, teamBus, {
+      createBackend: member => {
+        const backend = member.id === 'pm' ? new FakeBackend(member)
+          : new OpenAICompatBackend(member, fetch, undefined, undefined, undefined, { resolveCredential: async () => key });
+        started.set(member.id, backend);
+        return backend;
+      },
+      resolveEnv: async () => ({ UNODE_API_KEY: key }),
+      spend: teamSpend,
+    });
+    sessions.create(config('pm', 'pm'));
+    sessions.create({ ...config('dev', 'senior-dev'), workingDirectory: tmpdir() });
+    await sessions.start('pm', { pin: 'take' });
+    (started.get('pm') as FakeBackend).emit({ kind: 'ready' });
+    await sessions.start('dev', { pin: 'take' });
+    const teammate = started.get('dev');
+
+    teamBus.send('user', 'pm', 'task.assign', { instruction: 'Lead the work.' });
+    teamBus.send('user', 'dev', 'task.assign', { instruction: 'Start my own work.' });
+    await vi.waitFor(() => expect(fetch).toHaveBeenCalledOnce());
+    teamBus.send('pm', 'dev', 'task.assign', { instruction: 'Take this assignment.' }, 'normal', 'queued');
+    key = 'invented-after';
+    releaseFirstReply();
+    await vi.waitFor(() => expect(fetch).toHaveBeenCalledTimes(2));
+    await vi.waitFor(() => expect(sessions.get('dev')?.status).toBe('idle'));
+    expect(fetch.mock.calls.map(([, init]) => init.headers.Authorization)).toEqual(['Bearer invented-before', 'Bearer invented-after']);
+    expect(fetch.mock.calls[1][1].body).toContain('Take this assignment.');
+    expect(started.get('dev')).toBe(teammate);
+    const unit = teamSpend.calls.filter(call => call[0] === 'beginUsageUnit' && call[3] === 'dev').at(-1)![1];
+    expect(teamSpend.calls.filter(call => call[1] === unit).map(call => call[0])).toEqual([
+      'beginUsageUnit', 'refreshUnsentUsagePrice', 'noteModelRequest', 'noteUsageProgress', 'settleUsageUnit',
+    ]);
   });
 
   it('records an unmatched workflow result usage without settling the active assignment', () => {

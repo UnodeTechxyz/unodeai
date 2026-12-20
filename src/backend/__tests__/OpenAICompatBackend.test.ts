@@ -12,7 +12,7 @@ import { ChatMessage, OpenAICompatBackend, FetchFn, StreamFetchFn, sanitizeToolC
 import { AgentConfig } from '../../types';
 import { TokenCounter } from '../TokenCounter';
 import { MIN_OBSERVED_CONTEXT_BOUND_TOKENS } from '../../contextWindowDefaults';
-import { BackendEvent, EgressConsentDeclinedError } from '../AgentBackend';
+import { BackendEvent, EgressConsentDeclinedError, unreadSteerNotice } from '../AgentBackend';
 import { MCPHub } from '../../mcp/MCPHub';
 import { TeamTools } from '../TeamTools';
 import { MessageBus } from '../../bus/MessageBus';
@@ -65,6 +65,350 @@ describe('S5 captured credential', () => {
     expect(fetch).not.toHaveBeenCalled();
     await backend.stop();
     expect(backend.activeCredentialDisplay()).toBeUndefined();
+  });
+});
+
+describe('turn credential', () => {
+  const first = 'invented-first-credential-001';
+  const replacement = 'invented-replacement-credential-002';
+  const reply = () => new Response(JSON.stringify({
+    choices: [{ message: { role: 'assistant', content: 'Ready.' }, finish_reason: 'stop' }],
+    usage: { prompt_tokens: 7, completion_tokens: 3 },
+  }));
+
+  function send(backend: OpenAICompatBackend, text: string) {
+    return new Promise<Extract<BackendEvent, { kind: 'turn_complete' }>['result']>(resolve => {
+      const unsubscribe = backend.onEvent(event => {
+        if (event.kind !== 'turn_complete') return;
+        unsubscribe();
+        resolve(event.result);
+      });
+      backend.sendUserTurn(text);
+    });
+  }
+
+  it.each(['between queued turns', 'during the next lookup'] as const)('keeps Stop scoped %s', async stopAt => {
+    const team = new TeamTools('a1', { list: () => [], resolve: () => undefined }, new MessageBus());
+    const beginReceipts = vi.spyOn(team, 'beginTurnContentReceipts');
+    let releaseLookup!: (key: string) => void;
+    const pendingLookup = new Promise<string>(resolve => { releaseLookup = resolve; });
+    const receiptCounts: number[] = [];
+    const resolveCredential = async () => {
+      receiptCounts.push(beginReceipts.mock.calls.length);
+      return receiptCounts.length === 2 ? pendingLookup : first;
+    };
+    const fetch = vi.fn<FetchFn>(async () => reply());
+    const backend = new OpenAICompatBackend(makeConfig(), fetch, team, undefined, undefined, { resolveCredential });
+    const completed: Extract<BackendEvent, { kind: 'turn_complete' }>[] = [];
+    backend.onEvent(event => {
+      if (event.kind !== 'turn_complete') return;
+      completed.push(event);
+      if (completed.length === 1 && stopAt === 'between queued turns') backend.abort();
+    });
+    await backend.start({ ROAM_API_KEY: first });
+    backend.sendUserTurn('First message');
+    backend.sendUserTurn('Second message');
+    backend.sendUserTurn('Third message');
+
+    await vi.waitFor(() => expect(receiptCounts).toEqual([1, 2]));
+    expect(completed.map(event => event.result.text)).toEqual(['Ready.']);
+    expect(fetch).toHaveBeenCalledOnce();
+    if (stopAt === 'during the next lookup') {
+      expect(backend.interject('Only for the stopped task')).toBe(true);
+      backend.abort();
+      // SessionManager's Stop reads this before detaching the backend and posting the notice.
+      expect(backend.unreadSteers()).toEqual(['Only for the stopped task']);
+    }
+    releaseLookup(first);
+
+    await vi.waitFor(() => expect(completed).toHaveLength(3));
+    const stopped = stopAt === 'during the next lookup';
+    expect(completed.map(event => event.result.text)).toEqual(['Ready.', stopped ? '[Stopped by user]' : 'Ready.', 'Ready.']);
+    expect(completed.map(event => event.result.responseOutcome?.kind).filter(kind => kind === 'stopped'))
+      .toHaveLength(stopped ? 1 : 0);
+    const sent = fetch.mock.calls.map(([, init]) => JSON.parse(init.body).messages.filter((message: ChatMessage) => message.role === 'user').at(-1)?.content);
+    expect(sent).toEqual(stopped ? ['First message', 'Third message'] : ['First message', 'Second message', 'Third message']);
+    expect(receiptCounts).toEqual([1, 2, 3]);
+    expect(beginReceipts).toHaveBeenCalledTimes(3);
+  });
+
+  it('keeps steering from a rejected key lookup out of the next task', async () => {
+    let rejectLookup!: (error: Error) => void;
+    const lookup = new Promise<string>((_, reject) => { rejectLookup = reject; });
+    const resolveCredential = vi.fn(async () => first).mockReturnValueOnce(lookup);
+    const fetch = vi.fn<FetchFn>(async () => reply());
+    const backend = new OpenAICompatBackend(makeConfig(), fetch, undefined, undefined, undefined, { resolveCredential });
+    const events: BackendEvent[] = [];
+    backend.onEvent(event => events.push(event));
+    await backend.start({ ROAM_API_KEY: first });
+
+    const taskA = send(backend, 'Task A');
+    expect(resolveCredential).toHaveBeenCalledOnce();
+    expect(backend.interject('Only for task A')).toBe(true);
+    rejectLookup(new Error('Could not read the provider API key from Secret Storage.'));
+    expect(await taskA).toMatchObject({ responseOutcome: { kind: 'error' } });
+    expect(fetch).not.toHaveBeenCalled();
+
+    expect(await send(backend, 'Unrelated task B')).toMatchObject({ text: 'Ready.' });
+    expect(fetch).toHaveBeenCalledOnce();
+    const messages = JSON.parse(fetch.mock.calls[0][1].body).messages;
+    expect(messages.filter((message: ChatMessage) => message.role === 'user')).toEqual([
+      expect.objectContaining({ content: 'Unrelated task B' }),
+    ]);
+    expect(events.filter(event => event.kind === 'runtime_notice')).toContainEqual({
+      kind: 'runtime_notice', text: unreadSteerNotice('Only for task A'),
+    });
+  });
+
+  it.each(['missing key', 'changed route'] as const)('returns undelivered steering after %s', async failure => {
+    let release!: (value: string) => void;
+    const lookup = new Promise<string>(resolve => { release = resolve; });
+    const resolveCredential = vi.fn(async () => first).mockReturnValueOnce(lookup);
+    const fetch = vi.fn<FetchFn>(async () => reply());
+    let routeChanged = false;
+    const backend = new OpenAICompatBackend(makeConfig(), fetch, undefined, undefined, undefined, {
+      resolveCredential,
+      assertResolvedRoute: () => { if (routeChanged) throw new Error('Resolved route boundary mismatch: endpoint.'); },
+    });
+    const events: BackendEvent[] = [];
+    backend.onEvent(event => events.push(event));
+    await backend.start({ ROAM_API_KEY: first });
+    const refused = send(backend, 'First task');
+    expect(resolveCredential).toHaveBeenCalledOnce();
+    expect(backend.interject('Only for the first task')).toBe(true);
+    routeChanged = failure === 'changed route';
+    release(failure === 'missing key' ? '' : first);
+    expect(await refused).toMatchObject({ isError: true });
+    expect(fetch).not.toHaveBeenCalled();
+    expect(events.filter(event => event.kind === 'runtime_notice')).toContainEqual({
+      kind: 'runtime_notice', text: unreadSteerNotice('Only for the first task'),
+    });
+    expect(JSON.stringify(backend.snapshot().messages)).not.toContain('Only for the first task');
+    routeChanged = false;
+    await send(backend, 'Second task');
+    expect(fetch).toHaveBeenCalledOnce();
+    expect(fetch.mock.calls[0][1].body).not.toContain('Only for the first task');
+  });
+
+  it('returns unread steering once when stopped during the key lookup', async () => {
+    let release!: (value: string) => void;
+    const lookup = new Promise<string>(resolve => { release = resolve; });
+    const resolveCredential = vi.fn(async () => first).mockReturnValueOnce(lookup);
+    const fetch = vi.fn<FetchFn>(async () => reply());
+    const backend = new OpenAICompatBackend(makeConfig(), fetch, undefined, undefined, undefined, { resolveCredential });
+    const events: BackendEvent[] = [];
+    backend.onEvent(event => events.push(event));
+    await backend.start({ ROAM_API_KEY: first });
+
+    const stopped = send(backend, 'First task');
+    expect(backend.interject('Only for the stopped task')).toBe(true);
+    backend.abort();
+    release(first);
+    expect(await stopped).toMatchObject({ responseOutcome: { kind: 'stopped' } });
+    expect(fetch).not.toHaveBeenCalled();
+    expect(backend.unreadSteers()).toEqual([]);
+    await send(backend, 'Second task');
+    expect(fetch.mock.calls[0][1].body).not.toContain('Only for the stopped task');
+    expect(events.filter(event => event.kind === 'runtime_notice' && event.text.includes('Only for the stopped task')))
+      .toEqual([{ kind: 'runtime_notice', text: unreadSteerNotice('Only for the stopped task') }]);
+  });
+
+  it('keeps folded steering after transport retries are exhausted and echoes it once at the fold', async () => {
+    let release!: (value: string) => void;
+    const lookup = new Promise<string>(resolve => { release = resolve; });
+    const resolveCredential = vi.fn(async () => first).mockReturnValueOnce(lookup);
+    const events: BackendEvent[] = [];
+    const steer = 'Only one steering entry';
+    const echo = { kind: 'assistant', text: `↩ steering: ${steer}` };
+    const beforeRequest: BackendEvent[][] = [];
+    const fetch = vi.fn<FetchFn>(async () => reply()).mockImplementation(async () => {
+      beforeRequest.push([...events]);
+      throw new TypeError('Synthetic network failure');
+    });
+    const backend = new OpenAICompatBackend(makeConfig(), fetch, undefined, undefined, undefined, {
+      resolveCredential, maxRetries: 2, retryBaseMs: 0,
+    });
+    backend.onEvent(event => events.push(event));
+    await backend.start({ ROAM_API_KEY: first });
+    const failed = send(backend, 'Original instruction');
+    expect(backend.interject(steer)).toBe(true);
+    release(first);
+    expect(await failed).toMatchObject({ isError: true });
+
+    expect(fetch).toHaveBeenCalledTimes(3);
+    expect(beforeRequest[0]).toContainEqual(echo);
+    expect(events.filter(event => event.kind === 'assistant' && event.text === echo.text)).toEqual([echo]);
+    expect(events).not.toContainEqual({ kind: 'runtime_notice', text: unreadSteerNotice(steer) });
+    const folded = `[User interjected mid-task] ${steer}`;
+    expect(backend.snapshot().messages.filter(message => message.role === 'user').map(message => message.content))
+      .toEqual(['Original instruction', folded]);
+    fetch.mockImplementation(async () => reply());
+    await send(backend, 'Next instruction');
+    const messages: ChatMessage[] = JSON.parse(fetch.mock.calls.at(-1)![1].body).messages;
+    expect(messages.filter(message => message.role === 'user').map(message => message.content))
+      .toEqual(['Original instruction', folded, 'Next instruction']);
+  });
+
+  it('carries an accepted grant notice from a failed request to the next turn', async () => {
+    const notice = 'Host scope update: Read + Write access is now available for the requested folder.';
+    const fetch = vi.fn<FetchFn>(async () => reply()).mockImplementationOnce(async () => {
+      expect(await backend.steerNotice(notice)).toBe(true);
+      return new Response('Synthetic provider failure', { status: 401 });
+    });
+    const backend = new OpenAICompatBackend(makeConfig(), fetch);
+    await backend.start({ ROAM_API_KEY: first });
+
+    expect(await send(backend, 'First task')).toMatchObject({ isError: true });
+    expect(await send(backend, 'Next task')).toMatchObject({ text: 'Ready.' });
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(fetch.mock.calls[0][1].body).not.toContain(notice);
+    const messages: ChatMessage[] = JSON.parse(fetch.mock.calls[1][1].body).messages;
+    expect(messages.filter(message => message.content === `[UnodeAi] ${notice}`)).toHaveLength(1);
+  });
+
+  it('prepares a newer credential route for a queued message when its turn starts', async () => {
+    let revision = 1;
+    let key = first;
+    let releaseFirst!: () => void;
+    const firstResponse = new Promise<void>(resolve => { releaseFirst = resolve; });
+    const fetch = vi.fn<FetchFn>(async () => reply());
+    fetch.mockImplementationOnce(async () => { await firstResponse; return reply(); });
+    const prepareCredentialRoute = vi.fn(() => revision);
+    const backend = new OpenAICompatBackend(makeConfig(), fetch, undefined, undefined, undefined, {
+      prepareCredentialRoute, resolveCredential: async () => key,
+    });
+    await backend.start({ ROAM_API_KEY: first });
+    expect(prepareCredentialRoute).not.toHaveBeenCalled();
+    const completed: string[] = [];
+    backend.onEvent(event => { if (event.kind === 'turn_complete') completed.push(event.result.text); });
+    backend.sendUserTurn('Original request');
+    backend.sendUserTurn('Queued request');
+    try {
+      await vi.waitFor(() => expect(fetch).toHaveBeenCalledOnce());
+      key = replacement;
+      revision = 2;
+      expect(prepareCredentialRoute).toHaveBeenCalledOnce();
+      expect(backend.activeCredentialDisplay()?.profileRevision).toBe(1);
+    } finally {
+      releaseFirst();
+    }
+    await vi.waitFor(() => expect(completed).toEqual(['Ready.', 'Ready.']));
+    expect(fetch.mock.calls.map(([, init]) => init.headers.Authorization))
+      .toEqual([`Bearer ${first}`, `Bearer ${replacement}`]);
+    expect(backend.activeCredentialDisplay()?.profileRevision).toBe(2);
+    await backend.stop();
+    expect(prepareCredentialRoute).toHaveBeenCalledTimes(2);
+  });
+
+  it('refuses a removed key before egress and recovers with the same conversation', async () => {
+    let key = first;
+    const fetch = vi.fn<FetchFn>(async () => reply());
+    const backend = new OpenAICompatBackend(makeConfig(), fetch, undefined, undefined, undefined, {
+      resolveCredential: async () => key,
+    });
+    const events: BackendEvent[] = [];
+    backend.onEvent(event => events.push(event));
+    await backend.start({ ROAM_API_KEY: first });
+    expect((await send(backend, 'First message.')).text).toBe('Ready.');
+
+    key = '';
+    events.length = 0;
+    const refusal = await send(backend, 'With no key.');
+    expect(refusal).toMatchObject({ isError: true, text: 'No API key for ROAM_API_KEY. Run "UnodeAi: Set Provider API Key".' });
+    expect(refusal.interruption).toBeUndefined();
+    expect(events.some(event => event.kind === 'model_request')).toBe(false);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(backend.activeCredentialDisplay()?.credential).toEqual({ kind: 'not-configured' });
+
+    key = replacement;
+    expect((await send(backend, 'Recovered message.')).text).toBe('Ready.');
+    const [, init] = fetch.mock.calls[1];
+    expect(init.headers.Authorization).toBe(`Bearer ${replacement}`);
+    expect(init.body).toContain('First message.');
+    expect(init.body).not.toContain('With no key.');
+  });
+
+  it('holds the key and generation for every request in a running turn', async () => {
+    let key = first;
+    const observed: Array<{ authorization: string; generation: number | undefined }> = [];
+    const fetch: FetchFn = async (_url, init) => {
+      observed.push({ authorization: init.headers.Authorization, generation: backend.activeCredentialDisplay()?.generation });
+      if (observed.length === 1) {
+        key = replacement;
+        return new Response('{}', { status: 503 });
+      }
+      return reply();
+    };
+    const backend = new OpenAICompatBackend(makeConfig(), fetch, undefined, undefined, undefined, {
+      resolveCredential: async () => key, retryBaseMs: 0,
+    });
+    const events: BackendEvent[] = [];
+    backend.onEvent(event => events.push(event));
+    await backend.start({ ROAM_API_KEY: first });
+    const generation = backend.activeCredentialDisplay()!.generation;
+    expect((await send(backend, 'Use the original key through the retry.')).usage)
+      .toMatchObject({ inputTokens: 7, outputTokens: 3, attributedAttempts: 1 });
+    expect(events.filter(event => event.kind === 'model_request')).toHaveLength(2);
+    expect(events.filter(event => event.kind === 'usage_progress')).toMatchObject([{ attempt: 2, inputTokens: 7, outputTokens: 3 }]);
+    expect(observed).toEqual(Array(2).fill({ authorization: `Bearer ${first}`, generation }));
+
+    expect((await send(backend, 'Use the replacement now.')).text).toBe('Ready.');
+    expect(observed[2]).toEqual({ authorization: `Bearer ${replacement}`, generation: expect.any(Number) });
+    expect(observed[2].generation).toBeGreaterThan(generation);
+  });
+
+  it('keeps two connections isolated and redacts both credentials after rotation', async () => {
+    let roam = first;
+    const custom = 'invented-custom-gateway-credential';
+    const fetch = vi.fn<FetchFn>(async (url, init) => {
+      if (url.startsWith('https://ai.weroam.xyz/') && init.headers.Authorization === `Bearer ${replacement}`) {
+        return new Response(JSON.stringify({ error: { code: 'invalid_api_key', message: `${first} and ${replacement}` } }),
+          { status: 401, headers: { 'x-request-id': first } });
+      }
+      return reply();
+    });
+    const roamBackend = new OpenAICompatBackend(makeConfig(), fetch, undefined, undefined, undefined, {
+      resolveCredential: async () => roam,
+    });
+    const customBackend = new OpenAICompatBackend(makeConfig({
+      provider: { providerId: CUSTOM_GATEWAY_ID, apiKeySecretName: CUSTOM_GATEWAY_SECRET_REF },
+    }), fetch, undefined, undefined, undefined, {
+      connectionResolver: customGatewayResolver({ endpoint: 'https://gateway-a.example/v1' }),
+      resolveCredential: async () => custom,
+    });
+    const events: BackendEvent[] = [];
+    roamBackend.onEvent(event => events.push(event));
+    await roamBackend.start({ ROAM_API_KEY: first });
+    await customBackend.start({ [CUSTOM_GATEWAY_SECRET_REF]: custom });
+    const customGeneration = customBackend.activeCredentialDisplay()!.generation;
+    roam = replacement;
+    await Promise.all([send(roamBackend, 'Rotate only Roam.'), send(customBackend, 'Keep the custom route.')]);
+    expect(fetch.mock.calls.map(([url, init]) => [url, init.headers.Authorization])).toEqual(expect.arrayContaining([
+      ['https://ai.weroam.xyz/v1/chat/completions', `Bearer ${replacement}`],
+      ['https://gateway-a.example/v1/chat/completions', `Bearer ${custom}`],
+    ]));
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(customBackend.activeCredentialDisplay()?.generation).toBe(customGeneration);
+    const exposed = JSON.stringify([events, roamBackend.snapshot(), customBackend.snapshot()]);
+    for (const key of [first, replacement, custom]) expect(exposed).not.toContain(key);
+    expect(exposed).toContain('[redacted credential]');
+  });
+
+  it('refuses a credential read that overlaps a change to the resolved endpoint', async () => {
+    let current = true;
+    const fetch = vi.fn<FetchFn>(async () => reply());
+    const backend = new OpenAICompatBackend(makeConfig(), fetch, undefined, undefined, undefined, {
+      resolveCredential: async () => { current = false; return replacement; },
+      assertResolvedRoute: () => {
+        if (!current) throw new Error('Resolved route boundary mismatch: endpoint.');
+      },
+    });
+    await backend.start({ ROAM_API_KEY: first });
+    const generation = backend.activeCredentialDisplay()!.generation;
+    expect(await send(backend, 'Stay on the original endpoint.'))
+      .toMatchObject({ isError: true, text: 'Resolved route boundary mismatch: endpoint.' });
+    expect(backend.activeCredentialDisplay()?.generation).toBe(generation);
+    expect(fetch).not.toHaveBeenCalled();
   });
 });
 
@@ -6877,10 +7221,15 @@ describe('OpenAICompatBackend MCP integration', () => {
       const running = runOneTurn(backend, 'do it');
       await selecting;
       await expect(backend.steerNotice('Access changed.')).resolves.toBe(false);
+      const lateSteer = 'A change after the last model step';
+      expect(backend.interject(lateSteer)).toBe(true);
       releaseGate();
-      await running;
+      const events = await running;
       expect(requests).toHaveLength(1);
       expect((backend as unknown as { hostNotices: string[] }).hostNotices).toEqual([]);
+      expect(events).toContainEqual({ kind: 'runtime_notice', text: unreadSteerNotice(lateSteer) });
+      expect(backend.unreadSteers()).toEqual([]);
+      expect(JSON.stringify(backend.snapshot().messages)).not.toContain(lateSteer);
     });
 
     it('takes a notice again once a failed check sends the turn back to the model', async () => {

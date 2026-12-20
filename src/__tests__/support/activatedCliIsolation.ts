@@ -11,12 +11,17 @@ const state = vi.hoisted(() => ({
   base: '', fake: undefined as undefined | { executable: string; args: () => string[]; started?: (argv: string[]) => void },
   record: undefined as undefined | ((method: string, command: string) => void),
   fixtureCommand: undefined as undefined | { command: string; cwd: string },
+  discoverable: [] as string[],
   violations: [] as string[],
 }));
 
 export function configureActivatedCli(fake?: typeof state.fake, record?: typeof state.record): void {
   state.fake = fake;
   state.record = record;
+}
+
+export function setActivatedDiscoveredPrograms(programs: string[]): void {
+  state.discoverable = programs;
 }
 
 /** A flow that deliberately tests a real, fixture-local project check can name that exact shell command. */
@@ -39,7 +44,7 @@ export function isolateActivatedCli(base: string): void {
     fs.mkdirSync(folder, { recursive: true });
     vi.stubEnv(name, folder);
   }
-  for (const name of ['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN', 'OPENAI_API_KEY', 'CODEX_API_KEY', 'UNODE_API_KEY']) {
+  for (const name of ['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN', 'OPENAI_API_KEY', 'CODEX_API_KEY', 'UNODE_API_KEY', 'ROAM_API_KEY', 'OPENROUTER_API_KEY']) {
     vi.stubEnv(name, undefined);
   }
   // A fixture-local npm check must not use the person's npm configuration/cache or contact a registry.
@@ -53,22 +58,25 @@ export function isolateActivatedCli(base: string): void {
   }
 }
 
-// Discovery of installed programs is not under test here. Only explicit fixture choices are available;
-// otherwise a PATH/npm/editor install on the host can change even a no-program/readiness flow.
-const emptyDiscoveryFs = { exists: () => false, readDir: () => [] as string[] };
+// Run discovery against fixture paths alone. Host PATH/npm/editor installs cannot change a flow.
+const discoveryFs = {
+  executableIdentity: (file: string) => state.discoverable.find(program => samePath(program, file)),
+  exists: (file: string) => state.discoverable.some(program => samePath(program, file)),
+  readDir: () => [] as string[],
+};
 vi.mock('../../backend/codexCliPath', async (original) => {
   const actual = await original<typeof import('../../backend/codexCliPath')>();
   return { ...actual, discoverCodexCliCandidates: (env?: NodeJS.ProcessEnv, platform?: NodeJS.Platform) =>
-    actual.discoverCodexCliCandidates(env, platform, emptyDiscoveryFs) };
+    actual.discoverCodexCliCandidates(env, platform, discoveryFs) };
 });
 vi.mock('../../backend/cliRuntime', async (original) => {
   const actual = await original<typeof import('../../backend/cliRuntime')>();
   return {
     ...actual,
     discoverClaudeCliCandidates: (env?: NodeJS.ProcessEnv, platform?: NodeJS.Platform) =>
-      actual.discoverClaudeCliCandidates(env, platform, emptyDiscoveryFs),
+      actual.discoverClaudeCliCandidates(env, platform, discoveryFs),
     discoverCodexExtensionCandidates: (env?: NodeJS.ProcessEnv, platform?: NodeJS.Platform) =>
-      actual.discoverCodexExtensionCandidates(env, platform, emptyDiscoveryFs),
+      actual.discoverCodexExtensionCandidates(env, platform, discoveryFs),
     resolveClaudeCliLaunch: (configured: string, resolve: (command: string) => string, platform?: NodeJS.Platform) =>
       actual.resolveClaudeCliLaunch(configured, (command) => {
         // With no configured program the real resolver would search the host PATH for claude.cmd/claude.

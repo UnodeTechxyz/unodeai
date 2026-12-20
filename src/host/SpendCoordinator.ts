@@ -11,6 +11,7 @@
  *  VS Code-free: presentation, settings and credentials arrive through ports.
  *--------------------------------------------------------------------------------------------*/
 
+import { referenceProviderDisplayName } from '../routes/connectionNames';
 import { randomUUID } from 'crypto';
 import type { ImageGenerationPorts, ImageGenerationReceipt } from '../image/ImageGenerationHost';
 import type { SearchOperation, UnodeSearchPorts } from '../backend/UnodeSearchHost';
@@ -121,6 +122,7 @@ export interface SpendCoordinatorDeps {
   resolveRoute(agentId: string, modelId: string): SpendRoute | undefined;
   /** Price candidates for this exact connection and credential generation (user override, account, published). */
   routeCandidates(route: SpendRoute, modelId: string): PriceCandidate[];
+  accountPriceGeneration?(connectionId: string): number;
   referenceMode(): StoredReferencePriceMode;
   catalogs(): ReferenceCatalogs;
   userTargets(): UserTargets;
@@ -155,6 +157,7 @@ interface UnitState {
   purpose?: 'reply-suggestion';
   route?: SpendRoute;
   pin: PinnedPrice;
+  accountPriceGeneration?: number;
   attempts: number;
   progress: Map<string, TokenCounts>;
   closed: boolean;
@@ -529,6 +532,7 @@ export class SpendCoordinator {
       ...(unit.runId ? { runId: spendEventId(unit.runId, 'id') } : {}),
       ...(route ? { route } : {}),
       pin: this.pinFor(route, unit.modelId),
+      accountPriceGeneration: route?.route === 'gateway' ? this.deps.accountPriceGeneration?.(route.connectionId) : undefined,
       attempts: 0,
       progress: new Map(),
       closed: false,
@@ -544,6 +548,14 @@ export class SpendCoordinator {
     }
     const routeCandidates = route.route === 'gateway' ? this.safe(() => this.deps.routeCandidates(route, modelId), []) : [];
     return pinPrice({ route: route.route, modelId, routeCandidates, referenceMode, catalogs, now });
+  }
+
+  /** The API model has resolved its turn key; price it before its first attempt. */
+  refreshUnsentUsagePrice(usageUnitId: string): void {
+    const unit = this.units.get(usageUnitId);
+    if (!unit || unit.closed || unit.attempts !== 0 || unit.route?.route !== 'gateway') return;
+    unit.pin = this.pinFor(unit.route, unit.modelId);
+    unit.accountPriceGeneration = this.deps.accountPriceGeneration?.(unit.route.connectionId);
   }
 
   /** One backend `model_request`: the first writes the unit's start; later ones raise its attempt count. */
@@ -734,7 +746,7 @@ export class SpendCoordinator {
         out.savings = {
           actualUsd: priceOf(actualPin),
           premiumUsd: priceOf(premiumPin),
-          source: `${provider === 'unode' ? 'Unode' : 'Roam'} reference captured ${actual.sourceDate?.slice(0, 10) ?? 'unknown date'}`,
+          source: `${referenceProviderDisplayName(provider)} reference captured ${actual.sourceDate?.slice(0, 10) ?? 'unknown date'}`,
         };
       } else {
         out.savings = 'unavailable';
@@ -826,6 +838,8 @@ export class SpendCoordinator {
    */
   private async resolveAfterTurn(unit: UnitState, receipt: UsageReceipt, pricingTokens: Parameters<typeof priceUsage>[1]): Promise<void> {
     const route = unit.route!;
+    const priceGenerationCurrent = () => unit.accountPriceGeneration === this.deps.accountPriceGeneration?.(route.connectionId);
+    if (!priceGenerationCurrent()) return;
     const refreshKey = `${route.connectionId}|${unit.modelId}`;
     if (this.deps.postTurnPriceRefresh) {
       const prior = this.postTurnRefreshes.get(refreshKey);
@@ -838,6 +852,7 @@ export class SpendCoordinator {
         this.postTurnRefreshes.set(refreshKey, { at: this.now() });
       }
     }
+    if (!priceGenerationCurrent()) return;
     const repinned = this.pinFor(route, unit.modelId);
     const exact = repinned.reminder && repinned.reminder.basis !== 'unode-reference' && repinned.reminder.basis !== 'roam-reference'
       ? repinned.reminder : undefined;

@@ -12,7 +12,8 @@ const roots: string[] = [];
 const stops: Array<() => Promise<unknown>> = [];
 afterEach(async () => {
   for (const stop of stops.splice(0)) await stop();
-  for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true });
+  // Windows can hold a stopped child's working folder for a moment. A child that still runs fails after the retries.
+  for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
 });
 function harness(mode: string, overrides: Partial<ClaudeHeadlessBackendDeps> = {}, extra: Record<string, unknown> = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'unode-launch-'));
