@@ -169,6 +169,21 @@ The managed Office runner additionally uses docx 9.7.1 (MIT; Copyright (c) 2016 
 
 Source: anthropics/skills at e4bb5d960d87126ff3b3a8af1a104b7db67560ba, skills/docx and skills/pptx. License: Apache-2.0. Original LICENSE.txt is retained in each bundled skill. The 61 docx and 58 pptx original files are retained, with original SKILL.md relocated to references/upstream/SKILL.md. v0.9.113 LibreOffice helper adaptations (explicit executable arguments, Python 3.10 or newer entry-point checks, and tolerant accept_changes temporary-profile cleanup) are recorded with upstream and shipped identities in each upstream-files.json; other original files are preserved byte-for-byte. UnodeAi adapts the active instructions and adds SOURCE.md, RUNTIME.md and upstream-files.json. Per-file mapping and SHA-256 records accompany both skills. Upstream archive SHA-256: 28cc73b0b22d9129002f027bc2420d2a0faef0313e8806d4624adb80f0c2ea08. These sources do not imply upstream endorsement or installed optional dependencies.
 
+## Markdown document parsing
+
+UnodeAi uses the markdown-it library entry to convert report Markdown into Word and PDF content. Its command-line entry and argparse are outside the runtime bundle.
+
+| Package | Version | License | Source |
+| --- | --- | --- | --- |
+| markdown-it | 15.1.1 | MIT | https://github.com/markdown-it/markdown-it |
+| linkify-it | 6.1.2 | MIT | https://github.com/markdown-it/linkify-it |
+| mdurl | 2.1.0 | MIT | https://github.com/markdown-it/mdurl |
+| punycode.js | 2.3.1 | MIT | https://github.com/mathiasbynens/punycode.js |
+| uc.micro | 3.0.0 | MIT | https://github.com/markdown-it/uc.micro |
+| entities | 8.1.0 | BSD-2-Clause | https://github.com/fb55/entities |
+
+The lock records each published archive and integrity. The bundle's generated runtime notices carry the installed license texts, including punycode.js's `LICENSE-MIT.txt` and the entities BSD-2-Clause notice.
+
 ## ws (live transcription transport)
 
 ws 8.23.2 ? https://github.com/websockets/ws ? MIT.

@@ -1,10 +1,17 @@
 import { appendFile, mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { DocumentBlock } from './DocumentContracts';
+import { DocumentInputFailure, type DocumentBlock } from './DocumentContracts';
 import type { DocumentSourceBinding } from './DocumentDataBinding';
 
-interface Draft { file: string; parts: number; blocks: number; bindings: number }
+interface Draft { file: string; parts: number; blocks: number; bindings: number; markdown?: true }
+export interface StoredDocumentDraft {
+  parts: number; blocks: DocumentBlock[]; source_bindings?: DocumentSourceBinding[]; markdown?: string;
+}
+
+export function documentDraftModeFailure(): DocumentInputFailure {
+  return new DocumentInputFailure('document.markdown', 'Keep the same body type for every draft part. Use a new draft name to change body type.');
+}
 
 /**
  * v0.9.99: one agent's document drafts, so a model can build a long Word/PDF in several write_document calls instead
@@ -31,9 +38,9 @@ export class DocumentDraftStore {
   has(name: string): boolean { return this.drafts.has(name); }
 
   /** v0.9.101 (H2b): how many parts and blocks a draft holds, or undefined. Its content is not read. */
-  size(name: string): { parts: number; blocks: number } | undefined {
+  size(name: string): { parts: number; blocks: number; markdown?: true } | undefined {
     const draft = this.drafts.get(name);
-    return draft ? { parts: draft.parts, blocks: draft.blocks } : undefined;
+    return draft ? { parts: draft.parts, blocks: draft.blocks, ...(draft.markdown ? { markdown: true } : {}) } : undefined;
   }
 
   /**
@@ -48,18 +55,25 @@ export class DocumentDraftStore {
     return true;
   }
 
-  append(name: string, blocks: readonly DocumentBlock[], bindings: readonly DocumentSourceBinding[] = []): Promise<{ parts: number; blocks: number }> {
+  append(name: string, body: readonly DocumentBlock[] | string, bindings: readonly DocumentSourceBinding[] = []): Promise<{ parts: number; blocks: number }> {
     return this.queue(async () => {
+      const markdown = typeof body === 'string';
+      const previous = this.drafts.get(name);
+      if (previous && !!previous.markdown !== markdown) throw documentDraftModeFailure();
+      const blocks = typeof body === 'string' ? [] : body;
       this.root ??= this.makeRoot();
       const root = await this.root.catch(error => { this.root = undefined; throw error; });
-      const draft = this.drafts.get(name) ?? { file: join(root, `draft-${++this.next}.jsonl`), parts: 0, blocks: 0, bindings: 0 };
+      const draft: Draft = previous ?? { file: join(root, `draft-${++this.next}.jsonl`), parts: 0, blocks: 0, bindings: 0,
+        ...(markdown ? { markdown: true } : {}) };
       const byBlock = new Map<number, DocumentSourceBinding[]>();
       for (const binding of bindings) {
         if (!Number.isSafeInteger(binding.block_index) || binding.block_index < 0 || binding.block_index >= blocks.length) throw new Error('invalid draft binding');
         const group = byBlock.get(binding.block_index) ?? []; group.push(binding); byBlock.set(binding.block_index, group);
       }
       // One JSON line per block. A part with no blocks still counts as a part and creates the file.
-      try { await appendFile(draft.file, blocks.map((block, index) => `${JSON.stringify({ block, bindings: byBlock.get(index) ?? [] })}\n`).join(''), 'utf8'); } catch (error) {
+      const records = markdown ? [JSON.stringify(body) + '\n']
+        : blocks.map((block, index) => `${JSON.stringify({ block, bindings: byBlock.get(index) ?? [] })}\n`);
+      try { await appendFile(draft.file, records.join(''), 'utf8'); } catch (error) {
         // A part that may be half written cannot be trusted: the whole draft goes, never a silently shorter one.
         // The folder may be gone (a temp cleaner); the next part starts a new one rather than failing forever.
         this.drafts.delete(name); this.root = undefined; await rm(draft.file, { force: true }).catch(() => undefined); throw error;
@@ -71,11 +85,16 @@ export class DocumentDraftStore {
   }
 
   /** The draft's blocks in order, or undefined when there is no such draft. Reading does not remove it. */
-  read(name: string): Promise<{ parts: number; blocks: DocumentBlock[]; source_bindings?: DocumentSourceBinding[] } | undefined> {
+  read(name: string): Promise<StoredDocumentDraft | undefined> {
     return this.queue(async () => {
       const draft = this.drafts.get(name);
       if (!draft) return undefined;
       const text = await readFile(draft.file, 'utf8');
+      if (draft.markdown) {
+        const parts: unknown[] = text.split('\n').filter(Boolean).map(line => JSON.parse(line));
+        if (parts.length !== draft.parts || parts.some(part => typeof part !== 'string')) throw new Error('document draft changed on disk');
+        return { parts: draft.parts, blocks: [], markdown: parts.join('\n') };
+      }
       const records = text.split('\n').filter(line => line.length > 0).map(line => JSON.parse(line) as { block: DocumentBlock; bindings: DocumentSourceBinding[] });
       const blocks = records.map(record => record.block); const bindings = records.flatMap((record, index) => record.bindings.map(binding => ({ ...binding, block_index: index })));
       if (blocks.length !== draft.blocks || bindings.length !== draft.bindings) throw new Error('document draft changed on disk');

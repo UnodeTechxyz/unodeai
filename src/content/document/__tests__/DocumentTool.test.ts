@@ -11,6 +11,31 @@ import { validateDocumentRequest } from '../DocumentValidation';
 import { documentInput } from '../../../backend/__tests__/documentRouteFixtures';
 
 describe('the shared structured document model schema', () => {
+  it('advertises one body and permits Markdown only for unbound reports', () => {
+    const validate = new Ajv({ strict: false }).compile(WRITE_DOCUMENT_PARAMETERS);
+    const input = { ...documentInput('docx'), template: 'report-v1', document: { markdown: '# Report' } };
+    expect(validate(input)).toBe(true);
+    expect(validateDocumentRequest(input).document.blocks[0].type).toBe('heading');
+    for (const invalid of [{ ...input, template: 'contract-v1' }, { ...input, source_bindings: [] },
+      { ...input, document: { ...input.document, blocks: [] } }]) {
+      expect(() => validateDocumentRequest(invalid)).toThrow(expect.objectContaining({ location: 'document.markdown' }));
+    }
+  });
+  it('D3 I3 accepts both documented forms through the advertised schema and leaves body choice to runtime', () => {
+    for (const key of ['if', 'then', 'not']) expect(WRITE_DOCUMENT_PARAMETERS).not.toHaveProperty(key);
+    const document = WRITE_DOCUMENT_PARAMETERS.properties.document;
+    for (const key of ['oneOf', 'anyOf', 'if', 'then', 'not']) expect.soft(document).not.toHaveProperty(key);
+    expect(document.properties.markdown.description).toContain('report-v1');
+    const validate = new Ajv({ strict: false }).compile(WRITE_DOCUMENT_PARAMETERS);
+    const input = { ...documentInput('docx'), template: 'report-v1' };
+    expect(validate(input)).toBe(true);
+    expect(validate({ ...input, document: { markdown: '# Report' } })).toBe(true);
+    for (const body of [{ markdown: '# Report', blocks: input.document.blocks }, {}]) {
+      const invalid = { ...input, document: body };
+      expect.soft(validate(invalid)).toBe(true);
+      expect(() => validateDocumentRequest(invalid)).toThrow();
+    }
+  });
   it('accepts every supported block and language run, with exactly the runtime-required top-level fields', () => {
     const validate = new Ajv({ strict: false }).compile(WRITE_DOCUMENT_PARAMETERS);
     const input = documentInput('docx');

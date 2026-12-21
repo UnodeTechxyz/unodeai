@@ -114,6 +114,7 @@ const WIRINGS = {
   accessTable: named('variable', 'accessTable'),
   requestAccessItems: named('variable', 'requestAccessItems'),
   // An agent's offer of file access: its item in the chat and its notice (the `present` port).
+  chooseFileAccess: named('variable', 'chooseFileAccess'),
   fileOutsideRoot: named('variable', 'fileOutsideRoot'),
   // A refusal of a Claude or Codex agent's host file tools goes to that offer.
   cliOnFileOutsideRoot: (node: ts.Node, source: ts.SourceFile) => ts.isPropertyAssignment(node)
@@ -340,6 +341,7 @@ async function host(options: { pm?: boolean; parentReadScope?: boolean } = {}) {
     // src/extension.ts's own offer for this agent: its item goes to the chat, its notice to vscode.window.
     const fileOutsideRoot = productionWiring<(...args: unknown[]) => void>('fileOutsideRoot', {
       createPathAccessOffer, localReadScopeConsent: consent, scopedConfig, fullFileAccess: () => false, sessionManager: mgr, launchId,
+      chooseFileAccess: productionWiring('chooseFileAccess', { path, vscode }),
       get chatViewProvider() { return chatViewProvider; }, vscode, pathAccessNoticeText, pathAccessItemView,
       showResultNotice: (_kind: string, text: string) => { warnings.push(`(result) ${text}`); },
       reachesAnotherComputer, path, statSync, endedRequestContinuation, messageBus: bus, grantNoticeLine, grantWaitingTaskLine,

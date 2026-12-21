@@ -6,6 +6,7 @@ import { DOC_READER_TESTS } from './doc-reader-tests.mjs';
 
 /** Test files that name one of the documents only for a fixture of their own, and read no shipped copy. */
 const FIXTURE_DOC_NAMES_ONLY = {
+  'src/__tests__/ActivatedImportedTeamReview.flows.test.ts': 'uses documentation paths in its temporary workspace',
   'scripts/doc-reader-tests.test.mjs': 'scans test source for path strings and plants a reader',
   'src/backend/__tests__/CodexBackend.test.ts': 'uses documentation paths in temporary workspaces and protocol fixtures',
   'src/backend/__tests__/TaskContract.test.ts': 'uses documentation paths in task contract fixtures',

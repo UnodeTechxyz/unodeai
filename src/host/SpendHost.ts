@@ -3,7 +3,7 @@
  *
  *  Composition and presentation for the SpendCoordinator: where the ledger lives, how a threshold is shown
  *  (Chat line, warning, status bar, Team badge, chime and a detached modal), the first-run reference choice,
- *  the stale-catalog reminder, the repository proposal and the spend commands.
+ *  the repository proposal and the spend commands.
  *
  *  Nothing here is on the model path. The over-target modal is started from a detached host task and no turn
  *  awaits it; the reference-price modal appears only after a turn has already finished.
@@ -17,7 +17,7 @@ import { SpendCoordinator, type SpendAlert, type SpendResetRequest, type SpendRo
 import { AccountPriceSnapshots, ReferenceCatalogStore, routeCandidatesFor } from './SpendPriceSources';
 import { FileSpendLedger, MemorySpendLedger, type SpendLedger } from '../state/SpendStore';
 import { workspaceRootIdentity, type WorkspaceRootBinding } from '../state/WorkspaceRootIdentity';
-import { catalogIsStale, lookupCatalogModel, type ReferenceProvider } from '../models/spend/PriceCatalog';
+import { lookupCatalogModel, type ReferenceProvider } from '../models/spend/PriceCatalog';
 import { ROAM_DISPLAY_NAME, referenceProviderDisplayName } from '../routes/connectionNames';
 import { isStoredReferencePriceMode, type StoredReferencePriceMode } from '../models/spend/PriceResolver';
 import {
@@ -61,18 +61,10 @@ export interface SpendHostDeps {
   /** Whether a turn of this request is still live (the turns Stop this request would stop). */
   requestRunning?(requestId: string): boolean;
   premiumCostModel?: string;
-  /**
-   * v0.9.106 quiet first screen: how many agents the roster holds. When given, the stale-reference reminder waits for
-   * rosterSettled() and is not shown in a window whose restored roster was empty (nothing is being estimated yet).
-   * Absent: the reminder does not depend on the roster.
-   */
-  rosterAgentCount?(): number;
 }
 
 const REFERENCE_CHOICE_OFFERED_KEY = 'unode.spend.referenceChoiceOfferedAt';
 const REFERENCE_CHOICE_REOFFER_MS = 7 * 24 * 60 * 60 * 1000;
-const STALE_REMINDED_KEY = 'unode.spend.staleReferenceRemindedAt';
-const STALE_REMINDER_INTERVAL_MS = 30 * 24 * 60 * 60 * 1000;
 const PROPOSAL_NOTIFIED_KEY = 'unode.spend.repositoryProposalNotified';
 const RECOVERY_INTERVAL_MS = 2 * 60 * 1000;
 
@@ -131,10 +123,6 @@ export class SpendHost implements vscode.Disposable {
   private repository: RepositoryBudgetState = { state: 'none' };
   private recoveryTimer: ReturnType<typeof setInterval> | undefined;
   private viewTimer: ReturnType<typeof setTimeout> | undefined;
-  private staleChecked = false;
-  private rosterRestored = false;
-  /** Decided once, when the roster has been restored: a window that opened with no agent stays quiet all session. */
-  private rosterEmptyAtRestore = false;
 
   constructor(private readonly deps: SpendHostDeps) {
     const storage = deps.context.globalStorageUri.fsPath;
@@ -244,7 +232,6 @@ export class SpendHost implements vscode.Disposable {
     this.viewTimer = setTimeout(() => {
       this.viewTimer = undefined;
       this.updateStatusBar();
-      this.checkStaleReference();
       try { this.deps.refreshViews(); } catch { /* a view refresh never affects accounting */ }
     }, 300);
     (this.viewTimer as { unref?: () => void }).unref?.();
@@ -429,46 +416,6 @@ export class SpendHost implements vscode.Disposable {
     return;
   }
 
-  /**
-   * The roster has been restored (or its restore ended without one). Whether the window opened with no agent is
-   * decided here, from the restored roster: an agent created before the next view refresh does not change it. The
-   * stale-reference check that waited for the restore runs at that refresh.
-   */
-  rosterSettled(): void {
-    if (!this.rosterRestored) this.rosterEmptyAtRestore = this.deps.rosterAgentCount?.() === 0;
-    this.rosterRestored = true;
-    this.scheduleViewRefresh();
-  }
-
-  /**
-   * Stale reference reminder: once when the displayed catalog turns 30 days old, then at most every 30 days.
-   * v0.9.106 quiet first screen: it waits until the roster has been restored, and a window that opens with no agent
-   * does not show it for the rest of that session; nothing is recorded, so the next window that opens with an agent
-   * shows it as before.
-   */
-  private checkStaleReference(): void {
-    if (this.staleChecked) return;
-    if (this.deps.rosterAgentCount && !this.rosterRestored) return;
-    this.staleChecked = true;
-    if (this.rosterEmptyAtRestore) return;
-    const provider = this.referenceMode() === 'roam' ? 'roam' : 'unode';
-    const catalog = this.references.catalogs()[provider];
-    if (!catalog || !catalogIsStale(catalog, Date.now())) return;
-    const state = this.deps.context.globalState;
-    const reminded = state.get<Record<string, string>>(STALE_REMINDED_KEY) ?? {};
-    const last = Date.parse(reminded[catalog.catalogId] ?? '');
-    if (Number.isFinite(last) && Date.now() - last < STALE_REMINDER_INTERVAL_MS) return;
-    void state.update(STALE_REMINDED_KEY, { ...reminded, [catalog.catalogId]: new Date().toISOString() });
-    const name = referenceProviderDisplayName(provider);
-    const action = `Update ${name} reference prices`;
-    void vscode.window.showInformationMessage(
-      `The ${name} reference prices UnodeAi shows were captured ${catalog.capturedAt.slice(0, 10)} and are now stale. Update them to keep estimates current.`,
-      action,
-    ).then((choice) => {
-      if (choice === action) void vscode.commands.executeCommand(provider === 'unode' ? 'unode.updateUnodeReferencePrices' : 'unode.updateRoamReferencePrices');
-    });
-  }
-
   // ─── Repository proposal (.unode/budget.json) ──────────────────────────────────
 
   private async readRepositoryBudget(): Promise<void> {
@@ -610,7 +557,6 @@ export class SpendHost implements vscode.Disposable {
     }
     try {
       const catalog = await this.references.refresh(provider, url, this.deps.metadataFetch);
-      this.staleChecked = false;
       void showResultNotice('information', `${name} reference prices updated: ${catalog.models.length} models, captured ${catalog.capturedAt.slice(0, 10)}. Earlier receipts keep their original prices.`);
       this.scheduleViewRefresh();
     } catch (error) {

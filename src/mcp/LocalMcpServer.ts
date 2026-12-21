@@ -16,6 +16,7 @@ export interface LocalMcpTool {
     context: { signal: AbortSignal },
   ) => Promise<string | {
     text: string; isError?: boolean; outcome?: ToolOutcome; read?: { path?: string };
+    observeText?: (text: string) => void;
     /** v0.9.105 (D5-2): images for the model, sent as MCP image blocks after the text; never passed to a listener. */
     images?: readonly McpImageForModel[];
     /** Host-only late projection and socket receipt; never serialized or passed to listeners. */
@@ -41,6 +42,7 @@ export interface LocalToolOutcomeObservation {
   read?: { path?: string };
   /** Host-only callback, joined by toolUseId. Contains no serialized image data or model authority. */
   observeImages?: (content: unknown) => void;
+  observeText?: (text: string) => void;
 }
 
 /** A small authenticated JSON endpoint hosted beside the local MCP endpoint.  It is used by the
@@ -359,6 +361,7 @@ class HttpLocalMcpServer implements LocalMcpServer {
           // A typed outcome decides isError, so a refusal can never reach the client as a successful result.
           const fact = result.outcome ? toolOutcomeFact(result.outcome) : undefined;
           if (fact) this.outcomeListener?.({ ...(toolUseId ? { toolUseId } : {}), name, fact,
+            ...(result.observeText ? { observeText: result.observeText } : {}),
             ...(result.imageDelivery?.observeClaudeResult ? { observeImages: content => result.imageDelivery!.observeClaudeResult!(content) } : {}),
             ...(result.outcome?.source === 'host' && (result.outcome.retainedOutput !== undefined
               || result.outcome.status === 'refused' && result.outcome.userNote)

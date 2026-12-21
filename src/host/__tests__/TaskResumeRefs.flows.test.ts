@@ -207,6 +207,29 @@ async function stoppedForAccess(h: ReturnType<typeof host>, decide = true): Prom
 }
 
 describe('v0.9.101 G3: a retry by resume_ref settles the task that lacked file access', () => {
+  it('shares a read-only retry reservation with a concurrent coordinator dispatch', async () => {
+    const h = host();
+    const readOnly = { ...contract(), expected_deliverable: 'A text answer.', effects: { read_files: [], expected_file_effect: 'none' },
+      outputs: [], required_capabilities: { version: 1, capabilities: ['read'] } };
+    const first = handleOf(await h.dispatch({ contract: readOnly }));
+    expect(first).not.toBe('');
+    await h.refusedRead();
+    h.bus.send(DEV, 'pm', 'system.error', { instruction: 'Could not read the source.' }, 'normal', first);
+    await vi.waitFor(() => expect(h.results.has(first)).toBe(true));
+    await h.grant('pm');
+    const ref = h.refs.retryRef('pm', first);
+    expect(ref).toMatch(/^rr-/);
+    const admitted = vi.fn();
+    await Promise.all([
+      h.team.retryAdmittedTask(DEV, 'Read the existing source.', ref!, admitted),
+      h.dispatch({ resume_ref: ref }),
+    ]);
+    expect(admitted).toHaveBeenCalledTimes(1);
+    const replacement = admitted.mock.calls[0][0];
+    expect(h.assigned.map(message => message.correlationId)).toEqual([first, replacement]);
+    expect(h.superseded(first)).toEqual([expect.objectContaining({ replacementHandle: replacement })]);
+    expect(h.refs.retryRef('pm', first)).toBeUndefined();
+  });
   it('settled first, then granted: the PM\'s grant notice carries one ref, the retry runs the stored contract and replaces the old task at admission, and the job closes Complete everywhere', async () => {
     const h = host();
     const h1 = await stoppedForAccess(h);

@@ -62,7 +62,7 @@ export class DocumentRenderer {
     if (signal.aborted || !isCurrent()) return Promise.reject(new DocumentFailure('cancelled'));
     // Capture the canonical input before waiting; caller mutations never change the queued job.
     let captured: CanonicalDocumentRequest;
-    try { captured = validateDocumentRequest(request, { finalizeTitle: true }); } catch (error) { return Promise.reject(error); }
+    try { captured = validateDocumentRequest(request, { finalizeTitle: true, canonical: request.document.markdownBody === true }); } catch (error) { return Promise.reject(error); }
     return new Promise<DocumentRenderResult>((resolve, reject) => {
       const remove = (error: DocumentFailure) => {
         const index = this.queue.indexOf(job);

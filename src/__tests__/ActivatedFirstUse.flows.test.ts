@@ -453,8 +453,7 @@ describe('v0.9.106 first use through activate()', () => {
     expect(chatProvider.currentState().firstUse?.readyStrip).toBe('team');
     expect(page().body.classList.contains('first-use')).toBe(false);
     expect(screen.transcript()).not.toContain('What should we do first?');
-    // The Team panel shows its Status key again, unchanged. The stale reference-price reminder waits for the next
-    // window that opens with an agent (ActivatedExtension.checks.flows.test.ts): it does not interrupt this first task.
+    // The Team panel shows its Status key again. Spend refreshes without a stale-price notice.
     expect(teamHtml()).toContain('<summary>Status key</summary>');
     expect(teamHtml()).toContain('Denied — timed out (⌛)');
     expect(staleReminders()).toEqual([]);

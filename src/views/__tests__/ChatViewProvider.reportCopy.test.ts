@@ -35,7 +35,8 @@ for (const container of ['sidebar', 'workbench'] as const) {
         getApprovals: () => ({ command: 'ask', write: 'none' }), setApproval: vi.fn(),
       } as never);
       provider.selectAgent('pm');
-      const page = bootWebviewScript((provider as any).getHtml({ cspSource: 'test:' }, container), { mutations: true, focusModel: {} });
+      const html: string = (provider as any).getHtml({ cspSource: 'test:' }, container);
+      const page = bootWebviewScript(html, { mutations: true, focusModel: {} });
       const surface = { visible: true, webview: { postMessage: vi.fn((data: unknown) => {
         page.listeners.message[0]({ data });
         return Promise.resolve(true);
@@ -69,7 +70,7 @@ for (const container of ['sidebar', 'workbench'] as const) {
         return write.mock.lastCall![0];
       };
       const copy = (label: string, index = 0, area = root) => click(buttons(label, area)[index]);
-      return { page, root, buttons, write, click, copy, provider, surface };
+      return { html, page, root, buttons, write, click, copy, provider, surface };
     }
 
     it('copies full tool fields and known caps, even closed, with fenced literal whitespace', () => {
@@ -143,6 +144,26 @@ for (const container of ['sidebar', 'workbench'] as const) {
       expect(row).toContain('Fixed session permissions used');
       expect(row).not.toContain('Builder');
       expect(row).not.toContain(cap);
+    });
+
+    it('shows and copies review evidence above details without a green card dot', () => {
+      const text = 'Review \u00b7 6 findings, 5 with citations';
+      const inputs = 'Required inputs read: 2 of 3';
+      const h = setup([{ kind: 'delegation', id: 'review', renderKey: 'r1', coordinatorName: 'PM', done: 1, partial: 0, blocked: 0,
+        items: [{ agentName: 'Reviewer', status: 'no-applicable-sensor', instruction: 'Review', scopeMode: 'fixed-session-permissions',
+          evidenceHeadline: { text, tone: 'neutral', hover: 'Review hover' }, inputHeadline: { text: inputs, tone: 'caution', hover: 'Inputs hover' },
+          evidencePresentation: { details: ['No automatic check applies'] },
+          attemptCard: { title: 'Delivered', lines: [], evidence: [], files: [] } }] }]);
+      const row = nodes(h.root).find((node) => node.className === 'delegation-row')!;
+      const children = row.children as WebviewElement[];
+      expect(children.find((child) => child.textContent === text)).toMatchObject({ title: 'Review hover' });
+      expect(children.find((child) => child.textContent === inputs)).toMatchObject({ title: 'Inputs hover', className: 'delegation-evidence evidence-caution' });
+      const details = children.find((child) => child.className === 'delegation-scope')!;
+      expect(nodes(details).map((node) => node.textContent).join(' ')).toContain('Show details');
+      expect(nodes(details).map((node) => node.textContent).join(' ')).toContain('No automatic check applies');
+      expect(nodes(h.root).find((node) => node.className === 'dot unknown')).toBeDefined();
+      expect(h.copy('Copy task row')).toContain(text);
+      expect(h.copy('Copy delegation summary')).toContain(inputs);
     });
 
     it('escapes inline Markdown in short fields', () => {
@@ -242,6 +263,22 @@ for (const container of ['sidebar', 'workbench'] as const) {
       const replies = nodes(h.root).filter(node => node.title === 'Copy reply');
       expect(replies).toHaveLength(1);
       expect(h.click(replies[0])).toBe('Ordinary reply');
+    });
+
+    it.each([[2, 'purple', 'purple', '#b180d7'], [3, 'info', 'blue', '#3794ff']])('renders %i participants with the theme colour', (count, tone, colour, fallback) => {
+      const text = count + ' agents worked on this';
+      const title = 'PM (worked) \u00b7 Worker (wrote)\nThis counts who took part. It is not a check.';
+      const review = { text, tone, title };
+      const sections = [{ title: 'Outcome', rows: [{ label: 'Participation', value: text, tone, title }] }];
+      const h = setup([{ kind: 'jobOutcome', id: 'outcome:run', renderKey: 'job', reports: 2,
+        view: { available: true, headline: [review], sections },
+        earlier: [{ recordedAt: ts, report: 1, headline: [review], sections }] }]);
+      expect(h.html).toContain('.job-outcome .tone-' + tone + ' { color: var(--vscode-charts-' + colour + ', ' + fallback + '); }');
+      const labels = nodes(h.root).filter(node => node.textContent === text);
+      expect(labels.map(node => node.className)).toEqual(['job-outcome-segment tone-' + tone, 'tone-' + tone, 'tone-' + tone]);
+      expect(labels.map(node => node.title)).toEqual([title, title, title]);
+      expect(h.copy('Copy job outcome')).toContain(text);
+      expect(h.copy('Copy job outcome')).not.toMatch(/vscode-charts-(blue|purple)|#3794ff|#b180d7|tone-(info|purple)/);
     });
 
     it('copies job sections, earlier reports and lazy earlier-results without opening anything', () => {

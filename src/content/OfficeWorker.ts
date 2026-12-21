@@ -1,6 +1,7 @@
 import { parentPort } from 'node:worker_threads';
 import { StringDecoder } from 'node:string_decoder';
 import { docxAcceptedText, docxCommentCollector, docxCommentThreads, docxUnresolvedComments } from './DocxAcceptedText';
+import { docxBodyText } from './DocxBodyText';
 import { wordStoryModelFromXml } from '../office/word/WordRevisionModel';
 
 // yauzl is deliberately a direct, pinned runtime dependency. It is loaded inside this bounded worker so
@@ -30,17 +31,20 @@ type OfficeFormat = 'docx' | 'pptx';
 interface OfficeText {
   format: OfficeFormat;
   blocks: string[];
+  documentText?: string;
+  coverageLimits?: string[];
+  bodyCoverageLimits?: string[];
 }
 
 if (!parentPort) {
   throw new Error('Office worker requires a parent port.');
 }
 
-parentPort.once('message', async (request: { path: string; maxExpansionRatio: number; expansionFloorBytes: number }) => {
+parentPort.once('message', async (request: { path: string; maxExpansionRatio: number; expansionFloorBytes: number; taskDocumentView?: boolean }) => {
   // v0.9.99: a sign of life while the event loop turns; the host ends a parse only when it stops for its stall period.
   const heartbeat = setInterval(() => parentPort!.postMessage({ progress: true }), 1_000);
   try {
-    const value = await extractOfficeText(request.path, request.maxExpansionRatio, request.expansionFloorBytes);
+    const value = await extractOfficeText(request.path, request.maxExpansionRatio, request.expansionFloorBytes, request.taskDocumentView);
     parentPort!.postMessage({ ok: true, value });
   } catch (error) {
     parentPort!.postMessage({ ok: false, error: error instanceof Error ? error.message : String(error) });
@@ -58,7 +62,7 @@ parentPort.once('message', async (request: { path: string; maxExpansionRatio: nu
  * the parts read so far may reach the floor plus the ratio times their compressed size. The number of entries is
  * bounded by the file itself (each directory record takes bytes), and walking them is lazy.
  */
-async function extractOfficeText(filePath: string, maxExpansionRatio: number, expansionFloorBytes: number): Promise<OfficeText> {
+async function extractOfficeText(filePath: string, maxExpansionRatio: number, expansionFloorBytes: number, taskDocumentView?: boolean): Promise<OfficeText> {
   return await new Promise<OfficeText>((resolve, reject) => {
     yauzl.open(filePath, { lazyEntries: true, autoClose: true, decodeStrings: true, validateEntrySizes: true }, (openError: Error | null, zip: ZipFile | undefined) => {
       if (openError || !zip) {
@@ -71,6 +75,7 @@ async function extractOfficeText(filePath: string, maxExpansionRatio: number, ex
       let actualBytes = 0;
       const allowed = () => expansionFloorBytes + maxExpansionRatio * compressedBytes;
       let documentXml: string | undefined;
+      let hasOtherParts = false;
       let commentPresence: boolean | 'unknown' = false; let commentParaIds: Array<string | undefined> = [];
       let commentThreads: Map<string, { parent?: string; done?: string }> | 'unknown' | undefined;
       const slides: Array<{ number: number; xml: string }> = [];
@@ -85,17 +90,31 @@ async function extractOfficeText(filePath: string, maxExpansionRatio: number, ex
         done = true;
         if (documentXml !== undefined) {
           let accepted: ReturnType<typeof docxAcceptedText>;
-          try { accepted = docxAcceptedText(documentXml, () => parentPort!.postMessage({ progress: true })); } catch (error) { reject(error); return; }
-          const blocks = docxBlocks(accepted.xml);
+          let body: ReturnType<typeof docxBodyText>;
+          const progress = () => parentPort!.postMessage({ progress: true });
+          try {
+            accepted = docxAcceptedText(documentXml, progress);
+            body = docxBodyText(accepted.xml, progress, taskDocumentView);
+          } catch (error) { reject(error); return; }
+          const { blocks, documentText } = body;
+          const coverageLimits = [
+            ...body.coverageLimits,
+            ...(accepted.revisions ? ['Deleted and moved-from content is omitted.'] : []),
+            ...(commentPresence !== false || accepted.comments ? ['Comments are not included in the numbered text.'] : []),
+            ...(hasOtherParts ? ['Headers, footers, footnotes and endnotes are not included in the numbered text.'] : []),
+          ];
+          for (const limit of body.coverageLimits) blocks.push(`[DOCX notice] ${limit}`);
           if (accepted.revisions) blocks.push('[DOCX notice] This file contains tracked changes. Deleted and moved-from content is omitted. Use inspect_office to inspect the document.');
           if (commentPresence === true || accepted.comments) blocks.push('[DOCX notice] This file contains comments. Use inspect_office to inspect the document.');
           else if (commentPresence === 'unknown') blocks.push('[DOCX notice] This file has a comments part that could not be inspected. The body text is still available.');
           const summary = revisionSummary(documentXml, accepted.revisions, commentPresence, commentParaIds, commentThreads);
           if (summary) blocks.push(summary);
-          if (blocks.length === 0) {
+          if (blocks.length === 0 && !taskDocumentView) {
             reject(new Error('DOCX document contains no extractable text.'));
           } else {
-            resolve({ format: 'docx', blocks });
+            resolve({ format: 'docx', blocks, ...(taskDocumentView ? {
+              documentText, coverageLimits, ...(body.coverageLimits.length ? { bodyCoverageLimits: body.coverageLimits } : {}),
+            } : {}) });
           }
           return;
         }
@@ -110,6 +129,7 @@ async function extractOfficeText(filePath: string, maxExpansionRatio: number, ex
       zip.on('end', finish);
       zip.on('entry', (entry: ZipEntry) => {
         if (done) return;
+        if (/^word\/(?:header\d+|footer\d+|footnotes|endnotes)\.xml$/i.test(entry.fileName)) hasOtherParts = true;
         if (entry.fileName === 'word/comments.xml') {
           void optionalComments(zip, entry, expansionFloorBytes + maxExpansionRatio * Math.max(0, entry.compressedSize ?? 0))
             .then(result => { if (!done) { commentPresence = result === 'unknown' ? 'unknown' : result.length > 0; if (result !== 'unknown') commentParaIds = result; zip.readEntry(); } });
@@ -211,28 +231,11 @@ function revisionSummary(xml: string, revised: boolean, presence: boolean | 'unk
   return `[DOCX notice] Revisions: ${revisions} by ${authors} author${authors === 1 ? '' : 's'}; comments: ${comments}. Use inspect_office for details.`;
 }
 
-function docxBlocks(xml: string): string[] {
-  const paragraphs = [...xml.matchAll(/<w:p\b[^>]*>([\s\S]*?)<\/w:p>/gi)].map((match) => xmlText(match[1]));
-  const blocks = paragraphs.filter(Boolean);
-  return blocks.length > 0 ? blocks : [xmlText(xml)].filter(Boolean);
-}
-
 function slideText(xml: string): string {
   return [...xml.matchAll(/<a:t\b[^>]*>([\s\S]*?)<\/a:t>/gi)]
     .map((match) => decodeXml(match[1]))
     .join('')
     .replace(/\s+/g, ' ')
-    .trim();
-}
-
-function xmlText(xml: string): string {
-  // Strip markup before decoding entities: literal "< B & C >" in a document is text, not a tag.
-  return decodeXml(xml
-    .replace(/<w:tab\b[^>]*\/?>(?:<\/w:tab>)?/gi, '\t')
-    .replace(/<w:(?:br|cr)\b[^>]*\/?>(?:<\/w:(?:br|cr)>)?/gi, '\n')
-    .replace(/<[^>]+>/g, ''))
-    .replace(/[ \t]+/g, ' ')
-    .replace(/ *\n */g, '\n')
     .trim();
 }
 

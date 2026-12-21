@@ -1,9 +1,11 @@
+import { docxClauses, docxInputs, taskDocumentContract, writeTaskDocuments } from './support/taskDocumentFixture';
 import { configureActivatedCli, isolateActivatedCli, proveActivatedCliGuard } from './support/activatedCliIsolation';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { once } from 'node:events';
+import type { ChildProcess } from 'node:child_process';
 
 /**
  * v0.9.102 (the Owner, 2026-11-12): Codex sandbox crossings through the extension's real entry. `activate()` runs with
@@ -173,7 +175,8 @@ const logFile = path.join(host.binFolder, 'log.jsonl');
 function setScenario(scenario: { escapes: string[]; sandboxAttemptBetween: boolean; reply: string;
   sandboxAttemptCommand?: string; sandboxAttemptOutput?: string; networkContext?: boolean; escapeBeforeTurnReply?: boolean;
   finishOnEarlySteer?: boolean; startupStderr?: string; unknownConfigField?: boolean; effectiveConfig?: Record<string, unknown>;
-  computerUse?: { app: string; persist: string[] }; readFile?: { path: string } }) {
+  computerUse?: { app: string; persist: string[] }; readFile?: { path: string };
+  taskDocument?: { marker: string; assignment: string; comparison: string; older: boolean; files: string[]; dispatch: Record<string, unknown> } }) {
   fs.writeFileSync(host.control, JSON.stringify({ log: logFile, scenario }));
 }
 const fakeLog = (): LogEntry[] => (fs.existsSync(logFile)
@@ -278,6 +281,7 @@ function codexSolo(id: string, name: string, profile?: 'ask-for-approval'): Agen
 
 let screen: ReturnType<typeof chatScreen>;
 let chatProvider: any;
+const runningAppServers = new Set<ChildProcess>();
 const history = (agentId: string): Array<{ role: string; text: string }> => chatProvider.loadHistory(agentId) as Array<{ role: string; text: string }>;
 const historyText = (agentId: string): string => history(agentId).map((message) => message.text).join('\n');
 
@@ -286,7 +290,14 @@ beforeAll(async () => {
   await context.globalState.update('unode.externalCliDiagnostics.v1', [{
     provider: 'codex-cli', detail: 'legacy fixture startup detail', startupFailure: 'legacy fixture startup excerpt',
   }]);
-  configureActivatedCli({ executable: host.codexExe, args: () => [host.fakeScript, host.control] });
+  configureActivatedCli({
+    executable: host.codexExe, args: () => [host.fakeScript, host.control],
+    started: (args, child) => {
+      if (args[0] !== 'app-server') return;
+      runningAppServers.add(child);
+      child.once('close', () => runningAppServers.delete(child));
+    },
+  });
   Object.assign(host.overrides, {
     'vscode.workspace.workspaceFolders': [{ uri: { fsPath: workspace, scheme: 'file', path: workspace, toString: () => `file://${workspace}` }, name: 'w', index: 0 }],
   });
@@ -318,6 +329,9 @@ beforeAll(async () => {
   setScenario({ escapes: [], sandboxAttemptBetween: false, reply: '' });
   await new PersistenceManager(context as never, undefined, () => workspace, undefined, undefined,
     new RootScopedWorkspaceState(context.workspaceState as never, workspace)).saveAgents([
+    { ...codexSolo('doc-pm', 'Document PM'), role: 'pm' },
+    { ...codexSolo('doc-codex', 'Document worker'), role: 'senior-dev' },
+    { ...codexSolo('doc-codex-older', 'Existing document worker'), role: 'senior-dev' },
     codexSolo('solo', 'Solo'),
     codexSolo('asker', 'Asker', 'ask-for-approval'),
     // One fresh agent per later flow, so each starts with no grant, no network and its own App Server.
@@ -350,6 +364,7 @@ afterAll(async () => {
   await flush(20);
   for (const folder of [base, outside, granted, sensitive, crewFolder, doomed, ceilingNamed, host.binFolder]) { try { fs.rmSync(folder, { recursive: true, force: true }); } catch { /* a process may still hold it */ } }
 });
+
 
 /** The section 3 smoke escape: a shell write into a folder no grant covers, with a secret in the same command. */
 const escapeCommand = () => `"C:\\WINDOWS\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -Command "Set-Content -LiteralPath '${path.join(outside, 'cmd.txt')}' -Value hi; # token=privatevalue"`;
@@ -1057,4 +1072,54 @@ describe.runIf(process.platform === 'win32')('v0.9.105 Codex Computer Use card t
 
 it('rejects every unexpected CLI executable before spawning it', async () => {
   await proveActivatedCliGuard(base);
+});
+
+it.each([
+  { worker: 'doc-codex', older: false },
+  { worker: 'doc-codex-older', older: true },
+])('D2 joins Codex document results for $worker', async ({ worker, older }) => {
+  // Previous flows leave idle app servers occupying the activation's agent slots.
+  await host.commands.get('unode.stopAllAgents')!();
+  await until(() => runningAppServers.size === 0, 10_000);
+  await writeTaskDocuments(workspace);
+  const bytes = docxInputs.map(file => fs.readFileSync(path.join(workspace, file)));
+  if (older) {
+    setScenario({ escapes: [], sandboxAttemptBetween: false, reply: 'Ready before the document assignment.' });
+    await screen.select(worker);
+    await screen.send('Prepare to compare files.');
+    await until(() => historyText(worker).includes('Ready before the document assignment.'), 10_000);
+  }
+  const marker = `Send document task to ${worker}`;
+  const assignment = `Read the three Word files for ${worker}.`;
+  const comparison = `${worker}: Clause 4 conflicts [[D1:1-1]] [[D2:1-1]]. Currency [[D3:3-3]].`;
+  const base = fakeLog().length;
+  setScenario({ escapes: [], sandboxAttemptBetween: false, reply: `Comparison recorded from ${worker}.`, taskDocument: {
+    marker, assignment, comparison, older, files: docxInputs,
+    dispatch: { agent: worker, instruction: assignment, contract: taskDocumentContract() },
+  } });
+  await screen.select('doc-pm');
+  await screen.send(`${marker}: ${docxInputs.join(', ')}.`);
+  const since = () => fakeLog().slice(base);
+  await until(() => since().some(entry => entry.event === 'answer' && entry.id === 'doc-dispatch'), 10_000);
+  expect(since().find(entry => entry.event === 'answer' && entry.id === 'doc-dispatch')?.decision).toMatchObject({ success: true });
+  await until(() => since().some(entry => entry.message?.method === 'turn/start'
+    && JSON.stringify(entry.message.params.input).includes(assignment)), 10_000);
+  for (let index = 0; index < (older ? 3 : 4); index++) {
+    await until(() => since().some(entry => entry.event === 'answer' && entry.id === `doc-read-${index}`), 10_000);
+  }
+  await until(() => since().some(entry => entry.message?.method === 'turn/start'
+    && JSON.stringify(entry.message.params.input).includes(comparison)), 10_000);
+  await until(() => historyText('doc-pm').includes(`Comparison recorded from ${worker}.`), 10_000);
+  const log = since();
+  if (!older) expect(log.filter(entry => entry.message?.method === 'thread/start')
+    .filter(entry => entry.message.params.dynamicTools.some((tool: { name: string }) => tool.name === 'read_task_document'))).toHaveLength(1);
+  const results = log.filter(entry => entry.event === 'answer' && entry.id?.startsWith('doc-read-'));
+  expect(results).toHaveLength(older ? 3 : 4);
+  if (!older) expect(results.at(-1)?.decision).toMatchObject({ success: false });
+  for (const [index, clause] of docxClauses.entries()) expect(JSON.stringify(results[index].decision)).toContain(clause);
+  const report = log.find(entry => entry.message?.method === 'turn/start' && JSON.stringify(entry.message.params.input).includes(comparison));
+  expect(JSON.stringify(report?.message.params.input)).toContain('3 of 3 files read');
+  expect(JSON.stringify(report?.message.params.input)).toContain('a.docx · lines 1–1 · source version');
+  expect(JSON.stringify(report?.message.params.input)).toContain('b.docx · lines 1–1 · source version');
+  expect(docxInputs.map(file => fs.readFileSync(path.join(workspace, file)))).toEqual(bytes);
 });

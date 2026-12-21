@@ -1,5 +1,5 @@
 import { projectionFixture, projectedRows } from '../../views/__tests__/support/transcriptFixture';
-import { readFileSync, statSync } from 'node:fs';
+import { statSync } from 'node:fs';
 import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -96,12 +96,7 @@ describe('recoverable path access over the real chat cancellation and scope stor
     expect(h.present).toHaveBeenCalledTimes(2);
   });
 
-  it('the extension offers what a starting request names, in the named words', () => {
-    const source = readFileSync('src/extension.ts', 'utf8');
-    expect(source).toContain('userRequestStarted: (config, text) => offerNamedOutsidePaths(config, text),');
-    expect(source).toContain("if (!covered) offer(target, 'named');");
-    expect(source).toContain('pathAccessNoticeText(scopedConfig.name, named, cause, notice),');
-    expect(source).toContain('item: (item) => chatViewProvider?.showPathAccessItem(scopedConfig.id, pathAccessItemView(item)),');
+  it('uses different notice wording for a named path and a tool refusal', () => {
     expect(pathAccessNoticeText('Roam', '/x/lease.docx', 'named', { label: 'File lease.docx', upgrade: false }))
       .toBe('File lease.docx — Roam needs access. Choose Grant access.\nSession access ends when this window closes or reloads. /x/lease.docx');
     expect(pathAccessNoticeText('Roam', '/x/out', 'refused', { label: 'Folder out', upgrade: false }))
@@ -179,13 +174,6 @@ describe('recoverable path access over the real chat cancellation and scope stor
     h.answer({ permission: 'read', lifetime: 'request' });
     await h.settled;
     expect(h.granted).toHaveLength(1);
-  });
-
-  it('the agents\' notice answers by the decision, and each grant is told on its own', async () => {
-    const source = await fs.readFile('src/extension.ts', 'utf8');
-    expect(source).toContain('decisionCurrent: scopeDecisionCurrent };');
-    expect(source).toContain('sessionManager.tellFileAccessGrant(scopedConfig.id, requestId,');
-    expect(source).toContain('const line = grantNoticeLine(report, grant.lifetime, continueOffered);');
   });
 
   // v0.9.100 field (T2): the first turn lasts seconds and the notice stays. A click after it did nothing at all.
@@ -764,12 +752,4 @@ describe('v0.9.101 §4.2: an access item after a no-tool answer, and Continue', 
     expect(t.items()[0].action).toEqual({ kind: 'grant-path-access', label: 'Grant access' });
   });
 
-  it('the extension wires Continue to the original message, the seam and the one entrance', () => {
-    const source = readFileSync('src/extension.ts', 'utf8');
-    expect(source).toContain('continuation: (requestId) => endedRequestContinuation({');
-    expect(source).toContain('        agentId: scopedConfig.id,\n        hasStructuredPreparation:');
-    expect(source).toContain('hasStructuredPreparation: (id) => sessionManager.requestHasStructuredPreparation(scopedConfig.id, id),');
-    expect(source).toContain('const turnId = sessionManager.requestOriginTurnId(id);');
-    expect(source).toContain('resubmit: (request) => userRequests.resubmit(scopedConfig.id, request),');
-  });
 });

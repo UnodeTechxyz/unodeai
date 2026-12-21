@@ -1,0 +1,796 @@
+import { afterAll, beforeAll, expect, it, vi } from 'vitest';
+import { configureActivatedCli } from './support/activatedCliIsolation';
+import * as fs from 'node:fs/promises';
+import * as path from 'node:path';
+
+const host = await vi.hoisted(async () => (await import('./support/activatedVscode')).createActivatedHost());
+vi.mock('vscode', async () => (await import('./support/activatedVscode')).activatedVscodeModule(host));
+
+import { PersistenceManager } from '../state/PersistenceManager';
+import { AccessTable } from '../host/AccessTable';
+import { RunLedger } from '../observability/RunLedger';
+import { CodexBackend } from '../backend/CodexBackend';
+import { ClaudeHeadlessBackend } from '../backend/ClaudeHeadlessBackend';
+import { OpenAICompatBackend } from '../backend/OpenAICompatBackend';
+import { AgentConfigBuilder } from '../roles/RoleConfig';
+import { agentRouteFromLegacyConfig } from '../routes/ConnectionRegistry';
+import type { BackendEvent } from '../backend/AgentBackend';
+import { RootScopedWorkspaceState } from '../state/RootScopedWorkspaceState';
+import { narrowImportedTeamMember, seedPortableTeamMembers } from '../state/TeamRosterRestore';
+import type { SessionManager } from '../session/SessionManager';
+import type { AgentConfig } from '../types';
+import { agent, context, flush, installActivatedExtension, pumpWhile, requests, scripts, workspace } from './support/activatedHarness';
+import { recordPanels } from './support/setupGuidePage';
+
+vi.setConfig({ testTimeout: 60_000 });
+const testCases = [
+  { id: 'reviewer-now-on', choice: 'allow', latencyMs: 0 },
+  { id: 'reviewer-now-off', choice: undefined, latencyMs: 0 },
+  { id: 'reviewer-delayed-on', choice: 'allow', latencyMs: 60 },
+  { id: 'reviewer-delayed-off', choice: undefined, latencyMs: 60 },
+] as const;
+const refusalCases = [
+  { id: 'reviewer-store-failure', failure: 'store', latencyMs: 0 },
+  { id: 'reviewer-store-delayed', failure: 'store', latencyMs: 60 },
+  { id: 'reviewer-stale-source', failure: 'source', latencyMs: 0 },
+  { id: 'reviewer-stale-delayed', failure: 'source', latencyMs: 60 },
+] as const;
+const pm = { ...agent('pm', 'foreign-pm', 'Foreign PM', 'fixture-model'),
+  allowedTools: ['read', 'write', 'delegate'], executePreference: 'deny' as const };
+const missingSource = agent('contract-analyst', 'reviewer-missing', 'Missing source reviewer', 'fixture-model');
+const scopeCases = ['idle', 'running', 'starting', 'stop', 'read-error', 'access-error'].map(state => ({ state, member: {
+  ...agent('contract-analyst', `scoped-${state}`, `Scoped ${state}`, `model-${state}`),
+  allowedTools: ['read', 'write'], folderAccess: [{ path: 'docs', permission: 'readwrite' as const }],
+} }));
+const nativeCases = [
+  { route: 'codex' as const, provider: 'codex-cli', Backend: CodexBackend },
+  { route: 'claude' as const, provider: 'claude-cli', Backend: ClaudeHeadlessBackend },
+].map(item => {
+  const member: AgentConfig = { ...new AgentConfigBuilder().fromTemplate('solo').setProviderById(item.provider)
+    .setId(`imported-${item.route}`).setName(`Imported ${item.route}`).setModel('fixture-model').build(),
+    backend: item.route, allowedTools: ['read', 'write', 'execute'] };
+  return { ...item, member: { ...member, route: agentRouteFromLegacyConfig(member) } };
+});
+const workflowReviewer = { id: 'reviewer-after-workflow' };
+const generalist = agent('generalist', 'generalist', 'Generalist', 'fixture-model');
+const portable = [...[...testCases, ...refusalCases, workflowReviewer].map(({ id }) => ({ ...agent('contract-analyst', id, id, 'fixture-model'),
+  allowedTools: ['read', 'execute'], executePreference: undefined })), pm, missingSource, generalist, ...[...scopeCases, ...nativeCases].map(({ member }) => member)];
+const teamFile = path.join(workspace, '.unode', 'team.json');
+const original = Buffer.from(JSON.stringify({ version: '1.0', members: portable, mcpServers: [], workflows: [] }));
+const panels = recordPanels(host);
+host.overrides['vscode.commands.executeCommand'] = async (command: string, ...args: unknown[]) => host.commands.get(command)?.(...args);
+let notifyTeamChange: (() => void) | undefined;
+host.overrides['vscode.workspace.createFileSystemWatcher'] = (pattern: string) => ({
+  onDidChange: (callback: () => void) => { if (pattern === '**/.unode/team.json') notifyTeamChange = callback; },
+  onDidCreate() {}, onDidDelete() {}, dispose() {},
+});
+const storage = () => new PersistenceManager(context as never, undefined, () => workspace, undefined, undefined,
+  new RootScopedWorkspaceState(context.workspaceState as never, workspace));
+
+beforeAll(async () => {
+  await fs.mkdir(path.dirname(teamFile), { recursive: true });
+  await fs.mkdir(path.join(workspace, 'docs', 'review'), { recursive: true });
+  await fs.writeFile(teamFile, original);
+});
+
+installActivatedExtension(host, () => {}, { agents: 'stored' });
+afterAll(async () => { await (await import('../extension')).deactivate(); });
+
+function showTeam() {
+  const view = host.views.get('unode.teamPanel') as { resolveWebviewView: (surface: unknown) => void;
+    sessionManager: SessionManager };
+  expect(view).toBeDefined();
+  let receive: ((message: { command: string; agentId: string; reviewToken?: string }) => void) | undefined;
+  let html = '';
+  let renders = 0;
+  const webview = { get html() { return html; }, set html(value: string) { html = value; renders++; },
+    options: {}, cspSource: 'test:', asWebviewUri: (uri: unknown) => uri,
+    onDidReceiveMessage: (handler: typeof receive) => { receive = handler; return { dispose() {} }; } };
+  view.resolveWebviewView({ webview, visible: true });
+  return { webview, renders: () => renders, requestReview: (agentId: string) => {
+    const row = webview.html.split('\n').find(line => line.includes('data-command="reviewImportedPermissions"') && line.includes('data-agent-id="' + agentId + '"'));
+    receive?.({ command: 'reviewImportedPermissions', agentId, reviewToken: row?.match(/data-review-token="([^"]+)"/)?.[1] });
+  },
+    stopNow: (agentId: string) => receive?.({ command: 'stopAgent', agentId }),
+    activeTools: (agentId: string) => view.sessionManager.get(agentId)?.config.allowedTools, manager: view.sessionManager };
+}
+
+async function openReview(team: ReturnType<typeof showTeam>, id: string) {
+  const panelCount = panels.length;
+  team.requestReview(id);
+  await pumpWhile(() => !panels.slice(panelCount).some(panel => panel.viewType === 'unodeAgentBuilder'
+    && panel.webview.html.includes('let formToken =')), flush);
+  const builder = panels.slice(panelCount).find(panel => panel.viewType === 'unodeAgentBuilder')!;
+  expect(builder.webview.html).toContain('Save changes on this computer. The team file stays as it is.');
+  const formToken = builder.webview.html.match(/let formToken = "([^"]+)"/)?.[1];
+  expect(formToken).toBeTruthy();
+  return { builder, formToken };
+}
+
+it.each(testCases)('imports and reviews $id with $latencyMs ms storage latency', async ({ id, choice, latencyMs }) => {
+  const team = showTeam();
+  const notice = `${id}: Run commands is off on this computer.`;
+  expect(team.webview.html).toContain(notice);
+  expect(await fs.readFile(teamFile)).toEqual(original);
+  const { builder, formToken } = await openReview(team, id);
+  const updatedName = `${id}-local`;
+  const update = context.workspaceState.update;
+  const writes: AgentConfig[] = [];
+  context.workspaceState.update = async (key, value) => {
+    const member = Array.isArray(value) ? value.find(row => row?.id === id && row?.name === updatedName) as AgentConfig | undefined : undefined;
+    if (member && latencyMs) await new Promise<void>(resolve => setTimeout(resolve, latencyMs));
+    await update(key, value);
+    if (member) writes.push(member);
+  };
+  try {
+    builder.receive?.({ command: 'save', formToken, payload: {
+      id, name: updatedName, roleKey: 'contract-analyst', providerId: 'openai', model: 'fixture-model',
+      systemPrompt: 'Local review instructions.', skillIds: [], playbooks: [], mcpServers: [], executePreference: choice,
+    } });
+    await pumpWhile(() => writes.length === 0 || team.webview.html.includes(notice), flush, {
+      detail: () => JSON.stringify({ notices: host.infos, warnings: host.warnings, form: builder.posted }),
+    });
+    const persisted = storage().loadAgents().find(member => member.id === id);
+    expect(persisted).toMatchObject({ name: updatedName, executePreference: choice ?? 'deny',
+      importedTeamMember: { commandsReviewed: true } });
+    expect(persisted?.allowedTools?.includes('execute')).toBe(choice === 'allow');
+    expect(await fs.readFile(teamFile)).toEqual(original);
+    const reloaded = await storage().loadTeamConfigForStartup();
+    expect(reloaded.kind).toBe('ready');
+    if (reloaded.kind !== 'ready' || !reloaded.document) throw new Error('The original team did not reload.');
+    const sourceMember = reloaded.document.members.find(member => member.id === id)!;
+    const scope = { limits: reloaded.toolLimits, workspaceRoot: workspace, trusted: true };
+    expect(narrowImportedTeamMember(persisted!, sourceMember, scope)).toEqual(persisted);
+    expect(seedPortableTeamMembers([sourceMember], scope)[0].allowedTools).not.toContain('execute');
+    expect(storage().loadAgents().find(member => member.id === id)?.importedTeamMember?.commandsReviewed).toBe(true);
+  } finally {
+    context.workspaceState.update = update;
+  }
+});
+
+it('shows the imported PM file-write and delegation rights and enables them only through the existing Tools save', async () => {
+  const team = showTeam();
+  const notice = 'Foreign PM: Write files, Delegate tasks are off on this computer.';
+  expect(team.webview.html).toContain(notice);
+  const { builder, formToken } = await openReview(team, pm.id);
+  const updatedName = 'Locally reviewed PM';
+  builder.receive?.({ command: 'save', formToken, payload: {
+    id: pm.id, name: updatedName, roleKey: 'pm', providerId: 'openai', model: 'fixture-model',
+    systemPrompt: 'Local review instructions.', skillIds: ['project-management'], playbooks: [], mcpServers: [],
+  } });
+  await pumpWhile(() => !team.webview.html.includes(updatedName) || team.webview.html.includes(notice), flush);
+  const saved = storage().loadAgents().find(member => member.id === pm.id);
+  expect(saved?.allowedTools).toEqual(expect.arrayContaining(['write', 'delegate']));
+  expect(saved?.allowedTools).not.toContain('execute');
+  expect(saved?.importedTeamMember?.reviewedTools).toEqual(['write', 'delegate']);
+  expect(await fs.readFile(teamFile)).toEqual(original);
+});
+
+it.each([0, 60])('preserves local grants across a team-rule save and %i ms watcher reread', async latencyMs => {
+  const local = storage();
+  await local.updateTeamConfig(current => ({ ...current!, completionVerification: latencyMs ? { mode: 'auto' } : { mode: 'disabled' } }));
+  const updatedFile = await fs.readFile(teamFile);
+  expect(JSON.parse(updatedFile.toString()).members).toEqual(JSON.parse(original.toString()).members);
+  const team = showTeam();
+  const previousRenders = team.renders();
+  const liveFs = host.overrides['vscode.workspace.fs'] as { readFile(uri: { fsPath: string }): Promise<Uint8Array> };
+  host.overrides['vscode.workspace.fs'] = { ...liveFs, async readFile(uri: { fsPath: string }) {
+    if (uri.fsPath === teamFile && latencyMs) await new Promise<void>(resolve => setTimeout(resolve, latencyMs));
+    return liveFs.readFile(uri);
+  } };
+  try {
+    expect(notifyTeamChange).toBeDefined();
+    notifyTeamChange?.();
+    await pumpWhile(() => team.renders() === previousRenders, flush);
+    expect(team.webview.html).toContain('Locally reviewed PM');
+    expect(team.webview.html).not.toContain('Write files, Delegate tasks are off');
+    expect(team.activeTools(pm.id)).toEqual(expect.arrayContaining(['write', 'delegate']));
+    expect(team.activeTools('reviewer-now-on')).toContain('execute');
+    const source = await local.loadTeamConfigForStartup();
+    if (source.kind !== 'ready' || !source.imported || !source.document) throw new Error('A settings save changed the imported origin.');
+    const restored = local.loadAgents().map(member => narrowImportedTeamMember(member, source.document!.members.find(row => row.id === member.id),
+      { limits: source.toolLimits, workspaceRoot: workspace, trusted: true }));
+    expect(restored.find(member => member.id === pm.id)?.allowedTools).toEqual(expect.arrayContaining(['write', 'delegate']));
+    expect(restored.find(member => member.id === 'reviewer-now-on')?.allowedTools).toContain('execute');
+    expect(await fs.readFile(teamFile)).toEqual(updatedFile);
+  } finally {
+    host.overrides['vscode.workspace.fs'] = liveFs;
+  }
+});
+
+it('keeps the grant and the review when a workflow save recreates the deleted team file', async () => {
+  const local = storage();
+  const team = showTeam();
+  const id = workflowReviewer.id;
+  const { builder, formToken } = await openReview(team, id);
+  builder.receive?.({ command: 'save', formToken, payload: {
+    id, name: id, roleKey: 'contract-analyst', providerId: 'openai', model: 'fixture-model',
+    systemPrompt: 'Review notes.', skillIds: [], playbooks: [], mcpServers: [], executePreference: 'allow',
+  } });
+  await pumpWhile(() => !team.activeTools(id)?.includes('execute'), flush);
+  const previousFile = await fs.readFile(teamFile);
+  try {
+    await fs.unlink(teamFile);
+    await local.saveCustomWorkflows([]);
+    const replacement = await local.loadTeamConfigForStartup();
+    expect(replacement).toMatchObject({ kind: 'ready' });
+    expect(replacement).not.toHaveProperty('imported');
+    const previousRenders = team.renders();
+    notifyTeamChange?.();
+    await pumpWhile(() => team.renders() === previousRenders, flush);
+    expect(team.activeTools(id)).toContain('execute');
+    expect(team.manager.get('reviewer-store-failure')?.config.importedTeamMember?.commandsAvailable).toBe(true);
+    expect(team.webview.html).toContain('reviewer-store-failure: Run commands is off on this computer.');
+  } finally {
+    await fs.writeFile(teamFile, previousFile);
+  }
+});
+
+it.each(refusalCases)('keeps $id off after a $failure error with $latencyMs ms storage latency', async ({ id, failure, latencyMs }) => {
+  const team = showTeam();
+  const { builder, formToken } = await openReview(team, id);
+  const prior = await fs.readFile(teamFile);
+  const updatedName = `${id}-not-applied`;
+  const update = context.workspaceState.update;
+  context.workspaceState.update = async (key, value) => {
+    const candidate = Array.isArray(value) && value.some(member => member?.id === id && member?.name === updatedName);
+    if (!candidate) return update(key, value);
+    if (latencyMs) await new Promise<void>(resolve => setTimeout(resolve, latencyMs));
+    if (failure === 'store') throw new Error('test local storage failure');
+    const replacement = JSON.parse(prior.toString());
+    replacement.members.find((member: AgentConfig) => member.id === id).executePreference = 'deny';
+    await fs.writeFile(teamFile, JSON.stringify(replacement));
+    await update(key, value);
+  };
+  try {
+    builder.receive?.({ command: 'save', formToken, payload: {
+      id, name: updatedName, roleKey: 'contract-analyst', providerId: 'openai', model: 'fixture-model',
+      systemPrompt: 'Local review instructions.', skillIds: [], playbooks: [], mcpServers: [], executePreference: 'allow',
+    } });
+    const rejected = () => builder.posted.find(message => (message as { command?: string }).command === 'saveProblem');
+    await pumpWhile(() => !rejected(), flush);
+    expect(rejected()).toMatchObject({ text: failure === 'store' ? 'Changes were not saved. Try saving again.'
+      : expect.stringContaining('The team changed') });
+    expect(team.activeTools(id)).not.toContain('execute');
+    expect(storage().loadAgents().find(member => member.id === id)?.allowedTools).not.toContain('execute');
+    expect(team.webview.html).toContain(`${id}: Run commands is off on this computer.`);
+  } finally {
+    context.workspaceState.update = update;
+    if (failure === 'source') await fs.writeFile(teamFile, prior);
+    builder.dispose();
+  }
+});
+
+it('saves local form edits after the imported source disappears', async () => {
+  const team = showTeam();
+  expect(team.activeTools(missingSource.id)).toContain('read');
+  const { builder, formToken } = await openReview(team, missingSource.id);
+  const prior = await fs.readFile(teamFile);
+  const previousRenders = team.renders();
+  await fs.unlink(teamFile);
+  try {
+    notifyTeamChange?.();
+    await pumpWhile(() => team.renders() === previousRenders, flush);
+    const name = 'Local name while source is missing';
+    builder.receive?.({ command: 'save', formToken, payload: {
+      id: missingSource.id, name, roleKey: 'contract-analyst', providerId: 'openai', model: 'fixture-model',
+      systemPrompt: 'Local instructions.', skillIds: [], playbooks: [], mcpServers: [],
+    } });
+    const saveProblem = () => builder.posted.find(message => (message as { command?: string }).command === 'saveProblem');
+    await pumpWhile(() => !team.webview.html.includes(name) && !saveProblem(), flush);
+    expect(saveProblem()).toBeUndefined();
+    const saved = storage().loadAgents().find(member => member.id === missingSource.id);
+    expect(saved?.allowedTools).toContain('read');
+    expect(saved?.importedTeamMember?.generation).toBeTruthy();
+    await expect(fs.stat(teamFile)).rejects.toMatchObject({ code: 'ENOENT' });
+  } finally {
+    await fs.writeFile(teamFile, prior);
+  }
+});
+
+
+const limitsNotice = "New team-file limits apply from this agent's next turn.";
+
+function gate() {
+  let release!: () => void;
+  const wait = new Promise<void>(resolve => { release = resolve; });
+  return { wait, release };
+}
+
+const wakeResult = { handle: 'team-file-wake-result', ref: 'reviewer-after-workflow', text: 'The imported PM has a result to review.' };
+const modelRequests = (model: string, offset: number) => requests.slice(offset).filter(request => request.model === model);
+const toolNames = (request: (typeof requests)[number]) => request.tools?.map(tool => tool.function.name);
+
+async function writeNarrowedMember(member: AgentConfig, patch: Partial<AgentConfig>, notify = true) {
+  const updated = JSON.parse(original.toString());
+  Object.assign(updated.members.find((entry: AgentConfig) => entry.id === member.id), patch);
+  await fs.writeFile(teamFile, JSON.stringify(updated));
+  if (notify) notifyTeamChange?.();
+}
+
+it('reopens Agent Builder with Documentation selected after the imported file removes Write', async () => {
+  const team = showTeam();
+  const { id } = generalist;
+  const prior = await fs.readFile(teamFile);
+  const { builder, formToken } = await openReview(team, id);
+  const payload = {
+    id, name: 'Generalist', roleKey: 'generalist', providerId: 'openai', model: 'fixture-model',
+    systemPrompt: 'Write docs.', skillIds: ['documentation'], playbooks: [], mcpServers: [],
+  };
+  try {
+    builder.receive?.({ command: 'save', formToken, payload });
+    await pumpWhile(() => !team.activeTools(id)?.includes('write'), flush);
+    builder.dispose();
+    await writeNarrowedMember(generalist, { allowedTools: ['read', 'search', 'message', 'execute'] });
+    await pumpWhile(() => !!team.activeTools(id)?.includes('write'), flush);
+    await host.commands.get('unode.openAgentBuilder')?.(id);
+    const reopened = panels.findLast(panel => panel.viewType === 'unodeAgentBuilder')!;
+    try {
+      expect(reopened).not.toBe(builder);
+      await pumpWhile(() => !reopened.webview.html.includes('let formToken ='), flush);
+      const documentation = reopened.webview.html.match(
+        /<label class="check">\s*<input[^>]*data-capability-id="documentation"[\s\S]*?<\/label>/,
+      )?.[0];
+      expect(documentation).toMatch(/data-capability-id="documentation"[^>]* checked>/);
+      expect(documentation).toContain('Resulting permissions: read files, search, message</span>');
+      expect(documentation).toContain('The team file keeps Write files off for this agent.');
+      const reopenedToken = reopened.webview.html.match(/let formToken = "([^"]+)"/)?.[1];
+      reopened.receive?.({ command: 'save', formToken: reopenedToken,
+        payload: { ...payload, skillIds: ['documentation', 'code-generation'] } });
+      const saveProblem = () => reopened.posted.find(message => (message as { command?: string }).command === 'saveProblem');
+      await pumpWhile(() => !saveProblem(), flush);
+      expect(saveProblem()).toMatchObject({ text: 'The team file keeps Write files off for this agent. No changes were saved.' });
+      expect(team.activeTools(id)).not.toContain('write');
+    } finally {
+      reopened.dispose();
+    }
+  } finally {
+    builder.dispose();
+    await fs.writeFile(teamFile, prior);
+  }
+});
+
+it.each(scopeCases.slice(0, 2))('keeps the $state HTTP agent on its backend until its next turn', async ({ member, state }) => {
+  const team = showTeam();
+  const { manager } = team;
+  const start = vi.spyOn(OpenAICompatBackend.prototype, 'start');
+  const stop = vi.spyOn(OpenAICompatBackend.prototype, 'stop');
+  const helper = vi.fn();
+  let finish!: () => void;
+  const hold = new Promise<void>(resolve => { finish = resolve; });
+  scripts.set(member.model, () => ({ text: 'Narrowing fixture reply.', ...(state === 'running' ? { hold } : {}) }));
+  const requestCount = () => requests.filter(request => request.model === member.model).length;
+  try {
+    // Set up a local write permission so the next request proves its removal from the HTTP tool surface.
+    manager.get(member.id)!.config.allowedTools = ['read', 'write'];
+    await manager.start(member.id, { pin: 'take' });
+    const backend = manager.getBackend(member.id);
+    const beforeStarts = start.mock.calls.length;
+    if (state === 'running') {
+      manager['bus'].send('user', member.id, 'ask.question', { instruction: 'First request' });
+      await pumpWhile(() => requestCount() < 1, flush);
+      const earlier = requests.find(request => request.model === member.model);
+      expect(earlier?.tools?.map(tool => tool.function.name)).toContain('write_file');
+      expect(manager.get(member.id)?.status).toBe('running');
+      manager['bus'].send(pm.id, member.id, 'task.assign', { instruction: 'Queued assignment' });
+    }
+    configureActivatedCli(undefined, helper);
+    const narrowed = [{ path: path.join(workspace, 'docs', 'review'), permission: 'read' }];
+    await writeNarrowedMember(member, {
+      allowedTools: ['read'], folderAccess: [{ path: path.join('docs', 'review'), permission: 'read' }],
+    });
+    await pumpWhile(() => storage().loadAgents().find(agent => agent.id === member.id)?.folderAccess?.[0]?.permission !== 'read', flush);
+
+    expect(manager.getBackend(member.id)).toBe(backend);
+    expect(manager.get(member.id)?.status).toBe(state);
+    expect(manager.get(member.id)?.config.folderAccess).toEqual(narrowed);
+    expect(start).toHaveBeenCalledTimes(beforeStarts);
+    expect(stop).not.toHaveBeenCalled();
+    expect(helper).not.toHaveBeenCalled();
+    expect(team.webview.html.includes(limitsNotice)).toBe(state === 'running');
+
+    // A wider edit cannot undo the intersection, even before the narrowed launch exists.
+    await fs.writeFile(teamFile, original);
+    const renders = team.renders();
+    notifyTeamChange?.();
+    await pumpWhile(() => team.renders() === renders, flush);
+    expect(manager.get(member.id)?.config.folderAccess).toEqual(narrowed);
+    expect(manager.get(member.id)?.config.allowedTools).toEqual(['read']);
+    expect(helper).not.toHaveBeenCalled();
+
+    if (state === 'idle') manager['bus'].send('user', member.id, 'ask.question', { instruction: 'Send after narrowing' });
+    finish();
+    await pumpWhile(() => requestCount() < (state === 'running' ? 2 : 1), flush);
+    expect(manager.getBackend(member.id)).not.toBe(backend);
+    expect(start).toHaveBeenCalledTimes(beforeStarts + 1);
+    const request = requests.filter(request => request.model === member.model).at(-1)!;
+    const names = request.tools?.map(tool => tool.function.name);
+    expect(names).toContain('read_file');
+    expect(names).not.toContain('write_file');
+    if (state === 'running') {
+      expect(JSON.stringify(request.messages)).toContain('Queued assignment');
+      expect(JSON.stringify(request.messages)).toContain('Narrowing fixture reply.');
+    }
+    await pumpWhile(() => manager.get(member.id)?.status !== 'idle', flush);
+    expect(team.webview.html).not.toContain(limitsNotice);
+  } finally {
+    finish();
+    configureActivatedCli();
+    start.mockRestore();
+    stop.mockRestore();
+    await manager.stop(member.id);
+    await fs.writeFile(teamFile, original);
+  }
+});
+
+it('rechecks the team file after asynchronous start preparation', async () => {
+  const { member } = scopeCases[2];
+  const { manager } = showTeam();
+  const deps = manager['deps'];
+  const prepare = deps.prepareBackendStart;
+  const factory = vi.spyOn(deps, 'createBackend');
+  let prepared = false;
+  let proceed!: () => void;
+  const pause = new Promise<void>(resolve => { proceed = resolve; });
+  deps.prepareBackendStart = async config => {
+    if (config.id === member.id && !prepared) {
+      prepared = true;
+      await pause;
+    }
+    await prepare?.(config);
+  };
+  try {
+    const starting = manager.start(member.id, { pin: 'take' });
+    await pumpWhile(() => !prepared, flush);
+    await writeNarrowedMember(member, { allowedTools: ['read'] }, false);
+    proceed();
+    await starting;
+    expect(factory.mock.calls.filter(([config]) => config.id === member.id).map(([config]) => config.allowedTools))
+      .toEqual([['read']]);
+    expect(manager.get(member.id)?.status).toBe('idle');
+  } finally {
+    proceed();
+    factory.mockRestore();
+    deps.prepareBackendStart = prepare;
+    await manager.stop(member.id);
+    await fs.writeFile(teamFile, original);
+  }
+});
+
+it.each(nativeCases)('rebuilds the $route launch with narrowed tools before delivery', async ({ route, Backend, member }) => {
+  const { manager } = showTeam();
+  const realStart = Backend.prototype.start;
+  const launches: string[][] = [];
+  // Keep the real factory and argument builders. Replace only the CLI transport with a ready event.
+  const start = vi.spyOn(Backend.prototype, 'start').mockImplementation(async function (this: CodexBackend | ClaudeHeadlessBackend, env, options) {
+    if (this instanceof CodexBackend) {
+      if (this['config'].executePreference === 'deny') return realStart.call(this, env, options);
+      launches.push(this.buildArgs());
+    } else {
+      this['toolGateSettingsPath'] = path.join(workspace, 'fixture-gate.json');
+      launches.push(this['buildArgs']());
+      this['toolGateSettingsPath'] = undefined;
+    }
+    (this as unknown as { emit(event: BackendEvent): void }).emit({ kind: 'ready' });
+  });
+  const send = vi.spyOn(Backend.prototype, 'sendUserTurn').mockImplementation(function (this: CodexBackend | ClaudeHeadlessBackend) {
+    (this as unknown as { emit(event: BackendEvent): void }).emit({ kind: 'turn_complete', result: { text: 'Native route fixture reply.' } });
+  });
+  try {
+    const config = manager.get(member.id)!.config;
+    config.executePreference = 'allow';
+    config.allowedTools = ['read', 'write', 'execute'];
+    await manager.start(member.id, { pin: 'take' });
+    const oldBackend = manager.getBackend(member.id);
+    // Leave the watcher out of this test. Turn admission re-reads the file.
+    await writeNarrowedMember(member, { allowedTools: ['read', 'execute'] }, false);
+    manager['bus'].send(pm.id, member.id, 'task.assign', { instruction: 'Use the narrowed native launch' });
+    await pumpWhile(() => send.mock.calls.length === 0, flush, { detail: () => manager.get(member.id)?.errorMessage ?? '' });
+    expect(manager.getBackend(member.id)).not.toBe(oldBackend);
+    expect(launches).toHaveLength(2);
+    if (route === 'codex') {
+      expect(launches[0]).toContain('sandbox_mode="workspace-write"');
+      expect(launches[1]).toContain('sandbox_mode="read-only"');
+      const refusal = vi.fn();
+      manager.on('session.error', refusal);
+      try {
+        await writeNarrowedMember(member, { allowedTools: ['read'], executePreference: 'deny' }, false);
+        manager['bus'].send('user', member.id, 'ask.question', { instruction: 'Commands Off must be enforced' });
+        await pumpWhile(() => refusal.mock.calls.length === 0, flush);
+        expect(manager.get(member.id)?.errorMessage).toContain('The team file keeps Run commands off');
+        expect(send).toHaveBeenCalledTimes(1);
+      } finally { manager.off('session.error', refusal); }
+    } else {
+      expect(launches[0]).not.toContain('Write');
+      expect(launches[1]).toEqual(expect.arrayContaining(['--disallowedTools', 'Write', 'Edit']));
+    }
+  } finally {
+    await manager.stop(member.id);
+    start.mockRestore();
+    send.mockRestore();
+    await fs.writeFile(teamFile, original);
+  }
+});
+
+it('delivers a prepared result once when an intervening turn is refused', async () => {
+  const { manager } = showTeam();
+  const deps = manager['deps'];
+  const available = vi.spyOn(deps, 'workspaceAvailable');
+  const prepared = vi.fn();
+  const pause = gate();
+  let ready = true;
+  const consume = vi.fn(() => { ready = false; return true; });
+  const offset = requests.length;
+  scripts.set(pm.model, () => ({ text: 'Reviewed.' }));
+  try {
+    await manager.start(pm.id, { pin: 'take' });
+    expect(manager.queueAsyncDelegationWake(pm.id, wakeResult, () => ready, consume, () => {
+      prepared();
+      return pause.wait;
+    })).toBe(true);
+    await pumpWhile(() => !prepared.mock.calls.length, flush);
+    available.mockReturnValueOnce(false);
+    manager['bus'].send('user', pm.id, 'ask.question', { instruction: 'Refused while wake preparation waits' });
+    expect(available).toHaveLastReturnedWith(false);
+    pause.release();
+    await pumpWhile(() => !consume.mock.calls.length || manager.get(pm.id)?.status !== 'idle', flush);
+    expect(modelRequests(pm.model, offset)).toHaveLength(1);
+    expect(JSON.stringify(modelRequests(pm.model, offset)[0].messages)).toContain(wakeResult.text);
+    expect(manager['bus'].query({ from: 'unode', to: pm.id })
+      .filter(message => message.payload.metadata?.autoWake === 'async-delegation-result')).toHaveLength(1);
+    expect(consume).toHaveBeenCalledTimes(1);
+    expect(manager.pendingAsyncDelegationWakeCount(pm.id)).toBe(0);
+  } finally {
+    pause.release();
+    available.mockRestore();
+    await manager.stop(pm.id, undefined, 'host');
+    scripts.delete(pm.model);
+  }
+});
+
+it.each(['empty review save', 'lost result wake'])('reads again when the %s sends no turn', async outcome => {
+  const { manager } = showTeam();
+  const deps = manager['deps'];
+  const pause = gate();
+  const enter = vi.fn();
+  const consume = vi.spyOn(deps, 'consumeReviewContinuationDurably').mockImplementation(async () => {
+    enter();
+    await pause.wait;
+    return { consumed: [], saved: true };
+  });
+  const read = vi.spyOn(deps, 'refreshImportedTeamAuthority');
+  let ready = true;
+  const offset = requests.length;
+  scripts.set(pm.model, () => ({ text: 'Ordinary reply.' }));
+  try {
+    await manager.start(pm.id, { pin: 'take' });
+    if (outcome === 'empty review save') {
+      manager['queueReviewContinuation'](pm.id, [{ handle: wakeResult.handle, revision: 1 }]);
+      manager['retryAsyncDelegationWake'](pm.id);
+    } else {
+      manager.queueAsyncDelegationWake(pm.id, wakeResult, () => ready, () => true, () => {
+        enter();
+        return pause.wait;
+      });
+    }
+    await pumpWhile(() => !enter.mock.calls.length, flush);
+    ready = false;
+    pause.release();
+    await flush();
+    expect(modelRequests(pm.model, offset)).toHaveLength(0);
+    read.mockClear();
+    manager['bus'].send('user', pm.id, 'ask.question', { instruction: 'Read the team file for this turn' });
+    await pumpWhile(() => !modelRequests(pm.model, offset).length, flush);
+    expect(read).toHaveBeenCalledTimes(1);
+  } finally {
+    pause.release();
+    consume.mockRestore();
+    read.mockRestore();
+    await manager.stop(pm.id, undefined, 'host');
+    scripts.delete(pm.model);
+  }
+});
+
+it('keeps user messages and the owed result when the wake’s team-file read fails', async () => {
+  const { member } = scopeCases[4];
+  const { manager } = showTeam();
+  const pause = gate();
+  const notice = vi.fn();
+  manager.on('session.runtimeNotice', notice);
+  const offset = requests.length;
+  const read = vi.spyOn(PersistenceManager.prototype, 'loadTeamConfigForStartup');
+  let ready = true;
+  const consume = vi.fn(() => { ready = false; return true; });
+  scripts.set(member.model, () => ({ text: 'Continued.' }));
+  try {
+    await manager.start(member.id, { pin: 'take' });
+    const backend = manager.getBackend(member.id);
+    const oldTools = [...manager.get(member.id)!.config.allowedTools];
+    read.mockClear().mockImplementationOnce(async () => {
+      await pause.wait;
+      throw new Error('Fixture team-file read failure');
+    });
+    manager.queueAsyncDelegationWake(member.id, wakeResult, () => ready, consume);
+    await pumpWhile(() => !read.mock.calls.length, flush);
+    manager['bus'].send('user', member.id, 'ask.question', { instruction: 'Keep my queued request' });
+    pause.release();
+    await pumpWhile(() => !notice.mock.calls.length, flush);
+    expect(notice).toHaveBeenCalledTimes(1);
+    expect(JSON.stringify(notice.mock.calls[0])).toContain('Fixture team-file read failure');
+    expect(manager.getBackend(member.id)).toBe(backend);
+    expect(manager.get(member.id)?.config.allowedTools).toEqual(oldTools);
+    expect(modelRequests(member.model, offset)).toHaveLength(0);
+    expect(manager.pendingAsyncDelegationWakeCount(member.id)).toBe(1);
+
+    manager['bus'].send('user', member.id, 'ask.question', { instruction: 'A later turn can run' });
+    await pumpWhile(() => !consume.mock.calls.length || manager.get(member.id)?.status !== 'idle', flush);
+    const delivered = modelRequests(member.model, offset)
+      .map(request => JSON.stringify(request.messages.findLast(message => message.role === 'user')));
+    expect(delivered).toHaveLength(3);
+    expect(delivered).toEqual(expect.arrayContaining([
+      expect.stringContaining('Keep my queued request'), expect.stringContaining('A later turn can run'), expect.stringContaining(wakeResult.text),
+    ]));
+    expect(notice).toHaveBeenCalledTimes(1);
+  } finally {
+    pause.release();
+    read.mockRestore();
+    manager.off('session.runtimeNotice', notice);
+    await manager.stop(member.id);
+    scripts.delete(member.model);
+  }
+});
+
+it('admits the narrowed turn when the access-table notification throws', async () => {
+  const { member } = scopeCases[5];
+  const { manager } = showTeam();
+  const offset = requests.length;
+  const notice = vi.fn();
+  manager.on('session.runtimeNotice', notice);
+  const changed = vi.spyOn(AccessTable.prototype, 'inputsChanged');
+  scripts.set(member.model, () => ({ text: 'Narrowed reply.' }));
+  try {
+    await manager.start(member.id, { pin: 'take' });
+    await writeNarrowedMember(member, { allowedTools: ['read'] }, false);
+    changed.mockClear().mockImplementationOnce(() => { throw new Error('Fixture access-table failure'); });
+    manager['bus'].send('user', member.id, 'ask.question', { instruction: 'Run under the published limit' });
+    await pumpWhile(() => !modelRequests(member.model, offset).length && !notice.mock.calls.length, flush);
+    expect(changed).toHaveBeenCalled();
+    expect(notice).not.toHaveBeenCalled();
+    expect(toolNames(modelRequests(member.model, offset)[0])).toContain('read_file');
+    expect(toolNames(modelRequests(member.model, offset)[0])).not.toContain('write_file');
+  } finally {
+    changed.mockRestore();
+    manager.off('session.runtimeNotice', notice);
+    await manager.stop(member.id);
+    scripts.delete(member.model);
+    await fs.writeFile(teamFile, original);
+  }
+});
+
+it('keeps Stop terminal when imported environment resolution fails after it', async () => {
+  const { member } = scopeCases[2];
+  const { manager } = showTeam();
+  const pause = gate();
+  const failure = new Error('Fixture environment resolution failure');
+  const resolve = vi.spyOn(manager['deps'], 'resolveEnv').mockImplementationOnce(async () => {
+    await pause.wait;
+    throw failure;
+  });
+  const errors = vi.fn();
+  manager.on('session.error', errors);
+  try {
+    const starting = manager.start(member.id, { pin: 'take' }).catch(error => error);
+    await pumpWhile(() => !resolve.mock.calls.length, flush);
+    await manager.stop(member.id);
+    pause.release();
+    expect(await starting).toMatchObject({ status: 'stopped' });
+    expect(manager.get(member.id)?.status).toBe('stopped');
+    expect(errors).not.toHaveBeenCalled();
+  } finally {
+    pause.release();
+    resolve.mockRestore();
+    manager.off('session.error', errors);
+    await manager.stop(member.id);
+  }
+});
+
+it('relaunches the idle imported PM before the result wake and the automatic review turn', async () => {
+  const { manager } = showTeam();
+  const deps = manager['deps'];
+  const ledger = new RunLedger();
+  const taskStatus = vi.spyOn(deps, 'coordinatorTaskStatus')
+    .mockImplementation((id, keep) => ledger.inspectTaskStatusWhere(id, keep));
+  const consumeReview = vi.spyOn(deps, 'consumeReviewContinuationDurably').mockImplementation(async (id, refs) => ({
+    consumed: refs.filter(ref => ledger.recordReviewContinuation(id, ref, 'consumed')), saved: true,
+  }));
+  const offset = requests.length;
+  const config = manager.get(pm.id)!.config;
+  config.allowedTools = ['read', 'write', 'delegate'];
+  scripts.set(pm.model, () => ({ text: 'PM fixture reply.' }));
+  try {
+    await manager.start(pm.id, { pin: 'take' });
+    expect(manager.get(pm.id)?.status).toBe('idle');
+    const initial = manager.getBackend(pm.id);
+    await writeNarrowedMember(pm, { allowedTools: ['read', 'delegate'] });
+    await pumpWhile(() => !!manager.get(pm.id)?.config.allowedTools.includes('write'), flush);
+    expect(manager.getBackend(pm.id)).toBe(initial);
+    expect(modelRequests(pm.model, offset)).toHaveLength(0);
+
+    let ready = true;
+    manager.queueAsyncDelegationWake(pm.id, wakeResult, () => ready, () => { ready = false; return true; });
+    await pumpWhile(() => modelRequests(pm.model, offset).length < 1 || manager.get(pm.id)?.status !== 'idle', flush);
+    const resultLaunch = manager.getBackend(pm.id);
+    const [result] = modelRequests(pm.model, offset);
+    expect(resultLaunch).not.toBe(initial);
+    expect(JSON.stringify(result.messages)).toContain(wakeResult.text);
+    expect(toolNames(result)).toContain('read_file');
+    expect(toolNames(result)).not.toContain('write_file');
+
+    const { handle, ref: agentId } = wakeResult;
+    ledger.recordDelegationDispatched({ coordinatorId: pm.id, handle, requestedAgent: agentId, agentId,
+      instruction: 'Review the completed work.', dispatchedAt: new Date().toISOString() });
+    ledger.recordResultSettlement(ledger.resultIdentity(pm.id, handle)!, 'ready');
+    ledger.recordDeliveryDelivered(handle, 'auto-wake', new Date().toISOString());
+    expect(ledger.recordReviewContinuation(pm.id, { handle, revision: 1 }, 'scheduled')).toBe(true);
+    await writeNarrowedMember(pm, { allowedTools: ['delegate'] });
+    await pumpWhile(() => !!manager.get(pm.id)?.config.allowedTools.includes('read'), flush);
+    expect(manager.getBackend(pm.id)).toBe(resultLaunch);
+    expect(modelRequests(pm.model, offset)).toHaveLength(1);
+
+    manager['resumeReviewContinuations'](pm.id);
+    await pumpWhile(() => modelRequests(pm.model, offset).length < 2 || manager.get(pm.id)?.status !== 'idle', flush);
+    const review = modelRequests(pm.model, offset)[1];
+    expect(manager.getBackend(pm.id)).not.toBe(resultLaunch);
+    expect(JSON.stringify(review.messages)).toContain('This is the one automatic review turn');
+    expect(toolNames(review)).not.toContain('read_file');
+    expect(toolNames(review)).not.toContain('write_file');
+    expect(consumeReview).toHaveBeenCalledTimes(1);
+  } finally {
+    await manager.stop(pm.id);
+    taskStatus.mockRestore();
+    consumeReview.mockRestore();
+    scripts.delete(pm.model);
+    await fs.writeFile(teamFile, original);
+  }
+});
+
+it('ends the running turn from the Team row and uses narrowed tools on the next turn', async () => {
+  const { member } = scopeCases[3];
+  const team = showTeam();
+  const { manager } = team;
+  const pause = gate();
+  const offset = requests.length;
+  const stop = vi.spyOn(OpenAICompatBackend.prototype, 'stop');
+  scripts.set(member.model, () => ({ text: 'Fixture reply.', hold: pause.wait }));
+  try {
+    manager.get(member.id)!.config.allowedTools = ['read', 'write'];
+    await manager.start(member.id, { pin: 'take' });
+    const before = manager.getBackend(member.id);
+    manager['bus'].send('user', member.id, 'ask.question', { instruction: 'Stop this running turn' });
+    await pumpWhile(() => !modelRequests(member.model, offset).length, flush);
+    expect(toolNames(modelRequests(member.model, offset)[0])).toContain('write_file');
+    await writeNarrowedMember(member, { allowedTools: ['read'] });
+    await pumpWhile(() => !team.webview.html.includes(limitsNotice), flush);
+    expect(team.webview.html).toMatch(new RegExp(`data-command="stopAgent" data-agent-id="${member.id}"\\s+title="[^"]+">Stop now</button>`));
+    expect(manager.get(member.id)?.status).toBe('running');
+    expect(stop).not.toHaveBeenCalled();
+
+    team.stopNow(member.id);
+    await pumpWhile(() => manager.get(member.id)?.status !== 'stopped', flush);
+    expect(stop).toHaveBeenCalledTimes(1);
+    expect(manager.getBackend(member.id)).toBeUndefined();
+    expect(manager.get(member.id)?.currentTask).toBeUndefined();
+    pause.release();
+    manager['bus'].send('user', member.id, 'ask.question', { instruction: 'Next turn after Stop' });
+    await pumpWhile(() => modelRequests(member.model, offset).length < 2, flush);
+    expect(manager.getBackend(member.id)).not.toBe(before);
+    expect(toolNames(modelRequests(member.model, offset)[1])).toContain('read_file');
+    expect(toolNames(modelRequests(member.model, offset)[1])).not.toContain('write_file');
+  } finally {
+    pause.release();
+    stop.mockRestore();
+    await manager.stop(member.id);
+    scripts.delete(member.model);
+    await fs.writeFile(teamFile, original);
+  }
+});

@@ -19,6 +19,7 @@ import { SecretsManager } from './secrets/SecretsManager';
 import { MetadataRedirectSlots, type MetadataRedirectReporter } from './models/MetadataRedirectNotice';
 import { ModelCatalog, ModelInfo } from './models/ModelCatalog';
 import { intentionallyUnknownPriceLabel, ModelPricing } from './models/ModelPricing';
+import { readPriceMultiplierSetting } from './models/LivePriceService';
 import { resolveModelCatalogBaseUrl } from './models/modelCatalogBaseUrl';
 import { CommandPolicy } from './backend/CommandPolicy';
 import { ProjectCommandApprovalWriter, promptCommandApproval } from './backend/CommandApprovalPrompter';
@@ -1555,7 +1556,7 @@ export function parsePriceCoefficient(input: string): PriceCoefficientInput {
 /** Store one connection's price coefficient in the map form of `unode.priceMultiplier` (user settings). */
 let keyPriceMultiplierWrites = Promise.resolve();
 
-export function writeKeyPriceMultiplier(ownerId: string, multiplier: number, connectionIds: readonly string[] = []): Promise<void> {
+export function writeKeyPriceMultiplier(ownerId: string, multiplier: number, connectionIds: readonly string[] = []): Promise<boolean> {
   return withKeyPriceMultiplierUpdate(() => updateKeyPriceMultiplier(ownerId, multiplier, connectionIds));
 }
 
@@ -1565,9 +1566,10 @@ export function withKeyPriceMultiplierUpdate<T>(update: () => Promise<T>): Promi
   return write;
 }
 
-async function updateKeyPriceMultiplier(ownerId: string, multiplier: number, connectionIds: readonly string[]): Promise<void> {
+async function updateKeyPriceMultiplier(ownerId: string, multiplier: number, connectionIds: readonly string[]): Promise<boolean> {
   const cfg = vscode.workspace.getConfiguration('unode');
   const current = readUnodeSetting(cfg, 'priceMultiplier', {} as unknown);
+  const previous = readPriceMultiplierSetting(current)(ownerId);
   // Always store the map form: a coefficient belongs to the key, and writing a bare number here would
   // silently reprice every other connection the user has.
   const next: Record<string, number> = typeof current === 'object' && current
@@ -1580,4 +1582,5 @@ async function updateKeyPriceMultiplier(ownerId: string, multiplier: number, con
   }
   next[ownerId] = multiplier;
   await cfg.update('priceMultiplier', next, vscode.ConfigurationTarget.Global);
+  return multiplier === 1 && previous !== undefined && previous !== 1;
 }

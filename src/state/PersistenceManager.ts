@@ -29,6 +29,7 @@ import {
   RUN_OWNER_LEASE_MS,
   RunLedger,
   type RunHostIdentity,
+  type RunLedgerOptions,
   type RunRecord,
 } from '../observability/RunLedger';
 import { AGENT_CONFIG_FIELDS, clearLegacyImmediateAuthorityFields, completionVerificationFields, teamFileMemberRows, TeamFileDocument, TeamFileValidationError, TeamVerificationConfigurationError, validateTeamFile } from './TeamFileSchema';
@@ -82,6 +83,16 @@ interface IntegrationGrantState {
   codexRevisions: Array<{ agentId: string; revision: string }>;
 }
 
+interface RunSource {
+  key: string;
+  snapshot: unknown;
+}
+
+interface AppliedRunSource {
+  snapshot: unknown;
+  deadline: number;
+}
+
 async function readOptionalFile(uri: vscode.Uri): Promise<Buffer | undefined> {
   try {
     return Buffer.from(await vscode.workspace.fs.readFile(uri));
@@ -109,6 +120,12 @@ export interface SavedTeamLoadResult {
 
 export class TeamReplacementRecoveryError extends Error {
   constructor() { super('The team switch could not be completed. UnodeAi will reload the current team file; other work can continue.'); }
+}
+
+export class TeamLibraryFolderUnavailableError extends Error {
+  constructor(readonly memberName: string) {
+    super(`This team could not be saved because ${memberName} has no available folders under the team file's limits.`);
+  }
 }
 
 export interface SavedTeamReplacement {
@@ -144,8 +161,14 @@ export interface PersistedState {
 
 /** Startup can restore host-owned agents without treating an invalid policy as missing configuration. */
 export type StartupTeamConfig =
-  | { kind: 'ready'; document: TeamFileDocument | undefined }
+  | { kind: 'ready'; document: TeamFileDocument | undefined; imported?: true; toolLimits?: ReadonlyMap<string, readonly string[]> }
   | { kind: 'configuration-invalid'; error: TeamVerificationConfigurationError };
+
+interface TeamFileSource {
+  ownFile: boolean;
+  rawMembers: unknown[];
+  bytes: Buffer;
+}
 
 export interface LegacyMcpStateMigration {
   importedApprovedIds: readonly string[];
@@ -164,8 +187,17 @@ export class PersistenceManager {
   private persistenceRetired = false;
   private readonly messageLane = new PersistenceLane<Message[]>(
     messages => this.workspaceState.update(MESSAGES_KEY, messages), error => this.persistenceDegraded(error));
+  private runSources?: { ledger: RunLedger; applied: Map<string, AppliedRunSource> };
+  private ownRunSnapshot?: RunRecord[];
+  private runWriteUncertain = false;
+  private runBaselineWriteUncertain = false;
   private readonly runLane = new PersistenceLane<RunRecord[]>(
-    runs => this.workspaceState.update(this.runWriterId ? RUNS_HOST_PREFIX + this.runWriterId : RUNS_KEY, runs),
+    async runs => {
+      this.runWriteUncertain = true;
+      await this.workspaceState.update(this.runWriterId ? RUNS_HOST_PREFIX + this.runWriterId : RUNS_KEY, runs);
+      this.ownRunSnapshot = runs;
+      this.runWriteUncertain = false;
+    },
     error => this.persistenceDegraded(error));
   private persistenceDegraded = (error: unknown): void => { console.warn('[persistence] Recovery degraded:', error); };
   setPersistenceReporter(report: (error: unknown) => void): void { this.persistenceDegraded = report; }
@@ -208,6 +240,7 @@ export class PersistenceManager {
     runHost?: RunHostIdentity | string,
     private readonly runOwnerLeaseMs = RUN_OWNER_LEASE_MS,
     workspaceState?: vscode.Memento,
+    private readonly replacementRunStorage = false,
   ) {
     this.runWriterId = typeof runHost === 'string' ? runHost : runHost?.hostInstanceId;
     this.runHost = typeof runHost === 'string' ? undefined : runHost;
@@ -228,9 +261,19 @@ export class PersistenceManager {
         this.restrictUnconfirmedGrants(normalizeStoredCodexPermission(restoreRosterTranscription(agent, transcriptionChatAudio))));
   }
 
-  async saveAgents(agents: AgentConfig[]): Promise<void> {
+  hasSavedRoster(): boolean {
+    return this.hasWorkspace() && this.workspaceState.get<StoredRosterMember[]>(AGENTS_KEY) !== undefined;
+  }
+
+  async saveAgents(agents: AgentConfig[], expectedTeamMembers?: readonly AgentConfig[]): Promise<void> {
     const captured = structuredClone(agents);
-    await this.queueTeamConfiguration(() => this.saveAgentsNow(captured));
+    const expected = expectedTeamMembers && structuredClone(expectedTeamMembers);
+    await this.queueTeamConfiguration(async () => {
+      if (expected && !isDeepStrictEqual((await this.readTeamConfig({ strict: true }))?.members, expected)) {
+        throw new Error('The team roster changed before this edit could be saved. Refresh the team and try again.');
+      }
+      await this.saveAgentsNow(captured);
+    });
   }
 
   private async saveAgentsNow(agents: AgentConfig[]): Promise<void> {
@@ -257,15 +300,24 @@ export class PersistenceManager {
    * only the two fields that can execute code or bypass approval without another user decision. Skills,
    * routes, MCP grants, and presentation/runtime preferences are user data and remain intact.
    */
+  prepareLegacyAgentAuthorityMigration(): { members: AgentConfig[]; warnings: readonly string[]; commit: () => Promise<void> } | undefined {
+    if (!this.hasWorkspace() || this.workspaceState.get<boolean>(AGENT_AUTHORITY_MIGRATION_KEY, false)) return undefined;
+    const { members, validationWarnings } = clearLegacyImmediateAuthorityFields(this.loadAgents());
+    const stored = structuredClone(members).map(encodeRosterTranscription);
+    return {
+      members,
+      warnings: validationWarnings,
+      commit: async () => {
+        if (stored.length > 0) await this.workspaceState.update(AGENTS_KEY, stored);
+        await this.workspaceState.update(AGENT_AUTHORITY_MIGRATION_KEY, true);
+      },
+    };
+  }
+
   async migrateLegacyAgentAuthority(): Promise<readonly string[]> {
-    if (!this.hasWorkspace() || this.workspaceState.get<boolean>(AGENT_AUTHORITY_MIGRATION_KEY, false)) return [];
-    const existing = this.loadAgents();
-    const validated = clearLegacyImmediateAuthorityFields(existing);
-    if (existing.length > 0) {
-      await this.workspaceState.update(AGENTS_KEY, validated.members.map(encodeRosterTranscription));
-    }
-    await this.workspaceState.update(AGENT_AUTHORITY_MIGRATION_KEY, true);
-    return validated.validationWarnings ?? [];
+    const migration = this.prepareLegacyAgentAuthorityMigration();
+    await migration?.commit();
+    return migration?.warnings ?? [];
   }
 
   loadHostMcpServers(): MCPServerConfig[] {
@@ -524,31 +576,120 @@ export class PersistenceManager {
    * receive a RunRecord; a named shape here would promise that validation already happened.
    */
   async loadRuns(observedAt = new Date().toISOString()): Promise<unknown[]> {
-    if (!this.hasWorkspace()) return [];
-    const workspaceState = this.workspaceState;
-    const hostShards = workspaceState.keys()
-      .filter((key) => key.startsWith(RUNS_HOST_PREFIX))
-      .map((key) => ({ key, snapshot: workspaceState.get<unknown>(key, []) }));
-    const currentShardKey = this.runWriterId ? `${RUNS_HOST_PREFIX}${this.runWriterId}` : undefined;
+    return this.loadRunHistory(observedAt);
+  }
+
+  async restoreRunLedger(observedAt: string, options: RunLedgerOptions): Promise<RunLedger> {
+    const applied = new Map<string, AppliedRunSource>();
+    const records = await this.loadRunHistory(observedAt, applied);
+    const ledger = new RunLedger(records, options);
+    this.runSources = { ledger, applied };
+    return ledger;
+  }
+
+  private async loadRunHistory(observedAt: string, applied?: Map<string, AppliedRunSource>): Promise<RunRecord[]> {
+    if (!this.hasWorkspace() || this.persistenceRetired) return [];
+    const hostShards = this.readRunShards();
+    const currentShardKey = this.currentRunShardKey();
     // Read this host's shard first. Together with the host-aware merge, that makes this process's
     // live row authoritative even when a stalled observer wrote a terminal copy elsewhere.
     hostShards.sort((left, right) => Number(right.key === currentShardKey) - Number(left.key === currentShardKey));
-    const mergedBaseline = workspaceState.get<unknown>(RUNS_MERGED_KEY, []);
-    const snapshots = [
-      ...hostShards.map(({ snapshot }) => snapshot),
-      mergedBaseline,
-      // v0.9.79 and older read this key. It remains a read-only migration input so rollback keeps
-      // the history that existed before v0.9.80 was installed.
-      workspaceState.get<unknown>(RUNS_KEY, []),
-    ];
-    const ledger = new RunLedger([], { host: this.runHost, ownerLeaseMs: this.runOwnerLeaseMs });
-    for (const snapshot of snapshots) {
-      if (!Array.isArray(snapshot)) continue;
-      ledger.snapshotForPersistence(snapshot);
+    const sharedSources = this.readSharedRunSources();
+    const sources = [...hostShards, ...sharedSources];
+    const merged = this.mergeDurableRuns(sources);
+    const writtenBaseline = await this.consolidateRunShards(merged, sharedSources[0].snapshot, hostShards,
+      currentShardKey, Date.parse(observedAt));
+    if (applied && this.replacementRunStorage) {
+      for (const source of sources) {
+        if (source.key !== currentShardKey) applied.set(source.key, this.appliedRunSource(source));
+      }
+      if (writtenBaseline) applied.set(RUNS_MERGED_KEY, { snapshot: writtenBaseline, deadline: Infinity });
     }
-    const merged = ledger.snapshot();
-    await this.consolidateRunShards(merged, mergedBaseline, hostShards, currentShardKey, Date.parse(observedAt));
     return merged;
+  }
+
+  async refreshRunLedger(ledger: RunLedger, observedAt: string): Promise<void> {
+    if (!this.hasWorkspace() || this.persistenceRetired) {
+      this.runSources = undefined;
+      return;
+    }
+    const currentShardKey = this.currentRunShardKey();
+    if (!currentShardKey) {
+      ledger.mergePersistedRuns(await this.loadRuns(observedAt));
+      return;
+    }
+
+    // A fresh host UUID has a single writer. Its stored shard is an older copy of this live ledger.
+    const foreignShards = this.readRunShards(currentShardKey);
+    const sharedSources = this.readSharedRunSources();
+    const previous = this.runSources?.ledger === ledger ? this.runSources.applied : undefined;
+    const applied = new Map<string, AppliedRunSource>();
+    let changed = false;
+    let deadline = Infinity;
+    for (const source of [...foreignShards, ...sharedSources]) {
+      const last = previous?.get(source.key);
+      const hit = this.replacementRunStorage && last && last.snapshot === source.snapshot;
+      if (!hit) {
+        if (Array.isArray(source.snapshot)) ledger.mergePersistedRuns(source.snapshot);
+        changed = true;
+      }
+      const entry = hit ? last : this.appliedRunSource(source);
+      applied.set(source.key, entry);
+      deadline = Math.min(deadline, entry.deadline);
+    }
+    this.runSources = { ledger, applied };
+
+    const observedAtMs = Date.parse(observedAt);
+    const now = Number.isFinite(observedAtMs) ? observedAtMs : Date.now();
+    if (now < deadline && !(foreignShards.length === 0 && (changed || this.runBaselineWriteUncertain))) return;
+    // The heartbeat starts a write before refresh. Use the lane's detached, acknowledged value for
+    // the durable view. A failed write may already have changed the memento and cannot prove deletion.
+    await this.runLane.flush();
+    if (this.runWriteUncertain || this.persistenceRetired) return;
+    const durableShards = this.readRunShards(currentShardKey);
+    const durableShared = this.readSharedRunSources();
+    if (durableShards.length > 0
+        && !durableShards.some(({ snapshot }) => runShardLeaseExpired(snapshot, now, this.runOwnerLeaseMs))) return;
+    const own = this.ownRunSnapshot ? [{ key: currentShardKey, snapshot: this.ownRunSnapshot }] : [];
+    const snapshots = [...own, ...durableShards, ...durableShared].flatMap(({ snapshot }) =>
+      Array.isArray(snapshot) ? [snapshot] : []);
+    const merged = ledger.snapshotForRunConsolidation(snapshots, { host: this.runHost, ownerLeaseMs: this.runOwnerLeaseMs });
+    await this.consolidateRunShards(merged, durableShared[0].snapshot, durableShards, currentShardKey, now);
+  }
+
+  private currentRunShardKey(): string | undefined {
+    return this.runWriterId ? RUNS_HOST_PREFIX + this.runWriterId : undefined;
+  }
+
+  private readRunShards(exclude?: string): RunSource[] {
+    return this.workspaceState.keys()
+      .filter(key => key.startsWith(RUNS_HOST_PREFIX) && key !== exclude)
+      .map(key => ({ key, snapshot: this.workspaceState.get<unknown>(key) }));
+  }
+
+  private readSharedRunSources(): [RunSource, RunSource] {
+    // v0.9.79 and older read the legacy key. Leave it available as a read-only migration input.
+    return [
+      { key: RUNS_MERGED_KEY, snapshot: this.workspaceState.get<unknown>(RUNS_MERGED_KEY) },
+      { key: RUNS_KEY, snapshot: this.workspaceState.get<unknown>(RUNS_KEY) },
+    ];
+  }
+
+  private appliedRunSource(source: RunSource): AppliedRunSource {
+    let deadline = Infinity;
+    if (source.key.startsWith(RUNS_HOST_PREFIX) && Array.isArray(source.snapshot)) {
+      const heartbeat = newestRunShardHeartbeatMs(source.snapshot);
+      deadline = heartbeat === undefined ? -Infinity : heartbeat + this.runOwnerLeaseMs;
+    }
+    return { snapshot: source.snapshot, deadline };
+  }
+
+  private mergeDurableRuns(sources: readonly RunSource[]): RunRecord[] {
+    const ledger = new RunLedger([], { host: this.runHost, ownerLeaseMs: this.runOwnerLeaseMs });
+    for (const { snapshot } of sources) {
+      if (Array.isArray(snapshot)) ledger.mergePersistedRuns(snapshot);
+    }
+    return ledger.snapshot();
   }
 
   async saveRuns(runs: RunRecord[]): Promise<void> {
@@ -889,6 +1030,7 @@ export class PersistenceManager {
   async resetWorkspaceState(): Promise<void> {
     this.requireWorkspace('resetting workspace state');
     this.persistenceRetired = true;
+    this.runSources = undefined;
     this.messageLane.cancel();
     await Promise.all([this.messageLane.flush(), this.runLane.flush()]);
     const ws = this.workspaceState;
@@ -900,20 +1042,30 @@ export class PersistenceManager {
   private async consolidateRunShards(
     merged: RunRecord[],
     mergedBaseline: unknown,
-    hostShards: Array<{ key: string; snapshot: unknown }>,
+    hostShards: readonly RunSource[],
     currentShardKey: string | undefined,
     observedAtMs: number,
-  ): Promise<void> {
+  ): Promise<unknown> {
     const workspaceState = this.workspaceState;
+    let writtenBaseline: unknown;
     // Avoid serializing and rewriting the retained ledger on every five-second active maintenance tick.
     // An identical baseline is already the durable prerequisite for the shard deletions below.
-    if (!sameStoredSnapshot(mergedBaseline, merged)) {
-      await workspaceState.update(RUNS_MERGED_KEY, merged);
+    if (this.runBaselineWriteUncertain || !sameStoredSnapshot(mergedBaseline === undefined ? [] : mergedBaseline, merged)) {
+      // Memento replaces its in-memory value before the write is acknowledged. Equality following
+      // a failed write cannot establish that the baseline reached storage.
+      this.runBaselineWriteUncertain = true;
+      const write = workspaceState.update(RUNS_MERGED_KEY, merged);
+      // VS Code replaces the value synchronously. Capture it before any storage notification can
+      // supply a different baseline. Other mementos may miss this token on the next read.
+      if (this.replacementRunStorage) writtenBaseline = workspaceState.get<unknown>(RUNS_MERGED_KEY);
+      await write;
+      this.runBaselineWriteUncertain = false;
     }
-    if (!currentShardKey) return;
+    if (!currentShardKey) return writtenBaseline;
 
     const safeObservedAtMs = Number.isFinite(observedAtMs) ? observedAtMs : Date.now();
     for (const shard of hostShards) {
+      if (this.persistenceRetired) break;
       const isCurrentShard = shard.key === currentShardKey;
       if ((isCurrentShard && runShardHasOwnerHeartbeat(shard.snapshot))
           || !runShardLeaseExpired(shard.snapshot, safeObservedAtMs, this.runOwnerLeaseMs)) {
@@ -929,6 +1081,7 @@ export class PersistenceManager {
       }
       await workspaceState.update(shard.key, undefined);
     }
+    return writtenBaseline;
   }
 
   /**
@@ -977,11 +1130,11 @@ export class PersistenceManager {
   }
 
   /** Load and validate the full versionable .unode/team.json document. */
-  async loadTeamConfig(options?: { strict: boolean }): Promise<TeamFileDocument | undefined> {
-    return this.queueTeamConfiguration(() => this.readTeamConfig(options));
+  async loadTeamConfig(options?: { strict: boolean }, classify?: (source: TeamFileSource) => void): Promise<TeamFileDocument | undefined> {
+    return this.queueTeamConfiguration(() => this.readTeamConfig(options, classify));
   }
 
-  private async readTeamConfig(options?: { strict: boolean }): Promise<TeamFileDocument | undefined> {
+  private async readTeamConfig(options?: { strict: boolean }, classify?: (source: TeamFileSource) => void): Promise<TeamFileDocument | undefined> {
     const folder = this.workspaceFolder();
     if (!folder) {
       return undefined;
@@ -993,8 +1146,8 @@ export class PersistenceManager {
       const document = validateTeamFile(parsed, this.connectionResolver(), { workspaceRoot: folder.uri.fsPath });
       // v0.9.100 (field): UnodeAi writes each member's tools into this file and reads them back as an untrusted
       // project declaration, so every team warned about its own save. A file anyone else changed still warns.
-      const ownFile = this.context.globalState?.get<Record<string, string>>(TEAM_FILE_OWN_WRITES_KEY)?.[teamFileLocationKey(uri.fsPath)]
-        === createHash('sha256').update(bytes).digest('hex');
+      const ownFile = this.isOwnTeamFile(uri, bytes);
+      classify?.({ ownFile, rawMembers: teamFileMemberRows(parsed), bytes: Buffer.from(bytes) });
       const warnings = ownFile ? filterReviewedPermissionWarnings(document.validationWarnings ?? [], true, true) : document.validationWarnings ?? [];
       if (warnings.length > 0) {
         const warning = warnings.join('; ');
@@ -1027,7 +1180,17 @@ export class PersistenceManager {
    */
   async loadTeamConfigForStartup(): Promise<StartupTeamConfig> {
     try {
-      return { kind: 'ready', document: await this.loadTeamConfig() };
+      let imported = false;
+      const toolLimits = new Map<string, string[]>();
+      const document = await this.loadTeamConfig(undefined, source => {
+        imported = !source.ownFile;
+        for (const raw of source.rawMembers) {
+          const { id, allowedTools } = raw as { id: string; allowedTools?: unknown };
+          if (!Array.isArray(allowedTools)) continue;
+          toolLimits.set(id, [...new Set(allowedTools.filter((tool): tool is string => typeof tool === 'string'))].sort());
+        }
+      });
+      return { kind: 'ready', document, ...(imported ? { imported: true } : {}), ...(toolLimits.size ? { toolLimits } : {}) };
     } catch (error) {
       if (error instanceof TeamVerificationConfigurationError) return { kind: 'configuration-invalid', error };
       throw error;
@@ -1068,7 +1231,8 @@ export class PersistenceManager {
     const expectedRoster = expectedMembers === undefined ? undefined : structuredClone(expectedMembers);
     await this.serializeTeamConfiguration(async (folder, assertCurrent) => {
       let current: TeamFileDocument | undefined;
-      try { current = await this.readTeamConfig({ strict: true }); }
+      let source: TeamFileSource | undefined;
+      try { current = await this.readTeamConfig({ strict: true }, read => { source = read; }); }
       catch (error) {
         if (error instanceof TeamVerificationConfigurationError) throw error;
         throw new Error('.unode/team.json could not be read. Fix or remove it before editing team configuration.');
@@ -1079,8 +1243,13 @@ export class PersistenceManager {
       }
       const next = edit(current);
       if (next === undefined) return;
-      const bytes = Buffer.from(serializeVersionedTeamFile(this.normalizeTeamConfig(next), this.connectionResolver()), 'utf8');
-      await this.writeTeamConfig(folder, bytes, assertCurrent);
+      const serialized = serializeVersionedTeamFile(this.normalizeTeamConfig(next), this.connectionResolver());
+      const preserved = source && !source.ownFile && isDeepStrictEqual(current?.members, next.members)
+        ? `${JSON.stringify({ ...JSON.parse(serialized), members: source.rawMembers }, null, 2)}\n` : serialized;
+      const bytes = Buffer.from(preserved, 'utf8');
+      const uri = vscode.Uri.joinPath(folder.uri, '.unode', 'team.json');
+      if (!sameBytes(await readOptionalFile(uri), source?.bytes)) throw new Error('The team file changed before this edit could be saved.');
+      await this.writeTeamConfig(folder, bytes, assertCurrent, source?.ownFile ?? true);
     });
   }
 
@@ -1097,7 +1266,7 @@ export class PersistenceManager {
     };
   }
 
-  private isOwnTeamFile(uri: vscode.Uri, bytes: Buffer | undefined): boolean {
+  private isOwnTeamFile(uri: vscode.Uri, bytes: Uint8Array | undefined): boolean {
     return bytes === undefined || this.context.globalState
       ?.get<Record<string, string>>(TEAM_FILE_OWN_WRITES_KEY)?.[teamFileLocationKey(uri.fsPath)]
         === createHash('sha256').update(bytes).digest('hex');
@@ -1117,6 +1286,7 @@ export class PersistenceManager {
       const others = Object.entries(prior).filter(([key]) => key !== location).slice(-199);
       if (recognizeOwnWrite) await this.context.globalState?.update(TEAM_FILE_OWN_WRITES_KEY,
         { ...Object.fromEntries(others), [location]: createHash('sha256').update(bytes).digest('hex') });
+      else if (Object.hasOwn(prior, location)) await this.context.globalState?.update(TEAM_FILE_OWN_WRITES_KEY, Object.fromEntries(others));
     } catch { /* The file warns about its own values once more. */ }
     assertCurrent();
   }
@@ -1351,6 +1521,7 @@ export class PersistenceManager {
     // Validate the entire source before stopping anything. Host authority here does not widen a source:
     // callers must pass the already-narrowed or host-owned result of loadSavedTeamWithTrust.
     const validated = validateTeamFile(structuredClone(incoming), this.connectionResolver(), { authority: 'host-owned' });
+    validated.members = validated.members.map(({ importedTeamMember: _source, ...member }) => member);
     if (new Set(validated.members.map(member => member.id)).size !== validated.members.length) {
       throw new Error('The saved team contains duplicate agent IDs. Nothing was switched.');
     }
@@ -1374,7 +1545,7 @@ export class PersistenceManager {
       assertWorkspace(); ops.assertCurrent();
       if (!await ops.snapshotOutgoing(outgoingDocument)) return false;
       assertWorkspace(); ops.assertCurrent();
-      return { original, outgoingMembers, bytes, root: folder.uri.fsPath };
+      return { original, originalOwn: this.isOwnTeamFile(uri, original), outgoingMembers, bytes, root: folder.uri.fsPath };
     });
     if (!prepared) return false;
     // Stopping an old backend may await an already-running verification's queued document read.
@@ -1427,7 +1598,7 @@ export class PersistenceManager {
           }
           if (observed !== undefined && !Buffer.from(observed).equals(bytes)
             && (original === undefined || !Buffer.from(observed).equals(original))) throw new Error('Unrecognised target');
-          if (original !== undefined) await this.writeTeamConfig(folder, original, assertWorkspace);
+          if (original !== undefined) await this.writeTeamConfig(folder, original, assertWorkspace, prepared.originalOwn);
           else {
             try { await vscode.workspace.fs.delete(uri); }
             catch (missing) {
@@ -1542,6 +1713,11 @@ export class PersistenceManager {
     const dir = this.teamsDir(scope);
     if (!dir) {
       throw new Error('Open a workspace before saving a team.');
+    }
+    const withoutFolders = members.find(member =>
+      member.importedTeamMember?.folderLimit !== undefined && !member.folderAccess?.length);
+    if (withoutFolders) {
+      throw new TeamLibraryFolderUnavailableError(withoutFolders.name);
     }
     const normalized = normalizePersistedAgents([...members], this.connectionResolver());
     assertSerializableRoutes(normalized, this.connectionResolver());
@@ -2001,7 +2177,8 @@ function isWorkspaceTeamFingerprintRecord(value: unknown): value is WorkspaceTea
 /** Global Team Library is host-owned user state, so it preserves the complete validated AgentConfig. */
 function serializeHostOwnedTeamLibrary(doc: TeamFileDocument): string {
   const { validationWarnings: _validationWarnings, ...persisted } = doc;
-  return `${JSON.stringify(persisted, null, 2)}\n`;
+  const members = persisted.members.map(({ importedTeamMember: _source, ...member }) => member);
+  return `${JSON.stringify({ ...persisted, members }, null, 2)}\n`;
 }
 
 function fileCommitShardFacts(value: unknown): unknown[] {

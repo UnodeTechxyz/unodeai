@@ -117,15 +117,40 @@ if (args[0] === '--version') {
     send({ jsonrpc: '2.0', id, method: 'fixture/taken', params: {} });
   };
 
-  const finishTurn = () => {
+  const finishTurn = (text) => {
     const scenario = readControl().scenario;
-    notify('item/completed', { threadId: THREAD, turnId: TURN, item: { id: 'item-reply', type: 'agentMessage', text: scenario.reply } });
+    notify('item/completed', { threadId: THREAD, turnId: TURN, item: { id: 'item-reply', type: 'agentMessage', text: text ?? scenario.reply } });
     notify('turn/completed', { threadId: THREAD, turn: { id: TURN, status: 'completed' } });
+  };
+
+  const documentCall = (id, tool, args, next) => {
+    pendingAnswers.set(id, { document: { tool, next } });
+    send({ jsonrpc: '2.0', id, method: 'item/tool/call', params: {
+      threadId: THREAD, turnId: TURN, callId: id, namespace: null, tool, arguments: args,
+    } });
+  };
+
+  const documentRead = (task, index = 0) => {
+    if (index === (task.older ? 3 : 4)) { finishTurn(task.comparison); return; }
+    const args = task.older ? { path: task.files[index], line_numbers: true }
+      : { input_id: index === 3 ? 'undeclared' : `doc-${index}` };
+    documentCall(`doc-read-${index}`, task.older ? 'read_file' : 'read_task_document', args, () => documentRead(task, index + 1));
   };
 
   const answered = (id, result) => {
     const escape = pendingAnswers.get(id);
     if (!escape) return;
+    if (escape.document) {
+      pendingAnswers.delete(id);
+      log({ event: 'answer', id, decision: result });
+      setTimeout(() => {
+        notify('item/completed', { threadId: THREAD, turnId: TURN, item: {
+          id, type: 'dynamicToolCall', tool: escape.document.tool, contentItems: result?.contentItems, success: result?.success,
+        } });
+        escape.document.next();
+      }, 60);
+      return;
+    }
     pendingAnswers.delete(id);
     if (id === 'unknown-mcp') {
       finishTurn();
@@ -339,6 +364,16 @@ if (args[0] === '--version') {
           reply({ turn: { id: TURN, status: 'inProgress' } });
           notify('turn/started', { threadId: THREAD, turn: { id: TURN, status: 'inProgress' } });
           if (readControl().scenario.exitDuringTurn) process.exit(71);
+          const documentTask = readControl().scenario.taskDocument;
+          if (documentTask) {
+            const text = message.params?.input?.find(item => item.type === 'text')?.text ?? '';
+            if (text.startsWith(documentTask.marker)) {
+              documentCall('doc-dispatch', 'dispatch_task', documentTask.dispatch, () => finishTurn('Word comparison dispatched.'));
+            } else if (text.includes(documentTask.assignment) && !text.includes('Async delegation result')) {
+              documentRead(documentTask);
+            } else finishTurn();
+            break;
+          }
           if (readControl().scenario.dynamicTools?.length) {
             setTimeout(() => sendDynamicTool(readControl().scenario.dynamicTools[0], 0), 20);
             break;

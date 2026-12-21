@@ -140,7 +140,8 @@ const MUTATIONS = [
     boundary: 'a firm retry begins only after the first task attempt has settled',
     file: 'src/backend/TeamTools.ts',
     suite: 'src/backend/__tests__/TeamTools.test.ts',
-    test: 'settles the first contract attempt before a firm retry receives a fresh lease',
+    test: 'settles the first contract attempt before a firm retry receives a fresh lease \\(fixed=false\\)$'
+      + '|settles the first contract attempt before a firm retry receives a fresh lease \\(fixed=true\\)$',
     from: "      this.updateLiveDispatch(pendingId, { waitState: 'settled-on-time', resultState: 'pending', executionEnded: true });\n      if (taskAttempt) this.taskInputResolver?.endAttempt(taskAttempt.attemptId, 'settled');",
     to: "      this.updateLiveDispatch(pendingId, { waitState: 'settled-on-time', resultState: 'pending', executionEnded: true });\n      if (false) this.taskInputResolver?.endAttempt(taskAttempt.attemptId, 'settled');",
   },

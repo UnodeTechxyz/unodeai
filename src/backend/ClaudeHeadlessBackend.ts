@@ -1,4 +1,5 @@
 import { adminPolicyInstalled, refreshAdminPolicy, watchNativeAdminRestrictions, effectiveAdminPermission } from '../settings/AuthoritySettings';
+import { taskTiming } from '../observability/TaskTiming';
 /*---------------------------------------------------------------------------------------------
  *  UnodeAi - ClaudeHeadlessBackend
  *  Runs an agent as a persistent `claude` process in stream-json mode.
@@ -77,6 +78,7 @@ import {
   type ClaudeBridgeIds,
 } from '../mcp/ClaudeMcpConfig';
 import { createLocalMcpServer, LocalMcpServer, LocalMcpTool, type LocalToolOutcomeObservation } from '../mcp/LocalMcpServer';
+import { READ_TASK_DOCUMENT, READ_TASK_DOCUMENT_SPEC, taskDocumentInputs, taskDocumentTextKey } from './TaskDocumentRead';
 import { TeamMcpBridge } from '../mcp/TeamMcpBridge';
 import { mcpImagesForModel } from '../mcp/mcpImages';
 import { CommandPolicy } from './CommandPolicy';
@@ -860,6 +862,7 @@ export class ClaudeHeadlessBackend implements AgentBackend {
   /** Typed results of Unode-hosted tools this turn, by the tool_use_id Claude sent with the MCP call. */
   private readonly bridgeToolFacts = new TurnProviderFacts<{ fact: ToolResultFact; read?: { path?: string };
     observeImages?: (content: unknown) => void;
+    observeText?: (text: string) => void;
     cleanDisplay?: string; retainedOutput?: string; documentWrite?: import('../content/document/DocumentWrite').DocumentWriteFact;
     presentationWrite?: import('../office/PresentationContracts').PresentationWriteFact }>(this.toolCallIds);
   /** v0.9.90 §7: what each attempt of the open turn delivered. */
@@ -906,6 +909,7 @@ export class ClaudeHeadlessBackend implements AgentBackend {
   private localMcpServer: LocalMcpServer | undefined;
   private permissionServer: LocalMcpServer | undefined;
   private filesBridgeServer: LocalMcpServer | undefined;
+  private taskDocumentServer: LocalMcpServer | undefined;
   private integrationsBridgeServer: LocalMcpServer | undefined;
   private skillActionsServer: LocalMcpServer | undefined;
   private activeTurnMode: 'act' | 'plan' = 'act';
@@ -1117,7 +1121,7 @@ export class ClaudeHeadlessBackend implements AgentBackend {
     const gateLaunch = this.gateLaunch!;
     let args: string[];
     try {
-      const mcpConfig = await this.prepareMcpConfig(cwd);
+      const mcpConfig = await this.prepareMcpConfig(cwd, launch?.taskAttempt);
       this.launchAllowedLocalMcpTools = new Set(this.localMcpToolNames().map((name) => name.toLowerCase()));
       this.writeMcpConfig(cwd, mcpConfig);
       this.prepareSkillPlugin(useShell);
@@ -2058,7 +2062,7 @@ export class ClaudeHeadlessBackend implements AgentBackend {
     }
   }
 
-  private async prepareMcpConfig(cwd: string): Promise<ClaudeMcpConfig | undefined> {
+  private async prepareMcpConfig(cwd: string, attempt?: TaskAttemptCard): Promise<ClaudeMcpConfig | undefined> {
     const mcpServers: Record<string, ClaudeMcpServerSpec> = { ...(this.mcpConfig?.mcpServers ?? {}) };
 
     // 1) Command-approval gate for EVERY claude agent: a per-agent local server hosting the
@@ -2093,6 +2097,27 @@ export class ClaudeHeadlessBackend implements AgentBackend {
       await this.observeHostTools(this.localMcpServer, this.bridgeIds.team);
       // The only entry loaded up front: a coordinator's first request must be able to dispatch or close.
       mcpServers[this.bridgeIds.team] = buildCoordinatorTeamBridgeConfig(this.localMcpServer, this.bridgeToolCallTimeoutMs());
+    }
+
+    const documentTools = this.filesBridgeTools;
+    if (!this.deps.teamMcpBridge && attempt && documentTools && taskDocumentInputs(attempt).length
+      && this.deps.taskInputResolver?.isAttemptLive(attempt.attemptId, this.agentId)) {
+      const server = this.deps.localMcpServerFactory?.() ?? createLocalMcpServer();
+      const spec = READ_TASK_DOCUMENT_SPEC.function;
+      server.addLocalTool({
+        name: spec.name,
+        description: spec.description,
+        inputSchema: spec.parameters,
+        handler: async (args, context) => this.taskDocumentBridgeResult(documentTools, await documentTools.run(READ_TASK_DOCUMENT, args, {
+          signal: context?.signal,
+          receiptBudget: this.taskDocumentBudget(),
+        })),
+      });
+      this.taskDocumentServer = server;
+      server.observeToolOutcomes(observation => this.noteBridgeOutcome(observation));
+      await server.start();
+      await this.observeHostTools(server, this.bridgeIds.team);
+      mcpServers[this.bridgeIds.team] = buildCoordinatorTeamBridgeConfig(server, this.bridgeToolCallTimeoutMs());
     }
 
     // 4) Route-uniform managed integrations. The host resolves secrets, enforces each agent's tool filter,
@@ -2214,6 +2239,7 @@ export class ClaudeHeadlessBackend implements AgentBackend {
       ...(this.permissionServer ? qualified(this.bridgeIds.permission, [PERMISSION_TOOL_NAME]) : []),
       ...(this.filesBridgeServer ? qualified(this.bridgeIds.files, this.filesBridgeToolNames()) : []),
       ...(this.localMcpServer ? qualified(this.bridgeIds.team, TEAM_BRIDGE_TOOL_NAMES) : []),
+      ...(this.taskDocumentServer ? qualified(this.bridgeIds.team, [READ_TASK_DOCUMENT]) : []),
       ...(this.integrationsBridgeServer ? qualified(this.bridgeIds.integrations, this.integrationToolNames) : []),
       ...(this.skillActionsServer ? qualified(this.bridgeIds.skillActions, [...(this.deps.executableSkills?.toolSpec() ? [RUN_SKILL_ACTION_TOOL] : []), ...(this.deps.skillRegistry?.toolSpecs(this.config.playbooks).map(spec => spec.function.name) ?? [])]) : []),
     ];
@@ -2321,8 +2347,10 @@ export class ClaudeHeadlessBackend implements AgentBackend {
    */
   private outsideCurrentInputReads(card: TaskAttemptCard): string | undefined {
     if (!this.filesBridgeServer) return undefined;
+    const taskDocuments = this.taskDocumentServer ? taskDocumentInputs(card) : [];
     const inputs = card.contract.inputs.filter((input) => input.kind === 'workspacePath' && input.freshness === 'current'
-      && isOutsideContractPath(input.path) && card.grants.some((grant) => grant.inputId === input.inputId));
+      && isOutsideContractPath(input.path) && card.grants.some((grant) => grant.inputId === input.inputId)
+      && !taskDocuments.some(grant => grant.inputId === input.inputId));
     if (inputs.length === 0) return undefined;
     const tool = `mcp__${this.bridgeIds.files}__read_file`;
     return `Read ${inputs.map((input) => `input "${input.inputId}"`).join(', ')}, outside the workspace, with ${tool}. `
@@ -2468,6 +2496,8 @@ export class ClaudeHeadlessBackend implements AgentBackend {
         handler: async (args) => {
           const bridge = this.deps.teamMcpBridge;
           if (!bridge?.registerTurnContentReceipt) {
+            if (tools.taskDocumentFallback(args)) return this.taskDocumentBridgeResult(tools, await tools.run('read_file', args,
+              { receiptBudget: this.taskDocumentBudget() }));
             return bridgeToolResult(await tools.run('read_file', args));
           }
           // Sized so the CLI should pass it whole; only the observed tool_result makes the receipt publishable.
@@ -3096,6 +3126,7 @@ export class ClaudeHeadlessBackend implements AgentBackend {
    * treating a still-visible approval card as a dead gate.
    */
   private async streamPreToolUse(body: Record<string, unknown>, response: ServerResponse, decide = (body: Record<string, unknown>) => this.handlePreToolUse(body)): Promise<void> {
+    const trace = taskTiming('gate-arrival');
     response.writeHead(200, {
       'Content-Type': 'application/x-ndjson; charset=utf-8',
       'Cache-Control': 'no-cache, no-transform',
@@ -3103,6 +3134,7 @@ export class ClaudeHeadlessBackend implements AgentBackend {
     });
     response.flushHeaders?.();
     response.write(`${JSON.stringify({ type: 'ack' })}\n`);
+    trace?.('gate-ack');
     // v0.9.111 (Codex's card of 2026-11-28, F2): the largest gap between heartbeats. A host too busy to run this timer
     // cannot send heartbeats either, and the hook then gives up (heartbeat-lost); the log says so with the gap.
     let lastBeat = Date.now();
@@ -3113,6 +3145,7 @@ export class ClaudeHeadlessBackend implements AgentBackend {
       lastBeat = now;
       if (!response.writableEnded && !response.destroyed) {
         response.write(`${JSON.stringify({ type: 'heartbeat' })}\n`);
+        trace?.('gate-heartbeat');
       }
     }, TOOL_GATE_HEARTBEAT_MS);
     const reportStall = () => {
@@ -3136,6 +3169,7 @@ export class ClaudeHeadlessBackend implements AgentBackend {
       throw error;
     } finally {
       clearInterval(heartbeat);
+      trace?.('gate-settled');
       reportStall();
     }
   }
@@ -3644,6 +3678,7 @@ export class ClaudeHeadlessBackend implements AgentBackend {
     if (isClaudeToolUseId(observation.toolUseId)) this.bridgeToolFacts.note(observation.toolUseId,
       { fact: observation.fact, ...(observation.read ? { read: observation.read } : {}),
         ...(observation.observeImages ? { observeImages: observation.observeImages } : {}),
+        ...(observation.observeText ? { observeText: observation.observeText } : {}),
         ...(observation.cleanDisplay ? { cleanDisplay: observation.cleanDisplay } : {}),
         ...(observation.retainedOutput !== undefined ? { retainedOutput: observation.retainedOutput } : {}),
         ...(observation.documentWrite ? { documentWrite: observation.documentWrite } : {}),
@@ -3712,8 +3747,21 @@ export class ClaudeHeadlessBackend implements AgentBackend {
     }
   }
 
+  private taskDocumentBridgeResult(tools: WorkspaceTools, outcome: WorkspaceToolRunResult) {
+    const result = bridgeToolResult(outcome);
+    const key = taskDocumentTextKey(result.text);
+    return { ...result, observeText: (text: string) => {
+      if (taskDocumentTextKey(text) === key) tools.observeTaskDocumentDelivery(text);
+    } };
+  }
+
+  private taskDocumentBudget() {
+    return { unit: 'bytes' as const, limit: this.mcpOutputTokenLimit - MCP_TEXT_RESULT_FRAMING_BYTES, reserved: 0 };
+  }
+
   private async stopMcpServers(): Promise<void> {
-    const servers = [this.localMcpServer, this.permissionServer, this.filesBridgeServer, this.integrationsBridgeServer, this.skillActionsServer];
+    const servers = [this.localMcpServer, this.permissionServer, this.filesBridgeServer, this.integrationsBridgeServer, this.skillActionsServer, this.taskDocumentServer];
+    this.taskDocumentServer = undefined;
     this.localMcpServer = undefined;
     this.permissionServer = undefined;
     this.filesBridgeServer = undefined;
@@ -3874,6 +3922,10 @@ export class ClaudeHeadlessBackend implements AgentBackend {
     }
     if (attachments?.taskAttempt) {
       add(formatTaskAttemptCard(attachments.taskAttempt));
+      const documents = this.deps.taskInputResolver?.describeTaskDocumentRoute(attachments.taskAttempt,
+        this.taskDocumentServer ? `mcp__${this.bridgeIds.team}__${READ_TASK_DOCUMENT}` : undefined,
+        this.filesBridgeServer ? `mcp__${this.bridgeIds.files}__read_file` : undefined);
+      if (documents) add(documents);
       const outsideReads = this.outsideCurrentInputReads(attachments.taskAttempt);
       if (outsideReads) add(outsideReads);
       const reviewClose = this.reviewCloseToolNote(attachments.taskAttempt);
@@ -4195,7 +4247,7 @@ export class ClaudeHeadlessBackend implements AgentBackend {
                 // Which run it was, so that the evidence never names a command run_checks. No verdict is read from it.
                 ...(this.turnEvidence.verification.source ? { source: this.turnEvidence.verification.source } : {}),
               },
-            ...this.filesBridgeTools?.taskAttemptEvidence(),
+            ...this.filesBridgeTools?.taskAttemptEvidence(typeof evt.result === 'string' ? evt.result : ''),
           },
           workflowBranchLabel: this.filesBridgeTools?.takeWorkflowBranchLabel(this.workflowDispatch?.dispatchId),
         };
@@ -4833,6 +4885,11 @@ export class ClaudeHeadlessBackend implements AgentBackend {
         if (onFailure && !onFailure.allow) {
           this.hostHookBlockReason = `Host execution hook blocked further work after a failed ${name}: ${onFailure.reason}`;
         }
+      }
+      if (succeeded && bridgeFact.fact?.fact.status === 'success' && bridgeFact.fact.fact.observedBy === 'host'
+        && (name === `mcp__${this.bridgeIds.team}__${READ_TASK_DOCUMENT}` || name === `mcp__${this.bridgeIds.files}__read_file`)) {
+        const text = exactToolResultText(block.content);
+        if (text !== undefined) bridgeFact.fact.observeText?.(text);
       }
       const receiptCardText = name === `mcp__${this.bridgeIds.files}__read_file`
         ? this.observeReceiptDelivery(block.content)

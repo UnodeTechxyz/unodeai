@@ -158,6 +158,17 @@ it('never starts a native Codex process for an explicitly Off agent, even an imp
   expect(fake.calls).toHaveLength(0);
 });
 
+it.each([
+  [true, /turn on Run commands in Tools/],
+  [false, /team file keeps Run commands off.*Choose another connection/],
+] as const)('explains how to start a held Codex member (file offers commands: %s)', async (available, guidance) => {
+  const fake = fakeAppServer();
+  await expect(startedBackend({ fake, agent: { executePreference: 'deny',
+    importedTeamMember: { source: 'fixture', generation: 'one', ...(available ? { commandsAvailable: true } : {}) },
+  } })).rejects.toThrow(guidance);
+  expect(fake.calls).toHaveLength(0);
+});
+
 /**
  * A stored thread as the session keeps it once the host has seen the agent's last request end (v0.9.95). Only such
  * a record is resumed: one without the marker, and one from before it, starts a new thread.

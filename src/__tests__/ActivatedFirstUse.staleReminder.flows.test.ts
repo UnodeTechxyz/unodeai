@@ -5,8 +5,8 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
  * no agent shows no stale reference-price reminder in that session, also when its first agent is created before the
  * delayed check runs. activate() runs with only the VS Code API and the model's HTTP endpoint stood in; the person types
  * a goal on the Chat page, presses Send and then Start with Solo.
- * To produce that order, every 300 ms timer (the spend view refresh that runs the check is one) is held until the Solo
- * task has reached its model, and then run. A window that opens with agents still gets its due reminder:
+ * To produce that order, every 300 ms timer (the spend view refresh is one) is held until the Solo
+ * task has reached its model, and then run. The restored-agent startup check is in
  * ActivatedExtension.checks.flows.test.ts.
  */
 const host = await vi.hoisted(async () => (await import('./support/activatedVscode')).createActivatedHost());
@@ -48,7 +48,7 @@ const staleReminders = () => host.infos.filter((text) => /reference prices Unode
 const STALE_REMINDED_KEY = 'unode.spend.staleReferenceRemindedAt';
 
 describe('v0.9.106 a window that opens with no agent: the stale reference-price reminder', () => {
-  it('stays quiet when the first task starts with Solo before the delayed check runs, and records no cooldown', async () => {
+  it('stays quiet when the first task starts with Solo before the delayed refresh runs, and records no cooldown', async () => {
     await pumpWhile(() => !chatProvider.currentState().firstUse?.active, () => screen.pump());
     expect(agents()).toEqual([]);
     const goal = 'Summarise this folder before the reminder check.';
@@ -61,7 +61,7 @@ describe('v0.9.106 a window that opens with no agent: the stale reference-price 
     page().dispatchElementEvent(actionButton('start-solo'), 'click');
     await pumpWhile(() => !requests.some((request) => latestUser(request).includes(goal)), () => screen.pump());
     expect(agents().map((agent) => agent.role)).toEqual(['solo']);
-    // The delayed callbacks, the spend view refresh that runs the check among them, run only now.
+    // The delayed callbacks, including the spend view refresh, run only now.
     expect(held.length).toBeGreaterThan(0);
     holding = false;
     for (const callback of held.splice(0)) callback();

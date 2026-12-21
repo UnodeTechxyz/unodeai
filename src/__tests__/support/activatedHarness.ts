@@ -301,7 +301,7 @@ for (const folder of [workspace, sibling]) fs.mkdirSync(folder, { recursive: tru
 export const context = {
   subscriptions: [] as { dispose(): void }[], globalState: memento(), workspaceState: memento(),
   extensionUri: { fsPath: process.cwd() }, extensionPath: process.cwd(), globalStorageUri: { fsPath: path.join(workspace, '.global'), scheme: 'file' },
-  storageUri: { fsPath: path.join(workspace, '.storage') }, logUri: { fsPath: path.join(workspace, '.log') }, extensionMode: 3, extension: { packageJSON: {}, extensionKind: 2 },
+  storageUri: { fsPath: path.join(workspace, '.storage'), scheme: 'file' }, logUri: { fsPath: path.join(workspace, '.log') }, extensionMode: 3, extension: { packageJSON: {}, extensionKind: 2 },
   secrets: { get: async () => 'sk-test', store: async () => {}, delete: async () => {}, onDidChange: () => ({ dispose() {} }) },
   asAbsolutePath: (value: string) => value, environmentVariableCollection: { replace() {}, clear() {} },
 };
@@ -406,13 +406,13 @@ export function installActivatedExtension(
   ready: (chat: { chatProvider: any; screen: ReturnType<typeof chatScreen> }) => void,
   /** The roster saved before the window opens; the PM, Dev and Writer when absent, none for a first use.
    *  Use 'stored' to load an existing fixture without rewriting it. */
-  options: { agents?: AgentConfig[] | 'stored'; withoutWorkspace?: boolean; sidebarInitiallyVisible?: boolean } = {},
+  options: { agents?: AgentConfig[] | 'stored'; withoutWorkspace?: boolean; sidebarInitiallyVisible?: boolean; fetch?: typeof fakeFetch } = {},
 ): void {
   host = activatedHost;
   // Activation measured 3–6 s on base and 6–8 s with H1; match testTimeout for load margin.
   beforeAll(async () => {
     isolateActivatedCli(base);
-    vi.stubGlobal('fetch', fakeFetch);
+    vi.stubGlobal('fetch', options.fetch ?? fakeFetch);
     Object.assign(host.overrides, {
       'vscode.workspace.workspaceFolders': options.withoutWorkspace ? undefined
         : [{ uri: { fsPath: workspace, scheme: 'file', path: workspace, toString: () => `file://${workspace}` }, name: 'w', index: 0 }],

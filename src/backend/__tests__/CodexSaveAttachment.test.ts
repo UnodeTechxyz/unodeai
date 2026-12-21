@@ -179,6 +179,18 @@ async function answer(fake: ReturnType<typeof fakeAppServer>, id: string): Promi
 
 import { typedXlsxFixture } from '../../content/__tests__/xlsxFixtures';
 describe('D3 Codex App Server dynamic document tools', () => {
+  it('writes a Markdown report through the registered Codex dynamic tool', async () => {
+    const renderer = await documentRouteRenderer();
+    const { h, fake, backend } = await codexWith({ hostFileTools: tools => { tools.setDocumentRenderer(renderer); return tools; } });
+    try {
+      await turn(backend, { mode: 'act' });
+      const input = { ...documentInput('docx'), template: 'report-v1', document: { markdown: '# Direct report\n\n**Saved**' } };
+      fake.toolCall('write_document', input, 'markdown-1');
+      expect((await answer(fake, 'markdown-1')).result.success).toBe(true);
+      const zip = await JSZip.loadAsync(await fs.readFile(path.join(h.root, input.path)));
+      expect(await zip.file('word/document.xml')!.async('string')).toContain('Direct report');
+    } finally { await backend.stop(50); await h.assets.dispose(); }
+  });
   it.each(['read-off', 'write-off'] as const)('O4 keeps edit_office unavailable for explicit %s', async off => {
     const { h, fake, backend } = await codexWith({ hostReadFile: true, writeOnlyWriter: true, capabilities: off === 'read-off' ? ['write'] : ['read'] });
     try {

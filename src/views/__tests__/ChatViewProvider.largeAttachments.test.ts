@@ -445,7 +445,7 @@ describe('the composer and host around a large attachment', () => {
     expect(c.decode).toHaveBeenCalledTimes(1);
     expect(c.encode).toHaveBeenCalledTimes(1);
     expect(c.chat.transcriptNotices()).toHaveLength(1);
-    expect(c.chat.transcriptNotices()[0]).toContain('Its bytes exceed the local image request limit');
+    expect(c.chat.transcriptNotices()[0]).toContain('The agent did not see the image itself.');
   });
 
   it('discards exactly the accepted send uploads and leaves a newly attached file staged (F2d)', async () => {
@@ -500,7 +500,7 @@ describe('the composer and host around a large attachment', () => {
       expect(maxActive).toBe(1);
       expect(active).toBe(0);
       expect(chat.transcriptNotices()).toHaveLength(1);
-      expect(chat.transcriptNotices()[0]).toContain('Its bytes exceed the local image request limit');
+      expect(chat.transcriptNotices()[0]).toContain('The agent did not see the image itself.');
     } finally { vi.unstubAllGlobals(); }
   });
 
@@ -547,7 +547,7 @@ describe('the composer and host around a large attachment', () => {
       const [file] = chat.send.mock.calls[0][3] as UserAttachment[];
       expect(file.reducedImage).toBeUndefined();
       expect(bytesOf(file).equals(original)).toBe(true);
-      expect(chat.transcriptNotices()[0]).toContain('Its bytes exceed the local image request limit');
+      expect(chat.transcriptNotices()[0]).toContain('The agent did not see the image itself.');
       expect(canvas.width).toBe(0);
       expect(close).toHaveBeenCalledTimes(failure === 'decode throws' ? 0 : 1);
     } finally { vi.unstubAllGlobals(); }
@@ -574,14 +574,17 @@ describe('the composer and host around a large attachment', () => {
     chat.drop([new File([big], 'photo.png', { type: 'image/png' })]);
     // Send at once, while the picture is still being previewed and handed over: it waits, then carries the image.
     chat.pressSend('What is in the photo?');
-    await chat.settle(() => chat.send.mock.calls.length > 0);
+    await chat.settleBefore('attachmentPreflight');
+    await new Promise(resolve => setTimeout(resolve, 60));
+    expect(chat.send).not.toHaveBeenCalled();
+    await chat.settle(() => chat.send.mock.calls.length === 1);
     const attachments = chat.send.mock.calls[0][3] as UserAttachment[];
     expect(attachments.map((attachment) => [attachment.name, attachment.kind, attachment.size])).toEqual([['photo.png', 'image', big.byteLength]]);
     // Never put into a model request; named instead.
     expect(splitUserAttachments(attachments).images).toEqual([]);
     expect(chat.transcriptNotices()).toEqual([
-      'photo.png (10.0 MB) was attached. Its bytes exceed the local image request limit. An image goes to the model whole, in one request, and this one '
-        + 'is larger than the 10.0 MB that allows. The agent was told, and can save the file into the workspace to work on it.',
+      'photo.png (10.0 MB) was attached and exceeds the 10.0 MB inline image limit. The agent did not see the image itself. '
+        + 'With Write access, the agent can save the file to the workspace to work on it.',
     ]);
     const store = new ContentAssetStore();
     cleanups.push(() => store.dispose());

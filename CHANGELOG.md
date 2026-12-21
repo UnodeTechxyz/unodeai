@@ -2,6 +2,41 @@
 
 All notable changes to UnodeAi are documented here.
 
+## [1.0.3] - 2026-12-21
+
+### Documents and files
+
+- **Agents read Word files for you.** When a task names a `.docx` as an input, the agent can read its body text and tables, with numbered lines it can quote. Comments, headers, footers and notes are left out. For a task with required inputs and recorded read counts, the task row can show how many UnodeAi saw the agent open in full or in part, for example **Required inputs read: 3 of 3**.
+- **Write reports as Word or PDF from Markdown.** An agent can write a report in Markdown, with headings, bullet lists, tables, web links and code, and save it as `.docx` or `.pdf`, one file per save. PDF needs Windows system fonts. Diagram and math blocks are not laid out; the agent is told what to change.
+- **Open what a task delivered.** In a task’s **Show details**, **Open file** can open a recorded required output in a local workspace, including one saved by replacing an older copy. The Project Manager or task agent can use it after the organization policy has been read, if the file still resolves to its recorded path and the agent can read it. If you click **Open file** and the file is gone, UnodeAi can say **File is no longer available.**
+- **Try again** can appear on a task that finished ready but wrote nothing, while it can still be retried on the same connection.
+- **CSV files with lone carriage returns** keep their rows. If a file mixes line endings, the result says so.
+- **Large images.** When an attached image is too large to send, Chat says what happened to it.
+
+### Teams and reviews
+
+- **See how many agents worked on a job.** When UnodeAi records two or more agents on a job, the Job outcome shows **N agents worked on this**: purple for 2, blue for 3 or more. The hover lists each agent with a label such as wrote, reviewed or worked. The Project Manager counts when UnodeAi records a successful read, search, write or command by it. This counts who took part; it is not a check.
+- **Review results in the headline.** A completed review with recorded findings can show **Review · no findings** or a count such as **Review · 2 findings, 1 with citations**. A recheck can add counts of resolved, unresolved and unreported findings. Run evidence exports include the headlines.
+- **A team file can’t widen permissions on its own.** Team offers **Review permissions** when an imported agent has a tool permission to review. Narrower team-file permissions apply from the agent’s next turn. If the file reduces the agent’s permissions during a running turn, its Team row offers **Stop now**. Agent Builder’s **Resulting permissions** reflect the team-file limits for each capability. Blocked tools can show a notice such as **The team file keeps Write files off for this agent.**
+- **Team switches stop safely.** If folder limits would prevent the undo copy, the switch stops and says how to fix it.
+- **Request summary** can show an **Execution outcome** under **Work**, apart from any review result.
+
+### Spend
+
+- **Price coefficient notice.** After a key save that resets a price coefficient to 1, a notice says so and points to **Settings > Spend**.
+- **Stale reference prices** are marked **stale** in the price views.
+
+### Reliability
+
+- Run upkeep can reuse unchanged saved records during routine refreshes.
+- **Your team is kept if loading it stops partway.** If something interrupts loading the team when VS Code starts, the saved team stays as it was for the next start.
+- **Stop keeps the report reminder** (an issue also present in 1.0.2). If a teammate’s result reaches the Project Manager at or after its last final reply, and you stop the Project Manager after it accepts the result but before its next final reply, Chat keeps the reminder that the Project Manager has not reported on it, even after a reload.
+
+### Security
+
+- **Safer CSV reading.** UnodeAi updates PapaParse, which reads CSV files, to 5.7.1. Before, a crafted CSV file with
+  many quoted fields could make reading take very long (GHSA-2m3w-6mh6-8j3w).
+
 ## [1.0.2] - 2026-12-20
 
 ### Getting started

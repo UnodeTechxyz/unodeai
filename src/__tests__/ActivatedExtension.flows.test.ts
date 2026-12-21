@@ -25,6 +25,7 @@ vi.mock('../host/postWriteDiagnosticsSettle', () => ({ POST_WRITE_DIAGNOSTICS_SE
 
 import type { AgentConfig } from '../types';
 import { PersistenceManager } from '../state/PersistenceManager';
+import { resultMailboxKey } from '../state/DelegationResultMailbox';
 import { RootScopedWorkspaceState } from '../state/RootScopedWorkspaceState';
 import { RunLedger } from '../observability/RunLedger';
 import { pmLiveRelevant, pmLiveStrip } from '../session/PmLiveStrip';
@@ -363,15 +364,28 @@ describe('v0.9.102 the extension through activate(): a PM and its teammate on sc
     await Promise.race([pmWaiting, new Promise<never>((_, reject) => {
       wakeTimer = setTimeout(() => reject(new Error(`the PM never accepted Dev's result within 45 s; ${requests.length} model requests so far`)), 45_000);
     })]).finally(() => clearTimeout(wakeTimer));
+    // Let the accepted body leave the recovery mailbox while the PM's report is still blocked.
+    const stored = new RootScopedWorkspaceState(context.workspaceState as never, workspace);
+    const persistence = new PersistenceManager(context as never, undefined, () => workspace, undefined, undefined, stored);
+    const key = resultMailboxKey('pm', { handle, revision: 1 });
+    await vi.waitFor(() => {
+      const index = persistence.loadResultMailboxIndex();
+      expect(index).toBeDefined();
+      expect(index).not.toContain(key);
+    }, { timeout: 10_000 });
     await screen.stop();
     const owed = 'Dev finished, but the PM has not reported on it. Continue Ask the PM Cancel';
-    await pumpWhile(() => !screen.strip().includes(owed), screen.pump);
+    const detail = () => JSON.stringify({ strip: screen.strip(), transcript: screen.transcript(), dev: replies('dev') });
+    await pumpWhile(() => !screen.strip().includes(owed), screen.pump, { detail });
     expect(screen.strip()).toEqual([
       'Stopped. The PM does not continue until you send a message.', owed,
     ]);
     // The window reloads: the accepted result is still owed its report.
-    expect((await reloadedStrip((lines) => lines.includes('Dev finished, but the PM has not reported on it.'))).lines)
-      .toContain('Dev finished, but the PM has not reported on it.');
+    const afterStop = await reloadedStrip((lines) => lines.includes('Dev finished, but the PM has not reported on it.'));
+    expect(afterStop.lines).toContain('Dev finished, but the PM has not reported on it.');
+    const result = afterStop.ledger.inspectTaskStatus('pm', [handle])[0].result;
+    expect(result).toMatchObject({ state: 'historical', delivery: 'delivered', decision: { value: 'accepted' } });
+    expect(result?.scope).toBeUndefined();
 
     expect(await screen.continueFromStrip()).toBe('Please review the finished results and report to me.');
     await screen.sendBox();
@@ -484,8 +498,10 @@ describe('v0.9.102 the extension through activate(): a PM and its teammate on sc
     await waitFor(() => !!replyTo('a.txt now has its second line.'), 'the reply to A\'s revision');
     // B5: B's accepted queued wake owns the next step. A's report must not append an abandonment reminder.
     expect(replyTo('a.txt now has its second line.')).toBe('a.txt now has its second line.');
-    await waitFor(() => screen.strip().length === 1, 'the strip after A\'s report');
-    expect(screen.strip()).toEqual(['Dev finished. The PM is reviewing it now. Ask the PM Cancel']);
+    const reviewingB = 'Dev finished. The PM is reviewing it now. Ask the PM Cancel';
+    // The durable delivery receipt can reach the strip after B's model turn starts.
+    await waitFor(() => screen.strip().includes(reviewingB), 'B’s delivery appears in the strip after A’s report');
+    expect(screen.strip()).toEqual([reviewingB]);
     expect(replyTo('b.txt is written.')).toBeUndefined();
     // The request closeout agrees: the turn that reported A did not conclude the request, whose run is still open.
     const cards = () => chatProvider.requestSummaryCards('pm') as Array<{ recordId: string; state: string }>;

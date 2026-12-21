@@ -6,6 +6,27 @@
  *--------------------------------------------------------------------------------------------*/
 import { parseTurnTimingPhases, type TurnTiming, type TurnTimingPhases } from '../session/TurnTiming';
 
+import type { HostWorkCategory } from '../backend/HostToolNames';
+
+const WORK_CATEGORIES = ['read', 'search', 'write', 'command'] as const satisfies readonly HostWorkCategory[];
+
+export interface RunTurnWork {
+  categories: HostWorkCategory[];
+  confirmedFileWrite?: true;
+}
+
+function parseRunTurnWork(raw: unknown): RunTurnWork | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const value = raw as Record<string, unknown>;
+  const observed = value.categories;
+  if (Object.keys(value).some(key => key !== 'categories' && key !== 'confirmedFileWrite')
+    || (value.confirmedFileWrite !== undefined && value.confirmedFileWrite !== true)
+    || !Array.isArray(observed) || observed.length > WORK_CATEGORIES.length) return undefined;
+  const categories = WORK_CATEGORIES.filter(category => observed.includes(category));
+  if (categories.length !== observed.length || (!categories.length && !value.confirmedFileWrite)) return undefined;
+  return { categories, ...(value.confirmedFileWrite ? { confirmedFileWrite: true } : {}) };
+}
+
 export type RunTurnEnding = 'completed' | 'failed' | 'stopped' | 'interrupted';
 
 /**
@@ -24,6 +45,7 @@ export type RunTurnEntry =
       /** The spend unit the host opened for this turn. Usage is joined to the run through it, by exact id. */
       usageUnitId?: string;
       timing: TurnTiming & { phases: TurnTimingPhases };
+      work?: RunTurnWork;
     }
   | { state: 'conflict'; runId: string; turnId: string; agentId: string };
 
@@ -71,6 +93,7 @@ export function parseRunTurnEntry(raw: unknown): RunTurnEntry | undefined {
   const usageUnitId = value.usageUnitId === undefined ? undefined : id(value.usageUnitId);
   const timing = parseRecordedTiming(value.timing);
   if (!correlationId || !timing || (value.usageUnitId !== undefined && !usageUnitId)) return undefined;
+  const work = parseRunTurnWork(value.work);
   if (typeof value.ended !== 'string' || !ENDINGS.has(value.ended as RunTurnEnding)) return undefined;
   return {
     state: 'recorded',
@@ -81,6 +104,7 @@ export function parseRunTurnEntry(raw: unknown): RunTurnEntry | undefined {
     ended: value.ended as RunTurnEnding,
     ...(usageUnitId ? { usageUnitId } : {}),
     timing,
+    ...(work ? { work } : {}),
   };
 }
 
@@ -115,7 +139,16 @@ export function mergeRunTurnEntries(local: readonly RunTurnEntry[], incoming: re
       continue;
     }
     const existing = entries[at];
-    if (existing.state === 'recorded' && entry.state === 'recorded' && canonical(existing) === canonical(entry)) continue;
+    if (existing.state === 'recorded' && entry.state === 'recorded') {
+      if (canonical(existing) === canonical(entry)) continue;
+      // Readback may finish after settlement. A confirmed write can extend otherwise identical turn facts.
+      const withoutWrite = (turn: typeof existing) => ({ ...turn,
+        work: turn.work?.categories.length ? { categories: turn.work.categories } : undefined });
+      if (canonical(withoutWrite(existing)) === canonical(withoutWrite(entry))) {
+        if (entry.work?.confirmedFileWrite) entries[at] = structuredClone(entry);
+        continue;
+      }
+    }
     // Chosen by value, never by which copy came first: both merge directions give the same conflict.
     entries[at] = {
       state: 'conflict',

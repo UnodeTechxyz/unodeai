@@ -15,6 +15,7 @@ import { customGatewayMissingKeyMessage } from '../connections/CustomGatewayHelp
 import type { PmStopReceipt, PmTaskClosure, PmTaskTarget } from '../observability/PmTaskClosure';
 import { EventEmitter } from 'events';
 import * as path from 'path';
+import { isDeepStrictEqual } from 'node:util';
 import { randomUUID } from 'crypto';
 import { resolveHandoffIdentity } from './HandoffIdentity';
 import { handoffGate, handoffPreflightState, isNewHumanHandoffSend, type HandoffState } from './HandoffAdmission';
@@ -121,6 +122,7 @@ import { TaskExchanges, exchangeState, type ExchangeUndeliveredCause, type TaskE
 import type { ReviewPolicyPreflightDecision } from '../policy/ReviewPolicyPreflight';
 import { isCoordinator, isDispatchCandidate, resolveCoordinatorId } from './CoordinatorIdentity';
 import { isClaudeBridgeServerId } from '../mcp/ClaudeMcpConfig';
+import type { RunTurnWork } from '../observability/RunTurnEntries';
 import { TurnOutcomeAccumulator, type TurnOutcomeReceiptV1 } from './turnOutcomeReceipt';
 import {
   RequestCloseoutAccumulator,
@@ -162,6 +164,7 @@ export type SessionToolEvent =
   | (SessionToolEventBase & {
     phase: 'result'; outcome: ToolResultFact; summary?: string; detail?: string; diff?: string;
     retainedOutput?: string;
+    documentWrite?: import('../content/document/DocumentWrite').DocumentWriteFact;
     /** v0.9.92: how long people took to decide while the call was open; absent when nobody did. */
     humanWaitMs?: number;
   });
@@ -305,6 +308,7 @@ export interface TurnEndedEvent {
   usageUnitId?: string;
   ended: TurnEnding;
   timing: TurnTiming;
+  work?: RunTurnWork;
   codexForegroundObservations?: readonly CodexForegroundObservation[];
 }
 
@@ -737,6 +741,8 @@ export interface SessionManagerDeps {
   resolveWorkingDirectory?: (config: AgentConfig) => Promise<string | undefined>;
   /** Await host-managed integration readiness before the backend freezes its advertised tool surface. */
   prepareBackendStart?: (config: AgentConfig) => Promise<void>;
+  /** Refresh imported ceilings before building a backend and after asynchronous launch preparation. */
+  refreshImportedTeamAuthority?: () => Promise<void>;
   /** Worktree fan-out (v0.6.x): notified when an agent finishes a turn, so the host can commit +
    *  merge that agent's worktree into the integration branch. Fire-and-forget (must not block). */
   onTurnComplete?: (agentId: string, isError: boolean, owner?: WorktreeVerificationOwner) => void | Promise<void>;
@@ -1003,6 +1009,10 @@ export class SessionManager {
   private readonly backendConversationIdentities = new WeakMap<AgentBackend, ConversationIdentity>();
   private readonly conversationIdentities = new Map<string, ConversationIdentity>();
   private readonly backendReplacements = new Map<string, object>();
+  private readonly teamFileLimits = new WeakMap<SessionInfo, object>();
+  private readonly backendTeamFileLimits = new WeakMap<AgentBackend, object>();
+  private readonly teamFileResumes = new WeakSet<AgentBackend>();
+  private readonly teamFileTurnReads = new WeakMap<AgentBackend, { state: 'pending' | 'ready' }>();
   private readonly restrictedLaunches = new WeakMap<AgentBackend, 'restricted' | 'notified' | 'refresh-failed'>();
   private readonly replacementFirstMessages = new Map<string, string>();
   private readonly nativeRetuneWorkingDirectories = new Map<string, string | undefined>();
@@ -1154,6 +1164,7 @@ export class SessionManager {
   /** The bus message that began each request, so a later turn of the same request can name where it started. */
   private requestOriginTurns = new Map<string, string>();
   /** v0.9.91: the tool observations of each session's in-flight backend turn, for its outcome receipt. */
+  private readonly turnWork = new Map<string, RunTurnWork>();
   private readonly turnOutcomes = new Map<string, TurnOutcomeAccumulator>();
   /** v0.9.97: the manifest of a sent turn that waits for its backend to say which attachments its payload carried. */
   private readonly pendingInputDeliveries = new Map<string, PendingInputDelivery>();
@@ -1425,7 +1436,7 @@ export class SessionManager {
     return this.startBackend(sessionId, options);
   }
 
-  private async startBackend(sessionId: string, options: SessionStartOptions, replacement?: object): Promise<SessionInfo> {
+  private async startBackend(sessionId: string, options: SessionStartOptions, replacement?: { reason: string }): Promise<SessionInfo> {
     if (adminPolicyInstalled()) await refreshAdminPolicy();
     if (this.manualLaneWork.has(sessionId)) throw new Error('This lane is being reviewed for a manual merge. Try again when review finishes.');
     const info = this.sessions.get(sessionId);
@@ -1505,8 +1516,18 @@ export class SessionManager {
       if (overtaken()) return info;
     }
 
-    // Derive runtime role additions without mutating the stored config. Volatile project/team context is
-    // attached to each turn below, rather than interpolated into this cacheable system-prompt prefix.
+    const refreshLimits = info.config.importedTeamMember && this.deps.refreshImportedTeamAuthority;
+    if (refreshLimits) {
+      try { await refreshLimits(); }
+      catch (error) {
+        if (overtaken()) return info;
+        this.failBackendStart(info, error);
+        throw error;
+      }
+      if (overtaken()) return info;
+    }
+    const teamFileLimits = this.teamFileLimits.get(info);
+    // Derive the cacheable role prompt without changing the saved config. Project context travels with each turn.
     const runConfig = this.withRuntimeSystemPrompt(info.config);
     // v0.9.94: the conversation this start belongs to, taken with the configuration the backend is built from.
     const conversation = this.conversationOf(sessionId);
@@ -1574,6 +1595,24 @@ export class SessionManager {
     const launchId = randomUUID();
     // Capture the registry after preparation. The backend and its environment use the same revision.
     const launchResolver = this.deps.connectionResolver?.() ?? BUILTIN_CONNECTION_REGISTRY;
+    let importedEnv: NodeJS.ProcessEnv | undefined;
+    if (refreshLimits) {
+      try {
+        importedEnv = await this.deps.resolveEnv(runConfig, launchResolver);
+        if (overtaken()) return info;
+        await refreshLimits();
+      } catch (error) {
+        if (overtaken()) return info;
+        this.failBackendStart(info, error);
+        throw error;
+      }
+      if (overtaken()) return info;
+      if (this.teamFileLimits.get(info) !== teamFileLimits) {
+        info.status = 'stopped';
+        if (replacement) this.backendReplacements.set(sessionId, replacement);
+        return this.startBackend(sessionId, options, replacement);
+      }
+    }
     try {
       backend = this.deps.createBackend(runConfig, launchId, launchResolver);
     } catch (err) {
@@ -1587,6 +1626,9 @@ export class SessionManager {
     this.backendDisposers.get(sessionId)?.();
     this.backends.set(sessionId, backend);
     this.backendsAwaitingReady.add(backend);
+    if (teamFileLimits) this.backendTeamFileLimits.set(backend, teamFileLimits);
+    if (replacement?.reason === 'team-file') this.teamFileResumes.add(backend);
+    info.teamFileLimitsPending = undefined;
     if (restrictedLaunch) this.restrictedLaunches.set(backend, 'restricted');
     this.detachedStops.delete(backend);
     // v0.9.103 §3.8: a new backend has confirmed nothing yet; an earlier process's confirmation does not carry over.
@@ -1718,7 +1760,7 @@ export class SessionManager {
     const retainedIdentity = this.backendConversationIdentities.get(backend);
     if (retainedIdentity) this.conversationIdentities.set(sessionId, retainedIdentity);
     try {
-      const env = await this.deps.resolveEnv(runConfig, launchResolver);
+      const env = importedEnv ?? await this.deps.resolveEnv(runConfig, launchResolver);
       if (this.backends.get(sessionId) !== backend || info.status !== 'starting') {
         return info;
       }
@@ -1739,7 +1781,22 @@ export class SessionManager {
       }
       const handoffHold = this.handoffBlockReason(info, undefined, backend);
       if (handoffHold) throw new Error(handoffHold);
-      const startPromise = backend.start(env, { pin: options.pin });
+      const taskAttempt = this.inbox.get(sessionId)?.[0]?.payload.taskAttempt;
+      if (this.teamFileLimits.get(info) !== teamFileLimits) {
+        this.clearConsentStartSignal(sessionId, backend);
+        this.detachBackend(sessionId, backend);
+        this.backends.delete(sessionId);
+        try { await this.stopBackend(backend, INTERRUPT_FORCE_STOP_MS); }
+        catch (error) {
+          if (!overtaken()) this.failBackendStart(info, error);
+          return info;
+        }
+        if (overtaken()) return info;
+        info.status = 'stopped';
+        if (replacement) this.backendReplacements.set(sessionId, replacement);
+        return this.startBackend(sessionId, options, replacement);
+      }
+      const startPromise = backend.start(env, { pin: options.pin, ...(taskAttempt ? { taskAttempt } : {}) });
       const outcome = await Promise.race([
         startPromise.then(
           () => ({ kind: 'started' as const }),
@@ -2857,6 +2914,8 @@ export class SessionManager {
     this.backendDisposers.delete(sessionId);
     this.backends.delete(sessionId);
     this.cancelBackgroundCompaction(sessionId);
+    const abandonedOrigin = this.pendingOrigin.get(sessionId);
+    if (abandonedOrigin) this.turnWork.delete(abandonedOrigin.id);
     this.pendingOrigin.delete(sessionId);
     this.activeWorkspaceAccess.delete(sessionId);
     // Cancel still-queued (never-run) turns for this agent and release their reserved task-token slots, so a
@@ -2985,6 +3044,22 @@ export class SessionManager {
   /** The durable roster's first PM is the single coordinator for this live team. */
   coordinatorId(): string | undefined {
     return this.coordinatorAgentId;
+  }
+
+  /** Publish the roster ceiling without changing the lifecycle of the backend using its earlier launch. */
+  publishTeamFileLimits(sessionId: string, restricted: AgentConfig): void {
+    const info = this.sessions.get(sessionId);
+    if (!info) return;
+    const current = info.config;
+    const changed = (current.allowedTools ?? []).some(tool => !restricted.allowedTools?.includes(tool))
+      || !isDeepStrictEqual(current.folderAccess, restricted.folderAccess)
+      || current.executePreference !== restricted.executePreference || current.disableNativeSubagents !== restricted.disableNativeSubagents
+      || current.toolCeiling !== restricted.toolCeiling;
+    Object.assign(current, restricted);
+    if (changed) {
+      this.teamFileLimits.set(info, {});
+      if (this.activeTurnEpochs.has(sessionId)) info.teamFileLimitsPending = true;
+    }
   }
 
   /** Host-only inspection seam for non-persistent per-session diagnostics such as capability observations. */
@@ -3162,6 +3237,10 @@ export class SessionManager {
    */
   noteFileEffect(requestId: string | undefined, effect: ObservedFileEffect, origin?: { agentId: string; turnId: string }): void {
     // v0.9.106: whose change it is: the agent the request belongs to, or a teammate working for it.
+    if (origin && effect.operation === 'write' && effect.grade !== 'effect-uncertain') {
+      const work = this.activeTurnWork(origin.agentId, origin.turnId);
+      if (work) work.confirmedFileWrite = true;
+    }
     if (requestId) this.fileEffectsOf(requestId).effect(effect, origin
       ? (origin.agentId === this.requestRootAgent(requestId) ? 'own' : 'delegated') : undefined);
     if (!requestId) return;
@@ -3504,7 +3583,10 @@ export class SessionManager {
     receipt?: TurnOutcomeReceiptV1,
     codexForegroundObservations?: readonly CodexForegroundObservation[],
   ): void {
-    if (!origin || !timing) return;
+    if (!origin) return;
+    const work = this.turnWork.get(origin.id);
+    this.turnWork.delete(origin.id);
+    if (!timing) return;
     const correlationId = origin.correlationId ?? origin.id;
     let runId = receipt?.runId;
     if (!receipt) {
@@ -3518,8 +3600,16 @@ export class SessionManager {
       ...(usageUnitId ? { usageUnitId } : {}),
       ended,
       timing,
+      ...(work ? { work } : {}),
       ...(codexForegroundObservations ? { codexForegroundObservations } : {}),
     });
+  }
+
+  private activeTurnWork(sessionId: string, turnId: string | undefined): RunTurnWork | undefined {
+    if (!turnId || this.pendingOrigin.get(sessionId)?.id !== turnId || !this.turnOutcomes.has(sessionId)) return undefined;
+    const work = this.turnWork.get(turnId) ?? { categories: [] };
+    this.turnWork.set(turnId, work);
+    return work;
   }
 
   /** Resolve a workflow reference that may be either a concrete session id or a role key. */
@@ -3772,6 +3862,11 @@ export class SessionManager {
       return stop.state === 'stop-unconfirmed' && stop.detail ? { state: stop.state, detail: stop.detail } : { state: stop.state };
     }
     return { state: 'not-running' };
+  }
+
+  canRecoverDelegationExecution(sessionId: string, handle: string): boolean {
+    const execution = this.delegationExecution(sessionId, handle).state;
+    return execution === 'stopped' || execution === 'not-running';
   }
 
   /**
@@ -4067,13 +4162,14 @@ export class SessionManager {
 
   /** At an idle coordinator's turn boundary: the next owed access wake that still holds, rechecked now. */
   private sendAccessWake(sessionId: string): boolean {
-    if (this.backends.get(sessionId)?.nativeResumePending?.() || this.replacementFirstMessages.has(sessionId)) return false;
+    if (this.awaitsOrdinaryNativeResume(this.backends.get(sessionId)) || this.replacementFirstMessages.has(sessionId)) return false;
     const queued = this.accessWakes.get(sessionId);
     if (!queued?.length || !this.isIdle(sessionId) || !this.backends.has(sessionId)) return false;
     const info = this.sessions.get(sessionId);
     let held = false;
     try { held = !!info && this.deps.coordinatorHeld?.(info.config.id) === true; } catch { held = true; }
     if (held) return false;
+    if (this.refreshIdleTeamFileAuthority(sessionId, () => this.flushInbox(sessionId))) return true;
     while (queued.length) {
       const wake = queued.shift()!;
       if (!queued.length) this.accessWakes.delete(sessionId);
@@ -4120,11 +4216,12 @@ export class SessionManager {
 
   /** At the head of an idle agent's queue: the reply already said that this turn follows. */
   private sendGrantContinuation(sessionId: string): boolean {
-    if (this.backends.get(sessionId)?.nativeResumePending?.() || this.replacementFirstMessages.has(sessionId)) return false;
+    if (this.awaitsOrdinaryNativeResume(this.backends.get(sessionId)) || this.replacementFirstMessages.has(sessionId)) return false;
     const owed = this.grantNotices.continuationOf(sessionId);
     if (!owed || !this.isIdle(sessionId) || !this.backends.has(sessionId)) return false;
     // A result wake carries it instead, while one that can is still able to run.
     if (this.hasCarrierOf(sessionId, owed)) return false;
+    if (this.refreshIdleTeamFileAuthority(sessionId, () => this.flushInbox(sessionId))) return true;
     this.grantNotices.takeContinuation(sessionId);
     // v0.9.101 (H2a): the access wakes owed to this request ride this turn: one turn, not two.
     const wakes = this.accessWakesOf(sessionId, owed.requestId);
@@ -4389,8 +4486,8 @@ export class SessionManager {
   }
 
   /** Send the scheduled review continuation as its own host turn, when the coordinator is idle and nothing else is due. */
-  private sendReviewContinuation(sessionId: string): void {
-    if (this.backends.get(sessionId)?.nativeResumePending?.() || this.replacementFirstMessages.has(sessionId)) return;
+  private sendReviewContinuation(sessionId: string): void | Promise<void> {
+    if (this.awaitsOrdinaryNativeResume(this.backends.get(sessionId)) || this.replacementFirstMessages.has(sessionId)) return;
     const queued = this.pendingReviewContinuations.get(sessionId);
     const pending = queued?.filter((ref) => this.pmWakeAdmissible(sessionId, ref.handle));
     if (queued) this.dropPendingReviews(sessionId, queued.filter((ref) => this.deps.pmTaskClosure?.(sessionId, ref.handle)?.followUpClosed));
@@ -4400,16 +4497,17 @@ export class SessionManager {
     const run = this.handleRunOf(sessionId, pending[0].handle);
     const refs = pending.filter((ref) => this.correlationRequests.get(ref.handle) === request && this.handleRunOf(sessionId, ref.handle) === run);
     if ((this.inbox.get(sessionId)?.length ?? 0) > 0) return;
+    if (this.refreshIdleTeamFileAuthority(sessionId, () => this.sendReviewContinuation(sessionId))) return;
     if (!this.deps.consumeReviewContinuationDurably) { this.postReviewContinuation(sessionId, refs); return; }
     if (this.reviewContinuationSaving.has(sessionId)) return;
     const info = this.sessions.get(sessionId);
     if (!info) return;
     const backend = this.backends.get(sessionId);
     this.reviewContinuationSaving.add(sessionId);
-    void this.consumeReviewDurably(info, refs).then((owed) => {
+    return this.consumeReviewDurably(info, refs).then((owed) => {
       this.reviewContinuationSaving.delete(sessionId);
       // Nothing of this request is owed any more: the next request's reviews, if any, do not wait for another idle.
-      if (!owed.length) { this.sendReviewContinuation(sessionId); return; }
+      if (!owed.length) return this.sendReviewContinuation(sessionId);
       // Recheck after the wait. Stop, a busy PM or the person's own message come first: the review stays owed.
       if (!this.reviewContinuationAdmissible(info, backend)) {
         for (const ref of owed) this.releaseReview(info, ref);
@@ -4418,8 +4516,12 @@ export class SessionManager {
       // A result decided, or replaced by a newer revision, meanwhile needs no review of this revision.
       const sendable = owed.filter((ref) => this.reviewStillOwed(info, ref));
       this.reconcileHeldReviews(info, owed, sendable);
+      if (sendable.length && this.refreshIdleTeamFileAuthority(sessionId, () => this.sendReviewContinuation(sessionId))) {
+        for (const ref of sendable) this.releaseReview(info, ref);
+        return;
+      }
       if (sendable.length) this.postReviewContinuation(sessionId, sendable);
-      else this.sendReviewContinuation(sessionId);
+      else return this.sendReviewContinuation(sessionId);
     });
   }
 
@@ -4573,8 +4675,8 @@ export class SessionManager {
       return;
     }
 
-    // A resumed launch must be confirmed by an ordinary request, not a host wake.
-    if (this.backends.get(sessionId)?.nativeResumePending?.() || this.replacementFirstMessages.has(sessionId)) return;
+    // Ordinary restarts wait for an ordinary request. A team-file replacement belongs to the turn that requested it.
+    if (this.awaitsOrdinaryNativeResume(this.backends.get(sessionId)) || this.replacementFirstMessages.has(sessionId)) return;
     // Busy: RETAIN rather than discard. retryAsyncDelegationWake picks these up when the turn ends.
     if (!this.isIdle(sessionId) || !this.backends.has(sessionId)) {
       return;
@@ -4586,6 +4688,8 @@ export class SessionManager {
     }
     // A PM may have more than one open run. Wake one run at a time and mark the turn with its opaque run id,
     // rather than merging unrelated results into one completion that no evidence ledger can attribute.
+    const retry = () => this.flushAsyncDelegationWake(sessionId);
+    if (this.refreshIdleTeamFileAuthority(sessionId, retry)) return;
     const runId = allResults[0].result.runId;
     // v0.9.103 (§5.2): and one request at a time. Ready events of another request wait for a turn of their own.
     const wakeRequest = this.wakeRequestOf(allResults[0]);
@@ -4621,6 +4725,7 @@ export class SessionManager {
         return;
       }
     }
+    if (this.refreshIdleTeamFileAuthority(sessionId, retry)) return;
     const sections = results.map(({ result }) => `=== ${result.ref} (${result.handle}) ===\n${restoredResultNote(result.restoredProvenance)}${result.text}`);
     // v0.9.103: a teammate's message on its task rides with its request's results, each with its own event id.
     const messages = results.filter(({ result }) => result.reason === 'task-message').length;
@@ -4646,6 +4751,12 @@ export class SessionManager {
       const carried = reviewRefs.filter((ref) => this.reviewStillOwed(info, ref));
       this.reconcileHeldReviews(info, reviewRefs, carried);
       reviewRefs = carried;
+    }
+    // Another turn may have used the read while storage was pending. Refresh before publishing
+    // the bus message so the retained entries remain the only copy awaiting delivery.
+    if (this.refreshIdleTeamFileAuthority(sessionId, retry)) {
+      if (info) for (const ref of reviewRefs) this.releaseReview(info, ref);
+      return;
     }
     // v0.9.100: a file-access notice of this same request rides on this wake too, and no other wake.
     const owedGrant = this.grantNotices.continuationOf(sessionId);
@@ -5063,12 +5174,13 @@ export class SessionManager {
    * coordinator under the original handle.
    */
   private sendTaskContinuation(sessionId: string): boolean {
-    if (this.backends.get(sessionId)?.nativeResumePending?.() || this.replacementFirstMessages.has(sessionId)) return false;
+    if (this.awaitsOrdinaryNativeResume(this.backends.get(sessionId)) || this.replacementFirstMessages.has(sessionId)) return false;
     if (!this.isIdle(sessionId) || !this.backends.has(sessionId)) return false;
     for (const checkpoint of [...this.waitingCheckpoints.values()]) {
       if (checkpoint.sessionId !== sessionId) continue;
       const answers = this.exchanges.owedOf(checkpoint.attemptId).filter((exchange) => exchangeState(exchange) === 'answer-queued');
       if (!answers.length) continue;
+      if (this.refreshIdleTeamFileAuthority(sessionId, () => this.flushInbox(sessionId))) return true;
       this.waitingCheckpoints.delete(checkpoint.attemptId);
       const { delegationContentSources: _sources, userAttachments: _attachments, instruction: _instruction, metadata: _metadata, ...carried } = checkpoint.assignment.payload;
       const continuation = {
@@ -5548,6 +5660,14 @@ export class SessionManager {
     return this.pendingOrigin.has(sessionId) ? this.turnRequestIds.get(sessionId) : undefined;
   }
 
+  captureDelegatedAccess(sessionId: string, requestId: string): { coordinatorId: string; current(): boolean } | undefined {
+    const assignment = this.pendingOrigin.get(sessionId);
+    if (!assignment || !this.isTeamDelegation(assignment) || this.currentRequestId(sessionId) !== requestId) return undefined;
+    const coordinatorId = assignment.from;
+    return { coordinatorId, current: () => this.pendingOrigin.get(sessionId) === assignment
+      && this.currentRequestId(sessionId) === requestId && this.sessions.has(coordinatorId) && this.requestOwned(requestId) };
+  }
+
   /** Cancel a session's still-queued (never-delivered) turns and release any per-task token slots reserved
    *  for them at dispatch. Use whenever those turns can't run (agent removed, lazy-start failed, queued work
    *  cancelled). Finalizes + notifies the Dashboard if releasing a slot completes a task. */
@@ -5909,8 +6029,61 @@ export class SessionManager {
     return true;
   }
 
+  private teamFileAuthorityChanged(sessionId: string): boolean {
+    const info = this.sessions.get(sessionId);
+    const backend = this.backends.get(sessionId);
+    return !!info && !!backend && this.teamFileLimits.get(info) !== this.backendTeamFileLimits.get(backend);
+  }
+
+  private refreshIdleTeamFileAuthority(sessionId: string, retry: () => void | Promise<void>, request?: Message): boolean {
+    const info = this.sessions.get(sessionId);
+    const backend = this.backends.get(sessionId);
+    if (!info || !backend) return false;
+    if (this.teamFileAuthorityChanged(sessionId)) {
+      void this.replaceIdleBackend(info, backend, { reason: 'team-file', request });
+      return true;
+    }
+
+    const read = info.config.importedTeamMember && this.deps.refreshImportedTeamAuthority;
+    if (!read || this.teamFileTurnReads.get(backend)?.state === 'ready') return false;
+    if (request) {
+      const queue = this.inbox.get(sessionId) ?? [];
+      queue.unshift(request);
+      this.inbox.set(sessionId, queue);
+      this.replacementFirstMessages.set(sessionId, request.id);
+    }
+    if (this.teamFileTurnReads.get(backend)?.state === 'pending') return true;
+    const turnRead: { state: 'pending' | 'ready' } = { state: 'pending' };
+    this.teamFileTurnReads.set(backend, turnRead);
+    void read().then(async () => {
+      turnRead.state = 'ready';
+      try {
+        if (this.backends.get(sessionId) !== backend || !this.isIdle(sessionId)) return;
+        const retried = retry();
+        // A candidate may have become ineligible while another request joined the inbox.
+        if (this.isIdle(sessionId) && this.inbox.get(sessionId)?.length) this.flushInbox(sessionId);
+        if (retried) await retried;
+      } finally {
+        if (this.teamFileTurnReads.get(backend) === turnRead) this.teamFileTurnReads.delete(backend);
+      }
+    }, (error: unknown) => {
+      this.teamFileTurnReads.delete(backend);
+      if (this.backends.get(sessionId) !== backend) return;
+      const reason = error instanceof Error ? error.message : String(error);
+      this.replacementFirstMessages.delete(sessionId);
+      // Keep the current ceiling and leave the inbox and owed wakes for the next idle point.
+      this.fire('session.runtimeNotice', sessionId, 'message', { text: reason });
+    });
+    return true;
+  }
+
+  private awaitsOrdinaryNativeResume(backend: AgentBackend | undefined): boolean {
+    return !!backend?.nativeResumePending?.() && !this.teamFileResumes.has(backend)
+      && !this.teamFileAuthorityChanged(backend.agentId);
+  }
+
   private async replaceIdleBackend(info: SessionInfo, backend: AgentBackend,
-    replacement: { reason: 'workspace-trust'; request?: Message } | { reason: 'claude-retune'; request: Message }): Promise<void> {
+    replacement: { reason: 'workspace-trust' | 'team-file'; request?: Message } | { reason: 'claude-retune'; request: Message }): Promise<void> {
     const sessionId = info.id;
     const { reason, request } = replacement;
     this.backendReplacements.set(sessionId, replacement);
@@ -5924,7 +6097,7 @@ export class SessionManager {
       this.replacementFirstMessages.set(sessionId, request.id);
     };
     // Keep a carried assignment in the normal inbox so Stop and coordinator cancellation can settle it.
-    if (reason === 'workspace-trust') queueFirstRequest();
+    if (reason !== 'claude-retune') queueFirstRequest();
     try {
       while (this.conversationWrites.has(sessionId)) await this.conversationWrites.get(sessionId);
       if (!stillIdle()) throw new Error('Backend replacement was interrupted.');
@@ -5966,7 +6139,17 @@ export class SessionManager {
       } else {
         await this.startBackend(sessionId, { pin: 'reuse' }, replacement);
       }
-    } catch {
+    } catch (error) {
+      if (reason === 'team-file') {
+        if (ownsReplacement() || this.presentStarts.get(sessionId) === replacement) {
+          const failure = info.errorMessage ?? (error instanceof Error ? error.message : String(error));
+          this.rejectQueuedTurns(sessionId, failure);
+          this.replacementFirstMessages.delete(sessionId);
+          this.fire('session.runtimeNotice', sessionId, 'message', { text: failure });
+          this.endExchangesAtStop(sessionId, undefined, failure, false, 'interrupt');
+        }
+        return;
+      }
       if (reason === 'workspace-trust') {
         if (stillIdle()) {
           this.noticeRestrictedWorkspace(info, backend, true);
@@ -5987,7 +6170,7 @@ export class SessionManager {
       this.nativeRetuneWorkingDirectories.delete(sessionId);
       const message = CLAUDE_RESUME_FAILURE + ' request was not sent.';
       this.fire('session.runtimeNotice', sessionId, 'message', { text: message });
-      this.releaseQueuedTask(sessionId, replacement.request);
+      if (request) this.releaseQueuedTask(sessionId, request);
     } finally {
       if (ownsReplacement()) this.backendReplacements.delete(sessionId);
     }
@@ -6026,8 +6209,9 @@ export class SessionManager {
       queueMicrotask(() => this.flushInbox(sessionId));
       return;
     }
+    if (this.refreshIdleTeamFileAuthority(sessionId, () => this.flushInbox(sessionId), msg)) return;
     const ordinaryRequest = this.isOrdinaryNativeRequest(msg);
-    if (backend.nativeResumePending?.() && !ordinaryRequest) {
+    if (this.awaitsOrdinaryNativeResume(backend) && !ordinaryRequest) {
       const queue = this.inbox.get(sessionId) ?? [];
       queue.push(msg);
       this.inbox.set(sessionId, queue);
@@ -6242,6 +6426,7 @@ export class SessionManager {
     this.consumeReviewContinuation(info, msg);
     // v0.9.99: the composer's ring reads the trigger of the model that served this agent's latest turn.
     this.servedModels.set(sessionId, taskModel ?? info.config.model);
+    this.teamFileTurnReads.delete(backend);
     info.status = 'running';
     info.currentTask = turnText.slice(0, 120);
     info.lastActiveAt = new Date().toISOString();
@@ -6835,7 +7020,7 @@ export class SessionManager {
     const backend = this.backends.get(sessionId);
     const info = this.sessions.get(sessionId);
     if (info && backend) this.noticeRestrictedWorkspace(info, backend);
-    const awaitingNativeResume = backend?.nativeResumePending?.();
+    const awaitingNativeResume = this.awaitsOrdinaryNativeResume(backend);
     if (!awaitingNativeResume && this.sendGrantContinuation(sessionId)) return;
     // v0.9.103 slice 2 (G3): an answer queued for a waiting attempt continues it before other queued work starts.
     if (!awaitingNativeResume && this.sendTaskContinuation(sessionId)) return;
@@ -6855,7 +7040,9 @@ export class SessionManager {
   /** Ready to accept a NEW turn right now: idle (started and not mid-turn). 'running' is NOT idle —
    *  a turn is in flight and its origin must not be overwritten (see routeInbound). */
   private isIdle(sessionId: string): boolean {
-    return this.sessions.get(sessionId)?.status === 'idle' && !this.backendReplacements.has(sessionId) && !this.postTurnWork.has(sessionId) && !this.manualLaneWork.has(sessionId);
+    const backend = this.backends.get(sessionId);
+    return this.sessions.get(sessionId)?.status === 'idle' && !this.backendReplacements.has(sessionId) && !this.postTurnWork.has(sessionId) && !this.manualLaneWork.has(sessionId)
+      && (!backend || this.teamFileTurnReads.get(backend)?.state !== 'pending');
   }
 
   /**
@@ -7193,6 +7380,11 @@ export class SessionManager {
         break;
 
       case 'tool_result': {
+        const category = evt.hostWorkCategory;
+        if (category && evt.outcome.observedBy === 'host' && evt.outcome.status === 'success') {
+          const work = this.activeTurnWork(info.id, this.pendingOrigin.get(info.id)?.id);
+          if (work && !work.categories.includes(category)) work.categories.push(category);
+        }
         // Read before the call closes. The card's span includes the decisions made during it; the clocks do not.
         const observation = backend.snapshotKind === 'claude' ? evt.claudeObservation : undefined;
         const humanWaitMs = observation === null ? undefined : this.turnTiming.callHumanWaitMs(info.id, evt.callId, observation);
@@ -7206,6 +7398,7 @@ export class SessionManager {
           outcome: evt.outcome,
           summary: evt.summary,
           detail: evt.detail,
+          ...(evt.documentWrite && evt.outcome.observedBy === 'host' ? { documentWrite: evt.documentWrite } : {}),
           ...(evt.retainedOutput !== undefined ? { retainedOutput: evt.retainedOutput } : {}),
           diff: evt.diff,
           ...(humanWaitMs ? { humanWaitMs } : {}),
@@ -7325,7 +7518,6 @@ export class SessionManager {
           && (!evt.result.usage.usageBasis || evt.result.usage.usageBasis === 'reported')) {
           this.logCompositionUsage(info.id, backend, evt.result.usage, 'turn');
         }
-        this.publishDelegatedProgress(info, 'Provider tool loop ended.', epoch, false, 'tool-loop-ended');
         this.clearDelegatedProgressHeartbeat(info.id);
         // v0.9.89: the spend coordinator records this turn's receipt (or a coverage gap) and returns the legacy
         // display projection; the durable receipt, not these per-session sums, carries reminder authority.
@@ -7538,6 +7730,7 @@ export class SessionManager {
           ...(evt.result.workflowDispatch ? { workflowDispatchId: evt.result.workflowDispatch.dispatchId } : {}),
           ...(timing ? { turnTiming: timing } : {}),
           ...(origin ? { turnId: origin.id } : {}),
+          ...(origin?.payload.taskAttempt ? { delegationAttemptId: origin.payload.taskAttempt.attemptId } : {}),
           // Host-published exact content in the reply text (v0.9.88 §5.5); the chat renders it verbatim.
           ...(verbatimWithin(evt.result.verbatim, evt.result.text) ? { verbatim: evt.result.verbatim } : {}),
           // v0.9.90 §7: the backend's typed delivery outcome; consumers read this, never `text.trim()`.

@@ -69,10 +69,15 @@ it('explains both queued agents, rechecks a stale Stop, and starts them in FIFO 
   const idleGuidance = 'Stop one of them to free a slot, or raise the limit. Queued agents start in order when a slot opens.';
   const [firstQueued, secondQueued] = agents.slice(5);
   const modelRequests = (model: string) => requests.filter(request => request.model === model);
-  const expectNotice = (headline: string, guidance: string) => {
-    for (const surface of [sidebar, workbench]) {
+  const surfaces = [sidebar, workbench];
+  const expectNotice = async (headline: string, guidance: string) => {
+    const notice = `${headline} ${guidance}`;
+    await pumpWhile(() => surfaces.some(surface => !surface.transcript().includes(notice)), pump, {
+      detail: () => `Expected ${notice}\nSidebar: ${sidebar.transcript()}\nWorkbench: ${workbench.transcript()}`,
+    });
+    for (const surface of surfaces) {
       expect(surface.transcript().split(waiting)).toHaveLength(2);
-      expect(surface.transcript()).toContain(`${headline} ${guidance}`);
+      expect(surface.transcript()).toContain(notice);
     }
   };
   try {
@@ -87,9 +92,8 @@ it('explains both queued agents, rechecks a stale Stop, and starts them in FIFO 
     scripts.set(secondQueued.model, () => ({ text: 'Seventh turn finished.' }));
     await sidebar.select(firstQueued.id);
     await sidebar.send('Run the sixth agent');
-    await pump();
-    expectNotice(firstInQueue, allBusy);
-    for (const surface of [sidebar, workbench]) expect(findAction(surface, 'Stop Dev 1')).toBeUndefined();
+    await expectNotice(firstInQueue, allBusy);
+    for (const surface of surfaces) expect(findAction(surface, 'Stop Dev 1')).toBeUndefined();
     expect(host.infos).toContain(`Dev 6: ${firstInQueue} ${allBusy}`);
     expect(teamView.webview.html).toMatch(/class="session-item status-queued [^"]*" data-agent-id="dev-6"/);
     const roster = workbench.page().elements.get('agent');
@@ -98,24 +102,23 @@ it('explains both queued agents, rechecks a stale Stop, and starts them in FIFO 
     const setting = findAction(workbench, 'Open setting');
     expect(setting).toBeDefined();
     workbench.page().dispatchElementEvent(setting!, 'click');
-    await pump();
+    await pumpWhile(() => openSetting.mock.calls.length === 0, pump);
     expect(openSetting).toHaveBeenCalledWith('@id:unode.maxConcurrentAgents');
     expect(modelRequests(firstQueued.model)).toHaveLength(0);
 
     release[0]();
     await pumpWhile(() => !findAction(workbench, 'Stop Dev 1'), pump);
-    expectNotice(firstInQueue, `Idle now: Dev 1. ${idleGuidance}`);
+    await expectNotice(firstInQueue, `Idle now: Dev 1. ${idleGuidance}`);
     expect(modelRequests(firstQueued.model)).toHaveLength(0);
 
     await sidebar.select(secondQueued.id);
     await sidebar.send('Run the seventh agent');
-    await pump();
-    expectNotice(secondInQueue, `Idle now: Dev 1. ${idleGuidance}`);
+    await expectNotice(secondInQueue, `Idle now: Dev 1. ${idleGuidance}`);
     expect(host.infos).toContain(`Dev 7: ${secondInQueue} Idle now: Dev 1. ${idleGuidance}`);
 
     release[1]();
     await pumpWhile(() => !findAction(workbench, 'Stop Dev 2'), pump);
-    expectNotice(secondInQueue, `Idle now: Dev 1, Dev 2. ${idleGuidance}`);
+    await expectNotice(secondInQueue, `Idle now: Dev 1, Dev 2. ${idleGuidance}`);
     expect(findAction(sidebar, 'Stop Dev 1')).toBeDefined();
     expect(findAction(sidebar, 'Stop Dev 2')).toBeDefined();
     expect(findAction(sidebar, 'Stop Dev 3')).toBeUndefined();
@@ -127,12 +130,12 @@ it('explains both queued agents, rechecks a stale Stop, and starts them in FIFO 
     await sidebar.send('Hold Dev 1 again');
     await pumpWhile(() => modelRequests(agents[0].model).length < 2, pump);
     await sidebar.select(secondQueued.id);
-    await pump();
+    await expectNotice(secondInQueue, `Idle now: Dev 2. ${idleGuidance}`);
     workbench.page().dispatchElementEvent(staleStop, 'click');
-    await pump();
+    await pumpWhile(() => surfaces.some(surface => !surface.transcript().includes('Dev 1 is busy now.')), pump);
     expect(stopAgent).not.toHaveBeenCalled();
-    expectNotice(secondInQueue, `Idle now: Dev 2. ${idleGuidance}`);
-    for (const surface of [sidebar, workbench]) {
+    await expectNotice(secondInQueue, `Idle now: Dev 2. ${idleGuidance}`);
+    for (const surface of surfaces) {
       expect(surface.transcript()).toContain('Dev 1 is busy now.');
       expect(findAction(surface, 'Stop Dev 1')).toBeUndefined();
     }
@@ -142,7 +145,7 @@ it('explains both queued agents, rechecks a stale Stop, and starts them in FIFO 
     workbench.page().dispatchElementEvent(findAction(workbench, 'Stop Dev 2')!, 'click');
     await pumpWhile(() => modelRequests(firstQueued.model).length === 0 || !findAction(workbench, 'Stop Dev 6'), pump);
     expect(stopAgent.mock.calls).toEqual([[agents[1].id]]);
-    expectNotice(firstInQueue, `Idle now: Dev 6. ${idleGuidance}`);
+    await expectNotice(firstInQueue, `Idle now: Dev 6. ${idleGuidance}`);
     expect(modelRequests(firstQueued.model)).toHaveLength(1);
     expect(modelRequests(secondQueued.model)).toHaveLength(0);
     expect(teamView.webview.html).not.toMatch(/class="session-item status-queued [^"]*" data-agent-id="dev-6"/);
@@ -151,7 +154,7 @@ it('explains both queued agents, rechecks a stale Stop, and starts them in FIFO 
     workbench.page().dispatchElementEvent(findAction(workbench, 'Stop Dev 6')!, 'click');
     await pumpWhile(() => !sidebar.transcript().includes('Seventh turn finished.'), pump);
     expect(modelRequests(secondQueued.model)).toHaveLength(1);
-    for (const surface of [sidebar, workbench]) expect(surface.transcript()).not.toContain(waiting);
+    for (const surface of surfaces) expect(surface.transcript()).not.toContain(waiting);
   } finally {
     release.forEach(done => done());
     disposeWorkbench();

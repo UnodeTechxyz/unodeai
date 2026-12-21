@@ -38,8 +38,18 @@ export class DocumentInputIssues extends DocumentInputFailure {
     super(first.location, first.issue, first.code, first.blockIndex);
   }
 }
-export interface DocumentRun { text: string; bold: boolean; language: string }
+export interface DocumentRun {
+  text: string; bold: boolean; language: string;
+  italic?: true; code?: true; href?: string;
+}
 export type DocumentText = DocumentRun[];
+export interface DocumentIndent {
+  quotes: number;
+  listDepth: number;
+  listOffset?: number;
+  marker?: { id: number; start: number; number?: number; gutter: number };
+}
+export type DocumentAlignment = 'left' | 'center' | 'right';
 // Per-chart bound before allocating point objects or ZIP members.
 export const DOCUMENT_CHART_MAX_POINTS = 10_000;
 export function validateChartPointBound(categories: number, series: number, location: string, blockIndex: number) {
@@ -62,15 +72,19 @@ export function documentChartTexts(chart: DocumentChart): Array<{ field: string;
 }
 export type DocumentBlock =
   | DocumentChart
-  | { type: 'heading'; level: 1 | 2 | 3; content: DocumentText }
-  | { type: 'paragraph'; content: DocumentText }
+  | { type: 'heading'; level: 1 | 2 | 3 | 4 | 5 | 6; content: DocumentText; indent?: DocumentIndent }
+  | { type: 'paragraph'; content: DocumentText; indent?: DocumentIndent }
+  | { type: 'rule'; indent?: DocumentIndent }
   | { type: 'clause'; label: DocumentText; content: DocumentText }
-  | { type: 'table'; headers: DocumentText[]; rows: DocumentText[][] }
+  | { type: 'table'; headers: DocumentText[]; rows: DocumentText[][]; alignments?: DocumentAlignment[]; indent?: DocumentIndent }
   | { type: 'page-break' }
   | { type: 'signature'; parties: Array<{ label: DocumentText; name?: DocumentText }> };
 export interface CanonicalDocument {
   title?: DocumentText; subtitle?: DocumentText; language: string; page: 'a4' | 'letter';
   header?: DocumentText; footer?: DocumentText; blocks: DocumentBlock[];
+  markdownBody?: true;
+  /** Raw input is retained only while validating or assembling draft parts. */
+  markdown?: string;
 }
 export interface CanonicalDocumentRequest {
   schema_version: 1; path: string; format: 'docx' | 'pdf'; template: 'contract-v1' | 'report-v1';

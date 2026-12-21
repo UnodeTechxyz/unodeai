@@ -108,8 +108,14 @@ export class HostFileCommits {
   }
 
   author(workspace: string, key: string, currentSha256: string): HostFileCommitFact | undefined {
+    const fact = this.currentWriter(workspace, key, currentSha256);
+    return fact?.reportedModelId ? fact : undefined;
+  }
+
+  /** A durable current-byte writer can be known even when its reported model is unavailable. */
+  currentWriter(workspace: string, key: string, currentSha256: string): HostFileCommitFact | undefined {
     const fact = this.latest.get(JSON.stringify([workspace, key]));
-    return fact?.state === 'committed' && fact.sequence <= this.durableSequence && fact.sha256 === currentSha256 && fact.reportedModelId
+    return fact?.state === 'committed' && fact.sequence <= this.durableSequence && fact.sha256 === currentSha256
       ? { ...fact } : undefined;
   }
 }

@@ -9,13 +9,14 @@ import { currencyAmountInterior, documentTableQuantity, measureDocumentTable, ta
 import { documentMetadataTitle } from './DocumentValidation';
 import { drawChartMark, layoutPdfChart, pdfChartTable, type ChartMark } from './PdfChart';
 import { bindSubsetPdfFontAdapter, positionedPdfGlyphs } from './PdfFontAdapter';
+import { documentCodeText, documentCodeWidth, documentIndent, MARKDOWN_HEADING_SIZES } from './DocumentMarkdownLayout';
 
 export type { DocumentFontSource as PdfFontSource, DocumentFontReader as PdfFontReader } from './DocumentFontMetrics';
 interface Use {
   resource: string; embedded: pdf.PDFFont; adapter: ReturnType<typeof bindSubsetPdfFontAdapter>;
   units: number; ascent: number; descent: number; advance(text: string): number;
 }
-interface Atom { text: string; use: Use; width: number; cjkBreak: boolean }
+interface Atom { text: string; use: Use; width: number; cjkBreak: boolean; italic?: true; code?: true; href?: string }
 interface Line { atoms: Atom[]; width: number; height: number; ascent: number; size: number }
 interface Placed { line: Line; x: number; top: number }
 interface Border { x: number; top: number; width: number; height: number }
@@ -65,8 +66,11 @@ export async function renderPdf(request: CanonicalDocumentRequest, readFonts: Do
     const atoms: Atom[] = [];
     for (const cluster of admission.clusters) {
       const use = await fonts(cluster.language, forceBold || cluster.bold);
-      atoms.push({ text: cluster.text, use, width: clusterWidth(use.advance(cluster.text), use.units, size * 2),
-        cjkBreak: isCjkLineBreakCluster(cluster) });
+      const value = cluster.code ? documentCodeText(cluster.text) : cluster.text;
+      const advance = clusterWidth(use.advance(value), use.units, size * 2);
+      const codeWidth = cluster.code ? documentCodeWidth(value, size * 2) : 0;
+      atoms.push({ text: value, use, width: Math.max(advance, codeWidth),
+        cjkBreak: isCjkLineBreakCluster(cluster), italic: cluster.italic, code: cluster.code, href: cluster.href });
     }
     const lines: Line[] = []; let start = 0;
     const line = (parts: Atom[]): Line => {
@@ -123,13 +127,13 @@ export async function renderPdf(request: CanonicalDocumentRequest, readFonts: Do
   const tableHeaderHeight = (headers: Line[][]) =>
     Math.max(...headers.map(lines => lines.reduce((sum, line) => sum + line.height, 0))) + TABLE_CELL_PAD * 2;
   async function prepareTable(table: AuthorTable) {
-    const { widths, halfPoints } = await measureDocumentTable(table, bodyWidth, metrics);
+    const { widths, halfPoints } = await measureDocumentTable(table, bodyWidth - documentIndent(table.indent).left, metrics);
     const wrapRow = (row: DocumentText[], bold = false) => Promise.all(row.map((cell, column) =>
       wrap(cell, widths[column] - TABLE_CELL_PAD * 2, halfPoints / 2, bold, true)));
     const headers = await wrapRow(table.headers, true);
-    const firstRow = await wrapRow(table.rows[0]);
+    const firstRow = table.rows.length ? await wrapRow(table.rows[0]) : [];
     return { widths, headers, firstRow, wrapRow,
-      openingHeight: tableHeaderHeight(headers) + bandHeight(firstRow, 0) + TABLE_CELL_PAD * 2 };
+      openingHeight: tableHeaderHeight(headers) + (firstRow.length ? bandHeight(firstRow, 0) + TABLE_CELL_PAD * 2 : 0) };
   }
   const tableLayout = (table: AuthorTable) => {
     let prepared = tableLayouts.get(table);
@@ -165,6 +169,24 @@ export async function renderPdf(request: CanonicalDocumentRequest, readFonts: Do
       }
       y += 120;
     };
+    type TextBlock = Extract<CanonicalDocumentRequest['document']['blocks'][number], { type: 'paragraph' | 'heading' }>;
+    const paragraphBlock = (block: TextBlock) => {
+      const size = block.type === 'heading' ? MARKDOWN_HEADING_SIZES[block.level - 1] : undefined;
+      return wrap(block.content, bodyWidth - documentIndent(block.indent).left, size, block.type === 'heading');
+    };
+    const placeParagraphBlock = async (block: TextBlock, lines: Line[]) => {
+      const { left, hanging } = documentIndent(block.indent);
+      const marker = block.indent?.marker;
+      if (marker) {
+        const number = marker.number === undefined ? '•' : marker.number + '.';
+        const labelLines = await wrap([{ text: number, language: request.document.language, bold: false }], hanging);
+        if (labelLines.length !== 1) throw new DocumentFailure('layout-unrepresentable');
+        const [label] = labelLines;
+        keep(Math.max(label.height, lines.slice(0, 2).reduce((sum, line) => sum + line.height, 0)));
+        place(label, margin + left - hanging, y);
+      }
+      paragraph(lines, margin + left);
+    };
     newPage();
     if (request.document.title) {
       const title = await wrap(request.document.title, bodyWidth, 20);
@@ -175,18 +197,25 @@ export async function renderPdf(request: CanonicalDocumentRequest, readFonts: Do
     for (let index = 0; index < request.document.blocks.length; index++) {
       const block = request.document.blocks[index];
       if (block.type === 'page-break') { newPage(); continue; }
-      if (block.type === 'paragraph') paragraph(await wrap(block.content, bodyWidth));
+      if (block.type === 'paragraph') await placeParagraphBlock(block, await paragraphBlock(block));
+      if (block.type === 'rule') {
+        keep(300);
+        page.placements.push({ kind: 'segment', x: margin + documentIndent(block.indent).left, x2: width - margin,
+          top: y + 120, top2: y + 120, color: '#666666', weight: 10 });
+        y += 300;
+      }
       if (block.type === 'heading') {
-        const lines = await wrap(block.content, bodyWidth, [16, 13, 11.5][block.level - 1], true);
+        const lines = await paragraphBlock(block);
         const next = request.document.blocks[index + 1];
-        const following = next && (next.type === 'paragraph' || next.type === 'clause') ? await wrap(next.content, next.type === 'clause' ? bodyWidth - 720 : bodyWidth) : [];
+        const following = next?.type === 'paragraph' ? await paragraphBlock(next)
+          : next?.type === 'clause' ? await wrap(next.content, bodyWidth - 720) : [];
         let followingHeight = following.slice(0, 2).reduce((n, line) => n + line.height, 0);
         if (next?.type === 'table') followingHeight = (await tableLayout(next)).openingHeight;
         else if (next?.type === 'signature') followingHeight = 1440;
         const before = request.template === 'contract-v1' ? 360 : 240;
         keep(before + lines.reduce((n, l) => n + l.height, 0) + 120 + followingHeight);
         y += before;
-        paragraph(lines);
+        await placeParagraphBlock(block, lines);
       }
       if (block.type === 'clause') {
         const label = await wrap(block.label, 720); const content = await wrap(block.content, bodyWidth - 720);
@@ -229,9 +258,16 @@ export async function renderPdf(request: CanonicalDocumentRequest, readFonts: Do
         const repeat = headerHeight <= body / 3;
         const row = (cells: Line[][], bandHeight: number) => {
           for (let c = 0; c < cells.length; c++) {
-            const x = margin + widths.slice(0, c).reduce((sum, w) => sum + w, 0); let top = y + pad;
+            const authorTable = block.type === 'table' ? block : undefined;
+            const x = margin + documentIndent(authorTable?.indent).left + widths.slice(0, c).reduce((sum, w) => sum + w, 0);
+            let top = y + pad;
             page.placements.push({ kind: 'border', x, top: y, width: widths[c], height: bandHeight });
-            for (const line of cells[c]) { place(line, x + pad, top); top += line.height; }
+            for (const line of cells[c]) {
+              const gap = widths[c] - pad * 2 - line.width;
+              const alignment = authorTable?.alignments?.[c];
+              const offset = alignment === 'center' ? Math.floor(gap / 2) : alignment === 'right' ? gap : 0;
+              place(line, x + pad + offset, top); top += line.height;
+            }
           } y += bandHeight;
         };
         const header = () => { if (repeat) row(headers, headerHeight); };
@@ -295,15 +331,32 @@ export async function renderPdf(request: CanonicalDocumentRequest, readFonts: Do
   // Template fields are prepared before drawing; no font binding changes during the second pass.
   const draw = (target: pdf.PDFPage, placed: Placed) => {
     let x = placed.x / 20; const size = placed.line.size;
+    let link: { href: string; start: number } | undefined;
+    const flushLink = () => {
+      if (!link || x <= link.start) return;
+      const top = (height - placed.top) / 20;
+      const annotation = document.context.obj({
+        Type: 'Annot', Subtype: 'Link', Rect: [link.start, top - placed.line.height / 20, x, top],
+        Border: [0, 0, 0], A: { S: 'URI', URI: pdf.PDFString.of(link.href.replace(/[\\()]/g, '\\$&')) },
+      });
+      target.node.addAnnot(document.context.register(annotation));
+    };
     for (const atom of placed.line.atoms) {
+      if (atom.href !== link?.href) {
+        flushLink();
+        link = atom.href ? { href: atom.href, start: x } : undefined;
+      }
       const use = atom.use; const run = use.adapter.layout(atom.text);
       target.node.setFontDictionary(pdf.PDFName.of(use.resource), use.embedded.ref);
       const baseline = (height - placed.top - placed.line.ascent) / 20;
       const positions = positionedPdfGlyphs(run, use.embedded.encodeText(atom.text).asString(), use.units, size, x, baseline);
+      if (atom.code && atom.width > 0) target.drawRectangle({ x, y: baseline - 2, width: atom.width / 20, height: size + 3,
+        color: pdf.rgb(0.94, 0.94, 0.94), borderWidth: 0 });
       for (const glyph of positions) target.pushOperators(pdf.beginText(), pdf.setFontAndSize(pdf.PDFName.of(use.resource), size),
-        pdf.setTextMatrix(1, 0, 0, 1, glyph.x, glyph.y), pdf.showText(pdf.PDFHexString.of(glyph.cidHex)), pdf.endText());
+        pdf.setTextMatrix(1, 0, atom.italic ? 0.22 : 0, 1, glyph.x, glyph.y), pdf.showText(pdf.PDFHexString.of(glyph.cidHex)), pdf.endText());
       x += atom.width / 20;
     }
+    flushLink();
   };
   for (let i = 0; i < pages.length; i++) {
     const target = document.addPage([width / 20, height / 20]);

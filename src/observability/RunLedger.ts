@@ -1,3 +1,6 @@
+import { legacyTaskDocumentEvidence, parseTaskDocumentEvidence } from '../backend/TaskDocumentRead';
+import { executionFact, parseOutcomePresentation, type OutcomePresentationV1 } from './AttemptOutcomePresentation';
+import { taskTiming } from './TaskTiming';
 import { projectStandingWork } from './StandingWork';
 import * as path from 'node:path';
 import { ordinaryLogMessage } from '../state/PersistenceLane';
@@ -18,6 +21,7 @@ import {
   type UndecidedReviewFinding,
 } from '../backend/TeamTools';
 import { projectReviewLoop } from './ReviewLoopProjection';
+import { presentDelegationEvidence, type DelegationEvidencePresentation } from './DelegationEvidencePresentation';
 import { sanitizeVerificationPlan, type VerificationPlan } from '../backend/VerificationPlan';
 import { parseResponseOutcome } from '../backend/emptyReplyOutcome';
 import { parseReviewEvidenceState } from '../backend/ReviewEvidence';
@@ -34,6 +38,7 @@ import {
   type RunCloseoutCompletionState,
 } from '../types';
 import { redactDiagnosticText as redactEvidenceText } from '../security/diagnosticRedaction';
+import { isDeepStrictEqual } from 'node:util';
 export { redactEvidenceText };
 import { TurnContextManifest, TurnContextManifestEntry } from '../session/TurnContextManifest';
 import { WorkerTaskProgressRecord } from '../session/WorkerTaskProgress';
@@ -50,6 +55,7 @@ import {
   parseRunTurnEntry,
   type RunTurnEnding,
   type RunTurnEntry,
+  type RunTurnWork,
 } from './RunTurnEntries';
 import type { ConnectionKind, PrivacyDomain } from '../routes/RouteContracts';
 import { sanitizeContentReceipt, type ContentReceiptObservation } from '../content/ContentReceipt';
@@ -178,6 +184,8 @@ export interface RunOwnershipReconciliationDecision {
 }
 
 export interface RunDelegation {
+  /** The session host acknowledged starting this dispatch. */
+  started?: true;
   /** A placeholder for work that never reached admission. Promotion replaces it with the actual dispatch. */
   pmPending?: 'queued' | 'access';
   /** User closure and held wake parts, independent of result and process evidence. Internal only. */
@@ -187,6 +195,7 @@ export interface RunDelegation {
   resultHistory?: StandingResult[];
   currentResultRevision?: number;
   resultRecovery?: ResultRecovery;
+  outcomePresentationV1?: OutcomePresentationV1;
   resultReservation?: ResultCompletionIdentity;
   handle: string;
   requestedAgent: string;
@@ -675,6 +684,11 @@ export class RunLedger {
    * adopted record is never added. In memory only, shown to no model and stored nowhere.
    */
   private readonly attemptsStartedHere = new Set<string>();
+  private readonly terminalToolFacts = new WeakMap<RunDelegation, OutcomePresentationV1>();
+  private readonly liveDispatchInstructions = new WeakMap<RunDelegation, string>();
+  private attemptPresentationRevision = 0;
+
+  get delegationPresentationRevision(): number { return this.attemptPresentationRevision; }
   /**
    * Open runs whose coordinator this host saw end a turn on a thread the run does not own (F7-23). Latched because
    * the other conditions may only become true later (a disposition that arrives after the reply). In memory only:
@@ -735,7 +749,7 @@ export class RunLedger {
 
   constructor(records: readonly unknown[] = [], options: RunLedgerOptions = {}) {
     this.fileCommits = new HostFileCommits(options.fileCommitFacts, options.saveFileCommitFacts);
-    this.records = records.map(normalizeRun).filter((record): record is RunRecord => !!record).slice(-RUN_HISTORY_LIMIT);
+    this.records = records.map(record => normalizeRun(record)).filter((record): record is RunRecord => !!record).slice(-RUN_HISTORY_LIMIT);
     this.host = sanitizeHostIdentity(options.host);
     this.activeTurnId = options.activeTurnId;
     this.ownerLeaseMs = Number.isFinite(options.ownerLeaseMs) && Number(options.ownerLeaseMs) > 0
@@ -1320,14 +1334,50 @@ export class RunLedger {
    * remain authoritative; a stale window can never replace another host's active row with its older copy.
    */
   snapshotForPersistence(latestPersisted: readonly unknown[]): RunRecord[] {
-    const external = latestPersisted
-      .map(normalizeRun)
-      .filter((record): record is RunRecord => !!record);
+    this.mergePersistedRuns(latestPersisted);
+    return this.snapshot();
+  }
+
+  /** Apply a persisted source without taking a snapshot of the entire live ledger. */
+  mergePersistedRuns(latestPersisted: readonly unknown[]): void {
+    this.mergeNormalizedRuns(latestPersisted.map(record => normalizeRun(record)));
+  }
+
+  /**
+   * Start from the durable source order. Large activity lists can come from the live ledger when
+   * the freshly read list is equal. Other fields and differing lists go through the usual merge.
+   */
+  snapshotForRunConsolidation(sources: readonly (readonly unknown[])[], options: RunLedgerOptions): RunRecord[] {
+    const durable = new RunLedger([], options);
+    const liveActivity = new Map(this.records.map(run => [run.id, run.activity]));
+    const normalizedActivity = new Map<string, RunActivityItem[]>();
+    for (const source of sources) {
+      durable.mergeNormalizedRuns(source.map(record => normalizeRun(record, (id, activity) => {
+        const live = liveActivity.get(id);
+        if (!live || !sameStoredActivity(live, activity)) return normalizeRunActivity(activity);
+        const previous = normalizedActivity.get(id);
+        if (previous) return previous;
+        // Reuse the live list only when normalization already verified every entry's
+        // redaction is unchanged. Entries without that evidence are normalized again.
+        const normalized = live.every(entry => activityWithStableRedaction.has(entry)) ? live : normalizeRunActivity(live);
+        normalizedActivity.set(id, normalized);
+        return normalized;
+      })), true);
+    }
+    return durable.snapshot();
+  }
+
+  private mergeNormalizedRuns(records: readonly (RunRecord | undefined)[], consolidation = false): void {
     const localById = new Map(this.records.map((run) => [run.id, run]));
-    for (const externalRun of external) {
+    for (const externalRun of records) {
+      if (!externalRun) continue;
       const localRun = localById.get(externalRun.id);
       if (!localRun) {
-        const restored = structuredClone(externalRun);
+        // Consolidation owns its scratch ledger and detaches the final view. Its normalized
+        // activity entries stay read-only, so repeated copies can share the captured array.
+        const restored = consolidation
+          ? { ...structuredClone({ ...externalRun, activity: [] }), activity: externalRun.activity }
+          : structuredClone(externalRun);
         this.records.push(restored);
         localById.set(restored.id, restored);
         continue;
@@ -1343,7 +1393,6 @@ export class RunLedger {
     for (const run of this.records) {
       this.maybeCloseResolvedInterruptedRun(run, at);
     }
-    return this.snapshot();
   }
 
   list(): RunSummary[] {
@@ -1485,6 +1534,20 @@ export class RunLedger {
     const merged = mergeTurnOutcomes(run.turnOutcomes, [{ state: 'available', receipt }]);
     if (JSON.stringify(merged) === JSON.stringify(run.turnOutcomes)) return false;
     run.turnOutcomes = merged;
+    const delegation = run.delegations.find(row => row.handle === message.correlationId && row.agentId === message.from);
+    const reservation = delegation?.resultReservation;
+    const metadata = message.payload.metadata;
+    if (delegation && reservation && message.to === run.coordinatorId
+        && this.attemptsStartedHere.has(attemptKey(delegation.handle, reservation.ref.revision))
+        && reservation.attemptId === metadata?.delegationAttemptId && receipt.turnId === metadata.turnId
+        && !delegation.resultHistory?.some(row => row.ref.revision === reservation.ref.revision)) {
+      const fact = executionFact(receipt);
+      const prior = this.terminalToolFacts.get(delegation);
+      // A later confirmed receipt cannot resolve an earlier unknown tool execution.
+      if (fact && prior?.execution !== 'unknown' && (!prior || fact.execution !== 'not-executed')) {
+        this.terminalToolFacts.set(delegation, { schemaVersion: 1, settledEventId: reservation.settledEventId, ...fact });
+      }
+    }
     return true;
   }
 
@@ -1500,6 +1563,7 @@ export class RunLedger {
     usageUnitId?: string;
     ended: RunTurnEnding;
     timing: TurnTiming;
+    work?: RunTurnWork;
   }): boolean {
     if (!event.runId) {
       // No run held this thread when the turn ended. If one opens for it, the turn is that run's.
@@ -1524,6 +1588,23 @@ export class RunLedger {
     run.turns = merged;
     this.emit(entry.state === 'recorded' ? entry.timing.settledAt : undefined);
     return true;
+  }
+
+  /** A confirmed effect can arrive after the turn ended. Join only the exact retained agent and turn. */
+  recordConfirmedTurnWrite(agentId: string, turnId: string): void {
+    const runs = this.records.filter(run => run.turns.some(turn => turn.turnId === turnId));
+    if (runs.length === 1) {
+      const turn = runs[0].turns.find(entry => entry.turnId === turnId);
+      if (turn?.state !== 'recorded' || turn.agentId !== agentId || turn.work?.confirmedFileWrite) return;
+      turn.work = { categories: turn.work?.categories ?? [], confirmedFileWrite: true };
+      this.emit();
+    } else if (!runs.length) {
+      for (const [key, turn] of this.unclaimedTurns) {
+        if (turn.turnId === turnId && key === unclaimedKey(agentId, turn.correlationId)) {
+          turn.work = { categories: turn.work?.categories ?? [], confirmedFileWrite: true };
+        }
+      }
+    }
   }
 
   /**
@@ -1567,6 +1648,7 @@ export class RunLedger {
   }
 
   recordDelegationDispatched(event: {
+    started?: true;
     resultCompletion?: { attemptId: string; settledEventId: string };
     coordinatorId: string;
     handle: string;
@@ -1585,7 +1667,7 @@ export class RunLedger {
     replacesHandle?: string;
     replacementReason?: string;
     /** v0.9.101 (G3): set when the replaced task is a settled one a resume_ref named, not an interrupted one. */
-    replacementBasis?: 'resume-ref';
+    replacementBasis?: 'resume-ref' | 'continuation';
     resumesPreparationHandle?: string;
     pathBases?: { contract?: string; changes?: string };
     /** v0.9.93: the typed retry link of a host retry. Validated here; a link that breaks a rule is not kept. */
@@ -1633,6 +1715,7 @@ export class RunLedger {
         ...(event.contract ? { contract: structuredClone(event.contract) } : {}),
         ...(event.contract?.fixesOf?.length ? { fixesFindings: structuredClone(event.contract.fixesOf) } : {}),
         ...(event.attemptId ? { attemptId: event.attemptId } : {}),
+        ...(event.started === true ? { started: true as const } : {}),
         ...(sanitizePathBases(event.pathBases) ? { pathBases: sanitizePathBases(event.pathBases) } : {}),
         ...(event.verificationPlan ? { verificationPlan: sanitizeVerificationPlan(event.verificationPlan) } : {}),
         dispatchedAt,
@@ -1655,6 +1738,7 @@ export class RunLedger {
       };
       if (index === -1) run.delegations.push(delegation);
       else run.delegations[index] = delegation;
+      this.liveDispatchInstructions.set(delegation, event.instruction);
       this.attemptsStartedHere.add(attemptKey(delegation.handle, delegation.resultReservation?.ref.revision));
     } else if (delegation.state === 'active' && this.host) {
       delegation.owner = { ...this.host, heartbeatAt: dispatchedAt };
@@ -1703,7 +1787,8 @@ export class RunLedger {
       const original = this.findCoordinatorDelegation(event.coordinatorId, event.replacesHandle)?.delegation;
       // v0.9.101 (G3): a retry by resume_ref replaces a settled task that did not finish, in this same step, and only
       // one that nothing has superseded or abandoned yet. An interrupted task is replaced as before.
-      const replaceable = event.replacementBasis === 'resume-ref'
+      const settledReplacement = event.replacementBasis === 'resume-ref' || event.replacementBasis === 'continuation';
+      const replaceable = settledReplacement
         ? original?.state === 'settled' && terminalDisposition(original) === undefined
         : original?.state === 'interrupted';
       if (original && replaceable && !original.dispositions.some((entry) =>
@@ -1716,9 +1801,9 @@ export class RunLedger {
           reason,
           replacementHandle: delegation.handle,
           recordedAt: dispatchedAt,
-          outcome: event.replacementBasis === 'resume-ref' ? original.evidence?.outcome ?? 'no-evidence' : 'no-evidence',
+          outcome: settledReplacement ? original.evidence?.outcome ?? 'no-evidence' : 'no-evidence',
         });
-        if (event.replacementBasis === 'resume-ref') {
+        if (settledReplacement) {
           // The settled result's decision is the replacement, as a recorded superseded decision makes it.
           const result = original.resultHistory?.find((row) => row.ref.revision === original.currentResultRevision);
           if (result) result.decision = { value: 'superseded', recordedAt: dispatchedAt, reason };
@@ -1909,6 +1994,9 @@ export class RunLedger {
     located.delegation.resultReservation = { coordinatorId, ref: { handle, revision: (previous?.ref.revision ?? 1) + 1 },
       attemptId: uuidv4(), settledEventId: uuidv4() };
     located.delegation.state = 'active';
+    delete located.delegation.outcomePresentationV1;
+    this.terminalToolFacts.delete(located.delegation);
+    this.liveDispatchInstructions.delete(located.delegation);
     this.attemptsStartedHere.add(attemptKey(handle, located.delegation.resultReservation.ref.revision));
     delete located.delegation.delivery; this.emit();
   }
@@ -1921,8 +2009,12 @@ export class RunLedger {
     located.delegation.resultHistory = mergeStandingResults(old, [{ ref: identity.ref, attemptId: identity.attemptId,
       settledEventId: identity.settledEventId, state, delivery: 'pending' }]);
     located.delegation.currentResultRevision = identity.ref.revision;
+    taskTiming('attempt-settled');
     located.delegation.resultSettledAt = { ...located.delegation.resultSettledAt, [String(identity.ref.revision)]: new Date().toISOString() };
     located.delegation.state = 'settled';
+    const presentation = this.terminalToolFacts.get(located.delegation);
+    this.terminalToolFacts.delete(located.delegation);
+    if (presentation?.settledEventId === identity.settledEventId) located.delegation.outcomePresentationV1 = presentation;
     const closure = pmClosureOf(located.delegation);
     if (closure && closure.state !== 'failed') this.settlePmTaskClosure(closure.target, closure.actionId, 'settled');
     delete located.delegation.resultRecovery;
@@ -2607,6 +2699,11 @@ export class RunLedger {
     return true;
   }
 
+  delegationEvidencePresentation(handle: string): DelegationEvidencePresentation | undefined {
+    const delegation = this.findDelegation(handle)?.delegation;
+    return delegation && presentDelegationEvidence(delegation);
+  }
+
   runIdForDelegation(handle: string): string | undefined {
     return this.findDelegation(handle)?.run.id;
   }
@@ -2630,6 +2727,7 @@ export class RunLedger {
     state: RunDelegation['state'];
     terminal: boolean;
     unfinished: boolean;
+    executionUnknown?: true;
     contract?: EffectiveTaskContract;
   } | undefined {
     const delegation = this.findCoordinatorDelegation(coordinatorId, handle)?.delegation;
@@ -2638,8 +2736,21 @@ export class RunLedger {
       state: delegation.state,
       terminal: terminalDisposition(delegation) !== undefined,
       unfinished: !finishedRequiredWork(delegation),
+      ...(delegationOutcome(delegation)?.execution === 'unknown' || this.terminalToolFacts.get(delegation)?.execution === 'unknown'
+        ? { executionUnknown: true as const } : {}),
       ...(delegation.contract ? { contract: structuredClone(delegation.contract) } : {}),
     };
+  }
+
+  delegationAttempt(coordinatorId: string, handle: string): Readonly<RunDelegation> | undefined {
+    const located = this.findCoordinatorDelegation(coordinatorId, handle)?.delegation;
+    return located && structuredClone(located);
+  }
+
+  /** Only a dispatch made by this host can supply its original instruction for user recovery. */
+  liveDelegationInstruction(coordinatorId: string, handle: string): string | undefined {
+    const delegation = this.findCoordinatorDelegation(coordinatorId, handle)?.delegation;
+    return delegation && this.liveDispatchInstructions.get(delegation);
   }
 
   resultCloseoutBlockers(coordinatorId: string) {
@@ -2675,7 +2786,11 @@ export class RunLedger {
     if (handles && handles.length > 0) {
       return handles.slice(0, boundedLimit).map((handle) => {
         const located = this.findCoordinatorDelegation(coordinatorId, handle);
-        if (located) return projectCoordinatorTaskStatus(located.run, located.delegation);
+        if (located) {
+          const status = projectCoordinatorTaskStatus(located.run, located.delegation);
+          if (this.terminalToolFacts.get(located.delegation)?.execution === 'unknown') status.executionOutcome = 'unknown';
+          return status;
+        }
         for (const run of this.records) {
           if (run.coordinatorId !== coordinatorId) continue;
           const refusal = run.refusedDispatches.find((entry) => entry.handle === handle && refusalLeavesWorkUndone(entry));
@@ -2977,6 +3092,7 @@ export class RunLedger {
       // Even a display-only event may trigger a host close; that close is an immediate safety fact.
       if (this.maybeCloseResolvedInterruptedRun(run, at)) progressOnly = false;
     }
+    if (!progressOnly) this.attemptPresentationRevision++;
     for (const listener of this.listeners) {
       listener(progressOnly);
     }
@@ -3049,7 +3165,7 @@ function scopeSummary(scope: DelegationTaskScope | undefined): { readGrants: num
   };
 }
 
-function normalizeRun(input: unknown): RunRecord | undefined {
+function normalizeRun(input: unknown, activityForRun = (_id: string, activity: unknown) => normalizeRunActivity(activity)): RunRecord | undefined {
   if (typeof input !== 'object' || input === null) return undefined;
   // This is the only assertion about persisted data, immediately followed by the field-by-field
   // validation below. Partial avoids claiming that storage supplied every required field.
@@ -3148,7 +3264,7 @@ function normalizeRun(input: unknown): RunRecord | undefined {
     reviewObservations: Array.isArray(value.reviewObservations)
       ? value.reviewObservations.map(normalizeReviewObservation).filter((entry): entry is ArtifactReviewObservation => !!entry)
       : [],
-    activity: Array.isArray(value.activity) ? value.activity.filter(isActivity).map((entry) => ({ ...entry, content: redactEvidenceText(entry.content) })).slice(-RUN_ACTIVITY_RETAINED_LIMIT) : [],
+    activity: activityForRun(value.id, value.activity),
     droppedActivityItems: Math.max(0, Math.floor(Number(value.droppedActivityItems) || 0)),
     turnOutcomes: turnOutcomes.entries,
     droppedTurnOutcomes: Math.min(
@@ -3173,6 +3289,7 @@ interface UnclaimedTurn {
   usageUnitId?: string;
   ended: RunTurnEnding;
   timing: TurnTiming;
+  work?: RunTurnWork;
 }
 
 /** How many turns and replies without a run are kept for a run that may still open for them. */
@@ -3219,6 +3336,7 @@ function normalizeDelegation(value: RunDelegation): RunDelegation | undefined {
     contract: untrustedContract,
     requestedScopeNotEnforced: untrustedRequestedScopeNotEnforced,
     attemptId: untrustedAttemptId,
+    started: untrustedStarted,
     delivery: untrustedDelivery,
     interruption: untrustedInterruption,
     owner: untrustedOwner,
@@ -3228,6 +3346,7 @@ function normalizeDelegation(value: RunDelegation): RunDelegation | undefined {
     resultHistory: _resultHistory,
     currentResultRevision: _currentResultRevision,
     resultRecovery: _resultRecovery,
+    outcomePresentationV1: untrustedOutcomePresentation,
     resultReservation: _resultReservation,
     pathBases: untrustedPathBases,
     reviewSets: untrustedReviewSets,
@@ -3251,7 +3370,8 @@ function normalizeDelegation(value: RunDelegation): RunDelegation | undefined {
   const owner = sanitizeDelegationOwner(untrustedOwner);
   if (value.state === 'interrupted' && !interruption) return undefined;
   const normalized: RunDelegation = {
-    ...rest,
+    ...structuredClone(rest),
+    ...(untrustedStarted === true ? { started: true as const } : {}),
     ...(untrustedPmClosures !== undefined ? { pmClosures: parsePmClosures(untrustedPmClosures, value) } : {}),
     ...(untrustedPmWakes !== undefined ? { pmWakes: parsePmWakes(untrustedPmWakes) } : {}),
     requestedAgent: redactEvidenceText(String(value.requestedAgent ?? '')),
@@ -3295,6 +3415,9 @@ function normalizeDelegation(value: RunDelegation): RunDelegation | undefined {
       attemptId: value.resultReservation!.attemptId, settledEventId: value.resultReservation!.settledEventId } } : {}),
     ...storedRetryLink(untrustedRetryOfHandle, untrustedRetryStage, untrustedRetryLinkGap),
   };
+  const result = normalized.resultHistory?.find(row => row.ref.revision === normalized.currentResultRevision && !row.conflict);
+  const presentation = parseOutcomePresentation(untrustedOutcomePresentation, normalized.state === 'settled' ? result?.settledEventId : undefined);
+  if (presentation) normalized.outcomePresentationV1 = presentation;
   closeUnresolvedScopeOfEndedTask(normalized);
   return normalized;
 }
@@ -3568,6 +3691,8 @@ function mergeRunFromSharedSnapshot(
       ? structuredClone(externalDelegation)
       : localDelegation;
     selected.dispositions = mergedDispositions;
+    if (localDelegation.agentId === externalDelegation.agentId && localDelegation.attemptId === externalDelegation.attemptId
+      && (localDelegation.started === true || externalDelegation.started === true)) selected.started = true;
     // A shared snapshot written before a closure cannot resurrect its obligation or wake.
     const closures = [...(externalDelegation.pmClosures ?? []), ...(localDelegation.pmClosures ?? [])];
     const closureRank = { requested: 0, unconfirmed: 1, failed: 2, confirmed: 3 };
@@ -3625,9 +3750,15 @@ function mergeRunFromSharedSnapshot(
   local.contextReceipts = mergeAppendOnly(local.contextReceipts, external.contextReceipts, mergeKey);
   local.contentReceipts = mergeAppendOnly(local.contentReceipts, external.contentReceipts, mergeKey);
   local.reviewObservations = mergeAppendOnly(local.reviewObservations, external.reviewObservations, mergeKey);
-  local.activity = mergeAppendOnly(local.activity, external.activity, mergeKey)
-    .sort((left, right) => left.timestamp.localeCompare(right.timestamp))
-    .slice(-RUN_ACTIVITY_RETAINED_LIMIT);
+  if (local.activity !== external.activity || local.activity.some((entry, index, entries) =>
+    index > 0 && entries[index - 1].timestamp.localeCompare(entry.timestamp) > 0)) {
+    const activity = isDeepStrictEqual(local.activity, external.activity)
+      ? local.activity.slice()
+      : mergeAppendOnly(local.activity, external.activity, mergeKey, true);
+    local.activity = activity
+      .sort((left, right) => left.timestamp.localeCompare(right.timestamp))
+      .slice(-RUN_ACTIVITY_RETAINED_LIMIT);
+  }
   local.droppedActivityItems = Math.max(local.droppedActivityItems, external.droppedActivityItems);
   local.turnOutcomes = mergeTurnOutcomes(local.turnOutcomes, external.turnOutcomes);
   // Both copies count the same stored entries they dropped, so the larger count is the merged one.
@@ -3789,8 +3920,8 @@ function refusalKey(refusal: RunRefusedDispatch): string {
   return refusal.handle ? `handle:${refusal.handle}` : mergeKey(refusal);
 }
 
-function mergeAppendOnly<T>(local: readonly T[], external: readonly T[], key: (entry: T) => string): T[] {
-  const result = local.map((entry) => structuredClone(entry));
+function mergeAppendOnly<T>(local: readonly T[], external: readonly T[], key: (entry: T) => string, retainLocalEntries = false): T[] {
+  const result = retainLocalEntries ? local.slice() : local.map((entry) => structuredClone(entry));
   const seen = new Set(result.map(key));
   for (const entry of external) {
     const signature = key(entry);
@@ -4003,6 +4134,11 @@ function hasNoBody(projected: ReturnType<typeof standingResultProjection>): bool
   return projected?.state === 'unknown' && projected.recovery === 'body-unavailable' && projected.delivery === 'pending';
 }
 
+function delegationOutcome(delegation: RunDelegation): OutcomePresentationV1 | undefined {
+  const result = delegation.resultHistory?.find(row => row.ref.revision === delegation.currentResultRevision && !row.conflict);
+  return parseOutcomePresentation(delegation.outcomePresentationV1, delegation.state === 'settled' ? result?.settledEventId : undefined);
+}
+
 function projectCoordinatorTaskStatus(run: RunRecord, delegation: RunDelegation): CoordinatorTaskStatus {
   const evidenceOutcome = delegation.evidence?.outcome;
   const timedOut = evidenceOutcome === 'timed-out';
@@ -4019,6 +4155,7 @@ function projectCoordinatorTaskStatus(run: RunRecord, delegation: RunDelegation)
     : undefined;
   return {
     handle: delegation.handle,
+    ...(delegationOutcome(delegation) ? { executionOutcome: delegationOutcome(delegation)!.execution } : {}),
     ...(pmClosureOf(delegation) ? { pmClosure: structuredClone(pmClosureOf(delegation)!) } : {}),
     ...(delegation.pmPending ? { pmPending: delegation.pmPending } : {}),
     ...(standingResultProjection(run, delegation) ? { result: standingResultProjection(run, delegation) } : {}),
@@ -4044,6 +4181,7 @@ function projectCoordinatorTaskStatus(run: RunRecord, delegation: RunDelegation)
     ...(progress && activity ? { progress: { observedAt: progress.lastMaterialProgressAt, activity } } : {}),
     ...(evidenceOutcome ? { evidenceOutcome } : {}),
     ...(delegation.evidence ? { completionState: delegation.evidence.completionState } : {}),
+    ...(delegation.evidence?.documentReads ? { documentReads: delegation.evidence.documentReads } : {}),
     ...(typeof delegation.evidence?.requiredInputCount === 'number'
       && typeof delegation.evidence?.requiredInputReadNotObservedCount === 'number'
       ? {
@@ -4144,6 +4282,7 @@ function sanitizeEvidence(evidence: DelegationEvidenceRecord, historicalObserved
   // v0.9.94: a review's count-only evidence record, read through its own strict reader on the way in and on every
   // restore. A value that reader does not accept is left out: a reload then shows no record, never a repaired one.
   const reviewEvidence = parseReviewEvidenceState(evidence.reviewEvidence);
+  const documentReads = parseTaskDocumentEvidence(evidence.documentReads ?? legacyTaskDocumentEvidence(inputGrants), redactEvidenceText);
   const outputsObservedOnDisk = sanitizeOutputsObservedOnDisk(evidence.outputsObservedOnDisk);
   if (!receiptSnapshots.terminal && requiredInputCount !== undefined
       && requiredInputReadNotObservedCount !== undefined && historicalObservedAt) {
@@ -4190,6 +4329,23 @@ function sanitizeEvidence(evidence: DelegationEvidenceRecord, historicalObserved
     // v0.9.90 §7: kept so a reload still says "empty reply" with its attempts; it changes no outcome.
     ...(responseOutcome && responseOutcome.kind !== 'reply' ? { responseOutcome } : {}),
     ...(reviewEvidence ? { reviewEvidence } : {}),
+    ...(evidence.reviewTargetChange && typeof evidence.reviewTargetChange.changedByTeammate === 'boolean'
+      && typeof evidence.reviewTargetChange.inputId === 'string' && typeof evidence.reviewTargetChange.detail === 'string'
+      ? { reviewTargetChange: {
+        inputId: redactEvidenceText(evidence.reviewTargetChange.inputId).slice(0, 200),
+        detail: redactEvidenceText(evidence.reviewTargetChange.detail).slice(0, 200),
+        changedByTeammate: evidence.reviewTargetChange.changedByTeammate,
+      } }
+      : {}),
+    ...(evidence.requiredOutputGap?.missing?.length ? {
+      requiredOutputGap: {
+        missing: sanitizeOutputsObservedOnDisk(evidence.requiredOutputGap.missing),
+        written: Array.isArray(evidence.requiredOutputGap.written)
+          ? evidence.requiredOutputGap.written.filter((file) => typeof file === 'string').slice(0, 64).map(redactEvidenceText)
+          : [],
+      },
+    } : {}),
+    ...(documentReads ? { documentReads } : {}),
     // v0.9.103 (field smoke of d71485c5): kept, so a replacement's finished work counts an output a command made.
     ...(outputsObservedOnDisk.length ? { outputsObservedOnDisk } : {}),
   };
@@ -4665,6 +4821,32 @@ function isActivity(value: unknown): value is RunActivityItem {
   const item = value as RunActivityItem;
   return !!item && typeof item.timestamp === 'string' && typeof item.from === 'string' && typeof item.to === 'string' &&
     typeof item.type === 'string' && typeof item.content === 'string';
+}
+
+const activityWithStableRedaction = new WeakSet<RunActivityItem>();
+
+function normalizeRunActivity(activity: unknown): RunActivityItem[] {
+  return Array.isArray(activity) ? activity.filter(isActivity)
+    .map(entry => {
+      const content = redactEvidenceText(entry.content);
+      const normalized = { ...entry, content };
+      if (content === entry.content) activityWithStableRedaction.add(normalized);
+      return normalized;
+    }).slice(-RUN_ACTIVITY_RETAINED_LIMIT) : [];
+}
+
+function sameStoredActivity(live: RunActivityItem[], stored: unknown): boolean {
+  if (!Array.isArray(stored) || live.length !== stored.length) return false;
+  return live.every((entry, index) => {
+    const other = stored[index];
+    if (!isActivity(other)) return false;
+    // Match the bytes of ordinary activity rows, including their field order. Unrecognized
+    // fields use the full normalizer so no stored evidence is accidentally dropped.
+    const keys = Object.keys(entry) as Array<keyof RunActivityItem>;
+    const otherKeys = Object.keys(other);
+    return keys.length === 5 && otherKeys.length === keys.length
+      && keys.every((key, at) => key === otherKeys[at] && entry[key] === other[key]);
+  });
 }
 
 /** Stored turn outcome entries rebuilt one by one; an entry that fails validation is counted, not kept. */

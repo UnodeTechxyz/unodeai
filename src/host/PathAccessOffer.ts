@@ -18,6 +18,8 @@ export interface PathAccessOfferPorts {
    */
   present(named: string, cause: PathAccessOfferCause, notice: PathAccessNotice): PromiseLike<boolean>;
   choose(target: Readonly<ResolvedPathGrant>, forRequest: boolean, needed: FolderPermission): Promise<PathAccessChoice | undefined>;
+  chooseMissingParent?(named: string, ancestor: Readonly<ResolvedPathGrant>, forRequest: boolean, needed: FolderPermission,
+    current: () => boolean): Promise<PathAccessChoice | undefined>;
   /**
    * `continueOffered`: the request's item now offers Continue for this grant (v0.9.101, §4.2). With a shared item list
    * (v0.9.101, H2a), each participant of the item is told through its own port.
@@ -37,6 +39,7 @@ export interface PathAccessOfferPorts {
   satisfied?(label: string, permission: FolderPermission): void;
   /** Whether a target is a folder, where the host can tell without contacting another computer. */
   isDirectory?(target: string): boolean | undefined;
+  missingParent?(target: string): boolean;
   /**
    * v0.9.101 (G3): a file call of this agent was refused for a target nothing closes yet, in `request`. `access` closes
    * it, as this offer judges: Read + Write once a Read grant was refused again, Read otherwise.
@@ -67,6 +70,10 @@ export interface PathAccessItem {
   label: string;
   /** The path as it was named. */
   target: string;
+  delegation?: PathAccessRequest['delegation'];
+  kind?: 'File' | 'Folder';
+  missingParent?: boolean;
+  decision?: 'declined' | 'cancelled' | 'expired';
   state: 'needs-access' | 'needs-write' | 'choosing' | 'granted' | 'reachable' | 'readable' | 'limit' | 'merged';
   readRequested?: boolean;
   /** What the person's grants give it now, if anything. */
@@ -86,7 +93,8 @@ export interface PathAccessItem {
    * The item's Grant access. v0.9.103 (the Owner's field test of c51e3bb3): settles once the person's choice is over,
    * with true when the access picker was shown, so the chat the click came from can take focus back from it.
    */
-  grant(): void | Promise<boolean>;
+  grant(viewCurrent?: () => boolean): void | Promise<boolean>;
+  decline?(): void;
   /**
    * v0.9.101 (§4.2): after a grant made once the request had ended. `offered`: Continue sends the original request again,
    * once, when chosen. `started`: it was chosen. `unavailable`: it was chosen and the request could not be continued.
@@ -136,7 +144,28 @@ export function pathAccessItemTitle(item: Pick<PathAccessItem, 'label' | 'state'
 }
 
 /** The item as the chat shows it: its line, the full path and what Grant access does now, and whether it is offered. */
-export function pathAccessItemView(item: PathAccessItem): PathAccessItemView {
+export function pathAccessItemView(item: PathAccessItem, agent?: string): PathAccessItemView {
+  if (item.delegation && agent) {
+    const live = item.delegation.current();
+    const actionable = live
+      && (item.state === 'needs-access' || item.state === 'needs-write' || item.state === 'readable');
+    const permission = item.state === 'needs-write' || !item.readRequested ? 'Read + Write' : 'Read';
+    const needed = `${agent} needs ${permission} access to ${item.label}.`;
+    const detail = item.state === 'choosing' ? 'Choose access in the open picker.'
+      : item.decision === 'declined' ? 'Work requiring this file is blocked.'
+      : item.state === 'granted' ? 'Access granted.'
+      : !live ? 'No access was granted for it.'
+      : item.decision === 'cancelled' ? 'Access still needed.'
+      : actionable ? needed : '';
+    const title = item.decision === 'declined' && item.state !== 'choosing' ? 'Access declined.'
+      : item.state === 'granted' ? pathAccessItemTitle(item)
+      : !live ? 'This request has ended.'
+      : actionable || item.state === 'choosing' ? 'Waiting for your access' : pathAccessItemTitle(item);
+    const scope = item.missingParent ? 'Grant access to an existing parent folder and its contents'
+      : item.kind === 'Folder' ? 'This folder and its contents' : 'This file only';
+    return { id: item.id, title, detail, expandedDetail: `${item.target}\n${scope} · Shared by the crew.`,
+      actionable, grant: item.grant, ...(actionable && item.decision !== 'declined' && item.decline ? { decline: item.decline } : {}) };
+  }
   const revoke = 'To revoke it, open UnodeAi: Security from the Command Palette and use revoke under File access grants.';
   const detail = item.state === 'granted'
     ? [CONTINUE_DETAIL[item.continuation ?? 'none'], revoke].filter(Boolean).join(' ')
@@ -162,12 +191,14 @@ export interface PathAccessItemView {
   id: string;
   title: string;
   detail: string;
+  expandedDetail?: string;
   actionable: boolean;
   /**
    * The item's Grant access. v0.9.103 (the Owner's field test of c51e3bb3): settles once the person's choice is over,
    * with true when the access picker was shown, so the chat the click came from can take focus back from it.
    */
-  grant(): void | Promise<boolean>;
+  grant(viewCurrent?: () => boolean): void | Promise<boolean>;
+  decline?(): void;
   continueRequest?(): void;
 }
 
@@ -197,6 +228,7 @@ export interface PathAccessTargetState {
   noticeOpen: boolean;
   /** Its access picker is open. */
   choosing: boolean;
+  decision?: PathAccessItem['decision'];
   /** The causes a notice was shown for while nothing held it, each once. */
   readonly shownFor: Set<PathAccessOfferCause>;
   /** The one Read → Read + Write notice. A gap that has not changed is not shown again. */
@@ -393,13 +425,23 @@ export function createPathAccessOffer(ports: PathAccessOfferPorts, shared?: Path
       try {
         participant.item({ id: state.id, requestId: state.request.requestId, label: state.label, target: state.named,
           state: state.choosing ? 'choosing' : now.status,
+          delegation: state.request.delegation, kind: state.kind, decision: state.decision,
+          ...(state.request.delegation && participant.missingParent?.(state.named) ? { missingParent: true } : {}),
           readRequested: now.readRequested,
           ...(permission ? { held: permission } : {}), ...(now.reach ? { reach: now.reach } : {}),
-          grant: () => {
+          grant: (viewCurrent) => {
             let asked = false;
-            return handle(state, participant, () => { asked = true; })
+            return handle(state, participant, () => { asked = true; }, viewCurrent)
               .then(() => asked, () => { participant.unavailable(); return asked; });
           },
+          ...(state.request.delegation ? { decline: () => {
+            if (!state.request.delegation?.current() || state.choosing || closed(state)) {
+              participant.unavailable();
+              return;
+            }
+            state.decision = 'declined';
+            show(state);
+          } } : {}),
           ...(continuation ? { continuation } : {}),
           ...(offered ? { continueRequest: () => { void proceed(state); } } : {}) });
       } catch { /* The item is a view of this state; the notice and the grants do not depend on it. */ }
@@ -429,7 +471,8 @@ export function createPathAccessOffer(ports: PathAccessOfferPorts, shared?: Path
   };
 
   /** The one handler for a target: its notice's Grant access and its item's, in any participant's chat. */
-  const handle = async (state: PathAccessTargetState, via: PathAccessOfferPorts = ports, onAsked?: () => void): Promise<void> => {
+  const handle = async (state: PathAccessTargetState, via: PathAccessOfferPorts = ports, onAsked?: () => void,
+    viewCurrent: () => boolean = () => true): Promise<void> => {
     const ports = portsFor(state, via);
     // The picker is open already. A second click asks nothing more.
     if (state.choosing) return;
@@ -439,16 +482,21 @@ export function createPathAccessOffer(ports: PathAccessOfferPorts, shared?: Path
       show(state);
       const held = facts(state).held;
       if (held) ports.satisfied?.(state.label, held);
-      else show(state);
+      else ports.unavailable();
       return;
     }
     const request = state.request;
     // v0.9.101 (the access table, R2 §2): a request the table records as closed takes no grant, whatever else says.
     const closedRow = () => !!request.requestId && table.request(request.requestId)?.lifecycle === 'closed';
-    const decisionCurrent = () => !closedRow() && (request.decisionCurrent ?? request.isCurrent)() && ports.canOffer();
+    const decisionCurrent = () => !closedRow() && (request.decisionCurrent ?? request.isCurrent)() && ports.canOffer()
+      && viewCurrent() && (request.delegation?.current() ?? true);
     // A logical request can go on through later turns. Once it has ended, only a session grant can still be used.
     const requestRunning = () => (request.requestCurrent ?? request.isCurrent)();
-    if (!decisionCurrent()) { ports.unavailable(); return; }
+    if (!decisionCurrent()) {
+      show(state);
+      ports.unavailable();
+      return;
+    }
     let dismissed = false;
     state.choosing = true;
     show(state);
@@ -461,11 +509,22 @@ export function createPathAccessOffer(ports: PathAccessOfferPorts, shared?: Path
           const choice = await ports.choose(target, !!request.requestId && requestRunning(), facts(state).needed);
           dismissed = choice === undefined;
           return choice;
-        });
+        }, ports.chooseMissingParent ? async (named, ancestor) => {
+          onAsked?.();
+          const choice = await ports.chooseMissingParent!(named, ancestor, requestRunning(), facts(state).needed, decisionCurrent);
+          dismissed = choice === undefined;
+          return choice;
+        } : undefined);
     } finally {
       state.choosing = false;
     }
-    if (!grant) { show(state); if (!dismissed) ports.unavailable(); return; }
+    if (!grant) {
+      if (dismissed && state.decision !== 'declined') state.decision = 'cancelled';
+      show(state);
+      if (!dismissed || !decisionCurrent()) ports.unavailable();
+      return;
+    }
+    state.decision = undefined;
     if (grant.lifetime === 'request' && !requestRunning()) {
       ports.owner.revokePathAccess(grant.id);
       show(state);

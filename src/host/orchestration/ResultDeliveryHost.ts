@@ -6,6 +6,7 @@ import { DelegationResultBodyStore } from '../../state/DelegationResultBodyStore
 import type { PersistenceManager } from '../../state/PersistenceManager';
 import type { RunLedger } from '../../observability/RunLedger';
 import type { Message } from '../../types';
+import { taskTiming } from '../../observability/TaskTiming';
 
 type Via = 'auto-wake' | 'collect-ready' | 'blocking-tool';
 export interface ResultDeliveryHostPort {
@@ -22,6 +23,7 @@ export interface ResultDeliveryHostPort {
   saveLedger(): Promise<void>;
   saveArchive(): Promise<void>;
   notice(coordinatorId: string, result?: 'unavailable'): boolean | void;
+  saveStateChanged?(): void;
   /** One fixed category per source of the recovery reminder, for the log. Never content, a path or a key. */
   logRecoveryWarning?(coordinatorId: string, source: RecoveryWarningSource): void;
   recoveryReady?(coordinatorId: string, results: readonly AsyncDelegationResult[]): void;
@@ -36,6 +38,7 @@ export type RecoveryWarningSource = 'closed-result-reclaim' | 'legacy-identity' 
  * still waits 500 ms for it) is not reported; a failure is reported at once by the failure paths.
  */
 export const RECOVERY_PENDING_NOTICE_MS = 30_000;
+export type ResultSaveState = 'pending' | 'saved' | 'failed' | 'unavailable';
 
 /** Actual host consumer. The mailbox owns delivery claims; the ledger owns identity and lifecycle.
  * Recovery failure never controls whether a worker can run. No background scheduler or second ownership lease. */
@@ -52,6 +55,7 @@ export class ResultDeliveryHost {
   private readonly preparations = new Map<string, Promise<unknown>>();
   /** v0.9.99: one recovery-pending deadline per preparation work, cleared when that work settles or on close. */
   private readonly recoveryDeadlines = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly saveStates = new Map<string, { settledEventId: string; state: ResultSaveState }>();
   private closed = false;
   private recovery?: Promise<void>;
   /** v0.9.101 S4.1: open() has started the store and it has neither opened nor failed yet. */
@@ -77,9 +81,30 @@ export class ResultDeliveryHost {
         && current.settledEventId === identity.settledEventId;
     } catch { return false; }
   }
-  private warn(id: string, source: RecoveryWarningSource): void {
+  private warn(id: string, source: RecoveryWarningSource, identity?: ResultCompletionIdentity): void {
     try { this.port.logRecoveryWarning?.(id, source); } catch { /* The log never decides what the person is told. */ }
+    if (identity && this.port.saveStateChanged) {
+      if (source === 'prepared-save-pending') {
+        this.noteSave(identity, 'pending');
+        return;
+      }
+      const alreadyFailed = this.saveState(id, identity.ref.handle, identity.settledEventId) === 'failed';
+      this.noteSave(identity, 'failed');
+      if (alreadyFailed || this.port.notice(id) !== false) return;
+    }
     this.tell(id);
+  }
+  private noteSave(identity: ResultCompletionIdentity, state: ResultSaveState): void {
+    if (this.closed || !this.current(identity)) return;
+    const key = JSON.stringify([identity.coordinatorId, identity.ref.handle]);
+    this.saveStates.delete(key);
+    this.saveStates.set(key, { settledEventId: identity.settledEventId, state });
+    if (this.saveStates.size > 512) this.saveStates.delete(this.saveStates.keys().next().value!);
+    try { this.port.saveStateChanged?.(); } catch { /* Presentation cannot affect persistence. */ }
+  }
+  saveState(coordinatorId: string, handle: string, settledEventId: string): ResultSaveState | undefined {
+    const entry = this.saveStates.get(JSON.stringify([coordinatorId, handle]));
+    return entry?.settledEventId === settledEventId ? entry.state : undefined;
   }
   private tell(id: string): void {
     if (this.warned.has(id)) return;
@@ -87,7 +112,11 @@ export class ResultDeliveryHost {
     else { this.warned.add(id); this.pendingNotices.delete(id); }
   }
   private enqueue<T>(id: string, action: () => Promise<T>): Promise<T | undefined> {
-    const next = this.tail.then(action).catch(() => { this.warn(id, 'storage-queue-error'); return undefined; });
+    const trace = taskTiming('persistence-enqueue');
+    const next = this.tail.then(async () => {
+      trace?.('persistence-start');
+      try { return await action(); } finally { trace?.('persistence-end'); }
+    }).catch(() => { this.warn(id, 'storage-queue-error'); return undefined; });
     this.tail = next; return next;
   }
   /** Optional recovery must not keep extension activation waiting on a hung storage device. */
@@ -316,7 +345,8 @@ export class ResultDeliveryHost {
           attempted ? { ...entry, deliveryAttempted: true } : entry, this.store, () => { if (!this.current(identity)) throw new Error('stale result'); });
         // A result that stopped being the current one while this waited owes no recovery: nothing can be lost by not saving it.
         if (!saved && this.current(identity)) {
-          this.port.ledger.resultRecovery(coordinatorId, identity.ref.handle, 'recovery-data-not-saved'); this.warn(coordinatorId, 'retained-save-failed');
+          this.port.ledger.resultRecovery(coordinatorId, identity.ref.handle, 'recovery-data-not-saved');
+          this.warn(coordinatorId, 'retained-save-failed', identity);
         }
       }
       await this.port.saveLedger();
@@ -344,15 +374,20 @@ export class ResultDeliveryHost {
           // v0.9.101 S4.1: a result held for a store still opening is saved, marked as handed over, when the store opens.
           const waiting = this.unsaved.get(JSON.stringify([coordinatorId, handle]));
           if (waiting?.key === key) { waiting.attempted = true; if (!this.store) return; }
-          if (!this.store || !await this.port.persistence.saveResultMailboxEntry({ ...entry, deliveryAttempted: true }, this.store,
-            () => { if (!this.current(identity)) throw new Error('stale result'); }) && this.current(identity)) this.warn(coordinatorId, 'prepared-save-failed');
+          const saved = this.store && await this.port.persistence.saveResultMailboxEntry({ ...entry, deliveryAttempted: true }, this.store,
+            () => { if (!this.current(identity)) throw new Error('stale result'); });
+          if (!saved && this.current(identity)) this.warn(coordinatorId, 'prepared-save-failed', identity);
+          if (saved && this.saveState(coordinatorId, handle, identity.settledEventId)) this.noteSave(identity, 'saved');
+        } catch (error) {
+          if (!this.port.saveStateChanged) throw error;
+          if (this.current(identity)) this.warn(coordinatorId, 'prepared-save-failed', identity);
         } finally { this.reservations.delete(key); }
       }); this.preparations.set(key, work);
       const pending = work;
       // The deadline counts from the work's creation, so time queued behind earlier work counts too. It can only fire
       // while the work is pending: settling and close() both clear it.
       if (!this.closed) {
-        const deadline = setTimeout(() => this.warn(coordinatorId, 'prepared-save-pending'), RECOVERY_PENDING_NOTICE_MS);
+        const deadline = setTimeout(() => this.warn(coordinatorId, 'prepared-save-pending', identity), RECOVERY_PENDING_NOTICE_MS);
         (deadline as { unref?: () => void }).unref?.();
         this.recoveryDeadlines.set(key, deadline);
       }

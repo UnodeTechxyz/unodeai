@@ -37,6 +37,7 @@ import { legacyMigrationRosterSignature } from '../../connections/LegacyMigratio
 import { AgentRosterEdits } from '../../host/AgentRosterEdits';
 import { migrateLegacyCommandTools, legacyCommandMigrationNotice } from '../../host/LegacyCommandTools';
 import { hasUnavailableConnectionRepair } from '../../routes/RouteMigration';
+import { seedPortableTeamMembers, narrowImportedTeamMember } from '../TeamRosterRestore';
 
 const TEAM = '/workspace/.unode/team.json';
 const JOURNAL = 'unode.migration.legacyCustomGateway.v1';
@@ -62,7 +63,9 @@ function startupFunctions(persistence: PersistenceManager) {
     && !!node.name && wanted.includes(node.name.text));
   expect(bodies.map((node) => node.name!.text).sort()).toEqual([...wanted].sort());
   const host = {
-    migrateLegacyCommandTools, legacyCommandMigrationNotice,
+    migrateLegacyCommandTools, legacyCommandMigrationNotice, seedPortableTeamMembers, narrowImportedTeamMember,
+    portableTeamScope: (source?: { toolLimits?: ReadonlyMap<string, readonly string[]> }) => ({ limits: source?.toolLimits, workspaceRoot: process.cwd(), trusted: true }),
+    portableTeamRow: (source: { document?: { members: AgentConfig[] } }, id: string) => source.document?.members.find(member => member.id === id),
     persistence, vscode, completionVerificationFields, teamCompactionOverrides: undefined, mcpRegistry: new Map(),
     firstWorkspaceRoot: () => '/workspace', rootWorkspaceState: context().workspaceState,
     PersistentLegacyCustomMigrationDeclines,
@@ -71,6 +74,7 @@ function startupFunctions(persistence: PersistenceManager) {
     migrateAgentConfigOrRepair: (config: unknown) => ({ config, changed: false }),
     hasUnavailableConnectionRepair,
     migratePromptTemplateSource: () => false,
+    rosterPersistence: 'loading' as 'loading' | 'interrupted',
     sessionManager: { create: vi.fn(), getAll: (): Array<{ config: AgentConfig }> => [] },
     outputChannel: { info: vi.fn(), error: vi.fn(), warn: vi.fn() },
     showResultNotice: vi.fn(), teamViewProvider: { refresh: vi.fn() }, registerReferencedMcpServers: vi.fn(),
@@ -82,6 +86,7 @@ function startupFunctions(persistence: PersistenceManager) {
     AgentBuilderPanel: { refreshCurrent: vi.fn() }, MarketplacePanel: { refreshCurrent: vi.fn() },
     settingsPanelRefresh: vi.fn(), chatViewProvider: { refresh: vi.fn() },
     isLegacySingletonCustomAgent, applyLegacyCustomGatewayMigration, legacyMigrationRosterSignature,
+    legacyCustomGatewayMigrationNotice: () => 'Legacy gateway updated on this computer.',
     LEGACY_CUSTOM_PROVIDER_ID, LEGACY_CUSTOM_GATEWAY_MIGRATION_KEY: JOURNAL,
     LEGACY_CUSTOM_GATEWAY_TERMINAL_REPAIRS_KEY: 'unode.migration.legacyCustomGateway.terminalRepairs.v1',
     loadCustomGatewayRegistryOrFallback: vi.fn(async (): Promise<{ profiles: unknown[] }> => ({ profiles: [] })),
@@ -105,7 +110,93 @@ function startupFunctions(persistence: PersistenceManager) {
 
 beforeEach(() => { state.files.clear(); state.values.clear(); vi.clearAllMocks(); });
 
+it('keeps the stored roster when shutdown interrupts startup before session creation', async () => {
+  const manager = new PersistenceManager(context());
+  const saved = new AgentConfigBuilder().fromTemplate('senior-dev').setId('saved').build();
+  await manager.saveAgents([{ ...saved, autoApprove: true }]);
+  const before = state.values.get('roam.agents');
+  const { host, functions } = startupFunctions(manager);
+  host.rosterPersistence = 'interrupted';
+  await expect(functions.restoreRoster()).resolves.toBe(false);
+  expect(host.sessionManager.create).not.toHaveBeenCalled();
+  expect(state.values.get('roam.agents')).toStrictEqual(before);
+});
+
 describe('T1a I1: invalid policy cannot abort the live startup restore path', () => {
+  it('seeds once, then restores local edits, deletions, additions and order independently of later file rows', async () => {
+    const manager = new PersistenceManager(context());
+    const first = new AgentConfigBuilder().fromTemplate('senior-dev').setId('first').build();
+    const removed = { ...first, id: 'removed' };
+    state.files.set(TEAM, Buffer.from(JSON.stringify({ members: [first, removed], workflows: [], mcpServers: [] })));
+    await expect(startupFunctions(manager).functions.restoreRoster()).resolves.toBe(true);
+    const [seeded] = manager.loadAgents();
+    expect(seeded.importedTeamMember?.generation).toBeTruthy();
+    const added = { ...first, id: 'added', name: 'Local addition' };
+    await manager.saveAgents([added, { ...seeded, name: 'Renamed locally' }]);
+    const incoming = Buffer.from(JSON.stringify({ members: [removed, { ...first, id: 'incoming' }, first], workflows: [], mcpServers: [] }));
+    state.files.set(TEAM, incoming);
+    const restart = startupFunctions(manager);
+    await expect(restart.functions.restoreRoster()).resolves.toBe(true);
+    expect(restart.host.sessionManager.create.mock.calls.map(([member]) => [member.id, member.name]))
+      .toEqual([['added', 'Local addition'], ['first', 'Renamed locally']]);
+    expect(state.files.get(TEAM)).toEqual(incoming);
+    await manager.saveAgents([]);
+    const empty = startupFunctions(manager);
+    await expect(empty.functions.restoreRoster()).resolves.toBe(true);
+    expect(empty.host.sessionManager.create).not.toHaveBeenCalled();
+  });
+
+  it('does not bind a saved 1.0.2 agent to a new portable tool ceiling', async () => {
+    const manager = new PersistenceManager(context());
+    const saved: AgentConfig = { ...new AgentConfigBuilder().fromTemplate('senior-dev').setId('existing').build(),
+      executePreference: 'allow', allowedTools: ['read', 'execute'] };
+    await manager.saveAgents([saved]);
+    state.files.set(TEAM, Buffer.from(JSON.stringify({ members: [{ ...saved, allowedTools: [], executePreference: 'deny' }], workflows: [], mcpServers: [] })));
+    const restart = startupFunctions(manager);
+    await expect(restart.functions.restoreRoster()).resolves.toBe(true);
+    const [effective] = restart.host.sessionManager.create.mock.calls[0];
+    expect(effective).toMatchObject({ allowedTools: ['read', 'execute'], executePreference: 'allow' });
+    expect(effective.importedTeamMember).toBeUndefined();
+  });
+
+  it('restores the locally approved tools after an unrelated edit of the imported team file', async () => {
+    const extensionContext = context();
+    extensionContext.globalState = extensionContext.workspaceState;
+    const manager = new PersistenceManager(extensionContext);
+    const source = new AgentConfigBuilder().fromTemplate('senior-dev').setId('foreign-developer').build();
+    state.files.set(TEAM, Buffer.from(JSON.stringify({ members: [source], workflows: [], mcpServers: [] })));
+    const read = await manager.loadTeamConfigForStartup();
+    if (read.kind !== 'ready' || !read.document || !read.imported) throw new Error('Expected an imported roster');
+    const [initial] = seedPortableTeamMembers(read.document.members, { workspaceRoot: process.cwd(), trusted: true, limits: read.toolLimits });
+    const reviewed: AgentConfig = { ...initial, allowedTools: ['read', 'write', 'execute'], executePreference: 'allow',
+      importedTeamMember: { ...initial.importedTeamMember!, commandsReviewed: true, reviewedTools: ['write'] } };
+    await manager.saveAgents([reviewed]);
+    await manager.saveSmartCompactionProfiles({ balanced: { windowPercent: 60 } });
+    const written = state.files.get(TEAM);
+    const restarted = new PersistenceManager(extensionContext);
+    const { host, functions } = startupFunctions(restarted);
+    await expect(functions.restoreRoster()).resolves.toBe(true);
+    expect(host.sessionManager.create).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      id: source.id, allowedTools: ['read', 'write', 'execute'], executePreference: 'allow',
+    }), { restoring: true });
+    expect(state.files.get(TEAM)).toEqual(written);
+  });
+
+  it('opens a foreign Reviewer without restoring legacy command rights or rewriting the file', async () => {
+    const manager = new PersistenceManager(context());
+    const reviewer = new AgentConfigBuilder().fromTemplate('business-analyst').setName('Reviewer').setId('foreign-reviewer').build();
+    const foreignReviewer = { ...reviewer, executePreference: undefined, allowedTools: ['read', 'execute'] };
+    const original = Buffer.from(JSON.stringify({ members: [foreignReviewer], mcpServers: [], workflows: [] }));
+    state.files.set(TEAM, original);
+    const { host, functions } = startupFunctions(manager);
+    await expect(functions.restoreRoster()).resolves.toBe(true);
+    expect(host.sessionManager.create).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      id: reviewer.id, allowedTools: ['read'], executePreference: 'deny',
+      importedTeamMember: expect.objectContaining({ source: expect.any(String), commandsAvailable: true }),
+    }), { restoring: true });
+    expect(state.files.get(TEAM)).toEqual(original);
+    expect(vscode.workspace.fs.writeFile).not.toHaveBeenCalled();
+  });
   it('startup roster restoration does not offer a newly-added member instructions action', async () => {
     const manager = new PersistenceManager(context()); const agent = new AgentConfigBuilder().fromTemplate('senior-dev').setId('restored-member').build(); await manager.saveAgents([agent]);
     const { host, functions } = startupFunctions(manager); const action = vi.fn(); Object.assign(host, { showMemberAddedNotice: action });
@@ -240,19 +331,18 @@ describe('T1a I1: invalid policy cannot abort the live startup restore path', ()
     const original = new AgentConfigBuilder().fromTemplate('senior-dev').setId('outgoing').build();
     const incoming = new AgentConfigBuilder().fromTemplate('senior-dev').setId('incoming').build();
     await manager.saveTeamConfig({ members: [original], workflows: [], mcpServers: [] });
-    const update = manager.updateTeamConfig.bind(manager);
-    vi.spyOn(manager, 'updateTeamConfig').mockImplementationOnce((edit, expected) => {
+    const save = manager.saveAgents.bind(manager);
+    vi.spyOn(manager, 'saveAgents').mockImplementationOnce((agents, expected) => {
       state.files.set(TEAM, Buffer.from(serializeVersionedTeamFile({
         members: [incoming], workflows: [], mcpServers: [], completionVerification: { mode: 'disabled' },
       })));
-      return update(edit, expected);
+      return save(agents, expected);
     });
-    const saveAgents = vi.spyOn(manager, 'saveAgents');
     const { host, functions } = startupFunctions(manager);
     host.migratePromptTemplateSource = () => true;
     await expect(functions.restoreRoster()).resolves.toBe(true);
     expect(host.showResultNotice).toHaveBeenCalledWith('warning', expect.stringContaining('could not be saved'));
-    expect(saveAgents).not.toHaveBeenCalled();
+    expect(manager.loadAgents()).toEqual([]);
     expect(host.sessionManager.create).toHaveBeenCalled();
     expect((await manager.loadTeamConfig({ strict: true }))?.members.map((agent) => agent.id)).toEqual(['incoming']);
   });
@@ -320,29 +410,28 @@ describe('T1a I1: invalid policy cannot abort the live startup restore path', ()
     // A pending journal may already have imported its profile before a crash. Reuse the exact
     // planned profile; resumption must not import a new identity or ask for approval again.
     host.loadCustomGatewayRegistryOrFallback.mockResolvedValue({ profiles: plan.entries.map((entry) => ({ ...entry })) });
-    const update = manager.updateTeamConfig.bind(manager);
-    vi.spyOn(manager, 'updateTeamConfig').mockImplementationOnce((edit, expected) => {
+    const save = manager.saveAgents.bind(manager);
+    const saveAgents = vi.spyOn(manager, 'saveAgents').mockImplementationOnce((agents, expected) => {
       seedLegacy([{ ...legacy, id: 'incoming' }]);
-      return update(edit, expected);
+      return save(agents, expected);
     });
-    const saveAgents = vi.spyOn(manager, 'saveAgents');
     await functions.migrateLegacySingletonCustomGateways();
     expect(host.showResultNotice).toHaveBeenCalledWith('warning', expect.stringContaining('team roster changed'));
-    expect(saveAgents).not.toHaveBeenCalled();
     expect(manager.loadAgents()).toEqual(canonicalHost);
     expect(state.values.get(JOURNAL)).toEqual(journal);
     expect((await manager.loadTeamConfig({ strict: true }))?.members.map((agent) => agent.id)).toEqual(['incoming']);
 
     // Explicit repair restores the intended roster. The same actual migration consumes the retained
-    // journal, writes the team file before host state, and clears it only after both writes succeed.
+    // journal, saves the local route and leaves the portable source intact.
     seedLegacy([legacy]);
+    const sourceBytes = state.files.get(TEAM);
     await functions.migrateLegacySingletonCustomGateways();
-    expect(saveAgents).toHaveBeenCalledTimes(1);
+    expect(saveAgents).toHaveBeenCalledTimes(2);
     expect(host.resolveDefaultProvider).toHaveBeenCalledExactlyOnceWith(true);
     const migrated = applyLegacyCustomGatewayMigration(canonicalHost, plan);
-    expect(saveAgents).toHaveBeenCalledWith(migrated);
-    expect(manager.loadAgents()).toEqual(migrated.map(({ routeRepair: _derived, ...agent }) => agent));
-    expect((await manager.loadTeamConfig({ strict: true }))?.members[0].route?.connectionId).toBe(plan.entries[0].connectionId);
+    expect(manager.loadAgents()).toEqual([expect.objectContaining({ route: migrated[0].route, executePreference: legacy.executePreference })]);
+    expect(manager.loadAgents()[0].importedTeamMember).toBeUndefined();
+    expect(state.files.get(TEAM)).toEqual(sourceBytes);
     expect((await manager.loadTeamConfig({ strict: true }))?.completionVerification).toEqual({ mode: 'disabled' });
     expect(state.values.get(JOURNAL)).toBeUndefined();
     // Ambient schema warnings are expected; a resumed journal must not open a migration modal.

@@ -12,6 +12,10 @@ import { ContentAssetStore } from '../../content/ContentAssetStore';
 import { WorkspaceTools } from '../WorkspaceTools';
 import { MessageBus } from '../../bus/MessageBus';
 import { hostToolRefused, hostToolSucceeded } from '../toolSummary';
+import { channel } from 'node:diagnostics_channel';
+import { monitorEventLoopDelay } from 'node:perf_hooks';
+import { setTimeout as wait } from 'node:timers/promises';
+import { TASK_TIMING_CHANNEL } from '../../observability/TaskTiming';
 
 function harness() {
   const config: AgentConfig = { id: 'claude', name: 'Claude', role: 'developer', skill: '',
@@ -48,6 +52,46 @@ function harness() {
 }
 
 describe('ordinary host handlers and unjoined diagnostics (no process or socket)', () => {
+  it.each([0, 60, 2_100])('measures the fake Claude gate without crediting forged timeout text (%i ms)', async delayMs => {
+    const h = harness();
+    const diagnostics = channel(TASK_TIMING_CHANNEL);
+    const events: Array<{ event: string; correlation: string; elapsedMs: number }> = [];
+    const capture = (event: unknown) => events.push(event as typeof events[number]);
+    const loop = monitorEventLoopDelay({ resolution: 5 });
+    diagnostics.subscribe(capture);
+    loop.enable();
+    try {
+      await wait(15);
+      const response = { writeHead: vi.fn(), write: vi.fn(), end: vi.fn() };
+      await h.internal.streamPreToolUse({ tool_input: { ignored: 'synthetic input' } }, response, async () => {
+        if (delayMs) await wait(delayMs);
+        return { allow: false };
+      });
+      expect(events.map(row => row.event).filter(event => event !== 'gate-heartbeat')).toEqual(['gate-arrival', 'gate-ack', 'gate-settled']);
+      const heartbeats = events.filter(row => row.event === 'gate-heartbeat');
+      if (delayMs > 1_000) expect(heartbeats.length).toBeGreaterThan(0);
+      expect(new Set(events.map(row => row.correlation)).size).toBe(1);
+      expect(events.every(row => Object.keys(row).sort().join() === 'correlation,elapsedMs,event')).toBe(true);
+      const duration = events.at(-1)!.elapsedMs - events[1].elapsedMs;
+      expect(duration).toBeGreaterThanOrEqual(delayMs ? delayMs - 5 : 0);
+      process.stdout.write(`S4 gate delay=${delayMs} ack=${(events[1].elapsedMs - events[0].elapsedMs).toFixed(2)}ms decision=${duration.toFixed(2)}ms event-loop max=${(loop.max / 1e6).toFixed(2)}ms\n`);
+      if (heartbeats.length) {
+        const fromAck = [events[1], ...heartbeats];
+        const gaps = fromAck.slice(1).map((row, i) => (row.elapsedMs - fromAck[i].elapsedMs).toFixed(2));
+        process.stdout.write(`S4 gate heartbeat gaps=${gaps.join(',')}ms\n`);
+      }
+      h.use('Bash');
+      h.result('The safety check timed out before executing', { hookTimeout: true });
+      await h.flush();
+      expect(h.stop).toHaveBeenCalledOnce();
+      expect(h.events).toContainEqual(expect.objectContaining({
+        kind: 'tool_result', outcome: expect.objectContaining({ status: 'failed', failureKind: 'outcome_unknown' }),
+      }));
+    } finally {
+      diagnostics.unsubscribe(capture);
+      loop.disable();
+    }
+  });
   it('preserves a typed permission refusal from a handler', async () => {
     const h = harness();
     await h.register();

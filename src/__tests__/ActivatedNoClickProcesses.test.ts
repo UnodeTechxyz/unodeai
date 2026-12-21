@@ -112,7 +112,12 @@ function interceptChildren(home: string, finishGit: () => Promise<void>) {
           stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(), unref() {},
         });
         const lines = createInterface({ input: child.stdin });
-        child.stdin.once('close', () => lines.close());
+        child.stdin.once('finish', () => {
+          lines.close();
+          child.stdout.end();
+          child.stderr.end();
+          child.emit('close', 0, null);
+        });
         lines.on('line', line => {
           const request = JSON.parse(line);
           if (request.id === undefined) return;
@@ -182,8 +187,10 @@ function bindView(host: ReturnType<typeof createActivatedHost>, viewId: string) 
   };
 }
 
-async function verifyDeferredProcesses(platform: 'win32' | 'darwin', restricted?: 'migration' | 'repair' | 'assignment' | 'roster') {
-  const fixture = join(base, restricted ? `${platform}-restricted-${restricted}` : platform);
+async function verifyDeferredProcesses(platform: 'win32' | 'darwin', mode?: 'eager-proof' | 'migration' | 'repair' | 'assignment' | 'roster') {
+  const eagerProof = mode === 'eager-proof';
+  const restricted = eagerProof ? undefined : mode;
+  const fixture = join(base, mode ? `${platform}-${mode}` : platform);
   const workspace = join(fixture, 'workspace');
   const home = join(fixture, 'home');
   const hasRepairMarker = restricted === 'repair' || restricted === 'assignment';
@@ -361,7 +368,9 @@ async function verifyDeferredProcesses(platform: 'win32' | 'darwin', restricted?
     // Let filesystem callbacks settle at the suspect boundaries as well as at the end of the full day, and check after
     // each one: work that starts too early fails here at once, not after the whole day has been played.
     let elapsed = 0;
-    for (const at of [30_000, 60_000, 2 * 60_000, 5 * 60_000, 25 * hour]) {
+    const boundaries = [30_000, 60_000, 2 * 60_000, 5 * 60_000];
+    if (!eagerProof) boundaries.push(25 * hour);
+    for (const at of boundaries) {
       await vi.advanceTimersByTimeAsync(at - elapsed);
       await wallDelay(30);
       elapsed = at;
@@ -377,6 +386,7 @@ async function verifyDeferredProcesses(platform: 'win32' | 'darwin', restricted?
     await vi.waitFor(() => expect(starts, `child processes before trusted input (${platform})`).toEqual([
       expect.objectContaining({ method: 'spawn', program: 'git', args: ['-C', workspace, 'worktree', 'repair'] }),
     ]));
+    if (eagerProof) return;
     for (const listener of chat.page.listeners.click ?? []) listener({ isTrusted: true, target: chat.page.body, preventDefault() {}, stopPropagation() {} });
     chat.deliver();
     await vi.waitFor(() => {
@@ -436,6 +446,16 @@ it(
   'keeps every child process deferred until trusted input across 25 hours of activation (darwin)',
   () => verifyDeferredProcesses('darwin'),
   60_000,
+);
+
+it.runIf(process.platform === 'win32' && process.arch === 'x64')(
+  'defers eager startup work through the initial timers and trust grant (win32)',
+  () => verifyDeferredProcesses('win32', 'eager-proof'),
+);
+
+it(
+  'defers eager startup work through the initial timers and trust grant (darwin)',
+  () => verifyDeferredProcesses('darwin', 'eager-proof'),
 );
 
 it('moves the legacy directory in Restricted Mode and defers Git repair until trust for the bound workspace',

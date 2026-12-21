@@ -11,6 +11,7 @@ import {
 import { PersistentLegacyCustomMigrationDeclines } from '../connections/PersistentLegacyCustomMigrationDeclines';
 import { legacyMigrationRosterSignature } from '../connections/LegacyMigrationRosterSignature';
 import { readExplicitUserAuthoritySetting } from '../settings/AuthoritySettings';
+import { seedPortableTeamMembers } from '../state/TeamRosterRestore';
 
 /**
  * v0.9.99 B21: the real `migrateLegacySingletonCustomGateways` of extension.ts. The retired singleton Custom gateway
@@ -45,6 +46,7 @@ function legacyAgent(id: string, legacy: { secretName?: string; baseUrl?: string
 function harness(options: {
   declined?: boolean; fromTeamFile?: boolean; answer?: string; workspace?: AgentConfig[]; team?: AgentConfig[];
   state?: Map<string, unknown>; trust?: { trusted: boolean }; ownEndpoint?: string; defaultProvider?: string;
+  saved?: boolean; imported?: boolean;
 } = {}) {
   const workspaceState = options.state ?? new Map<string, unknown>();
   const stateStore = {
@@ -73,10 +75,13 @@ function harness(options: {
     PersistentLegacyCustomMigrationDeclines,
     persistence: {
       loadAgents: () => agents,
-      loadTeamConfigForStartup: async () => ({ kind: 'ready', document: team ? { members: team } : undefined }),
+      hasSavedRoster: () => options.saved ?? true,
+      loadTeamConfigForStartup: async () => ({ kind: 'ready', imported: options.imported, document: team ? { members: team } : undefined }),
       updateTeamConfig: vi.fn(),
       saveAgents: vi.fn(async (next: AgentConfig[]) => { agents = next; }),
     },
+    seedPortableTeamMembers,
+    portableTeamScope: () => ({ workspaceRoot: process.cwd(), trusted: trust.trusted }),
     hydratedLegacyTeamAgents: async (members: AgentConfig[]) => members,
     isLegacySingletonCustomAgent, isPersonsOwnLegacyCustomBinding, pendingLegacyCustomMigrationAgents, legacyCustomSecretName,
     planLegacyCustomGatewayMigration,
@@ -107,6 +112,20 @@ function harness(options: {
 }
 
 describe('v0.9.99 B21: legacy Custom gateway migration without a modal', () => {
+  it('migrates a file-only legacy member locally and does not warn about the same foreign file on reload', async () => {
+    const source = [legacyAgent('dev')];
+    const initial = harness({ workspace: [], team: source, saved: false, imported: true });
+    await initial.migrate();
+    expect(initial.warnings).toEqual([]);
+    expect(initial.agents()[0]).toMatchObject({ id: 'dev', importedTeamMember: { generation: expect.any(String) } });
+    expect(initial.agents()[0].provider.providerId).not.toBe(LEGACY_CUSTOM_PROVIDER_ID);
+    expect(source[0].provider.providerId).toBe(LEGACY_CUSTOM_PROVIDER_ID);
+    const reloaded = harness({ workspace: initial.agents(), team: source, imported: true });
+    await reloaded.migrate();
+    expect(reloaded.warnings).toEqual([]);
+    expect(reloaded.profiles).toEqual([]);
+  });
+
   it.each([undefined, LEGACY_CUSTOM_PROVIDER_ID])('migrates at activation without asking, and says what moved and where to review it (User default %s)', async (defaultProvider) => {
     const h = harness({ defaultProvider });
     await h.migrate();

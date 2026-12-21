@@ -13,6 +13,8 @@ import { TaskInputResolver } from '../../../backend/TaskContract';
 import { ContentAssetStore } from '../../../content/ContentAssetStore';
 import { DelegationResultMailbox } from '../../../state/DelegationResultMailbox';
 import { workspaceRootIdentity } from '../../../state/WorkspaceRootIdentity';
+import { channel } from 'node:diagnostics_channel';
+import { TASK_TIMING_CHANNEL } from '../../../observability/TaskTiming';
 
 afterEach(cleanupResultDeliveryCases);
 
@@ -558,6 +560,41 @@ describe('T2b actual host consumer with real body files and PersistenceManager',
   // v0.9.99 (Owner, 2026-10-27): a save that is only slow is not reported. The handoff still waits 500 ms; a save still
   // pending 30 s after its work was created gives one reminder, and a failed one is reported by its own path.
   describe('the recovery-pending reminder', () => {
+    it('publishes a save wait and its completion for only the matching settled result', async () => {
+      const h = await setup({ saveStateChanged: vi.fn() });
+      h.dispatch(); await h.settle();
+      const identity = h.ledger().resultIdentity('pm', 'h')!;
+      let release!: () => void;
+      h.holdLedger(new Promise<void>(resolve => { release = resolve; }));
+      const timing = channel(TASK_TIMING_CHANNEL);
+      const marks: Array<{ event: string; elapsedMs: number; correlation: string }> = [];
+      const sample = (mark: unknown) => marks.push(mark as typeof marks[number]);
+      timing.subscribe(sample);
+      vi.useFakeTimers();
+      try {
+        const preparing = h.host().prepare('pm', 'h');
+        await vi.advanceTimersByTimeAsync(30_000);
+        await preparing;
+        expect(h.host().saveState('pm', 'h', identity.settledEventId)).toBe('pending');
+        expect(h.host().saveState('pm', 'h', 'other-settlement')).toBeUndefined();
+        expect(h.ledger().inspectTaskStatus('pm', ['h'])[0].lifecycle).toBe('settled');
+        expect(h.notice).not.toHaveBeenCalled();
+        release();
+        await h.host().drain();
+        expect(h.host().saveState('pm', 'h', identity.settledEventId)).toBe('saved');
+        expect(marks.map(mark => mark.event)).toEqual(['persistence-enqueue', 'persistence-start', 'persistence-end']);
+        expect(new Set(marks.map(mark => mark.correlation)).size).toBe(1);
+        const queuedMs = marks[1].elapsedMs - marks[0].elapsedMs;
+        const savedMs = marks[2].elapsedMs - marks[1].elapsedMs;
+        process.stdout.write(`S4 persistence queue=${queuedMs.toFixed(2)}ms save=${savedMs.toFixed(2)}ms with a simulated 30000ms notice threshold\n`);
+      } finally {
+        timing.unsubscribe(sample);
+        release();
+        vi.useRealTimers();
+        await h.host().drain();
+      }
+    });
+
     async function held() {
       const h = await setup(); h.dispatch(); await h.settle();
       let release!: () => void; h.holdLedger(new Promise<void>(resolve => { release = resolve; }));

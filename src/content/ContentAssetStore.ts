@@ -187,6 +187,7 @@ interface StoredAsset extends ContentAssetRecord {
    */
   attached?: { path: string; byteLength: number; sha256: string };
   audioAttachmentName?: string;
+  binaryAttachmentName?: string;
   /** v0.9.99: what is known of a PDF without its text: page count and which pages have none. */
   pdf?: { totalPages?: number; pages: Map<number, { ocrRequired: boolean; hasText: boolean }> };
   failure?: PdfFailureReason;
@@ -211,14 +212,23 @@ export type UserAttachmentRead =
 export interface ContentExtractionOptions {
   /** Stop: the parse ends and its read reports `stopped`. */
   signal?: AbortSignal;
+  taskDocumentView?: boolean;
 }
 
 export interface PdfExtractor {
   extract(path: string, range: { start: number; end: number }, options?: ContentExtractionOptions): Promise<{ totalPages: number; pages: PdfPageExtraction[] }>;
 }
 
+interface OfficeText {
+  format: 'docx' | 'pptx';
+  blocks: string[];
+  documentText?: string;
+  coverageLimits?: string[];
+  bodyCoverageLimits?: string[];
+}
+
 export interface OfficeExtractor {
-  extract(path: string, options?: ContentExtractionOptions & { inputBytes?: number }): Promise<{ format: 'docx' | 'pptx'; blocks: string[] }>;
+  extract(path: string, options?: ContentExtractionOptions & { inputBytes?: number }): Promise<OfficeText>;
 }
 
 /**
@@ -242,7 +252,7 @@ export function workerHeapMb(inputBytes: number): number {
 export async function extractWorkspaceDocument(
   bytes: Uint8Array,
   options: ContentExtractionOptions = {},
-): Promise<{ text?: string; error?: PdfFailureReason }> {
+): Promise<{ text?: string; error?: PdfFailureReason; documentText?: string; coverageLimits?: string[]; bodyCoverageLimits?: string[] }> {
   const isPdfDocument = isPdf(bytes);
   const isOfficeDocument = isZip(bytes);
   if (!isPdfDocument && !isOfficeDocument) return { error: 'unsupported' };
@@ -260,8 +270,11 @@ export async function extractWorkspaceDocument(
     const extracted = await new WorkerOfficeExtractor().extract(documentPath, { ...options, inputBytes: bytes.byteLength });
     const text = extracted.format === 'pptx'
       ? extracted.blocks.map((block, index) => `Slide ${index + 1}: ${block}`).join('\n\n')
-      : extracted.blocks.join('\n\n');
-    return { text };
+      : extracted.blocks.length ? extracted.blocks.join('\n\n') : undefined;
+    return { text, ...(extracted.documentText !== undefined ? {
+      documentText: extracted.documentText, coverageLimits: extracted.coverageLimits,
+      ...(extracted.bodyCoverageLimits ? { bodyCoverageLimits: extracted.bodyCoverageLimits } : {}),
+    } : {}) };
   } catch (error) {
     return { error: isPdfDocument ? classifyPdfFailure(error) : classifyOfficeFailure(error) };
   } finally {
@@ -518,12 +531,13 @@ export class ContentAssetStore {
   }
 
   /** Raw user bytes only; metadata admission is not Office parsing or proof of a package kind. */
-  async storeBinaryAttachment(bytes: Uint8Array, audioAttachmentName?: string): Promise<ContentAssetReceipt> {
+  async storeBinaryAttachment(bytes: Uint8Array, audioAttachmentName?: string, filename?: string): Promise<ContentAssetReceipt> {
     await this.cleanupExpired();
     const root = await this.ensureRoot(); const id = `content-${this.nextId++}`; const path = join(root, `${id}.attachment`);
     await writeFile(path, bytes);
     const asset = this.newAsset(id, 'user-attachment', 'binary', 'application/octet-stream', bytes.byteLength, undefined,
-      { path, attached: attachedBytes(path, bytes), ...(audioAttachmentName ? { audioAttachmentName } : {}) });
+      { path, attached: attachedBytes(path, bytes), ...(audioAttachmentName ? { audioAttachmentName } : {}),
+        ...(filename ? { binaryAttachmentName: filename } : {}) });
     this.assets.set(id, asset); return this.receipt(asset);
   }
 
@@ -794,6 +808,8 @@ export class ContentAssetStore {
       dataUrl: `data:${asset.mimeType};base64,${bytes.toString('base64')}`,
     };
   }
+
+  binaryAttachmentName(id: string): string | undefined { return this.assets.get(id)?.binaryAttachmentName; }
 
   getReceipt(id: string): ContentAssetReceipt | undefined {
     const asset = this.getLive(id);
@@ -1352,13 +1368,14 @@ class WorkerPdfExtractor implements PdfExtractor {
 }
 
 class WorkerOfficeExtractor implements OfficeExtractor {
-  async extract(path: string, options: ContentExtractionOptions & { inputBytes?: number } = {}): Promise<{ format: 'docx' | 'pptx'; blocks: string[] }> {
+  async extract(path: string, options: ContentExtractionOptions & { inputBytes?: number } = {}): Promise<OfficeText> {
     const workerPath = workerScript('OfficeWorker.js');
     if (!workerPath) throw new Error('Office document worker is unavailable.');
     return runDocumentWorker(workerPath, options.inputBytes ?? 0, {
       path,
       maxExpansionRatio: CONTENT_ASSET_ZIP_MAX_EXPANSION_RATIO,
       expansionFloorBytes: CONTENT_ASSET_ZIP_EXPANSION_FLOOR_BYTES,
+      taskDocumentView: options.taskDocumentView,
     }, 'Office document', options);
   }
 }

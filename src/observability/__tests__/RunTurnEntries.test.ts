@@ -47,6 +47,29 @@ describe('run turn entry', () => {
       .toEqual({ state: 'conflict', runId: 'run-1', turnId: 'turn-1', agentId: 'pm' });
   });
 
+  it('restores only valid, bounded work categories and reconciles an exact late file effect', () => {
+    const { ledger, runId } = runWithDelegation();
+    ledger.recordTurn('pm', { runId, turnId: 'pm-turn', correlationId: 'root', ended: 'completed', timing: timing(),
+      work: { categories: ['command', 'write', 'search', 'read'] } });
+    const stale = ledger.snapshot();
+    ledger.recordConfirmedTurnWrite('dev', 'pm-turn');
+    expect(ledger.get(runId)!.turns[0]).not.toHaveProperty('work.confirmedFileWrite');
+    ledger.recordConfirmedTurnWrite('pm', 'pm-turn');
+    const updated = ledger.snapshotForPersistence(stale);
+    expect(new RunLedger(updated).get(runId)!.turns[0]).toHaveProperty('work', {
+      categories: ['read', 'search', 'write', 'command'], confirmedFileWrite: true,
+    });
+    for (const work of [
+      { categories: ['run_checks'] }, { categories: ['read', 'read'] }, { categories: Array(5).fill('read') },
+      { categories: ['read'], confirmedFileWrite: false }, { categories: [], extra: true },
+    ]) {
+      const invalid = { ...stale[0], turns: [{ ...stale[0].turns![0], work }] };
+      expect(new RunLedger([invalid]).get(runId)!.turns[0]).not.toHaveProperty('work');
+    }
+    const contradictory = parseRunTurnEntry({ ...updated[0].turns![0], work: { categories: ['search'] } })!;
+    expect(mergeRunTurnEntries(updated[0].turns!, [contradictory])[0]).toMatchObject({ state: 'conflict' });
+  });
+
   it('refuses a timing whose phases do not add up to its duration', () => {
     const fact = timing();
     const padded = { ...fact, phases: { ...fact.phases!, toolMs: fact.phases!.toolMs + 1 } };

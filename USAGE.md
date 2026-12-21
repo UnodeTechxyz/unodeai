@@ -4,7 +4,7 @@
 
 # UnodeAi User Manual
 
-Version covered: UnodeAi 1.0.2
+Version covered: UnodeAi 1.0.3
 
 **Accountable AI teams for office work and coding.**
 
@@ -237,7 +237,8 @@ In **Settings > Providers > Model services (API key)**, choose **Paste key…** 
 Choose **Replace key…** if a key is already stored. Once the key is saved, UnodeAi runs one **Test**.
 For example, the card may show **Saved. Works - 42 models.** If the test fails, the key is still saved.
 
-New and replacement keys start at a price coefficient of `1` (list price). To change it, open
+New and replacement keys start at a price coefficient of `1` (list price). If a saved coefficient changes back
+to list price when you save a key, UnodeAi tells you once. To change it, open
 **Settings > Spend > Price coefficients** and choose **Edit…** for the connection.
 Use `0.33` for a third of list price or `0` for a free key. The coefficient is per connection
 (`unode.priceMultiplier`). Replacing a key also invalidates the model list and price table from the previous key.
@@ -1929,6 +1930,13 @@ write approvals and restore points, and writes only inside the agent's allowed w
 modes do not write. The two templates are `contract-v1` and `report-v1`: headings, paragraphs, numbered clauses,
 tables and signature blocks, not arbitrary HTML or macros.
 
+**Markdown reports (1.0.3).** An agent can give write_document the report as Markdown: headings, bullet lists,
+tables, web links and code. Each save writes one `.docx` or `.pdf`. PDF needs Windows system fonts. Diagram and math
+blocks are not laid out; the agent gets back what to change.
+
+**Word files as task inputs (1.0.3).** When a task names a `.docx` file as an input, the agent can read its body text
+and tables, with numbered lines it can quote. Comments, headers, footers and notes are left out.
+
 **Built-in charts in write_document.** Bar and line charts use ordered categories and one finite numeric
 value per category in each series. Word contains an editable chart and embedded local workbook; PDF draws
 vector marks. Set `data_table: true` to include an exact-value table (off by default).
@@ -2373,6 +2381,25 @@ A file written three times is one entry; a file written and then deleted reads `
   not fully covered. A file outside the agent's folder is counted and not shown. At most 50 files are listed; the
   counts include the rest.
 - A card of a turn that ended before this version lists that turn's recorded writes, without these grades.
+
+### What a team job shows (1.0.3)
+
+- **N agents worked on this.** When UnodeAi records two or more agents on a job, its Job outcome says how many:
+  purple for 2, blue for 3 or more. The hover lists each agent with a label such as wrote, reviewed or worked. The
+  Project Manager counts when UnodeAi records a successful read, search, write or command by it. This counts who took
+  part. It is not a check.
+- **Review results in the headline.** A completed review with recorded findings can show **Review · no findings** or a
+  count such as **Review · 2 findings, 1 with citations**. A recheck can add counts of resolved, unresolved and
+  unreported findings. A run evidence export includes the headlines.
+- **Required inputs read.** For a task with required inputs and recorded read counts, the task row can show how many
+  UnodeAi saw the agent open in full or in part, for example **Required inputs read: 3 of 3**.
+- **Delivered files.** Under a task's **Show details**, **Open file** can open a recorded required output in a local
+  workspace. The Project Manager or task agent can use it after the organization policy has been read, if the file
+  still resolves to its recorded path and the agent can read it. If you click **Open file** and the file is gone,
+  UnodeAi can say **File is no longer available.**
+- **Try again** can appear on a task that finished ready but wrote nothing, while it can still be retried on the same
+  connection. A failed or partly delivered task has none: check its files, then ask the Project Manager to finish the
+  rest.
 
 ### What the product no longer does
 
@@ -3490,8 +3517,8 @@ composer: `NAME was not attached: at X MB it is more than this VS Code window ca
 (about Y MB). Save it in the workspace folder and ask the agent to work on it there.` The picker accepts files regardless of their extension. UnodeAi checks the bytes and keeps the original attachment.
 If an attached image exceeds the 10 MB inline limit, UnodeAi tries to send a reduced copy to an agent that accepts images.
 Chat tells you when it sends a copy. The original attachment stays intact, and the agent can save a supported original
-with Write access. Fine details may be lost in the copy. If UnodeAi cannot prepare a safe copy, Chat names the image
-left out of the request. Files you attach to a message for an agent that is already working
+with Write access. Fine details may be lost in the copy. If UnodeAi cannot prepare a safe copy, Chat says the agent did not see the image itself.
+The original attachment is still available to save to the workspace with Write access. Files you attach to a message for an agent that is already working
 are not sent with it, and the chat says so: attach them to your next message. While a file waits to be sent, its
 copy is kept in a temporary folder on this machine and deleted when the message takes it or you remove the chip.
 Each file you send is held in this window's memory in one piece, so several large files in one message can be too
@@ -5548,11 +5575,9 @@ reads `Price unavailable`, and its tokens are still counted. If you set a price 
 gateway's own name in `unode.modelPrices`, that price is used as before.
 
 **Reference prices are dated.** UnodeAi ships a Unode and a Roam reference captured on 2026-09-27. Each figure
-names its capture date and is marked **stale** after 30 days. One quiet reminder then offers
-**Update Unode reference prices** or **Update Roam reference prices**. Later reminders come at most once every 30 days. A window that opens with no agents
-shows no reminder, since nothing is being estimated yet; the next window that opens with an agent does. An update
-contacts only that gateway's public price list, over HTTPS. It sends no key and refuses redirects. If anything is
-wrong, it keeps the previous snapshot. Earlier receipts keep the prices they were recorded with.
+names its capture date and is marked **stale** after 30 days in the model picker and Spend. An update
+contacts only that gateway's public price list, over HTTPS. It sends no key and refuses redirects. If a manual
+update fails, UnodeAi reports the failure and keeps the previous snapshot. Earlier receipts keep their original prices.
 For a manual refresh, open **Settings > Spend** and choose **Update Unode reference prices** or
 **Update Roam reference prices**. Daily refresh switches are under **Automatic price refresh** on that tab.
 

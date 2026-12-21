@@ -48,6 +48,8 @@ Pasting a built-in key on the Workbench’s **Connect** step saves it locally wi
 
 Commands and other programs you allow can make their own network requests. When you open a link from UnodeAi, such as an account or **Add funds** page, your browser connects to that site. In first-task setup, **Unode** and **Roam** under **New here? Sign up** open their sign-up pages on `www.unodetech.xyz` and `ai.weroam.xyz`, and the install link for Claude Code or Codex opens the help page on `code.claude.com` or `learn.chatgpt.com`. UnodeAi adds no key, task or project content to these links.
 
+When you select **Stop now**, or UnodeAi replaces an agent backend at turn start to apply narrower team-file permissions, local stop helpers can inspect process IDs, parent process IDs and, on Windows, process creation times to identify and check the processes being stopped.
+
 ## Where UnodeAi saves data
 
 - **First-task setup** is saved in your editor's storage for that workspace: your task, the text you typed before picking a suggestion, the step you were on, the connection and model for each role, and models you picked recently. Keys are not part of it.

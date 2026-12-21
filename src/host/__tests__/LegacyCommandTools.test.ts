@@ -42,7 +42,7 @@ describe('silent old built-in command migration', () => {
   });
   it('both actual load paths migrate, while the old prompt, lifecycle triggers and settings action are gone', () => {
     const source = readFileSync('src/extension.ts', 'utf8');
-    expect(source).toContain('migrateLegacyCommandTools(agents)');
+    expect(source).toContain('migrateLegacyCommandTools(agents.filter(agent => !agent.importedTeamMember))');
     expect(source.includes('migrateLegacyCommandTools(agentRosterEdits.overlayUnsavedOff(document.members))')).toBe(true);
     expect(source).not.toContain('reviewLegacyCommandTools');
     expect(source).not.toContain('chooseLegacyCommandTools');

@@ -117,6 +117,7 @@ describe('v0.9.70 structured artifact review provenance', () => {
     const reviewer = createEffectiveExecutionIdentity('reported-b', 'route-b', 2);
     const facts = resolver.reviewPolicyFacts(reviewerAttempt.card!.attemptId);
     expect(facts.authorIdentity).toEqual(author);
+    expect(facts.authorAgentId).toBe('producer');
     const decision = evaluateReviewPolicy({ review: facts.review, policy: { version: 1, requireDifferentReportedModelForArtifactReview: true }, authorIdentity: facts.authorIdentity, reviewerIdentity: reviewer });
     resolver.recordReviewAdmission(reviewerAttempt.card!.attemptId, decision);
     expect(resolver.reviewObservationForAttempt(reviewerAttempt.card!.attemptId)).toBeUndefined();

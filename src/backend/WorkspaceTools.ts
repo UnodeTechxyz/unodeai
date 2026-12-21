@@ -16,6 +16,8 @@ import { mergeEnvironment } from '../host/mergeEnvironment';
 import { normalizeFilePath, filePathAliasSchema } from './FilePathAlias';
 import { spawn, ChildProcess } from 'child_process';
 import { SKILL_RESOURCE_CHANGED_MESSAGE, type SkillResourceScope } from '../skills/SkillResourceScope';
+import { READ_TASK_DOCUMENT, READ_TASK_DOCUMENT_SPEC, TASK_DOCUMENT_CHANGED, TASK_DOCUMENT_PAGE_LIMIT_NOTE, TASK_DOCUMENT_UNAVAILABLE,
+  taskDocumentInputs, taskDocumentLabel, type TaskDocumentReads } from './TaskDocumentRead';
 import { HOST_WORKSPACE_TOOL_NAMES } from './HostToolNames';
 import { FileTargetBusyError } from '../history/FileWriterLeases';
 import {
@@ -115,12 +117,12 @@ import {
   type SavedAttachmentType,
 } from '../content/AttachmentSave';
 import type { ContentReceiptObservation } from '../content/ContentReceipt';
-import { DocumentFailure, DocumentInputFailure, type DocumentBlock, type DocumentFailureCode, type DocumentInputIssue } from '../content/document/DocumentContracts';
+import { DocumentFailure, DocumentInputFailure, type DocumentFailureCode, type DocumentInputIssue } from '../content/document/DocumentContracts';
 import { officeRenderInputIssue, officeRenderFailureHint } from '../office/OfficeToolDiagnostics';
-import { DocumentDraftStore } from '../content/document/DocumentDraftStore';
+import { DocumentDraftStore, documentDraftModeFailure, type StoredDocumentDraft } from '../content/document/DocumentDraftStore';
 import type { DocumentDraftCustodian, DraftAdoption, DraftSaveRefusal, DraftStanding, HeldDocumentDraft, SourceCheck } from './DocumentDraftCustody';
 import type { DocumentRenderer } from '../content/document/DocumentRenderer';
-import { WRITE_DOCUMENT_SPEC, documentDraftCall, documentRequestFields, isDocumentDraftPart } from '../content/document/DocumentTool';
+import { WRITE_DOCUMENT_SPEC, documentDraftCall, documentRequestFields, hasMarkdownDocumentBody, isDocumentDraftPart } from '../content/document/DocumentTool';
 import type { PresentationRenderer } from '../office/PresentationRenderer';
 import { validatePresentationRequest, PresentationInputFailure, PresentationImageFailure, type PresentationImageInput, type PresentationReceipt } from '../office/PresentationContracts';
 import { presentationDataRefs } from '../office/PresentationDataBinding';
@@ -1302,7 +1304,7 @@ export class WorkspaceTools {
    * v0.9.101 G4 (§6.4): the drafts this agent has saved, by draft key, so a repeat of the save returns the saved fact
    * and writes nothing again. Only the destination, the format and the host receipt are kept, never document content.
    */
-  private readonly savedDocumentDrafts = new Map<string, { target: string; format: string; receipt: string }>();
+  private readonly savedDocumentDrafts = new Map<string, { target: string; format: string; receipt: string; markdown?: true }>();
   /** v0.9.101 (audit R3): the final save of each draft that is still settling, by the draft's key. */
   private readonly finalDocumentSaves = new Map<string, Promise<HostToolOutcome>>();
   /**
@@ -1329,7 +1331,8 @@ export class WorkspaceTools {
       const size = this.documentDrafts.size(key);
       if (fact.attemptId !== attemptId || !fact.refusedFor || fact.uncertain || !size) return [];
       const held: HeldDocumentDraft = { name: fact.name, target: fact.target, format: fact.format, parts: size.parts,
-        blocks: size.blocks, refusedFor: fact.refusedFor, ...(fact.adoption ? { adoptedDigests: fact.adoption.digests.map((digest) => ({ ...digest })) } : {}),
+        blocks: size.blocks, ...(size.markdown ? { markdown: true } : {}),
+        refusedFor: fact.refusedFor, ...(fact.adoption ? { adoptedDigests: fact.adoption.digests.map((digest) => ({ ...digest })) } : {}),
         ...(fact.stoppedSource ? { stoppedSource: fact.stoppedSource } : {}) };
       return [held];
     }).concat(this.presentationDrafts.awaitingSave(attemptId)),
@@ -1352,6 +1355,7 @@ export class WorkspaceTools {
     if (size && fact?.uncertain) return { state: 'uncertain', target: fact.target };
     if (size) {
       return { state: 'held', draft: { name, target: fact?.target ?? '', format: fact?.format ?? '', parts: size.parts, blocks: size.blocks,
+        ...(size.markdown ? { markdown: true } : {}),
         ...(fact?.refusedFor ? { refusedFor: fact.refusedFor } : {}) } };
     }
     const saved = this.savedDocumentDrafts.get(key);
@@ -1696,7 +1700,8 @@ export class WorkspaceTools {
     };
   }
 
-  taskAttemptEvidence(): {
+  taskAttemptEvidence(reply = ''): {
+    documentReads?: import('./TaskDocumentRead').TaskDocumentEvidence;
     contextGaps?: TaskContextGap[];
     taskArtifacts?: ReadyTaskArtifact[];
     inputGrants?: InputGrant[];
@@ -1709,7 +1714,9 @@ export class WorkspaceTools {
     const inputGrants = this.taskInputResolver.grantsForAttempt(attemptId);
     // v0.9.94: present for an admitted review only, and then always: a review that submitted nothing says so.
     const reviewEvidence = this.taskInputResolver.reviewEvidenceForAttempt(attemptId);
+    const documentReads = this.taskInputResolver.taskDocumentEvidence(attemptId, reply);
     return {
+      ...(documentReads ? { documentReads } : {}),
       ...(contextGaps.length ? { contextGaps } : {}),
       ...(taskArtifacts.length ? { taskArtifacts } : {}),
       ...(inputGrants.length ? { inputGrants } : {}),
@@ -1848,6 +1855,7 @@ export class WorkspaceTools {
     if (canRender) specs.push(RECALCULATE_WORKBOOK_SPEC);
     if (this.allowed.has('read')) {
       specs.push(
+        ...(this.offersTaskDocumentRead() ? [READ_TASK_DOCUMENT_SPEC] : []),
         READ_WORKBOOK_SPEC,
         INSPECT_OFFICE_SPEC,
         TRANSFORM_WORKBOOK_SPEC,
@@ -2193,7 +2201,11 @@ export class WorkspaceTools {
       result = name === TRANSFORM_WORKBOOK_TOOL ? await this.repageWorkbookTransform(result, { ...workbookBudget, reserved }, options.signal)
         : await this.execute(name, args, options.receiptBudget, options.signal, documentOrigin, options.messageOrigin, presentationOrigin, { ...workbookBudget, reserved });
     }
-    if (prefix || suffix) result = { ...result, output: `${prefix}${result.output}${suffix}` };
+    if (prefix || suffix) {
+      const output = `${prefix}${result.output}${suffix}`;
+      this.documentReads()?.reframe(result.output, output);
+      result = { ...result, output };
+    }
     return this.finishExecution(name, args, result, prefixLength);
   }
 
@@ -2276,7 +2288,13 @@ export class WorkspaceTools {
   ): Promise<HostToolOutcome> {
     try {
       switch (name) {
-        case 'read_file': return await this.readFile(args.path, args.offset, args.limit, receiptBudget, args.line_numbers, args.publish_to_user, args.char_offset);
+        case READ_TASK_DOCUMENT:
+          return await this.readTaskDocument(args, receiptBudget, signal);
+        case 'read_file': {
+          const inputId = this.taskDocumentFallback(args);
+          if (inputId) return await this.readTaskDocument({ input_id: inputId, offset: args.offset, limit: args.limit, char_offset: args.char_offset }, receiptBudget, signal);
+          return await this.readFile(args.path, args.offset, args.limit, receiptBudget, args.line_numbers, args.publish_to_user, args.char_offset);
+        }
         case READ_WORKBOOK_TOOL: return await this.readWorkbook(args, signal, workbookBudget);
         case INSPECT_OFFICE_TOOL: return await this.inspectOffice(args, signal, workbookBudget);
         case EDIT_OFFICE_TOOL: return await this.editOffice(args, signal, documentOrigin ?? this.captureDocumentOrigin(args.path));
@@ -3737,7 +3755,7 @@ export class WorkspaceTools {
       const memoryBudget = hostReadMemoryBudget();
       if (stat.size > BigInt(memoryBudget)) {
         this.noteWorkspaceInputFailure(p, 'unreadable');
-        return failed(`Error: ${p} is ${stat.size} bytes, more than this VS Code window can hold in memory at once (${memoryBudget} bytes); it was not read.`);
+        return failed(`Error: ${p} is ${stat.size} bytes, more than this VS Code window can hold in memory at once (${memoryBudget} bytes); it was not read. Split the file, or read a smaller copy of it.`);
       }
       raw = await fs.readFile(physical);
     } catch (error) {
@@ -4975,6 +4993,190 @@ export class WorkspaceTools {
     }
   }
 
+  describeTaskDocumentRoute(tool?: string): string | undefined {
+    return this.taskInputResolver?.describeTaskDocumentRoute(this.activeTaskAttempt, tool);
+  }
+
+  offersTaskDocumentRead(): boolean {
+    return this.allowed.has('read') && this.documentReads() !== undefined;
+  }
+
+  private documentReads(): TaskDocumentReads | undefined {
+    const attempt = this.activeTaskAttempt;
+    return attempt && this.taskInputResolver?.taskDocumentReads(attempt.attemptId, this.agentId);
+  }
+
+  observeTaskDocumentDelivery(text: string): void {
+    if (!this.retired) this.documentReads()?.deliver(text);
+  }
+
+  taskDocumentFallback(args: Record<string, unknown>): string | undefined {
+    if (args.line_numbers !== true || args.publish_to_user === true
+      || typeof args.path !== 'string' || !this.activeTaskAttempt || !this.offersTaskDocumentRead()) return undefined;
+    const named = path.resolve(this.pathBase, args.path);
+    return taskDocumentInputs(this.activeTaskAttempt).find(grant => {
+      if (grant.kind !== 'workspacePath' || grant.resolvedContentAssetId) return false;
+      const declared = this.taskInputResolver?.taskDocumentGrant(this.activeTaskAttempt!.attemptId, this.agentId, grant.inputId);
+      return declared && samePath(declared.sourceRef, named);
+    })?.inputId;
+  }
+
+  private async readTaskDocument(
+    args: Record<string, unknown>, budget: ReceiptReadBudget | undefined, signal?: AbortSignal,
+  ): Promise<HostToolOutcome> {
+    if (!this.allowed.has('read')) return refused('Error: read not permitted.', 'capability');
+    const { activeTaskAttempt: attempt, taskInputResolver: resolver } = this;
+    const reads = this.documentReads();
+    if (!attempt || !resolver || !reads) return failed(TASK_DOCUMENT_UNAVAILABLE);
+    const grant = resolver.taskDocumentGrant(attempt.attemptId, this.agentId, args.input_id);
+    if (!grant || Object.keys(args).some(key => key !== 'input_id' && key !== 'offset' && key !== 'limit' && key !== 'char_offset')) {
+      return refused('No text was returned for this input. Use only a declared input ID and paging arguments.', 'task-scope',
+        hostToolRefusalDetail('No text was returned for this input. Use only a declared input ID and paging arguments.'));
+    }
+    const offset = args.offset ?? 0;
+    const limit = args.limit ?? Number.MAX_SAFE_INTEGER;
+    const charOffset = args.char_offset ?? 0;
+    if (typeof offset !== 'number' || !Number.isSafeInteger(offset) || offset < 0
+      || typeof limit !== 'number' || !Number.isSafeInteger(limit) || limit < 1
+      || typeof charOffset !== 'number' || !Number.isSafeInteger(charOffset) || charOffset < 0) {
+      return failed('No text was returned for this input. Use nonnegative integer offsets and a positive integer limit.');
+    }
+    const documentTurn = this.documentTurn;
+    const current = () => !signal?.aborted && !this.retired && this.allowed.has('read')
+      && this.documentTurn === documentTurn && resolver.isAttemptLive(attempt.attemptId, this.agentId);
+    let physical: string | undefined;
+    let lexical: string | undefined;
+    let accessCurrent = current;
+    let version: string;
+    let content: string | undefined;
+    let extractionError: string | undefined;
+    let coverageLimits: string[] = [];
+    let bodyCoverageLimits: string[] | undefined;
+    const assetId = grant.resolvedContentAssetId;
+    try {
+      if (assetId) {
+        accessCurrent = () => current() && resolver.canReadContentAsset(attempt.attemptId, this.agentId, assetId)
+          && this.contentAssets.getReceipt(assetId) !== undefined;
+        if (!accessCurrent()) return failed(TASK_DOCUMENT_UNAVAILABLE);
+        const snapshot = resolver.taskDocumentSnapshot(attempt.attemptId, this.agentId, grant.inputId);
+        if (snapshot) {
+          const result = await this.contentAssets.readWholeText(snapshot.assetId);
+          version = snapshot.version;
+          coverageLimits = snapshot.coverageLimits;
+          bodyCoverageLimits = snapshot.bodyCoverageLimits;
+          if ('text' in result) content = result.text;
+          else extractionError = result.error;
+        } else {
+          const result = await this.contentAssets.readUserAttachment(assetId);
+          if (result.status !== 'ready') {
+            reads.unavailable(grant.inputId, 'Could not read');
+            return failed(`No text was returned for this input. Attachment is ${result.status}.`);
+          }
+          version = result.sha256;
+          const extracted = await extractWorkspaceDocument(result.bytes, { signal, taskDocumentView: true });
+          content = extracted.documentText;
+          extractionError = extracted.error;
+          coverageLimits = extracted.coverageLimits ?? [];
+          bodyCoverageLimits = extracted.bodyCoverageLimits;
+        }
+      } else {
+        if (!current()) return failed(TASK_DOCUMENT_UNAVAILABLE);
+        const captured = await this.captureReadableFile(grant.sourceRef);
+        if ('status' in captured) {
+          reads.unavailable(grant.inputId, captured.status === 'refused' ? 'Waiting for access' : 'Could not read');
+          return { ...captured, output: `No text was returned for this input. ${captured.output}` };
+        }
+        const { raw, stat, chosen, access } = captured;
+        physical = captured.physical;
+        lexical = chosen.abs;
+        const authority = this.navigationAuthority();
+        accessCurrent = () => current() && access?.current() !== false && chosen.access?.current() !== false
+          && this.navigationAuthority() === authority;
+        const extracted = await extractWorkspaceDocument(raw, { signal, taskDocumentView: true });
+        if (!accessCurrent()) throw new PathAccessExpiredError();
+        this.assertLiveReadCandidates([chosen]);
+        if (!samePath(physicalPath(chosen.abs), physical)) throw new PathAccessExpiredError();
+        this.noteBytesRead(chosen, physical, stat, raw);
+        resolver.noteWorkspaceRead(attempt.attemptId, this.agentId, physical, raw);
+        version = contentDigestOf(raw);
+        content = extracted.documentText;
+        extractionError = extracted.error;
+        coverageLimits = extracted.coverageLimits ?? [];
+        bodyCoverageLimits = extracted.bodyCoverageLimits;
+      }
+    } catch (error) {
+      reads.unavailable(grant.inputId, error instanceof NeedsAccessError ? 'Waiting for access' : 'Could not read');
+      throw error;
+    }
+    if (!accessCurrent()) {
+      reads.unavailable(grant.inputId, 'Could not read');
+      return failed('No text was returned for this input. The read stopped or its access changed.');
+    }
+    reads.encounter(grant.inputId, version);
+    if (offset > 0 && reads.mustRestart(grant.inputId)) return failed(`No text was returned for this input. ${TASK_DOCUMENT_CHANGED}`);
+    if (!content?.trim()) {
+      reads.unavailable(grant.inputId, 'Could not read');
+      const reason = extractionError ? `Document extraction is ${extractionError}.`
+        : ['The document has no extractable body text.', ...(bodyCoverageLimits ?? [])].join(' ');
+      return failed(`No text was returned for this input. ${reason}`);
+    }
+    const label = taskDocumentLabel(attempt, grant);
+    const lines = content.replace(/\n$/, '').split('\n');
+    if (offset >= lines.length) return failed(`No text was returned for this input. Offset ${offset} is beyond ${lines.length} lines.`);
+    const bound = budget ?? { unit: 'chars', limit: MODEL_TOOL_RESULT_MAX_CHARS, reserved: 0 };
+    const size = (text: string) => receiptTextSize(text, bound.unit);
+    const source = `Input ${grant.inputId} (${label}), source version ${version}, attempt ${attempt.attemptId}.`;
+    const coverage = coverageLimits.length
+      ? `\nOnly the content covered by the reader can support a citation. ${coverageLimits.join(' ')}` : '';
+    const cite = (id: string, last: number) => `Cite the file and the numbered lines that support your result. Use [[${id}:${offset + 1}-${last}]] or a smaller range.`;
+    const pageNote = (last: number) => `This read covers lines ${offset + 1}–${last}.` + (last < lines.length ? ` Continue at line ${last + 1} using offset ${last}.` : '');
+    const reviewPath = lexical && isBelow(this.pathBase, lexical) ? path.relative(this.pathBase, lexical) : lexical ?? label;
+    const review = this.delegatedReviewAttempt() !== undefined;
+    let used = size(`${source}\n${pageNote(lines.length - 1)}\n${cite('D9999', lines.length)}${coverage}`)
+      + (review ? size(`${largestReadReceiptLine(reviewPath, lines.length)}\n`) : 0);
+    const shown: string[] = [];
+    let bytes = 0;
+    for (let i = offset; charOffset === 0 && i < lines.length && i - offset < limit; i++) {
+      const line = numberedLine(i + 1, lines[i]);
+      used += size(line) + 1;
+      bytes += Buffer.byteLength(line, 'utf8') + 1;
+      if (used + bound.reserved > bound.limit || bytes > READ_FILE_MAX_OUTPUT) break;
+      shown.push(line);
+    }
+    if (!shown.length) {
+      const line = lines[offset];
+      if (charOffset > 0 && charOffset >= line.length) return failed('No text was returned for this input. The character offset is past the line.');
+      const from = charOffset > 0 && isLowSurrogate(line.charCodeAt(charOffset)) && isHighSurrogate(line.charCodeAt(charOffset - 1))
+        ? charOffset - 1 : charOffset;
+      const partialNote = (to: number) => 'Only part of this line is shown. It cannot support a citation.'
+        + (to < line.length ? ` Continue using offset ${offset} and char_offset ${to}.`
+          : offset + 1 < lines.length ? ` Continue using offset ${offset + 1} without char_offset.` : '');
+      const room = Math.min(bound.limit - bound.reserved, READ_FILE_MAX_OUTPUT) - size(`${source}\n\n${partialNote(line.length - 1)}${coverage}`);
+      const part = receiptPrefix(line.slice(from), room, bound.unit);
+      if (!part) return failed('No text was returned for this input. The result has no room for this line.');
+      return { ...succeeded(`${source}\n${part}\n${partialNote(from + part.length)}${coverage}`), contentSource: 'mixed-external' };
+    }
+    const last = offset + shown.length;
+    const registry = this.reviewReceipts;
+    const pageLimitReached = reads.pageLimitReached();
+    const receipt = pageLimitReached ? undefined : registry.issueRead({
+      path: reviewPath,
+      pathAliases: physical ? [physical, grant.sourceRef] : [grant.sourceRef],
+      startLine: offset + 1, endLine: last, contentDigest: version,
+      coverage: offset === 0 && last === lines.length ? 'complete' : 'partial',
+    }, true);
+    const reference = receipt && reads.reference();
+    const reviewLine = review && receipt ? `${readReceiptLine(receipt, lines.length)}\n` : '';
+    const citationNote = reference ? cite(reference, last)
+      : pageLimitReached ? TASK_DOCUMENT_PAGE_LIMIT_NOTE : READ_RECEIPT_LIMIT_NOTE;
+    const output = `${source}\n${reviewLine}${shown.join('\n')}\n${pageNote(last)}\n${citationNote}${coverage}`;
+    if (receipt && reference) reads.prepare(output, { reference, inputId: grant.inputId, version, total: lines.length, receipt, coverageLimits,
+      current: accessCurrent, checkReceipt: () => registry.confirmReadDelivery(receipt) });
+    this.lastResult = { name: READ_TASK_DOCUMENT, kind: 'read', output, ...(physical ? { observedRead: this.observedRead(physical) } : {}),
+      ...(receipt ? { readReceipt: receipt } : {}) };
+    return { ...succeeded(output), contentSource: 'mixed-external' };
+  }
+
   private async readFile(
     p: string,
     offset?: number,
@@ -5005,57 +5207,9 @@ export class WorkspaceTools {
     lineNumbers = false,
     charOffsetRaw?: unknown,
   ): Promise<HostToolOutcome> {
-    const access = this.liveLease(path.resolve(this.pathBase, p), 'read');
-    let chosen: ReadCandidate | undefined;
-    let chosenPhysicalPath: string | undefined;
-    let candidates: ReadCandidate[];
-    try {
-      const exactFile = this.exactFileReadCandidate(p);
-      candidates = exactFile ? [exactFile] : this.resolveReadCandidates(p);
-    } catch (error) {
-      if (error instanceof WorkspaceAccessError) {
-        this.noteWorkspaceInputFailure(p, error.reason);
-      }
-      throw error;
-    }
-    for (const candidate of candidates) {
-      try {
-        await this.ensureLocalReadScopeConsent(candidate);
-        chosenPhysicalPath = candidate.file
-          ? await this.exactFilePhysicalPath(candidate.file, false)
-          : await this.assertExistingPathInsideSandbox(candidate.abs, p, candidate.root);
-        chosen = candidate;
-        break;
-      } catch (err) {
-        if (!isNotFound(err)) {
-          this.noteWorkspaceInputFailure(p, err instanceof WorkspaceAccessError ? err.reason : 'unreadable');
-          throw err;
-        }
-      }
-    }
-    if (!chosen || !chosenPhysicalPath) {
-      this.noteWorkspaceInputFailure(p, 'missing');
-      return failed(await this.notFoundHint(p, 'file'), { failureKind: 'not_found' });
-    }
-
-    // Stat before reading any bytes: document intake must never first copy an arbitrarily large workspace
-    // file into the extension-host heap merely to discover that it is binary.
-    let stat: BigIntStats;
-    let raw: Buffer;
-    try {
-      stat = await fs.stat(chosenPhysicalPath, { bigint: true });
-      // v0.9.99: no fixed file-size limit. A file is read in pages (offset/limit); only a file this window cannot hold
-      // in memory at once is a real resource error, named for this file alone.
-      const memoryBudget = hostReadMemoryBudget();
-      if (stat.size > BigInt(memoryBudget)) {
-        this.noteWorkspaceInputFailure(p, 'unreadable');
-        return failed(`Error: ${p} is ${stat.size} bytes, more than this VS Code window can hold in memory at once (${memoryBudget} bytes); it was not read. Split the file, or read a smaller copy of it.`);
-      }
-      raw = await fs.readFile(chosenPhysicalPath);
-    } catch (error) {
-      this.noteWorkspaceInputFailure(p, isNotFound(error) ? 'missing' : 'unreadable');
-      throw error;
-    }
+    const captured = await this.captureReadableFile(p);
+    if ('status' in captured) return captured;
+    const { access, chosen, physical: chosenPhysicalPath, raw, stat } = captured;
     const localScopeReceipt = chosen.origin === 'local-scope'
       ? this.localScopeReceipt(chosen, 'file-read', 1)
       : undefined;
@@ -5980,8 +6134,10 @@ export class WorkspaceTools {
       return this.documentQueueFailure(args, error instanceof DocumentFailure ? error.code : 'invalid-input', 'input', undefined, error);
     }
     // v0.9.99: a draft part only adds blocks on this machine; the final part assembles one document from all of them.
-    if (draft && !draft.final) return await this.appendDocumentDraft(args, draft.name, key, captured, signal);
     if (!draft) return this.writeQueuedDocument(captured, signal, origin);
+    if (!draft.final && captured.document.markdown === undefined && !this.documentDrafts.size(key)?.markdown) {
+      return this.appendDocumentDraft(args, draft.name, key, captured, signal);
+    }
     // v0.9.101 (audit R3): a final call for a draft whose final save is still settling waits for it, then runs as if
     // it came after it. A duplicate therefore gets the saved fact and renders and writes nothing; a call after a real
     // failure retries the kept draft. Never refused as busy, no deadline; Stop ends the wait at once.
@@ -5996,6 +6152,7 @@ export class WorkspaceTools {
       if (signal?.aborted) return this.documentQueueFailure(args, 'cancelled');
       return this.writeDocument(args, signal, origin);
     }
+    if (!draft.final) return await this.appendDocumentDraft(args, draft.name, key, captured, signal);
     const repeat = this.repeatedDocumentSave(key, draft.name, captured);
     if (repeat) return repeat;
     // Registered before any wait, so no second call for this draft can pass the check above meanwhile.
@@ -6009,7 +6166,10 @@ export class WorkspaceTools {
   private async saveDocumentDraft(args: Record<string, any>, name: string, key: string,
     call: ReturnType<typeof validateDocumentRequest>, signal: AbortSignal | undefined, origin: DocumentWriteOrigin): Promise<HostToolOutcome> {
     const assembled = await this.assembleDocumentDraft(args, name, key, call);
-    if ('outcome' in assembled) return assembled.outcome;
+    if ('outcome' in assembled) {
+      if (signal?.aborted) await this.discardDocumentDraft(key);
+      return assembled.outcome;
+    }
     const request = assembled.request;
     // v0.9.101 (H2b): a draft adopted from an earlier attempt is compared with its source again at the write boundary.
     const fact = this.documentDraftFacts.get(key);
@@ -6023,9 +6183,9 @@ export class WorkspaceTools {
     if (written) this.noteSavedDocumentDraft(key, request, outcome.output);
     if (written || signal?.aborted) { await this.discardDocumentDraft(key); return outcome; }
     // v0.9.101 (H2b): a save whose effect is not known may have written the destination; the draft is not adopted then.
-    if (fact && documentWrite?.targetEffect === 'uncertain') fact.uncertain = true;
+    if (fact && documentWrite && 'targetEffect' in documentWrite && documentWrite.targetEffect === 'uncertain') fact.uncertain = true;
     const stopped = source.found && source.found.state !== 'unchanged' && documentWrite?.code !== 'effect-uncertain'
-      ? await this.sourceStoppedSave(key, outcome, source.found) : undefined;
+      ? await this.sourceStoppedSave(key, outcome, source.found, request.document.markdownBody === true) : undefined;
     if (stopped) return stopped;
     if (outcome.status === 'success') return outcome;
     if ((documentWrite?.code === 'invalid-input' || documentWrite?.code === 'source-unreadable') && outcome.output.includes('at source_bindings')) {
@@ -6039,10 +6199,20 @@ export class WorkspaceTools {
       fact.refusedFor = documentWrite.code === 'source-needs-access' ? 'source-access' : 'source-limit';
       fact.stoppedSource = sourceBindingRefusalPath(outcome);
     }
-    const kept = `${outcome.output}\nThe draft ${JSON.stringify(name)} is kept with every part, including this call's blocks: to `
-      + 'try again, call write_document with that draft, final: true and no new blocks (path and format may change).';
+    const needsTextCorrection = documentWrite?.code === 'unsupported-glyph' || documentWrite?.code === 'unsupported-text-layout'
+      || documentWrite?.code === 'document-language-required' || documentWrite?.code === 'layout-unrepresentable';
+    const kept = request.document.markdownBody
+      ? outcome.output + '\nThe draft is kept. ' + (needsTextCorrection ? MARKDOWN_DRAFT_CORRECTION
+        : 'To retry the same content, use this draft name, final: true and document.markdown set to an empty string.')
+      : `${outcome.output}\nThe draft ${JSON.stringify(name)} is kept with every part, including this call's blocks: to `
+        + 'try again, call write_document with that draft, final: true and no new blocks (path and format may change).';
     if (this.lastResult) this.lastResult = { ...this.lastResult, output: kept };
     if (outcome.status === 'refused' && documentWrite && ['source-needs-access', 'source-limit'].includes(documentWrite.code)) return { ...outcome, output: kept };
+    if (request.document.markdownBody && outcome.status === 'refused'
+      && ['needs-access', 'workspace-escape', 'task-scope', 'scope'].includes(outcome.reason)) {
+      return { ...outcome, output: kept, detail: appendHostToolRefusalDetail(outcome.detail,
+        hostToolRefusalDetail('The Markdown draft is kept with every part. Nothing was written. Once the destination can be written, use the same draft name, final: true and document.markdown set to an empty string.')) };
+    }
     // A refusal is shown to the model as its bounded reason, not as this text. When the destination is not yet
     // writable, the model is told the draft waits for access, so it saves it later instead of writing it again.
     // v0.9.101 (H1, audit H1-1): a final save waiting for its grant says both which access it lacks and that the whole
@@ -6058,7 +6228,8 @@ export class WorkspaceTools {
         // A static literal: this text names no path and no draft, so model text never reaches a refusal detail.
         detail: appendHostToolRefusalDetail(outcome.detail, hostToolRefusalDetail('The document draft is kept with every part, including this call\'s blocks. Nothing was written. Once the destination can be written, call write_document with the same draft name, final: true and no new blocks: it saves the prepared parts without sending them again, and the destination is checked again when it saves.')) };
     }
-    return { ...outcome, output: kept };
+    return { ...outcome, output: kept,
+      ...(request.document.markdownBody && documentWrite && 'targetEffect' in documentWrite ? { documentWrite: { ...documentWrite, draftKept: true } } : {}) };
   }
 
   /**
@@ -6069,7 +6240,8 @@ export class WorkspaceTools {
    * - limit: the source is outside a limit a grant cannot change. The draft is kept, and no grant is asked for.
    * Static literals: no path, draft name or model text reaches a refusal detail.
    */
-  private async sourceStoppedSave(key: string, outcome: HostToolOutcome, found: Exclude<SourceCheck, { state: 'unchanged' }>): Promise<HostToolOutcome> {
+  private async sourceStoppedSave(key: string, outcome: HostToolOutcome, found: Exclude<SourceCheck, { state: 'unchanged' }>,
+    markdown: boolean): Promise<HostToolOutcome> {
     const fact = this.documentDraftFacts.get(key);
     let stopped: HostToolOutcome;
     if (found.state === 'changed') {
@@ -6083,7 +6255,8 @@ export class WorkspaceTools {
         hostToolRefusalDetail('The access it lacks is Read, for the source this document draft was prepared from. The draft is kept with every part, and nothing says the source changed. Nothing was written. UnodeAi has asked the user for that access: end this task and say the save waits for it. Do not prepare the document again.')) } as HostToolOutcome;
     } else if (found.state === 'unreadable') {
       // v0.9.101 (H2b, audit H2b-1): not compared, so no change is claimed and the draft is kept; no grant would help.
-      stopped = { ...outcome, ...failed('Document not written. The source this draft was prepared from could not be read now, so the draft could not be compared with it; nothing says the source changed. The draft is kept with every part, and nothing was written. To try again, call write_document with that draft, final: true and no new blocks.') } as HostToolOutcome;
+      stopped = { ...outcome, ...failed('Document not written. The source this draft was prepared from could not be read now, so the draft could not be compared with it; nothing says the source changed. The draft is kept with every part, and nothing was written. To try again, call write_document with that draft, final: true and '
+        + (markdown ? 'document.markdown set to an empty string.' : 'no new blocks.')) } as HostToolOutcome;
     } else {
       if (fact) { fact.refusedFor = 'source-limit'; fact.stoppedSource = found.physical || undefined; }
       stopped = { ...outcome, ...refused('Error: the source this draft was prepared from is outside a limit a grant cannot change; nothing was written.', 'scope',
@@ -6123,7 +6296,8 @@ export class WorkspaceTools {
   /** v0.9.101 G4 (§6.4): remember what a saved draft became, bounded; a later part of the same name starts afresh. */
   private noteSavedDocumentDraft(key: string, request: ReturnType<typeof validateDocumentRequest>, receipt: string): void {
     this.savedDocumentDrafts.delete(key);
-    this.savedDocumentDrafts.set(key, { target: path.resolve(this.pathBase, request.path), format: request.format, receipt });
+    this.savedDocumentDrafts.set(key, { target: path.resolve(this.pathBase, request.path), format: request.format, receipt,
+      ...(request.document.markdownBody ? { markdown: true } : {}) });
     while (this.savedDocumentDrafts.size > SAVED_DOCUMENT_DRAFT_LIMIT) {
       this.savedDocumentDrafts.delete(this.savedDocumentDrafts.keys().next().value!);
     }
@@ -6136,7 +6310,8 @@ export class WorkspaceTools {
    */
   private repeatedDocumentSave(key: string, name: string, call: ReturnType<typeof validateDocumentRequest>): HostToolOutcome | undefined {
     const saved = this.documentDrafts.has(key) ? undefined : this.savedDocumentDrafts.get(key);
-    if (!saved || call.document.blocks.length > 0 || call.format !== saved.format
+    if (!saved || !!saved.markdown !== (call.document.markdown !== undefined)
+      || call.document.blocks.length > 0 || call.document.markdown || call.format !== saved.format
       || !samePath(path.resolve(this.pathBase, call.path), saved.target)) return undefined;
     const outcome = succeeded(`Draft ${JSON.stringify(name)} was already saved; this call wrote nothing again. The saved file:\n`
       + `${saved.receipt}\nTo write the document again, send it again.`);
@@ -6167,7 +6342,8 @@ export class WorkspaceTools {
     // A new part under a saved draft's name starts a new draft: a later final writes that one.
     if (first) this.savedDocumentDrafts.delete(key);
     let stored: { parts: number; blocks: number };
-    try { stored = await this.documentDrafts.append(key, part.document.blocks, part.source_bindings); } catch {
+    try { stored = await this.documentDrafts.append(key, part.document.markdown ?? part.document.blocks, part.source_bindings); } catch (error) {
+      if (error instanceof DocumentInputFailure) return this.documentQueueFailure(args, error.code, 'input', undefined, error);
       this.forgetDraftStop(key);
       return this.documentQueueFailure(args, 'draft-storage-failed', 'input', failed('Draft part not stored: its temporary file on '
         + 'this machine could not be written, so the draft was removed. No file was written. Start the draft again, or send '
@@ -6182,11 +6358,15 @@ export class WorkspaceTools {
     // v0.9.101 G4 (§6.4): the first part already checks the destination the save will write, without writing or
     // rendering, so a missing grant is known (and offered) now, while the draft keeps being prepared.
     const gap = first ? await this.documentSaveGap(part.path) : undefined;
-    const outcome = succeeded(`Draft ${JSON.stringify(name)}: part ${stored.parts} added (${part.document.blocks.length} blocks; `
+    const storedText = part.document.markdown !== undefined
+      ? 'Draft part saved. The document will be created when the final part is ready. Send the next Markdown part with the same draft, or finalize with an empty Markdown string.'
+      : `Draft ${JSON.stringify(name)}: part ${stored.parts} added (${part.document.blocks.length} blocks; `
       + `${stored.blocks} in the draft). No file has been written yet. Send the next part with the same draft, or call `
-      + 'write_document with this draft and final: true to write one file from all parts.'
+      + 'write_document with this draft and final: true to write one file from all parts.';
+    const outcome: HostToolOutcome = { ...succeeded(storedText
       + (gap ? `\nThe destination cannot be saved yet: ${gap}\nThe draft keeps every part meanwhile; keep preparing it. `
-        + 'The call with final: true checks the destination again when it saves, and writes nothing while it still cannot.' : ''));
+        + 'The call with final: true checks the destination again when it saves, and writes nothing while it still cannot.' : '')),
+      ...(part.document.markdown !== undefined ? { documentWrite: { code: 'draft-part', markdown: true } } : {}) };
     // Not a write: no path, no receipt, nothing for a write hook or a change list to act on.
     this.lastResult = { ...outcome, name: 'write_document', kind: 'unknown' };
     return outcome;
@@ -6194,7 +6374,7 @@ export class WorkspaceTools {
 
   private async assembleDocumentDraft(args: Record<string, any>, name: string, key: string, last: ReturnType<typeof validateDocumentRequest>):
     Promise<{ request: ReturnType<typeof validateDocumentRequest> } | { outcome: HostToolOutcome }> {
-    let stored: { parts: number; blocks: DocumentBlock[]; source_bindings?: import('../content/document/DocumentDataBinding').DocumentSourceBinding[] } | undefined;
+    let stored: StoredDocumentDraft | undefined;
     try { stored = await this.documentDrafts.read(key); } catch {
       await this.discardDocumentDraft(key);
       return { outcome: this.documentQueueFailure(args, 'draft-storage-failed', 'input', failed('Document not written: the draft\'s '
@@ -6209,15 +6389,28 @@ export class WorkspaceTools {
     }
     // The final call's path, format, template, title, header and footer apply; its blocks come after the draft's.
     let request: ReturnType<typeof validateDocumentRequest>;
+    const { markdown, blocks, ...metadata } = last.document;
+    const markdownDraft = stored.markdown !== undefined;
+    if (markdownDraft !== (markdown !== undefined)) {
+      return { outcome: this.documentQueueFailure(args, 'invalid-input', 'input', undefined, documentDraftModeFailure()) };
+    }
     try {
       const bindings = [...(stored.source_bindings ?? []), ...(last.source_bindings ?? []).map(binding => ({ ...binding, block_index: binding.block_index + stored.blocks.length }))];
-      request = validateDocumentRequest({ ...last, ...(bindings.length ? { source_bindings: bindings } : {}), document: { ...last.document, blocks: [...stored.blocks, ...last.document.blocks] } });
+      const body = markdownDraft
+        ? { markdown: stored.markdown + (markdown ? '\n' + markdown : '') }
+        : { blocks: [...stored.blocks, ...blocks] };
+      request = validateDocumentRequest({ ...last, ...(bindings.length ? { source_bindings: bindings } : {}), document: { ...metadata, ...body } });
     } catch (error) {
-      return { outcome: this.documentQueueFailure(args, error instanceof DocumentFailure ? error.code : 'invalid-input', 'input', undefined, error) };
+      const outcome = this.documentQueueFailure(args, error instanceof DocumentFailure ? error.code : 'invalid-input', 'input', undefined, error);
+      if (!markdownDraft) return { outcome };
+      const output = outcome.output + '\nThe earlier Markdown parts are kept. ' + MARKDOWN_DRAFT_CORRECTION;
+      if (this.lastResult) this.lastResult = { ...this.lastResult, output };
+      return { outcome: { ...outcome, output } };
     }
-    // The final call's own blocks join the draft before rendering, so a retry after a real failure has every part.
-    if (last.document.blocks.length) {
-      try { await this.documentDrafts.append(key, last.document.blocks, last.source_bindings); } catch {
+    // Keep the accepted final part for a retry after a rendering or write failure.
+    const finalPart = markdown ?? blocks;
+    if (finalPart.length) {
+      try { await this.documentDrafts.append(key, finalPart, last.source_bindings); } catch {
         this.forgetDraftStop(key);
         return { outcome: this.documentQueueFailure(args, 'draft-storage-failed', 'input', failed('Document not written: the draft\'s '
           + 'temporary file on this machine could not be written, so the draft was removed. Start the draft again, or send the '
@@ -6279,6 +6472,7 @@ export class WorkspaceTools {
     const outcome = this.documentFailureHint(args, code, text ? failed(text) : reported);
     const result = { ...outcome, name: 'write_document', kind: 'write' as const, path: typeof args.path === 'string' ? args.path : '',
       documentWrite: { code, stage, targetEffect: code === 'effect-uncertain' ? 'uncertain' as const : 'none' as const,
+        ...(hasMarkdownDocumentBody(args) || args.document?.markdownBody === true ? { markdown: true as const } : {}),
         ...diagnostics, ...(error instanceof DocumentFailure && error.blockIndex !== undefined ? { blockIndex: error.blockIndex } : {}) } };
     this.lastResult = result;
     return result;
@@ -6293,8 +6487,9 @@ export class WorkspaceTools {
       if (fact.code === 'written') {
         try { this.documentObserver?.(fact.receipt, captured.by.requestId); } catch { /* Reporting never changes the observed file effect. */ }
       }
-      const reported = fact.code === 'written' || signal?.aborted ? outcome : this.documentFailureHint(args, fact.code, outcome);
-      const result = { ...reported, name: 'write_document', kind: 'write' as const, path: relPath, documentWrite: fact };
+      const reported = !('targetEffect' in fact) || signal?.aborted ? outcome : this.documentFailureHint(args, fact.code, outcome);
+      const result = { ...reported, name: 'write_document', kind: 'write' as const, path: relPath,
+        documentWrite: args.document?.markdownBody && 'targetEffect' in fact ? { ...fact, markdown: true as const } : fact };
       this.lastResult = result;
       return result;
     };
@@ -6323,10 +6518,20 @@ export class WorkspaceTools {
     };
     const current = () => baseCurrent() && dataLeases.every(lease => lease());
     try {
-      const request = validateDocumentRequest(args);
+      const request = validateDocumentRequest(args, { canonical: args.document?.markdownBody === true });
       if (request.format === 'pdf') {
         const issue = admitDocumentLayout(request.document).fields.flatMap(field => field.issues)[0];
-        if (issue) return failure(issue.code, failed(`Document not written: ${issue.code}: ${issue.codePoint} in ${documentIssueLocation(request.document, issue)}.`));
+        if (issue) {
+          // The original canonical Markdown fields retain host-only source positions through the queue.
+          const location = documentIssueLocation(request.document.markdownBody ? args.document : request.document, issue);
+          const message = `Document not written: ${issue.code}: ${issue.codePoint} in ${location}.`;
+          if (location.startsWith('Line ')) {
+            const correction = issue.code === 'document-language-required' ? PDF_LANGUAGE_REPAIR : 'Replace or remove this character to write a PDF.';
+            return finish(failed(message), { code: issue.code, stage, targetEffect: 'none',
+              issues: [{ location, issue: `PDF cannot render ${issue.codePoint} with this document's text layout. ${correction}` }] });
+          }
+          return failure(issue.code, failed(message));
+        }
       }
       if (!current()) return failure('cancelled');
       const initial = await this.writableFileTarget(request.path);
@@ -6403,7 +6608,8 @@ export class WorkspaceTools {
         return { ...rendered.stats, kind: 'document-written', version: 1, path: receipt.path,
           bytes: receipt.bytes, sha256: receipt.sha256, effect: unchanged ? 'unchanged' : receipt.created ? 'created' : 'replaced',
           ...(receipt.restorePoint ? { restorePointId: receipt.restorePoint } : {}),
-          layoutAdmissionPolicy: DOCUMENT_LAYOUT_POLICY, layoutWarnings: warnings };
+          layoutAdmissionPolicy: DOCUMENT_LAYOUT_POLICY, layoutWarnings: warnings,
+          ...(request.document.markdownBody ? { markdown: true, openPath: initial.physical } : {}) };
       }
     } catch (error) {
       // v0.9.100 (field T2): a destination outside the working boundary or the task scope is refused as a write_file
@@ -9828,6 +10034,9 @@ function commandResultOutcome(r: CommandExecResult, timeoutMs: number, notes: re
 function truncate(s: string): string {
   return s.length > COMMAND_MAX_OUTPUT ? s.slice(0, COMMAND_MAX_OUTPUT) + `\n…[truncated ${s.length - COMMAND_MAX_OUTPUT} chars]` : s;
 }
+
+const MARKDOWN_DRAFT_CORRECTION = 'Line and column numbers count across all joined Markdown parts. '
+  + 'Send the whole corrected document in one call without draft, or start a new draft name and send all corrected parts.';
 
 /** v0.9.99: a real out-of-memory names what happened and the one thing to do; it is never called a length limit. */
 const DOCUMENT_OUT_OF_MEMORY_TEXT = ' The document renderer ran out of memory on this machine, so nothing was written. '

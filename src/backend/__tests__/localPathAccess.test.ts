@@ -128,11 +128,14 @@ describe('deliberate path access in the existing session scope owner', () => {
     const workspace = path.join(h.root, 'workspace');
     await fs.mkdir(workspace);
     const target = path.join(h.folder, 'new', 'nested', 'report.txt');
-    const grant = await h.owner.requestPathAccess(target, h.request, async (proposal) => {
+    const chooseFile = vi.fn(async () => undefined);
+    const grant = await h.owner.requestPathAccess(target, h.request, chooseFile, async (named, proposal) => {
+      expect(named).toBe(target);
       expect(proposal.kind).toBe('directory');
       expect(proposal.realPath).toBe(realpathSync.native(h.folder));
       return { permission: 'readwrite', lifetime: 'request' };
     });
+    expect(chooseFile).not.toHaveBeenCalled();
     expect(grant!.target.kind).toBe('directory');
     const tools = new WorkspaceTools(workspace, new Set(['read', 'write']));
     tools.setLivePathAccess(() => h.owner.pathAccessFor('request-1'));
@@ -509,6 +512,46 @@ describe('deliberate path access in the existing session scope owner', () => {
     await fs.symlink(h.root, h.file, process.platform === 'win32' ? 'junction' : 'dir');
     answer({ permission: 'readwrite', lifetime: 'request' });
     expect(await pending).toBeUndefined();
+    expect(h.owner.pathAccessFor('request-1')).toEqual([]);
+  });
+
+  it("refuses a grant when the target's parent was replaced during the decision", async () => {
+    const h = await fixture();
+    const choose = vi.fn(async () => {
+      // Keep the resolved file and parent spellings the same, but replace the parent directory.
+      await fs.rename(h.folder, path.join(h.root, 'original-parent'));
+      await fs.mkdir(h.folder);
+      await fs.writeFile(h.file, 'replacement');
+      return { permission: 'readwrite', lifetime: 'request' } as const;
+    });
+    expect(await h.owner.requestPathAccess(h.file, h.request, choose)).toBeUndefined();
+    expect(choose).toHaveBeenCalledTimes(1);
+    expect(h.owner.pathAccessFor('request-1')).toEqual([]);
+  });
+
+  it('refuses a grant when the chosen file becomes a link to a sibling during the decision', async ({ skip }) => {
+    const h = await fixture();
+    const sibling = path.join(h.folder, 'sibling.txt');
+    const link = path.join(h.folder, 'pending-link.txt');
+    await fs.writeFile(sibling, 'sibling');
+    try {
+      await fs.symlink(sibling, link, 'file');
+    } catch (error) {
+      const { code } = error as NodeJS.ErrnoException;
+      if (process.platform === 'win32' && (code === 'EPERM' || code === 'EACCES')) {
+        skip();
+        return;
+      }
+      throw error;
+    }
+    const choose = vi.fn(async () => {
+      await fs.unlink(h.file);
+      await fs.rename(link, h.file);
+      return { permission: 'readwrite', lifetime: 'request' } as const;
+    });
+    expect(await h.owner.requestPathAccess(h.file, h.request, choose)).toBeUndefined();
+    expect(choose).toHaveBeenCalledTimes(1);
+    expect(await fs.realpath(h.file)).toBe(await fs.realpath(sibling));
     expect(h.owner.pathAccessFor('request-1')).toEqual([]);
   });
 

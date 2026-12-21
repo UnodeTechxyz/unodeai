@@ -1095,6 +1095,7 @@ const loadRosterGatePart = extensionPart('  let rosterRestored = false;', '  // 
   (body) => `async function rosterGate() {\n${body}}`, 'rosterGate');
 function loadRosterGate(state: Record<string, unknown>) {
   return loadRosterGatePart({ context: { extensionMode: 1 }, vscode: { ExtensionMode: { Test: 3 } },
+    rosterPersistence: 'loading', sessionManager: { getAll: () => [] },
     teamViewProvider: { rosterSettled: vi.fn() },
     // The background default-setting reconciliation is outside this roster/draft-flow harness.
     reconcileAutonomyDefaultInBackground: vi.fn(), reviewLegacyCommandTools: vi.fn(), ...state });
@@ -1119,12 +1120,15 @@ function rosterLoaderState(stored: unknown[], migrate: (config: any, registry: u
   const started: unknown[] = [];
   const state = {
     migrateLegacyCommandTools, legacyCommandMigrationNotice,
+    firstWorkspaceRoot: () => process.cwd(), narrowImportedTeamMember: (config: AgentConfig) => config,
     refreshAdminPolicy: async () => undefined,
+    rosterPersistence: 'loading',
     persistence: {
-      migrateLegacyAgentAuthority: async () => [],
+      prepareLegacyAgentAuthorityMigration: () => undefined,
       loadTeamConfig: async () => undefined,
       loadTeamConfigForStartup: async () => ({ kind: 'ready', document: undefined }),
       loadHostMcpServers: () => [],
+      hasSavedRoster: () => true,
       loadAgents: () => stored,
       saveAgents: async () => undefined,
       saveTeamConfig: async () => undefined,
@@ -1138,7 +1142,7 @@ function rosterLoaderState(stored: unknown[], migrate: (config: any, registry: u
     RouteMigrationError,
     migratePromptTemplateSource: () => false,
     outputChannel: { error: () => undefined, info: () => undefined, warn: () => undefined },
-    vscode: { window: {
+    vscode: { workspace: { isTrusted: true }, window: {
       showErrorMessage: (message: string) => { errors.push(message); }, showInformationMessage: () => undefined,
       showWarningMessage: (message: string, ...rest: unknown[]) => { warnings.push(message); expect(rest).toEqual([]); },
     } },

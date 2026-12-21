@@ -3,7 +3,9 @@ import type { DelegationEvidenceRecord } from '../../backend/TeamTools';
 import type { Message } from '../../types';
 import { TurnOutcomeAccumulator } from '../../session/turnOutcomeReceipt';
 import type { TurnTiming, TurnTimingPhases } from '../../session/TurnTiming';
-import { RunLedger, type RunRecord } from '../RunLedger';
+import { RunLedger, type RunDelegation, type RunRecord } from '../RunLedger';
+import type { RunTurnWork } from '../RunTurnEntries';
+import { renderRunEvidencePack } from '../RunEvidencePack';
 import {
   JOB_OUTCOME_SECTIONS,
   jobContinuationRequest,
@@ -107,6 +109,171 @@ function project(run: RunRecord, units: Record<string, JobUsageUnitFacts> = { 'u
 }
 
 describe('projectJobOutcome', () => {
+  it.each([
+    { ending: 'failed' as const, work: undefined, count: 1 },
+    { ending: 'completed' as const, work: { categories: [], confirmedFileWrite: true } satisfies RunTurnWork, count: 1 },
+    { ending: 'completed' as const, work: { categories: ['read'] } satisfies RunTurnWork, count: 2 },
+    { ending: 'completed' as const, work: { categories: ['write'], confirmedFileWrite: true } satisfies RunTurnWork, count: 2 },
+  ])('requires host PM tool work even when a worker started ($work)', ({ ending, work, count }) => {
+    const run = closedRun({ pmTurn: false, workerTurn: false, before: (ledger, runId) => {
+      ledger.recordTurn('pm', { runId, turnId: 'turn-pm', correlationId: 'origin-1', timing: timing(0), ended: 'completed', work });
+      ledger.recordTurn('arch', { runId, turnId: 'turn-arch', correlationId: 'h-1', timing: timing(11), ended: ending });
+    } });
+    const line = project(run).participation;
+    if (count === 1) expect(line).toBeUndefined();
+    else expect(line).toEqual({ text: '2 agents worked on this', tone: 'purple',
+      hover: (work?.confirmedFileWrite ? 'pm (wrote)' : 'pm (worked)')
+        + ' \u00b7 arch (worked)\nThis counts who took part. It is not a check.' });
+  });
+
+  it('counts a started failure, deduplicates attempts and excludes refusal and restored dispatches without start facts', () => {
+    const run = closedRun({ pmTurn: false });
+    for (const [handle, agentId] of [['repeat', 'arch'], ['failed', 'dev'], ['not-started', 'pending'], ['refused', 'blocked']]) {
+      run.delegations.push({ ...run.delegations[0], handle, agentId });
+      if (handle !== 'not-started') run.turns.push({ state: 'recorded', runId: run.id, agentId,
+        turnId: 'turn-' + handle, correlationId: handle, timing: timing(11), ended: 'failed' });
+    }
+    run.refusedDispatches.push({ handle: 'refused', taskState: 'not-started', requestedAgent: 'blocked', reason: '', recordedAt: at(30) });
+    const restored = new RunLedger([run]).get(run.id)!;
+    expect(project(restored).participation).toEqual({ text: '2 agents worked on this', tone: 'purple',
+      hover: 'arch (worked) \u00b7 dev (worked)\nThis counts who took part. It is not a check.' });
+    run.delegations.find(({ handle }) => handle === 'not-started')!.started = true;
+    const admitted = new RunLedger([run]).get(run.id)!;
+    expect(project(admitted).participation).toMatchObject({ text: '3 agents worked on this', tone: 'info' });
+  });
+
+  it('keeps failed verification and missing output beside the purple participation line', () => {
+    const run = closedRun({
+      pmTurn: false,
+      evidence: {
+        ...VERIFIED,
+        verificationPlanStatus: 'failed',
+        verificationSensors: [{ kind: 'run-checks', status: 'failed' }],
+        requiredOutputGap: { written: [], missing: [{ outputId: 'out', path: 'out.md' }] },
+      },
+      before: (ledger, runId) => ledger.recordTurn('pm', {
+        runId, turnId: 'turn-pm', correlationId: 'origin-1', timing: timing(0), ended: 'completed', work: { categories: ['read'] },
+      }),
+    });
+    const view = jobOutcomeView(project(run));
+    expect(view.headline.slice(1, 4)).toMatchObject([
+      { text: 'Checks failed', tone: 'negative' },
+      { text: 'Required output missing', tone: 'negative' },
+      { text: '2 agents worked on this', tone: 'purple' },
+    ]);
+    expect(view.sections.find(({ title }) => title === 'Outcome')?.rows.slice(2, 5)).toMatchObject([
+      { label: 'Verification', value: 'Checks failed', tone: 'negative' },
+      { label: 'Output', value: 'Required output missing', tone: 'negative' },
+      { label: 'Participation', value: '2 agents worked on this', tone: 'purple' },
+    ]);
+  });
+
+  it.each([
+    { checkFailed: false, missingOutput: false },
+    { checkFailed: true, missingOutput: false },
+    { checkFailed: false, missingOutput: true },
+    { checkFailed: true, missingOutput: true },
+  ])('shares the request participation label with the Outcome row and both exports (%o)', ({ checkFailed, missingOutput }) => {
+    const run = closedRun({ write: false });
+    const review = (agentId: string): RunDelegation => {
+      const handle = 'review-' + agentId;
+      const attemptId = 'attempt-' + agentId;
+      const ref = { handle, revision: 1 };
+      const settledEventId = 'settlement-' + agentId;
+      return {
+        ...run.delegations[0], handle, agentId, currentResultRevision: 1,
+        evidence: {
+          ...VERIFIED,
+          ...(checkFailed ? { verificationPlanStatus: 'failed', verificationSensors: [{ kind: 'run-checks', status: 'failed' }] } : {}),
+          ...(missingOutput ? { requiredOutputGap: { written: [], missing: [{ outputId: 'out', path: 'out.md' }] } } : {}),
+        },
+        resultHistory: [{ ref, attemptId, settledEventId, state: 'ready', delivery: 'delivered' }],
+        reviewSets: [{
+          schemaVersion: 1, reviewSetId: 'review-set-' + agentId, text: 'retained', coverage: 'complete', findings: [],
+          result: { ...ref, completionAttemptId: attemptId, settledEventId },
+          review: { attemptId, reviewerAgentId: agentId, authorAgentId: 'dev', admission: { policyId: 'fixture', code: 'not-selected' },
+            dispatchedAt: at(10), closedAt: at(12) },
+        }],
+      };
+    };
+    run.delegations = [review('reader')];
+    const turn = (runId: string, agentId: string, correlationId: string, work?: RunTurnWork) => ({
+      state: 'recorded' as const, runId, agentId, turnId: 'turn-' + agentId, correlationId, ended: 'completed' as const, timing: timing(0), work,
+    });
+    run.turns = [turn(run.id, 'reader', 'review-reader')];
+    const earlier = { ...run, id: 'earlier-run', delegations: [review('writer')], turns: [
+      turn('earlier-run', 'pm', 'origin-1', { categories: ['read'] }),
+      turn('earlier-run', 'writer', 'review-writer', { categories: ['write'], confirmedFileWrite: true }),
+    ] };
+    const requestRuns = [earlier, run];
+    const agentName = (id: string) => ({ pm: 'PM', writer: 'Writer', reader: 'Reader' })[id as 'pm' | 'writer' | 'reader'];
+    const view = jobOutcomeView(projectJobOutcome(run.id, run, usageOf({}), undefined, requestRuns, agentName));
+    const hover = 'PM (worked) \u00b7 Writer (wrote, reviewed) \u00b7 Reader (reviewed)\nThis counts who took part. It is not a check.';
+    const text = '3 agents worked on this';
+    const tone = 'info';
+    const reviewText = 'Review \u00b7 no findings' + (checkFailed ? ' \u00b7 Check failed' : '') + (missingOutput ? ' \u00b7 Required output missing' : '');
+    const reviewTone = checkFailed || missingOutput ? 'negative' : 'neutral';
+    expect(view.headline.slice(1, 3)).toMatchObject([
+      { text: reviewText, tone: reviewTone },
+      { text, tone, title: hover },
+    ]);
+    expect(view.sections.find(({ title }) => title === 'Outcome')?.rows.slice(2, 4)).toMatchObject([
+      { label: 'Review', value: reviewText, tone: reviewTone },
+      { label: 'Participation', value: text, tone, title: hover },
+    ]);
+    const markdown = renderJobOutcomeMarkdown(view, at(45));
+    expect(markdown).toContain(`**${text}** ${hover.replace('\n', ' ')}`);
+    const pack = renderRunEvidencePack(run, at(45), { requestRuns, agentName });
+    expect(pack).toContain(`**${text}** ${hover.replace('\n', ' ')}`);
+    expect(pack).toContain('**Review \u00b7 no findings');
+    for (const exported of [markdown, pack]) expect(exported).not.toMatch(/vscode-charts-(blue|purple)|#3794ff|#b180d7|tone-(info|purple)/);
+    expect(jobOutcomeView(project(run)).headline[1]).toMatchObject({ text: expect.stringMatching(/^Review \u00b7 no findings/),
+      tone: checkFailed || missingOutput ? 'negative' : 'neutral' });
+    run.delegations.unshift(review('writer'));
+    run.turns = [...earlier.turns.map(entry => ({ ...entry, runId: run.id })), ...run.turns];
+    expect(jobOutcomeView(projectJobOutcome(run.id, run, usageOf({}), undefined, [], agentName)).headline)
+      .toContainEqual({ text, tone, title: hover });
+    expect(renderRunEvidencePack(run, at(45), { requestRuns: [], agentName })).toContain(`**${text}** ${hover.replace('\n', ' ')}`);
+  });
+
+  it('leads with a neutral review result and exposes its automatic check in Checks', () => {
+    const run = closedRun({ write: false, evidence: { ...VERIFIED, outcome: 'no-applicable-sensor', changedFiles: [],
+      verificationPlan: { sensors: [], noneApplies: 'report-no-applicable-sensor' }, verificationSensors: [],
+      verificationPlanStatus: 'no-applicable-sensor', requiredInputCount: 3, requiredInputReadNotObservedCount: 1,
+      reviewEvidence: { schemaVersion: 1, state: 'citations-checked', receipt: { schemaVersion: 1,
+        findings: { observed: { total: 0, cited: 0 }, 'source-traced': { total: 0, cited: 0 }, inferred: { total: 0, cited: 0 } },
+        citations: 0, citedFiles: 0, searches: { complete: 0, partial: 0 }, citedSearchCoverage: 'none', reportedCoverage: 'partial' } } } });
+    const view = jobOutcomeView(project(run));
+    expect(view.headline.slice(0, 3)).toMatchObject([
+      { text: 'Complete', tone: 'neutral' }, { text: 'Review \u00b7 no findings', tone: 'neutral' },
+      { text: 'Required inputs read: 2 of 3', tone: 'caution' },
+    ]);
+    expect(view.sections.find(({ title }) => title === 'Checks')?.rows[0]).toMatchObject({ value: 'No automatic check applies', tone: 'neutral' });
+    const markdown = renderJobOutcomeMarkdown(view, at(45));
+    expect(markdown).toContain('**Required inputs read: 2 of 3** UnodeAi saw the agent open 2 of the 3 inputs');
+    expect(markdown).toContain('**Review \u00b7 no findings** A citation points to the part of a file');
+  });
+
+  it('sums known counts once per standing task and omits replaced or retried attempts', () => {
+    const run = closedRun({ write: false, evidence: { ...VERIFIED, requiredInputCount: 3, requiredInputReadNotObservedCount: 1,
+      reviewEvidence: { schemaVersion: 1, state: 'not-submitted' } } });
+    const original = run.delegations[0];
+    run.delegations.push(
+      { ...original, handle: 'retry', dispatchedAt: at(12), retryOfHandle: original.handle, retryStage: 'firm-retry',
+        evidence: { ...VERIFIED, requiredInputCount: 3, requiredInputReadNotObservedCount: 0,
+          reviewEvidence: { schemaVersion: 1, state: 'not-submitted' } } },
+      { ...original, handle: 'second', dispatchedAt: at(13), evidence: VERIFIED },
+      { ...original, handle: 'abandoned', dispatchedAt: at(14), dispositions: [{
+        handle: 'abandoned', disposition: 'abandoned', recordedAt: at(20), reason: 'Fixture abandoned',
+      }] },
+    );
+    const view = jobOutcomeView(project(run));
+    expect(view.headline).toContainEqual(expect.objectContaining({ text: 'Required inputs read: 3 of 3', tone: 'neutral',
+      title: expect.stringContaining('Some tasks have no stored counts.') }));
+    expect(view.headline).toContainEqual(expect.objectContaining({ text: 'Reviews recorded: 0 of 1', tone: 'neutral' }));
+    expect(view.sections.find(({ title }) => title === 'Review')?.rows).toContainEqual(expect.objectContaining({ value: 'Review evidence not submitted' }));
+  });
+
   it('has no outcome for a run that is not held or not closed, and says which', () => {
     const run = closedRun();
     expect(projectJobOutcome('gone', undefined, usageOf({}))).toEqual({

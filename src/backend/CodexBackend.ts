@@ -146,6 +146,7 @@ import { resolveMcpServerGrants, type MCPHub, type McpServerGrants } from '../mc
 import { RUN_SKILL_ACTION_TOOL, type ExecutableSkillHost } from '../skills/ExecutableSkillHost';
 import { COORDINATOR_SELF_DO_REMINDER, coordinatorSelfDo } from './CoordinatorSelfDo';
 import type { TeamMcpBridge } from '../mcp/TeamMcpBridge';
+import { READ_TASK_DOCUMENT, READ_TASK_DOCUMENT_SPEC, TASK_DOCUMENT_UNAVAILABLE, taskDocumentInputs, taskDocumentTextKey } from './TaskDocumentRead';
 import { formatTaskAttemptCard, type TaskInputResolver } from './TaskContract';
 import {
   formatDeliveryPlan,
@@ -972,6 +973,7 @@ export class CodexBackend implements AgentBackend {
   private restoreReport: ConversationRestoreReport | undefined;
   /** Immutable App Server dynamic-tool surface for this thread; never recomputed from live grants. */
   private threadDynamicToolSignature: string | undefined;
+  private readonly documentToolResults = new Map<string, string>();
   /** v0.9.103 (D2 (a)): conversations whose person was already told they predate send_message. */
   private readonly messagingNoticeThreads = new Set<string>();
   /** v0.9.99: the content ids of long tool results this agent received and the host kept for it to read on. */
@@ -1156,6 +1158,13 @@ export class CodexBackend implements AgentBackend {
     if (adminPolicyInstalled()) await refreshAdminPolicy();
     // Explicit Off is the Owner's floor, not an uncertainty guard. Native Codex cannot independently disable shell.
     if (this.config.executePreference === 'deny') {
+      const imported = this.config.importedTeamMember;
+      if (imported?.commandsAvailable) {
+        throw new Error('To start this agent with Codex, open its settings from Team, turn on Run commands in Tools, and save. To keep Run commands off, choose another connection.');
+      }
+      if (imported) {
+        throw new Error('The team file keeps Run commands off for this agent. Choose another connection in the agent settings to start it.');
+      }
       throw new Error('Run commands is Off for this agent. This Codex connection cannot enforce that choice; choose another connection for this agent.');
     }
     if (this.started || this.starting) return;
@@ -1823,6 +1832,7 @@ export class CodexBackend implements AgentBackend {
     if (this.turnRun !== turnRun) this.resetTurnObservations();
     this.turnRun = turnRun;
     this.activeAttachments = attachments;
+    this.documentToolResults.clear();
     this.managedToolAbortController = new AbortController();
     this.hostReadTools?.retire(); this.hostReadTools = undefined;
     // v0.9.97: save_attachment acts on this turn's attachments, scope and attempt, and on nothing of an earlier turn.
@@ -2810,6 +2820,11 @@ export class CodexBackend implements AgentBackend {
             response.contentItems = dynamicToolResponse(response.success === true,
               visual.text() + (visual.images.length ? '\n' + CODEX_MCP_IMAGE_RESULT_HINT : ''), visual.images).contentItems;
           }
+          if (response.success === true && (params.tool === READ_TASK_DOCUMENT || params.tool === 'read_file')
+            && typeof params.callId === 'string' && this.activeAttachments?.taskAttempt) {
+            const [text] = workbookDeliveryTexts(response.contentItems);
+            if (text !== undefined) this.documentToolResults.set(params.callId, taskDocumentTextKey(text));
+          }
           this.respond(id, response);
           if (visual?.images.length) {
             visual.submitted();
@@ -2865,6 +2880,7 @@ export class CodexBackend implements AgentBackend {
       // A coordinator reads through the host so what it shows the user can be exact content (v0.9.88 §5.5); any
       // other agent that may read, so that it can read in Plan mode too (v0.9.97).
       ...(this.offersHostReadFile() ? [this.deps?.teamMcpBridge ? COORDINATOR_READ_FILE_SPEC : WORKER_READ_FILE_SPEC] : []),
+      ...(this.offersTaskDocumentRead() ? [READ_TASK_DOCUMENT_SPEC] : []),
       ...(this.offersHostReadFile() ? [READ_WORKBOOK_SPEC, TRANSFORM_WORKBOOK_SPEC, INSPECT_OFFICE_SPEC] : []),
       // v0.9.110 (N2): the shared declaration; calls go to the same handler as every route.
       ...(this.offersCodeNavigation() ? CODE_NAVIGATION_TOOL_SPECS.map((spec) => ({ type: 'function' as const, function: { ...spec.function } })) : []),
@@ -2988,6 +3004,20 @@ export class CodexBackend implements AgentBackend {
   }
 
   /** Whether this agent's threads are offered the host `read_file`, the coordinator's or the plain one. */
+  private offersTaskDocumentRead(): boolean {
+    const attempt = this.activeAttachments?.taskAttempt;
+    return !this.deps?.teamMcpBridge && this.offersHostReadFile() && !!attempt && taskDocumentInputs(attempt).length > 0
+      && this.deps?.taskInputResolver?.isAttemptLive(attempt.attemptId, this.agentId) === true;
+  }
+
+  private threadHasTaskDocumentRead(): boolean {
+    return this.offersTaskDocumentRead() && JSON.parse(this.threadDynamicToolSignature ?? '{}').taskDocumentRead === true;
+  }
+
+  private threadHasHostReadFile(): boolean {
+    return this.offersHostReadFile() && JSON.parse(this.threadDynamicToolSignature ?? '{}').hostReadFile === true;
+  }
+
   private offersHostReadFile(): boolean {
     if (this.deps?.hostReadFile === false) return false;
     return !!this.deps?.teamMcpBridge || !!this.deps?.hostReadFile;
@@ -3017,6 +3047,7 @@ export class CodexBackend implements AgentBackend {
       // v0.9.97: a reading worker is offered it too, so its thread started without it starts fresh once as well.
       // Present only when true, so an agent that may not read keeps its signature, and with it its conversation.
       ...(this.offersHostReadFile() ? { hostReadFile: true } : {}),
+      ...(this.offersTaskDocumentRead() ? { taskDocumentRead: true } : {}),
       mcpTools,
       executableSkills: !!this.deps?.executableSkills?.toolSpec(),
       ...(this.deps?.skillRegistry?.toolSpecs(this.config.playbooks).length ? { skillResources: this.deps.skillRegistry.toolSpecs(this.config.playbooks).map(spec => spec.function.name) } : {}),
@@ -3513,11 +3544,12 @@ export class CodexBackend implements AgentBackend {
     }
     if (!savedSurface || typeof savedSurface !== 'object' || Array.isArray(savedSurface)) return false;
     for (const key of Object.keys(savedSurface)) {
+      if (key === 'taskDocumentRead' && this.offersHostReadFile() && savedSurface[key] === true) continue;
       if (!(key in current)) return false;
     }
     for (const [key, value] of Object.entries(current)) {
       if (!(key in savedSurface)) {
-        if (RESUMABLE_WITHOUT_DYNAMIC_TOOLS.has(key)) continue;
+        if (key === 'taskDocumentRead' || RESUMABLE_WITHOUT_DYNAMIC_TOOLS.has(key)) continue;
         return false;
       }
       if (JSON.stringify(savedSurface[key]) !== JSON.stringify(value)) return false;
@@ -3714,13 +3746,23 @@ export class CodexBackend implements AgentBackend {
           workbookBudget: { unit: 'bytes', limit: CODEX_RECEIPT_READ_BYTES, reserved: 0, carrier: 'codex' } });
       }
       output = outcome.output;
+    } else if (tool === READ_TASK_DOCUMENT) {
+      const access = this.currentAccess();
+      outcome = access.trusted && this.threadHasTaskDocumentRead()
+        ? await this.hostReadToolsForTurn(access).run(tool, args, { signal: this.managedToolAbortController?.signal,
+            receiptBudget: { unit: 'bytes', limit: CODEX_RECEIPT_READ_BYTES, reserved: 0 } })
+        : hostToolRefused(TASK_DOCUMENT_UNAVAILABLE, 'capability');
+      output = outcome.output;
     } else if (tool === WORKER_READ_FILE_SPEC.function.name && this.deps?.hostReadFile) {
       const access = this.currentAccess();
       if (!access.trusted) {
         outcome = hostToolRefused('read_file is blocked because the workspace is not trusted.', 'trust');
         output = outcome.output;
       } else {
-        const read = await this.hostReadToolsForTurn(access).run('read_file', args);
+        const tools = this.hostReadToolsForTurn(access);
+        const read = await tools.run('read_file', args, tools.taskDocumentFallback(args)
+          ? { signal: this.managedToolAbortController?.signal, receiptBudget: { unit: 'bytes', limit: CODEX_RECEIPT_READ_BYTES, reserved: 0 } }
+          : undefined);
         outcome = read;
         if (read.status === 'success') observedRead = read.observedRead;
         output = outcome.output;
@@ -3977,6 +4019,7 @@ export class CodexBackend implements AgentBackend {
     if (tool === BUILD_OFFICE_TOOL && args.operation === 'prepare') return false;
     if (tool === 'inspect_operation' || tool === 'stop_operation') return false;
     if (tool === LOAD_SKILL_TOOL || tool === READ_SKILL_FILE_TOOL) return false;
+    if (tool === READ_TASK_DOCUMENT && this.threadHasTaskDocumentRead()) return false;
     if (tool === READ_WORKBOOK_TOOL || tool === TRANSFORM_WORKBOOK_TOOL || tool === INSPECT_OFFICE_TOOL) return false;
     // v0.9.110 (N2): definitions/references only read, as on the other routes.
     if (isCodeNavigationTool(tool)) return false;
@@ -4816,6 +4859,15 @@ export class CodexBackend implements AgentBackend {
 
   private handleItem(method: string, item: JsonObject, identity: JsonObject = {}): void {
     const completed = method === 'item/completed';
+    if (completed && item.type === 'dynamicToolCall' && item.success === true
+      && (item.tool === READ_TASK_DOCUMENT || item.tool === 'read_file')) {
+      const callId = stringValue(item.id);
+      const key = this.documentToolResults.get(callId);
+      this.documentToolResults.delete(callId);
+      for (const text of workbookDeliveryTexts(item.contentItems)) {
+        if (key === taskDocumentTextKey(text)) this.hostReadTools?.observeTaskDocumentDelivery(text);
+      }
+    }
     if ((item.type === 'plan' && typeof item.text === 'string' && item.text.length > 0)
       || (item.type === 'functionCall' && [item.name, item.arguments].some(value => typeof value === 'string' && value.length > 0))
       || (item.type === 'reasoning' && [item.content, item.summary].some(parts =>
@@ -4932,6 +4984,9 @@ export class CodexBackend implements AgentBackend {
         ? '[PLAN MODE] Analyze and plan only. Do not mutate files or run commands. Read files with the read_file tool.'
         : '[PLAN MODE] Analyze and plan only. Do not mutate files or run commands.');
     }
+    const documents = this.deps?.taskInputResolver?.describeTaskDocumentRoute(attachments?.taskAttempt,
+      this.threadHasTaskDocumentRead() ? READ_TASK_DOCUMENT : undefined, this.threadHasHostReadFile() ? 'read_file' : undefined);
+    if (documents) parts.push(documents);
     const review = attachments?.taskAttempt?.contract.review;
     if (review) {
       parts.push(formatTaskAttemptCard(attachments!.taskAttempt!));
@@ -5090,6 +5145,8 @@ export class CodexBackend implements AgentBackend {
     this.turnId = undefined;
     this.heldRedirects = [];
     const workflowDispatch = this.activeAttachments?.workflowDispatch;
+    const taskAttempt = this.activeAttachments?.taskAttempt;
+    const documentReads = taskAttempt && this.deps?.taskInputResolver?.taskDocumentEvidence(taskAttempt.attemptId, result.text);
     this.activeAttachments = undefined;
     this.managedToolAbortController = undefined;
     this.lastAgentMessagePart = undefined;
@@ -5102,6 +5159,7 @@ export class CodexBackend implements AgentBackend {
         changedFiles: [...evidence.changedFiles],
         unrecordedWrites: evidence.unrecordedWrites,
         ...this.deps?.hostFileTools?.taskAttemptEvidence(),
+        ...(documentReads ? { documentReads } : {}),
       },
     } });
   }

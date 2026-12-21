@@ -304,15 +304,19 @@ function stoppable(fields: object, options: { receipt?: object; gate?: Promise<v
   const f = fixture(undefined, undefined, { stagingLedger, ownerRunning: pid => (options.running ?? []).includes(pid) });
   f.execute.mockImplementationOnce(async request => {
     homes.add(request.cwd); const job = jobOf(request); expect(request.helperClosesApplication).toBe(true);
-    expect(await appears(job.stop)).toBe('stop'); await options.gate;
+    // Entering the helper is the start event. Issue Stop before starting the marker wait.
+    controller.abort();
+    await appears(job.stop, undefined, async file => {
+      const marker = await readFile(file, 'utf8');
+      if (marker !== 'stop') throw Error('Stop marker is not ready');
+      return marker;
+    });
+    await options.gate;
     if (options.pages) await writeFile(join(job.output, 'page-1.png'), PRESENTATION_PNG);
     if (options.receipt) await receiptFor(job, options.receipt);
     return helperAnswer(job, fields);
   });
-  const render = async () => {
-    const pending = f.renderer.render({ ...f.job, signal: controller.signal });
-    await vi.waitFor(() => expect(f.execute).toHaveBeenCalledTimes(1), { timeout: 30_000 }); controller.abort(); return pending;
-  };
+  const render = () => f.renderer.render({ ...f.job, signal: controller.signal });
   return { ...f, stagingLedger, render };
 }
 it('normal completion removes the helper receipt and the stage, and a later Stop changes nothing', async () => {

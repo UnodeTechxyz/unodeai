@@ -106,6 +106,8 @@ describe('completion verification persistence (SPEC V02/V03)', () => {
     const source = readFileSync(resolve('src/extension.ts'), 'utf8');
     const tree = ts.createSourceFile('extension.ts', source, ts.ScriptTarget.Latest, true);
     const calls: ts.CallExpression[] = [];
+    const migratorRosterWrites = new Map<string, ts.CallExpression>();
+    const migrators = ['migrateToProviderSplit', 'restoreRoster', 'migrateLegacySingletonCustomGateways'];
     const integrationWriters = new Set([
       'persistence.commitIntegrationConfiguration', 'persistence.saveIntegrationGrants', 'persistence.removeProjectIntegrationGrants',
     ]);
@@ -114,6 +116,15 @@ describe('completion verification persistence (SPEC V02/V03)', () => {
       if (ts.isCallExpression(node)) {
         expect(node.expression.getText(tree)).not.toBe('persistence.saveTeamConfig');
         if (node.expression.getText(tree) === 'persistence.updateTeamConfig') calls.push(node);
+        if (node.expression.getText(tree) === 'persistence.saveAgents') {
+          for (let parent: ts.Node | undefined = node.parent; parent; parent = parent.parent) {
+            if (ts.isFunctionDeclaration(parent) && parent.name && migrators.includes(parent.name.text)) {
+              expect(migratorRosterWrites.has(parent.name.text)).toBe(false);
+              migratorRosterWrites.set(parent.name.text, node);
+              break;
+            }
+          }
+        }
         if (integrationWriters.has(node.expression.getText(tree))) integrationCalls.push(node.expression.getText(tree));
       }
       ts.forEachChild(node, visit);
@@ -123,14 +134,13 @@ describe('completion verification persistence (SPEC V02/V03)', () => {
       && ts.isPropertyAssignment(call.parent.parent) && call.parent.parent.name.getText(tree) === 'updateDocument');
     expect(delegated).toHaveLength(1);
     expect(delegated[0].arguments[0].getText(tree)).toBe('edit');
-    const inline = calls.filter(call => call !== delegated[0]);
-    expect(inline).toHaveLength(3);
+    expect(calls).toEqual(delegated);
     expect(integrationCalls.sort()).toEqual([...integrationWriters].sort());
-    for (const call of inline) {
-      // Each callback must keep the document it receives INSIDE the admission queue, not an outer read.
-      expect(call.arguments[0].getText(tree)).toMatch(/\.\.\.(?:current!?\b|currentTeam\b|completionVerificationFields\(current\))/);
+    expect([...migratorRosterWrites.keys()].sort()).toEqual(migrators.sort());
+    for (const call of migratorRosterWrites.values()) {
+      expect(call.arguments).toHaveLength(2);
+      expect(call.arguments[1].getText(tree)).toMatch(/^(team|teamConfig)\?\.members$/);
     }
-    expect(calls.filter((call) => call.arguments.length === 2)).toHaveLength(3);
 
     // Execute the real extension delegate AND real editor callback through the real persistence queue.
     const manager = new PersistenceManager(context());

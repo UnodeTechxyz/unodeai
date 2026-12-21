@@ -23,7 +23,7 @@ export interface RunOwnershipMaintenanceResult {
  */
 export async function maintainRunOwnershipTick(
   ledger: RunLedger,
-  loadRuns: (observedAt?: string) => Promise<readonly unknown[]>,
+  refreshRuns: (observedAt: string) => Promise<readonly unknown[] | void>,
   state: RunOwnershipMaintenanceState,
   observedAt = new Date().toISOString(),
   heartbeatIntervalMs = RUN_OWNER_HEARTBEAT_INTERVAL_MS,
@@ -47,7 +47,8 @@ export async function maintainRunOwnershipTick(
   // Publish this process's liveness in memory before considering foreign rows. The host-aware merge
   // keeps these locally-owned rows authoritative over a terminal stamp from a stalled observer.
   ledger.recordHostHeartbeat(observedAt);
-  ledger.snapshotForPersistence(await loadRuns(observedAt));
+  const restored = await refreshRuns(observedAt);
+  if (restored) ledger.mergePersistedRuns(restored);
   const decisions: RunOwnershipReconciliationDecision[] = [];
   const interruptions = ledger.reconcileRestoredActiveDelegations(
     observedAt,

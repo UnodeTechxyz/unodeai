@@ -19,13 +19,20 @@ export const DOCUMENT_CHART_BLOCK_SCHEMA = block('chart', {
 }, ['kind', 'title', 'categories', 'series']);
 
 export const WRITE_DOCUMENT_TOOL = 'write_document';
+export const isDocumentToolCardName = (name: string) => name === WRITE_DOCUMENT_TOOL || /^mcp__[a-z0-9_-]+__write_document$/i.test(name);
+export function hasMarkdownDocumentBody(input: unknown): boolean {
+  if (!input || typeof input !== 'object' || !('document' in input)) return false;
+  return !!input.document && typeof input.document === 'object' && Object.hasOwn(input.document, 'markdown');
+}
 export const DOCUMENT_PARAGRAPH_EXAMPLE = 'Paragraph example: {"type":"paragraph","content":[{"text":"Example"}]}.';
+export const MARKDOWN_BODY_INPUT_ISSUE = 'Use a Markdown string with report-v1 and omit blocks and source_bindings. For contracts, charts, signatures and workbook bindings use structured blocks.';
 /** v0.9.99: how a model builds a long document without putting all of it in one tool argument. */
 export const WRITE_DOCUMENT_DRAFT_GUIDANCE = 'There is no length limit. For a long document, send it in parts: '
-  + 'give every call the same draft name; a call without final: true only adds its blocks to that draft (nothing is '
-  + 'written); the call with final: true adds its blocks (may be none) and writes ONE file from all parts in order, '
+  + 'give every call the same draft name and body type; a call without final: true only adds its body to that draft (nothing is '
+  + 'written); the call with final: true adds its body and writes ONE file from all parts in order. Use empty blocks or an empty Markdown string to finalize without new content, '
   + 'using that call\'s path, format, template, title, header and footer.';
-export const WRITE_DOCUMENT_DESCRIPTION = 'Write a local DOCX or PDF from structured text using contract-v1 or report-v1. '
+export const WRITE_DOCUMENT_DESCRIPTION = 'Write a local DOCX or PDF. Use either document.markdown for report-v1 or document.blocks for structured text. '
+  + 'Use structured blocks for contracts, charts, signatures and workbook bindings. Markdown supports headings, paragraphs, nested lists and quotes, HTTP(S) links, pipe tables, emphasis, code and horizontal rules. '
   + DOCUMENT_PARAGRAPH_EXAMPLE + ' '
   + 'For one complete document omit draft; final may be omitted, true or false. '
   + 'document.title is optional and is rendered automatically as the first line; do not repeat it as a heading. '
@@ -60,6 +67,7 @@ export const WRITE_DOCUMENT_PARAMETERS = { type: 'object', additionalProperties:
   document: { type: 'object', additionalProperties: false, properties: {
     title: { ...text, description: 'Optional title, automatically rendered as the first line. Do not duplicate it in a heading. If omitted, a leading level-1 heading becomes the title.' }, subtitle: text, language: { type: 'string', description: 'Document language, e.g. en or zh-Hant; override on mixed-language runs.' },
     page: { type: 'string', enum: ['a4', 'letter'] }, header: text, footer: text,
+    markdown: { type: 'string', description: MARKDOWN_BODY_INPUT_ISSUE },
     blocks: { type: 'array', items: { anyOf: [
       DOCUMENT_CHART_BLOCK_SCHEMA,
       block('heading', { level: { type: 'integer', enum: [1, 2, 3] }, content: inline }, ['level', 'content']),
@@ -72,7 +80,7 @@ export const WRITE_DOCUMENT_PARAMETERS = { type: 'object', additionalProperties:
         type: 'object', additionalProperties: false, properties: { label: text, name: text }, required: ['label'],
       } } }, ['parties']),
     ] } },
-  }, required: ['blocks'] },
+  } },
 }, required: ['schema_version', 'path', 'format', 'template', 'document'] };
 export const WRITE_DOCUMENT_SPEC = { type: 'function' as const, function: {
   name: WRITE_DOCUMENT_TOOL, description: WRITE_DOCUMENT_DESCRIPTION, parameters: WRITE_DOCUMENT_PARAMETERS,

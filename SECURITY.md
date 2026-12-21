@@ -5,15 +5,16 @@ network. Use the source at the public release tag to review its security
 controls. The release record links the source commit to the SHA-256 of the
 extension package.
 
-**Latest completed release review (1.0.2, 2026-12-20).** See the [audit log](#audit-log).
+**Latest completed release review (1.0.3, 2026-12-21).** See the [audit log](#audit-log).
 
 ## Supported versions
 
 | Version | Security support |
 | --- | --- |
-| 1.0.2 | Current release |
-| 1.0.1 | Update to 1.0.2 |
-| 1.0.0 | Update to 1.0.2 |
+| 1.0.3 | Current release |
+| 1.0.2 | Update to 1.0.3 |
+| 1.0.1 | Update to 1.0.3 |
+| 1.0.0 | Update to 1.0.3 |
 
 **Command permission fix in 1.0.0.** From 0.9.97 through 0.9.116, foreground commands from OpenAI-compatible
 agents missed a final check before they started. The initial policy and consent checks still ran. If the working
@@ -3779,6 +3780,17 @@ packaged recorder for your platform. See the [payload inventory](#payload-invent
 
 ## 8. Dependency audit
 
+**1.0.3 (2026-12-21).** The installed extension adds one runtime dependency, `markdown-it` 15.1.1, pinned to that exact
+version. UnodeAi uses it to read the Markdown of a report before laying it out as a Word or PDF file. The bundle
+also includes `linkify-it` 6.1.2, `mdurl` 2.1.0, `punycode.js` 2.3.1 and `uc.micro` 3.0.0 (MIT) and `entities` 8.1.0
+(BSD-2-Clause), which was a development dependency before. Their licence texts ship in `third_party_licenses`. The lockfile also installs `argparse` 3.0.5 (PSF-2.0) for the `markdown-it`
+command line. The extension does not use it, and it is not in the package. `papaparse` moves from 5.7.0 to 5.7.1, the
+first version that fixes GHSA-2m3w-6mh6-8j3w (high: quoted CSV fields could make parsing take quadratic time). The
+development dependency `parse5`, which `@vscode/vsce` uses during packaging, moves from 8.0.1 to 8.1.1 within its range
+and fixes GHSA-wp8c-jm64-5g84 (high); it brings its own `entities` 9.0.0. Other dependencies keep the versions and
+integrity hashes of 1.0.2. On 2026-12-21, after these updates, `npm audit` and `npm audit --omit=dev` both reported zero
+vulnerabilities.
+
 **1.0.2 (2026-12-20).** The installed extension’s dependencies keep the versions and
 integrity hashes of 1.0.1. The development dependency `ovsx`,
 the Open VSX publishing tool, moves from 1.0.2 to 1.5.0 and is pinned to that exact version, because trusted publishing
@@ -4073,6 +4085,7 @@ otherwise the owner uploads the same file by hand.
 
 | Version | Source tag and commit | Canonical VSIX |
 | --- | --- | --- |
+| 1.0.3 | Tag `v1.0.3` | SHA-256 checked by the release workflow |
 | 1.0.2 | Tag `v1.0.2` | SHA-256 checked by the release workflow |
 | 1.0.1 | Tag `v1.0.1` | SHA-256 checked by the release workflow |
 
@@ -4101,6 +4114,20 @@ in a security advisory.
 ---
 
 ## Audit log
+
+- **2026-12-21. 1.0.3 release security review (offline).** Reviewed product changes since 1.0.2: reading Word task
+  inputs, Word and PDF reports from Markdown, opening delivered files, Try again, CSV line breaks, large-image notices,
+  the participation label, review headlines, team-file permission limits, team switches and the price notices. The
+  installed smoke found two startup defects, both fixed: a start after delivered work failed before the organization
+  policy was read, and a team restore that stopped partway saved a partial team. Installed rechecks covered restarts
+  with delivered work; an activation test covers the interrupted restore. Opening a delivered file
+  needs the agent's current read access and the recorded path, and Open file is not offered before the policy is read. A team file can narrow
+  an agent's permissions but never widen them. An imported agent uses narrower team-file permissions from its next turn. A turn already in progress can still use earlier permissions. Select **Stop now** in Team to end the turn and start cleanup. Before the next turn, UnodeAi may stop and replace an agent backend to apply the new limits. Backend cleanup may use PowerShell and taskkill on Windows, or ps and process signals on macOS and Linux.
+  Installed Windows checks covered key status and price notices, team-file
+  limits, reading Word inputs, Word and PDF reports, the participation label, delivered files and restarts with
+  delivered work.
+  On 2026-12-21 the release chain's `npm audit` reported new advisories for `papaparse` and `parse5`; both now use
+  the first fixed versions (§8).
 
 - **2026-12-20. 1.0.2 release security review (offline).** Reviewed product changes since 1.0.1: the Task, Connect and
   Start pages, the project overview, a connection for each role, agent settings, access notices, review findings, CSV

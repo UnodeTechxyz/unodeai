@@ -1,6 +1,6 @@
 /** Closed host-owned vocabulary shared by routing and content-free diagnostics. Never provider/MCP input. */
 export const HOST_WORKSPACE_TOOL_NAMES = [
-  'read_file', 'read_workbook', 'transform_workbook', 'inspect_office', 'list_dir', 'search_files', 'inspect_git_tag', 'write_file', 'apply_edit', 'apply_patch', 'delete_file',
+  'read_task_document', 'read_file', 'read_workbook', 'transform_workbook', 'inspect_office', 'list_dir', 'search_files', 'inspect_git_tag', 'write_file', 'apply_edit', 'apply_patch', 'delete_file',
   'delete_dir', 'run_command', 'check_command', 'kill_command', 'send_message', 'fetch_url', 'web_search',
   'send_image_asset_to_model', 'read_extracted_content', 'search_extracted_content',
   'search_conversation_log', 'read_conversation_log', 'report_context_gap', 'publish_task_artifact',
@@ -32,3 +32,23 @@ export const HOST_TEAM_TOOL_NAMES = ['list_agents', 'dispatch_task', 'continue_t
   'inspect_task_status', 'read_saved_batches', 'cancel_task', 'publish_content_receipt', 'assign_task',
   'assign_task_async', 'await_tasks', 'record_task_disposition', 'close_assignment', 'delegation_metrics',
   'broadcast', 'run_checks'] as const;
+
+/** Categories for the workspace router. Integrations and coordination tools have no category. */
+export type HostWorkCategory = 'read' | 'search' | 'write' | 'command';
+const HOST_WORK_CATEGORIES: Partial<Record<(typeof HOST_WORKSPACE_TOOL_NAMES)[number], HostWorkCategory>> = {
+  read_task_document: 'read', read_file: 'read', read_workbook: 'read', transform_workbook: 'read',
+  inspect_office: 'read', list_dir: 'read', inspect_git_tag: 'read', fetch_url: 'read',
+  read_extracted_content: 'read', read_conversation_log: 'read', view_office_images: 'read',
+  view_pdf_pages: 'read', render_office: 'read', go_to_definition: 'read', read_image: 'read',
+  search_files: 'search', web_search: 'search', search_extracted_content: 'search',
+  search_conversation_log: 'search', find_references: 'search',
+  write_file: 'write', apply_edit: 'write', apply_patch: 'write', delete_file: 'write', delete_dir: 'write',
+  save_attachment: 'write', write_document: 'write', write_presentation: 'write', edit_office: 'write',
+  edit_workbook: 'write', write_workbook: 'write', recalculate_workbook: 'write', build_office: 'write',
+  save_generated_asset: 'write', export_pdf: 'write', convert_pdf_to_docx: 'write', edit_pdf: 'write',
+  run_command: 'command',
+};
+
+export function workspaceToolWorkCategory(name: string): HostWorkCategory | undefined {
+  return Object.hasOwn(HOST_WORK_CATEGORIES, name) ? HOST_WORK_CATEGORIES[name as keyof typeof HOST_WORK_CATEGORIES] : undefined;
+}

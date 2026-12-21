@@ -78,9 +78,9 @@ it.each(['utf-8', 'utf-16le', 'utf-16be', 'gb18030'] as const)('preserves quoted
   const page = await readCsvPage(root, manifest, parseWorkbookRange(undefined, manifest), { row: 1, column: 1, byte: 0 },
     'snapshot', 'cursor', { unit: 'bytes', limit: 5000, reserved: 0, carrier: 'text' }, noProgress);
   expect(page.prepared_fragments.map(cell => cell.text)).toEqual([
-    '地區', '金額', 'East\r\nTerritory\n"特"\r', '7', '', undefined, 'North\rSide', '13',
+    '地區', '金額', 'East\r\nTerritory\n"特"\r', '7', '', undefined, 'North', undefined, 'Side', '13',
   ]);
-  expect(manifest).toMatchObject({ rows: 4, columns: 2, newline: 'mixed', warnings: [MIXED_ENDINGS_WARNING] });
+  expect(manifest).toMatchObject({ rows: 5, columns: 2, newline: 'mixed', warnings: [MIXED_ENDINGS_WARNING] });
 });
 
 it('handles CRLF split across both the sniffed and streaming chunks', async () => {
@@ -114,7 +114,7 @@ it.each([
   ['CR', 'a,b\rc,d\re,f\r', ['a', 'b', 'c', 'd', 'e', 'f'], []],
   ['mixed', 'a,b\rc,d\r\ne,f\ng,h', ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'], [MIXED_ENDINGS_WARNING]],
   ['mixed', 'a\nb\r\nc', ['a', 'b', 'c'], ['Delimiter could not be detected; comma was used. Specify delimiter to choose another reading.', MIXED_ENDINGS_WARNING]],
-] as const)('keeps the legacy CR rule and delimiter warning (%s)', async (newline, data, cells, warnings) => {
+] as const)('keeps records and the delimiter warning (%s)', async (newline, data, cells, warnings) => {
   const { root, manifest } = await csvFixture(data);
   const page = await readCsvPage(root, manifest, parseWorkbookRange(undefined, manifest), { row: 1, column: 1, byte: 0 },
     'snapshot', 'cursor', { unit: 'bytes', limit: 5000, reserved: 0, carrier: 'text' }, noProgress);
@@ -130,9 +130,8 @@ function referenceCsv(source: string, delimiter: string) {
   let cursor = 0;
   const endingAtCursor = () => {
     if (source.startsWith('\r\n', cursor)) return '\r\n';
-    if (source[cursor] === '\n') return '\n';
-    if (source[cursor] === '\r' && (!endings.size || [...endings][0] === '\r')) return '\r';
-    return '';
+    const character = source[cursor];
+    return character === '\n' || character === '\r' ? character : '';
   };
   while (cursor < source.length) {
     const row: string[] = [];
@@ -161,6 +160,49 @@ function referenceCsv(source: string, delimiter: string) {
   return { rows, newline };
 }
 
+async function expectCsvRecords(input: string | Buffer, options: CsvOptions, rows: string[], newline: 'LF' | 'CRLF' | 'mixed') {
+  const { root, manifest } = await csvFixture(input, options);
+  expect(manifest).toMatchObject({ rows: rows.length / 2, columns: 2, newline,
+    warnings: newline === 'mixed' ? [MIXED_ENDINGS_WARNING] : [] });
+  const columns = [{ column: 1, as: 'first', as_number: false }, { column: 2, as: 'second', as_number: false }];
+  const actual: (string | undefined)[] = [];
+  for await (const row of csvWorkbookRows(root, manifest, 1, manifest.rows, columns, undefined, noProgress)) {
+    for (const cell of Object.values(row.cells)) actual.push(cell.kind === 'string' ? cell.text : undefined);
+  }
+  expect(actual).toEqual(rows);
+}
+
+it('C1 keeps the same rows when CR or LF comes first', async () => {
+  const rows = ['a', 'b', 'c', 'd', 'e', 'f'];
+  await expectCsvRecords('a,b\rc,d\ne,f', {}, rows, 'mixed');
+  await expectCsvRecords('a,b\nc,d\re,f', {}, rows, 'mixed');
+});
+
+it('C1 keeps the same rows when CRLF comes first', async () => {
+  await expectCsvRecords('a,b\r\nc,d\re,f\ng,h', {}, ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'], 'mixed');
+});
+
+it.each([['LF', '\n'], ['CRLF', '\r\n']] as const)('C1 keeps quoted CR in %s files with uniform and mixed record endings', async (newline, ending) => {
+  const rows = ['a', 'b', 'c\rd', 'e', 'f', 'g'];
+  const prefix = 'a,b' + ending + '"c\rd",e';
+  await expectCsvRecords(prefix + ending + 'f,g', {}, rows, newline);
+  await expectCsvRecords(prefix + '\rf,g', {}, rows, 'mixed');
+});
+
+it('C1 splits a lone CR at the end of a 64 KiB chunk', async () => {
+  const longCell = 'x'.repeat(64 * 1024 - 16);
+  await expectCsvRecords('Region,Sales\n' + longCell + ',7\rWest,11\nNorth,13', {},
+    ['Region', 'Sales', longCell, '7', 'West', '11', 'North', '13'], 'mixed');
+});
+
+it.each(['utf-16le', 'utf-16be', 'gb18030'] as const)('C1 keeps mixed rows encoded as %s', async encoding => {
+  const bytes = encoding === 'gb18030'
+    ? Buffer.concat([Buffer.from('Region;Sales\n'), Buffer.from('b1b1', 'hex'), Buffer.from(';7\rWest;11\r\nNorth;13')])
+    : Buffer.from('\ufeffRegion;Sales\n北;7\rWest;11\r\nNorth;13', 'utf16le');
+  if (encoding === 'utf-16be') bytes.swap16();
+  await expectCsvRecords(bytes, { encoding, delimiter: ';' }, ['Region', 'Sales', '北', '7', 'West', '11', 'North', '13'], 'mixed');
+});
+
 it.each([0, 1, 2, 3])('matches a simple reference across 550 seeded CSV files (batch %i)', async (batch) => {
   const root = await temporaryFolder('unode-csv-reference-');
   const source = join(root, 'input.csv');
@@ -181,9 +223,8 @@ it.each([0, 1, 2, 3])('matches a simple reference across 550 seeded CSV files (b
         const value = draw(3) ? generatedFields[draw(generatedFields.length)] : delimiter;
         return /["\r\n]/.test(value) || value.includes(delimiter) || draw(3) === 0 ? `"${value.replaceAll('"', '""')}"` : value;
       });
-      if (line === 0 && first !== '\r') cells[0] = 'raw\rvalue';
       text += cells.join(delimiter);
-      if (line < rowCount - 1 || draw(2)) text += endings[draw(first === '\r' ? 3 : 2)];
+      if (line < rowCount - 1 || draw(2)) text += endings[draw(endings.length)];
     }
     const expected = referenceCsv(text, delimiter);
     writeFileSync(source, text);

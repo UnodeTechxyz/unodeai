@@ -253,10 +253,16 @@ export interface AgentBuilderViewModel {
   /** v0.9.111 (the Owner, 2026-11-28): the person's on/off switch for native image generation on this machine. */
   nativeImageSwitchOn?: boolean;
   mode: 'new' | 'edit';
+  importedTeam?: boolean;
+  importedCommandsLocked?: boolean;
+  /** File-blocked tools with their display notice, or null for tools without a notice. */
+  importedToolBlocks?: Readonly<Partial<Record<string, string | null>>>;
+  importedFolderLimit?: boolean;
+  importedReviewTools?: readonly ('execute' | 'write' | 'delegate')[];
   agent?: AgentBuilderInitialAgent;
   smartCompaction?: AgentBuilderSmartCompactionView;
   /** Open this group and bring it into view when the panel renders (the roster gear's Smart compaction row). */
-  focus?: 'smart-compaction' | 'instructions';
+  focus?: 'smart-compaction' | 'instructions' | 'tools';
   addedMemberResult?: { message: string; member: AddedMember };
   /**
    * `unode.defaultProvider` — the provider the user picked in Setup Guide or Providers. A new agent must open
@@ -829,6 +835,7 @@ export function renderAgentBuilderHtml(
     .section-advanced > summary:focus-visible { outline: 1px solid var(--vscode-focusBorder); outline-offset: 2px; }
     .advanced-hint { font-weight: 400; font-size: 11px; color: var(--vscode-descriptionForeground); }
     .advanced-notice { color: var(--vscode-inputValidation-warningForeground, #b58100); font-size: 12px; }
+    #toolWidening { white-space: pre-line; }
     .section-advanced[open] > summary { margin-bottom: 8px; }
     .selection-heading { margin: 12px 0 6px; font-size: 12px; color: var(--vscode-descriptionForeground); }
 
@@ -999,7 +1006,7 @@ export function renderAgentBuilderHtml(
       <span class="meta" id="unsavedChanges" role="status" hidden>Unsaved changes</span>
       <div class="actions">
         <button class="btn" type="button" data-command="cancel">Cancel</button>
-        <button class="btn primary" type="button" id="saveButton" title="Save your changes.">Save</button>
+        <button class="btn primary" type="button" id="saveButton" title="${view.importedTeam ? 'Save changes on this computer. The team file stays as it is.' : 'Save your changes.'}">Save</button>
       </div>
     </div>
     <p class="advanced-notice" id="toolWidening" role="status" hidden></p>
@@ -1127,9 +1134,8 @@ export function renderAgentBuilderHtml(
         <h2>Tools</h2>
         <div class="field" id="executePreferenceWrap" hidden>
           <label for="executePreference">Run commands</label>
-          <select id="executePreference">
-            <option value="">Keep current tools; not yet chosen</option>
-            <option value="template">Follow role template</option>
+          <select id="executePreference"${view.importedCommandsLocked ? ' disabled' : ''}>
+            ${view.importedTeam ? '' : '<option value="">Keep current tools; not yet chosen</option><option value="template">Follow role template</option>'}
             <option value="allow">On</option>
             <option value="deny">Off</option>
           </select>
@@ -1139,9 +1145,9 @@ export function renderAgentBuilderHtml(
         <p class="selection-heading" id="selectedToolsHeading">Selected tools</p>
         <div class="checks" id="selectedCapabilityChecks"></div>
         <div class="empty" id="selectedToolsEmpty">No tools selected yet. Open All tools to add one.</div>
-        <details class="section-advanced" id="toolFullList">
+        <details class="section-advanced" id="toolFullList"${view.focus === 'tools' && view.importedReviewTools?.some(tool => tool !== 'execute') ? ' open' : ''}>
           <summary><span>All tools</span><span class="advanced-hint" id="toolFullListHint">${Math.max(0, view.capabilities.length - initial.skillIds.length)} unselected; usually left unselected</span></summary>
-          <div class="checks" id="capabilityChecks">${capabilityChecks(view.capabilities, initial.skillIds)}</div>
+          <div class="checks" id="capabilityChecks">${capabilityChecks(view.capabilities, initial.skillIds, view.importedToolBlocks)}</div>
         </details>
       </section>
 
@@ -1188,11 +1194,12 @@ ${smartCompactionGroup(view.smartCompaction, view.focus === 'smart-compaction')}
       <details class="section-advanced" id="folderAccessAdvanced">
         <summary>
           <span title="Folders. Read = view; Read+Write = edit.">Folder Access</span>
-          <span class="advanced-hint" id="folderAccessSummary">Inherit workspace default (full access)</span>
+          <span class="advanced-hint" id="folderAccessSummary">${view.importedFolderLimit ? 'Limited by the team file' : 'Inherit workspace default (full access)'}</span>
           <span class="advanced-notice" id="folderAccessAdvancedSummary" role="status" hidden></span>
         </summary>
         <section class="panel" id="folderAccessSection">
           <h2 title="Folders. Read = view; Read+Write = edit.">Folder Access</h2>
+          ${view.importedFolderLimit ? '<p class="help">This agent can use only folders allowed by the team file. Changes here can narrow that access.</p>' : ''}
           <div class="folder-access-list" id="folderAccessRows"></div>
           <div class="actions" style="justify-content:flex-start; margin-top: 8px;">
             <button class="btn" type="button" data-folder-add>Add folder</button>
@@ -1457,7 +1464,7 @@ ${smartCompactionGroup(view.smartCompaction, view.focus === 'smart-compaction')}
       if (reqHint) { reqHint.hidden = !isCustom; } // a custom role has no default prompt → make it clearly required
       const role = roles.find((r) => r.id === roleKey);
       byId('executePreferenceWrap').hidden = !role?.commandToolDefaults;
-      if (userInitiated && role?.commandToolDefaults && !initialExecutePreference && lastRoleKey === 'custom' && adoptTemplatePrompt) {
+      if (userInitiated && role?.commandToolDefaults && !${jsonForScript(view.importedTeam === true)} && !initialExecutePreference && lastRoleKey === 'custom' && adoptTemplatePrompt) {
         byId('executePreference').value = 'template'; executePreferenceTouched = true;
       }
       if (!role) {
@@ -1733,6 +1740,16 @@ ${smartCompactionGroup(view.smartCompaction, view.focus === 'smart-compaction')}
       if (focusSection === 'instructions') {
         focusInstructions(); return;
       }
+      if (focusSection === 'tools') {
+        const reviewTools = ${jsonForScript(view.importedReviewTools ?? [])};
+        const control = reviewTools[0] && reviewTools[0] !== 'execute'
+          ? Array.from(byId('capabilityChecks').querySelectorAll('[data-capability-tools]')).find(box =>
+              box.dataset.capabilityTools.split(',').includes(reviewTools[0])) ?? byId('toolFullList').querySelector('summary')
+          : byId('executePreference');
+        control.scrollIntoView({ block: 'center' });
+        control.focus();
+        return;
+      }
       if (focusSection !== 'smart-compaction') return;
       // The host rendered this group open because the user asked for it; the script only brings it into view.
       const group = byId('smartCompactionAdvanced');
@@ -1796,7 +1813,9 @@ ${smartCompactionGroup(view.smartCompaction, view.focus === 'smart-compaction')}
         .forEach((control) => { control.disabled = !available; });
       const summary = byId('folderAccessSummary');
       if (!available && summary) {
-        summary.textContent = 'Folder Access can’t limit what this connection reads. Your entries are kept.';
+        summary.textContent = ${jsonForScript(view.importedFolderLimit === true)}
+          ? 'This connection cannot start with the team file’s folder limits.'
+          : 'Folder Access can’t limit what this connection reads. Your entries are kept.';
       }
       syncFolderAccessBadge(provider);
     }
@@ -1958,7 +1977,7 @@ ${smartCompactionGroup(view.smartCompaction, view.focus === 'smart-compaction')}
       rows.replaceChildren();
       byId('folderAccessSummary').textContent = folderGrants.length
         ? folderGrants.length + ' folder grant' + (folderGrants.length === 1 ? '' : 's')
-        : 'Inherit workspace default (full access)';
+        : ${jsonForScript(view.importedFolderLimit === true)} ? 'Limited by the team file' : 'Inherit workspace default (full access)';
       for (const grant of folderGrants) {
         const row = document.createElement('div');
         row.className = 'folder-access-row';
@@ -2208,8 +2227,12 @@ ${smartCompactionGroup(view.smartCompaction, view.focus === 'smart-compaction')}
       const role = roles.find((entry) => entry.id === byId('role').value);
       const preference = byId('executePreference').value;
       const provider = providers.find((entry) => entry.id === byId('provider').value);
+      const fileBlocks = ${jsonForScript(view.importedToolBlocks ?? {})};
+      const capabilityTools = [...granted.keys()];
       byId('executePreferenceHelp').textContent = preference === 'deny' && provider?.connectionId === 'codex-cli'
-        ? 'Run commands can’t be saved as Off on this connection.\\nChoose another connection to use Off.'
+        ? ${jsonForScript(view.importedTeam === true)} ? 'Choose another connection to keep Run commands off.'
+          : 'Run commands can’t be saved as Off on this connection.\\nChoose another connection to use Off.'
+        : ${jsonForScript(view.importedCommandsLocked === true)} ? 'The team file keeps Run commands off for this agent.'
         : 'A capability, not permission to run any command. Commands approval, workspace trust and task limits still apply. Off stops the current agent; it does not replay its task.';
       if (role?.commandToolDefaults) {
         for (const tool of role.commandToolDefaults.deniedTools) if (tool !== 'execute') granted.delete(tool);
@@ -2220,13 +2243,16 @@ ${smartCompactionGroup(view.smartCompaction, view.focus === 'smart-compaction')}
       const added = savedTools ? [...granted.keys()].filter((tool) => !savedTools.includes(tool)) : [];
       const order = Object.keys(labels);
       added.sort((a, b) => order.indexOf(a) - order.indexOf(b));
+      const effective = added.filter((tool) => !Object.hasOwn(fileBlocks, tool));
+      const keepOff = [...new Set([...capabilityTools, ...added])].map((tool) => fileBlocks[tool]).filter(Boolean);
       const join = (items) => items.length < 3 ? items.join(' and ') : items.slice(0, -1).join(', ') + ', and ' + items.at(-1);
-      const names = [...new Set(added.flatMap((tool) => granted.get(tool)))].sort().map((name) => '“' + name + '”');
+      const names = [...new Set(effective.flatMap((tool) => granted.get(tool)))].sort().map((name) => '“' + name + '”');
       const advice = join([...(names.length ? ['untick ' + join(names)] : []),
-        ...(added.includes('execute') && role?.commandToolDefaults ? ['set Run commands to Off'] : [])]);
-      notice.hidden = added.length === 0;
-      notice.textContent = added.length ? 'Saving also lets this agent ' + join(added.map(toolLabel))
+        ...(effective.includes('execute') && role?.commandToolDefaults ? ['set Run commands to Off'] : [])]);
+      const widening = effective.length ? 'Saving also lets this agent ' + join(effective.map(toolLabel))
         + '. To prevent this, ' + advice + '.' : '';
+      notice.textContent = [widening, ...keepOff].filter(Boolean).join('\\n');
+      notice.hidden = !notice.textContent;
     }
 
     function syncPreview() {
@@ -3339,7 +3365,8 @@ function skillCards(skills: SkillCatalogEntry[], roles: AgentBuilderRoleOption[]
   }).join('');
 }
 
-function capabilityChecks(capabilities: AgentBuilderCapabilityOption[], selected: string[]): string {
+function capabilityChecks(capabilities: AgentBuilderCapabilityOption[], selected: string[],
+  fileBlocks: AgentBuilderViewModel['importedToolBlocks'] = {}): string {
   if (capabilities.length === 0) {
     return '<div class="empty">No tool capabilities available.</div>';
   }
@@ -3347,12 +3374,17 @@ function capabilityChecks(capabilities: AgentBuilderCapabilityOption[], selected
   // Alphabetical for the same reason as the playbook grid. Selected/unselected partitioning in
   // syncCapabilityCards preserves relative order, so sorting once here orders both lists.
   const ordered = [...capabilities].sort((a, b) => byDisplayName(a.name, b.name));
-  return ordered.map((cap) => /* html */`
+  return ordered.map((cap) => {
+    const required = cap.requiredTools ?? [];
+    const effective = required.filter(tool => !Object.hasOwn(fileBlocks, tool));
+    const keepOff = required.map(tool => fileBlocks[tool]).filter((notice): notice is string => !!notice)
+      .map(notice => `<br><span class="meta">${esc(notice)}</span>`).join('');
+    return /* html */`
     <label class="check">
-      <input type="checkbox" data-capability-id="${escAttr(cap.id)}" data-capability-name="${escAttr(cap.name)}" data-capability-tools="${escAttr((cap.requiredTools ?? []).join(','))}" ${selectedSet.has(cap.id) ? 'checked' : ''}>
-      <span><span class="skill-title">${esc(cap.name)}</span><span class="meta"> ${esc(cap.category)}</span><br><span class="meta">${esc(cap.description)}</span><br><span class="meta">Resulting permissions: ${esc((cap.requiredTools ?? []).map(permissionToolLabel).join(', ') || 'read-only')}</span><br><span class="meta" data-capability-limit hidden>Unavailable on this connection.</span></span>
-    </label>`
-  ).join('');
+      <input type="checkbox" data-capability-id="${escAttr(cap.id)}" data-capability-name="${escAttr(cap.name)}" data-capability-tools="${escAttr(required.join(','))}" ${selectedSet.has(cap.id) ? 'checked' : ''}>
+      <span><span class="skill-title">${esc(cap.name)}</span><span class="meta"> ${esc(cap.category)}</span><br><span class="meta">${esc(cap.description)}</span><br><span class="meta">Resulting permissions: ${esc(effective.map(permissionToolLabel).join(', ') || 'read-only')}</span>${keepOff}<br><span class="meta" data-capability-limit hidden>Unavailable on this connection.</span></span>
+    </label>`;
+  }).join('');
 }
 
 function permissionToolLabel(tool: string): string {

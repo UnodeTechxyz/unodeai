@@ -19,6 +19,18 @@ async function host(allowed = new Set(['read'])) {
   return { root, reader, tools, coordinator };
 }
 describe('registered read_workbook production entry', () => {
+  it('C1 keeps the Owner’s mixed CSV rows without changing the source', async () => {
+    const h = await host();
+    const file = join(h.root, 'sales.csv');
+    const csv = 'name,value\nalpha,1\rbeta,2\r\ngamma,3';
+    await fs.writeFile(file, csv);
+    const result = await h.tools.run('read_workbook', { path: 'sales.csv', operation: 'range' });
+    expect(result.status, result.output).toBe('success');
+    const page: WorkbookPage = JSON.parse(result.output);
+    expect(page.source).toMatchObject({ rows: 4, columns: 2, newline: 'mixed', warnings: ['CSV uses mixed line endings.'] });
+    expect(page.prepared_fragments.map(cell => cell.text)).toEqual(['name', 'value', 'alpha', '1', 'beta', '2', 'gamma', '3']);
+    expect(await fs.readFile(file, 'utf8')).toBe(csv);
+  });
   it('names extra and invalid fields, rejects them without reading, then accepts the corrected request', async () => {
     const h = await host(); await fs.writeFile(join(h.root, 'sales.csv'), 'region,sales\nNorth,15\nSouth,20');
     const read = vi.spyOn(h.reader, 'read');

@@ -1,6 +1,7 @@
 import { DocumentFailure, type DocumentBlock, type DocumentText } from './DocumentContracts';
 import { admitDocumentText, isCjkLineBreakCluster, isDocumentLineBreak, type DocumentCluster } from './DocumentLayoutAdmission';
 import { clusterWidth, type DocumentFontMetrics } from './DocumentFontMetrics';
+import { documentCodeText, documentCodeWidth } from './DocumentMarkdownLayout';
 
 export type AuthorTable = Extract<DocumentBlock, { type: 'table' }>;
 export interface DocumentTablePlan { widths: number[]; halfPoints: number }
@@ -148,7 +149,8 @@ export async function measureDocumentTable(table: AuthorTable, bodyWidth: number
       }
       span.fill(0);
     };
-    const atoms = clusters.map(cluster => ({ text: cluster.text, language: cluster.language, bold: cluster.bold, cjkBreak: isCjkLineBreakCluster(cluster) }));
+    const atoms = clusters.map(cluster => ({ text: cluster.code ? documentCodeText(cluster.text) : cluster.text,
+      language: cluster.language, bold: cluster.bold, code: cluster.code, cjkBreak: isCjkLineBreakCluster(cluster) }));
     let selected: Awaited<ReturnType<DocumentFontMetrics>> | undefined;
     let previousLanguage: string | undefined;
     let previousBold: boolean | undefined;
@@ -163,7 +165,7 @@ export async function measureDocumentTable(table: AuthorTable, bodyWidth: number
       const advance = selected.advance(text);
       const countInSpan = quantity ? j >= quantity.start && j < quantity.end : !/^\s$/.test(text) || currencyInterior?.has(j + 1);
       for (const [i, halfPoints] of sizes.entries()) {
-        const width = clusterWidth(advance, selected.units, halfPoints);
+        const width = Math.max(clusterWidth(advance, selected.units, halfPoints), atom.code ? documentCodeWidth(text, halfPoints) : 0);
         column.clusters[i] = Math.max(column.clusters[i], width);
         if (countInSpan) span[i] += width;
         if (i === floor) lineWidth += width;

@@ -7,6 +7,7 @@ import { MessageLogProvider } from '../MessageLogProvider';
 import { SessionPresentationModel } from '../sessionPresentation';
 import { createMessagesExportPayload, parseMessagesImportPayload } from '../transcriptPort';
 import { applyWindowsBias } from '../systemClock';
+import { OrchestrationProgressTracker } from '../orchestrationProgress';
 
 interface FakeView {
   visible: boolean;
@@ -74,6 +75,26 @@ function sendHeartbeat(bus: MessageBus, activity: string, identity: string, corr
 }
 
 describe('MessageLogProvider', () => {
+  it('renders failed checks and caution input counts without treating data as markup', () => {
+    const bus = new MessageBus();
+    const provider = new MessageLogProvider(bus);
+    const tracker = new OrchestrationProgressTracker((id) => id);
+    bus.on('message.sent', (message) => tracker.recordMessage(message));
+    bus.send('pm', 'dev', 'task.assign', { instruction: '<script>fixture</script>' }, 'normal', 'checked');
+    bus.send('dev', 'pm', 'task.complete', { instruction: 'Complete' }, 'normal', 'checked');
+    tracker.recordEvidence('checked', 'verification-failed');
+    tracker.recordEvidencePresentation('checked', { details: [], inputs: {
+      text: 'Required inputs read: 2 of 3', hover: 'The "draft" & <reference>', tone: 'caution',
+    } });
+    provider.setDelegationProgress(tracker.snapshot());
+    const view = makeView();
+    provider.resolveWebviewView(view as never);
+    expect(view.webview.html).toContain('progress-state verification-failed">Check failed');
+    expect(view.webview.html).toContain('progress-scope evidence-caution" title="The &quot;draft&quot; &amp; &lt;reference&gt;">Required inputs read: 2 of 3');
+    expect(view.webview.html).not.toContain('<script>fixture</script>');
+    bus.dispose();
+  });
+
   it('renders a cancelled delegation without the error badge in live and restored Activity', () => {
     const bus = new MessageBus();
     const provider = new MessageLogProvider(bus);

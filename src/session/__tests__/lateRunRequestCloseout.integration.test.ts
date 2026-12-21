@@ -447,7 +447,7 @@ describe('a request closeout written before its run was recorded, session, ledge
     expect(extension).toContain('return currentJobOutcomeView(runId, anchor);');
     expect(extension).toContain('const md = renderJobOutcomeMarkdown(currentJobOutcomeView(runId), new Date().toISOString());');
     // The run evidence pack takes the same record by the same identity.
-    expect(extension).toContain('renderRunEvidencePack(run, undefined, { requestLimits: requestLimitSection(closingTurnCloseout(run, storedRequestCloseout)) }),');
+    expect(extension).toMatch(/renderRunEvidencePack\(run, undefined, \{\s*requestLimits: requestLimitSection\(closingTurnCloseout\(run, storedRequestCloseout\)\)/);
     // Chat adds nothing to the view it is given.
     const chat = readFileSync(join(__dirname, '..', '..', 'views', 'ChatViewProvider.ts'), 'utf8');
     expect(chat).not.toContain('jobOutcomeWithRequestLimits');

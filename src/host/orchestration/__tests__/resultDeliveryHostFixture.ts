@@ -17,7 +17,7 @@ export async function cleanupResultDeliveryCases(): Promise<void> { vi.restoreAl
   await fs.rm(dir, { recursive: true, force: true });
 } }
 
-export async function setup(options: { storageFolder?: string } = {}) {
+export async function setup(options: { storageFolder?: string; saveStateChanged?: () => void } = {}) {
   await fs.mkdir(base, { recursive: true }); const dir = await fs.mkdtemp(path.join(base, 'case-')); dirs.push(dir);
   const storageFolder = options.storageFolder ? path.join(dir, options.storageFolder) : dir;
   const data = new Map<string, unknown>();
@@ -39,7 +39,8 @@ export async function setup(options: { storageFolder?: string } = {}) {
     archive, hasDelivery: (id, digest) => markers.get(id.settledEventId) === digest,
     recordDelivery: async (id, digest) => { if (fail) throw new Error('marker save failed'); markers.set(id.settledEventId, digest); },
     saveArchive: async () => { if (fail) throw new Error('archive save failed'); },
-    saveLedger: async () => { await heldLedger; if (fail) throw new Error('run save failed'); persistedRuns = ledger.snapshot(); }, notice, logRecoveryWarning, recoveryReady });
+    saveLedger: async () => { await heldLedger; if (fail) throw new Error('run save failed'); persistedRuns = ledger.snapshot(); },
+    notice, logRecoveryWarning, recoveryReady, saveStateChanged: options.saveStateChanged });
   let host = new ResultDeliveryHost(port()); await host.open();
   // open() deliberately returns after 500 ms; these ready-store scenarios need the actual initialization.
   await host.drain();

@@ -10,6 +10,7 @@ import * as path from 'path';
 import { readFileSync, realpathSync, statSync } from 'fs';
 import { createHash } from 'crypto';
 import { v4 as uuidv4 } from 'uuid';
+import { isTaskDocumentName, TaskDocumentReads, taskDocumentGuidance, taskDocumentInputs, type TaskDocumentEvidence } from './TaskDocumentRead';
 import { attemptHolder, extractWorkspaceDocument, hostReadMemoryBudget, userRequestHolder, type ContentAssetStore } from '../content/ContentAssetStore';
 import { sniffContent } from '../contentSniff';
 import type { DelegationTaskScope } from '../types';
@@ -341,6 +342,7 @@ export interface RequiredInputReadSummary {
 }
 
 export interface TaskAttemptCard {
+  documentAssetLabels?: Record<string, string>;
   attemptId: string;
   contractId: string;
   agentId: string;
@@ -412,6 +414,8 @@ interface LiveTaskAttempt {
   gapRecords: Array<{ gap: TaskContextGap; observationRevision: number }>;
   inputObservations: Map<string, InputAccessObservation>;
   nextObservationRevision: number;
+  documentReads?: TaskDocumentReads;
+  documentSnapshots: Map<string, TaskDocumentSnapshot>;
   /** Host-private physical identities for workspace inputs. Never copy these into TaskAttemptCard. */
   workspacePathBase: string;
   workspacePathIdentities: Map<string, string>;
@@ -436,6 +440,13 @@ interface LiveTaskAttempt {
   draftCustodian?: DocumentDraftCustodian;
 }
 
+interface TaskDocumentSnapshot {
+  assetId: string;
+  version: string;
+  coverageLimits: string[];
+  bodyCoverageLimits?: string[];
+}
+
 /**
  * v0.9.95, host-private: the workspace file a marked review is a review of, as it was when the review was
  * dispatched. `contentDigest` is over the exact bytes the file had then. Closing the review compares the file with
@@ -452,6 +463,12 @@ interface WorkspaceReviewTargetBinding {
 
 interface ReviewAdmissionReceipt {
   decision: ReviewPolicyPreflightDecision;
+  authorAgentId?: string;
+}
+
+interface WorkspaceReviewAuthor {
+  agentId: string;
+  reportedModelId?: string;
 }
 
 /**
@@ -755,9 +772,9 @@ export class TaskInputResolver {
   /** v0.9.97: where saved batches are kept. Without it a task that delivers in batches is told it cannot save. */
   private checkpoints?: TaskCheckpointStore;
   private checkpointObservers: CheckpointObservers = {};
-  private workspaceAuthor?: (workspace: string, physicalKey: string, currentSha256: string) => string | undefined;
+  private workspaceAuthor?: (workspace: string, physicalKey: string, currentSha256: string) => WorkspaceReviewAuthor | undefined;
 
-  setWorkspaceAuthorLookup(lookup: (workspace: string, physicalKey: string, currentSha256: string) => string | undefined): void {
+  setWorkspaceAuthorLookup(lookup: (workspace: string, physicalKey: string, currentSha256: string) => WorkspaceReviewAuthor | undefined): void {
     this.workspaceAuthor = lookup;
   }
 
@@ -863,6 +880,8 @@ export class TaskInputResolver {
     const workspaceLexicalPaths = new Map<string, string>();
     const sourceDigests = new Map<string, SourceDigest>();
     const unreadableOptionalInputs: string[] = [];
+    const documentAssetLabels: Record<string, string> = Object.create(null);
+    const documentSnapshots = new Map<string, TaskDocumentSnapshot>();
     for (const decision of preflight.decisions) {
       const input = contract.inputs.find((candidateInput) => candidateInput.inputId === decision.inputId)!;
       let resolvedContentAssetId = decision.resolvedContentAssetId;
@@ -893,7 +912,7 @@ export class TaskInputResolver {
         // v0.9.101 (H2b): the dispatch snapshot is the host's first read of this source in the attempt: its exact bytes.
         if (input.required) sourceDigests.set(input.inputId, { inputId: input.inputId, physical: read.physicalPath, sha256: sha256Of(read.bytes) });
         // Smoke of 81f50826: the snapshot carries the text read_file would show, never a binary file's bytes decoded.
-        const text = await snapshotText(read.bytes);
+        const { text, documentText, coverageLimits, bodyCoverageLimits } = await snapshotText(read.bytes, isTaskDocumentName(input.path));
         // Codex audit of ff2dcae4: an optional input whose text cannot be read is left out, and the card says so; the
         // rest of the task goes ahead. Only a required one stops the dispatch.
         if (text === undefined && !input.required) {
@@ -905,6 +924,20 @@ export class TaskInputResolver {
         createdSnapshots.push(stored.assetId);
         resolvedContentAssetId = stored.assetId;
         this.contractManagedContentAssets.add(stored.assetId);
+        if (documentText !== undefined) {
+          // The compatibility snapshot retains its Office notices. The numbered view is private to the live attempt.
+          const view = documentText === text ? stored : await this.contentAssets.storeText(documentText, 'turn-supplied');
+          if (view !== stored) {
+            createdSnapshots.push(view.assetId);
+            this.contractManagedContentAssets.add(view.assetId);
+          }
+          documentSnapshots.set(input.inputId, { assetId: view.assetId, version: sha256Of(read.bytes), coverageLimits: coverageLimits ?? [], bodyCoverageLimits });
+        }
+      }
+      const attachmentName = input.kind === 'contentAsset' && resolvedContentAssetId
+        ? this.contentAssets.binaryAttachmentName(resolvedContentAssetId) : undefined;
+      if (attachmentName && isTaskDocumentName(attachmentName)) {
+        documentAssetLabels[input.inputId] = path.basename(attachmentName);
       }
       grants.push({
         attemptId,
@@ -927,7 +960,10 @@ export class TaskInputResolver {
     }
     // v0.9.99: the attempt holds every source it was granted while it runs, however long that is.
     this.contentAssets.retain(
-      grants.flatMap((grant) => grant.resolvedContentAssetId ? [grant.resolvedContentAssetId] : []),
+      [...new Set([
+        ...grants.flatMap((grant) => grant.resolvedContentAssetId ? [grant.resolvedContentAssetId] : []),
+        ...[...documentSnapshots.values()].map(snapshot => snapshot.assetId),
+      ])],
       attemptHolder(attemptId),
     );
     const fixedFallback = requestedScopeNotEnforced(contract, candidate.taskScope, policy);
@@ -937,6 +973,7 @@ export class TaskInputResolver {
       agentId: candidate.agentId,
       contract,
       grants,
+      ...(Object.keys(documentAssetLabels).length ? { documentAssetLabels } : {}),
       ...(fixedFallback ? { requestedScopeNotEnforced: true as const } : {}),
       baselineWorkspaceAuthority: contract.effects.writeScope && !fixedFallback
         ? 'narrowed-by-contract-scope'
@@ -956,6 +993,7 @@ export class TaskInputResolver {
       workspaceLexicalPaths,
       ...(reviewTarget.binding ? { reviewTarget: reviewTarget.binding } : {}),
       sourceDigests,
+      documentSnapshots,
     });
     return { card };
   }
@@ -976,6 +1014,7 @@ export class TaskInputResolver {
         summary?.requiredInputReadNotObservedCount,
       ).catch(() => undefined);
     }
+    attempt.documentReads?.finish();
     attempt.workspacePathIdentities.clear();
     attempt.workspaceLexicalPaths.clear();
     // v0.9.94: an attempt that is over can no longer be closed, so it lets go of its tools' receipts. What closing
@@ -1001,6 +1040,7 @@ export class TaskInputResolver {
 
   reviewPolicyFacts(attemptId: string): {
     review?: { inputId: string };
+    authorAgentId?: string;
     authorIdentity?: EffectiveExecutionIdentity;
     authorReportedModelId?: string;
   } {
@@ -1012,23 +1052,24 @@ export class TaskInputResolver {
       candidate.inputId === review.inputId && candidate.kind === 'upstreamArtifact');
     if (!input) {
       const target = attempt.reviewTarget;
-      let authorReportedModelId: string | undefined;
+      let author: WorkspaceReviewAuthor | undefined;
       try {
-        if (target && !reviewTargetChange(target)) authorReportedModelId = this.workspaceAuthor?.(attempt.workspacePathBase, targetKey(target.physicalPath), target.contentDigest);
+        if (target && !reviewTargetChange(target)) author = this.workspaceAuthor?.(attempt.workspacePathBase, targetKey(target.physicalPath), target.contentDigest);
       } catch { /* Missing/corrupt author evidence remains unknown, never an earlier author. */ }
-      return { review: { ...review }, ...(authorReportedModelId ? { authorReportedModelId } : {}) };
+      return { review: { ...review }, authorAgentId: author?.agentId, authorReportedModelId: author?.reportedModelId };
     }
     return {
       review: { ...review },
+      authorAgentId: this.artifacts.get(input.artifactId)?.producerAgentId,
       ...(this.artifactAuthorIdentities.get(input.artifactId)
         ? { authorIdentity: this.artifactAuthorIdentities.get(input.artifactId)! }
         : {}),
     };
   }
 
-  recordReviewAdmission(attemptId: string, decision: ReviewPolicyPreflightDecision): void {
+  recordReviewAdmission(attemptId: string, decision: ReviewPolicyPreflightDecision, authorAgentId?: string): void {
     if (!this.attempts.has(attemptId) || !decision.allowed) return;
-    this.reviewAdmissions.set(attemptId, { decision });
+    this.reviewAdmissions.set(attemptId, { decision, authorAgentId });
     const attempt = this.attempts.get(attemptId)!;
     attempt.card = deepFreeze({ ...attempt.card, reviewPolicyNotice: decision.code === 'allowed-author-unknown' ? decision.reason : undefined });
   }
@@ -1194,7 +1235,7 @@ export class TaskInputResolver {
   }
 
   private reviewCapture(attempt: LiveTaskAttempt, checked: CheckedReviewSubmission, rechecks?: ReviewRecheckV1[], evidence?: ReviewEvidenceState): ReviewReportCapture {
-    const admission = this.reviewAdmissions.get(attempt.card.attemptId)!.decision;
+    const { decision: admission, authorAgentId } = this.reviewAdmissions.get(attempt.card.attemptId)!;
     const target = attempt.reviewTarget;
     return {
       ...(checked.schemaVersion === 2 ? { evidenceVersion: 2, evidenceSnapshot: structuredClone(evidence) } : {}),
@@ -1202,6 +1243,7 @@ export class TaskInputResolver {
       review: {
         attemptId: attempt.card.attemptId,
         reviewerAgentId: attempt.card.agentId,
+        ...(authorAgentId ? { authorAgentId } : {}),
         admission: { policyId: admission.policyId, code: admission.code },
         ...(target ? { target: { inputId: target.inputId, lexicalPath: target.lexicalPath, contentDigest: target.contentDigest,
           capturedAt: target.capturedAt, key: targetKey(target.physicalPath) } } : {}),
@@ -1260,6 +1302,48 @@ export class TaskInputResolver {
       return samePhysicalPath(changed, target.lexicalPath) || samePhysicalPath(changed, target.physicalPath);
     });
     return { inputId: target.inputId, detail, changedByTeammate };
+  }
+
+  private documentReadObserver?: (handle: string, evidence: TaskDocumentEvidence) => void;
+
+  observeDocumentReads(observer: (handle: string, evidence: TaskDocumentEvidence) => void): void {
+    this.documentReadObserver = observer;
+  }
+
+  taskDocumentReads(attemptId: string, agentId: string): TaskDocumentReads | undefined {
+    const attempt = this.attempts.get(attemptId);
+    if (!attempt || attempt.coordinatorId === agentId || !this.isAttemptLive(attemptId, agentId)
+      || !taskDocumentInputs(attempt.card).length) return undefined;
+    return attempt.documentReads ??= new TaskDocumentReads(() => {
+      const evidence = attempt.handle && this.taskDocumentEvidence(attemptId, '');
+      if (attempt.handle && evidence) this.documentReadObserver?.(attempt.handle, evidence);
+    });
+  }
+
+  describeTaskDocumentRoute(card: TaskAttemptCard | undefined, tool?: string, fallback?: string): string | undefined {
+    const reads = card && this.taskDocumentReads(card.attemptId, card.agentId);
+    return taskDocumentGuidance(card, tool, fallback, inputId => reads?.unavailable(inputId, 'Could not read'));
+  }
+
+  taskDocumentEvidence(attemptId: string, reply: string): TaskDocumentEvidence | undefined {
+    const attempt = this.attempts.get(attemptId);
+    return attempt && attempt.coordinatorId !== attempt.card.agentId
+      ? (attempt.documentReads ?? new TaskDocumentReads()).evidence(attempt.card, reply) : undefined;
+  }
+
+  taskDocumentSnapshot(attemptId: string, agentId: string, inputId: string): TaskDocumentSnapshot | undefined {
+    const attempt = this.attempts.get(attemptId);
+    if (!attempt || !this.isAttemptLive(attemptId, agentId)) return undefined;
+    return attempt.documentSnapshots.get(inputId);
+  }
+
+  taskDocumentGrant(attemptId: string, agentId: string, inputId: unknown): InputGrant | undefined {
+    const attempt = this.attempts.get(attemptId);
+    if (!attempt || !this.isAttemptLive(attemptId, agentId)) return undefined;
+    const grant = taskDocumentInputs(attempt.card).find(input => input.inputId === inputId);
+    if (!grant || grant.resolvedContentAssetId) return grant;
+    const sourceRef = attempt.workspaceLexicalPaths.get(grant.inputId);
+    return sourceRef ? { ...grant, sourceRef } : undefined;
   }
 
   isAttemptLive(attemptId: string, agentId?: string): boolean {
@@ -1452,13 +1536,15 @@ export class TaskInputResolver {
   requiredInputReadSummary(attemptId: string): RequiredInputReadSummary | undefined {
     const attempt = this.attempts.get(attemptId);
     if (!attempt) return undefined;
+    const documentInputs = this.taskDocumentEvidence(attemptId, '')?.inputs;
     const requiredIds = new Set(attempt.card.contract.inputs
       .filter((input) => input.required)
       .map((input) => input.inputId));
     let requiredInputReadNotObservedCount = 0;
     for (const inputId of requiredIds) {
       const grant = attempt.card.grants.find((candidate) => candidate.inputId === inputId);
-      if (!grant?.readAt) requiredInputReadNotObservedCount++;
+      const document = documentInputs?.find(input => input.inputId === inputId);
+      if (document ? document.status !== 'Read' && document.status !== 'Partly read' : !grant?.readAt) requiredInputReadNotObservedCount++;
     }
     return { requiredInputCount: requiredIds.size, requiredInputReadNotObservedCount };
   }
@@ -2427,10 +2513,12 @@ function snapshotRefusal(inputId: string, reason: Exclude<RegularFileRead, { sta
  * bytes were decoded as UTF-8 whatever they were, so a Word input reached the teammate as its ZIP bytes and it could
  * not read the contract (smoke of 81f50826).
  */
-async function snapshotText(bytes: Buffer): Promise<string | undefined> {
-  if (!sniffContent(bytes).binary) return bytes.toString('utf8');
-  const extracted = await extractWorkspaceDocument(bytes);
-  return extracted.text;
+async function snapshotText(bytes: Buffer, taskDocumentView: boolean): ReturnType<typeof extractWorkspaceDocument> {
+  if (!sniffContent(bytes).binary) {
+    const text = bytes.toString('utf8');
+    return { text, ...(taskDocumentView ? { documentText: text } : {}) };
+  }
+  return extractWorkspaceDocument(bytes, { taskDocumentView });
 }
 
 function snapshotNotText(inputId: string): string {

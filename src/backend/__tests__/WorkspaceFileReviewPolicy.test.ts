@@ -21,7 +21,7 @@ it('reviews actual PM and worker binary commits by last current-byte writer, nev
   const sources = await admitUserTurn(h.assets, pngs.map((png, index) => attachment(`source-${index}.png`, 'image/png', 'image', png)));
   const ids = attachmentIds(sources); const tools = [h.tools('pm', sources), h.tools('worker', sources)];
   const resolver = new TaskInputResolver(h.assets, h.root);
-  resolver.setWorkspaceAuthorLookup((root, key, digest) => ledger.fileCommits.author(root, key, digest)?.reportedModelId);
+  resolver.setWorkspaceAuthorLookup((root, key, digest) => ledger.fileCommits.currentWriter(root, key, digest));
   const strict = { version: 1 as const, requireDifferentReportedModelForArtifactReview: true };
   const recommended = { version: 2 as const, reviewMode: 'different-when-author-known' as const, requireDifferentReportedModelForArtifactReview: true };
   const reviewer = createEffectiveExecutionIdentity('chat-pm', 'review-route', 3);
@@ -45,18 +45,20 @@ it('reviews actual PM and worker binary commits by last current-byte writer, nev
   };
   try {
     await save(0, 0); const pm = await facts();
-    expect(pm.authorReportedModelId).toBe('chat-pm'); expect(pm.authorIdentity).toBeUndefined();
+    expect(pm).toMatchObject({ authorAgentId: 'pm', authorReportedModelId: 'chat-pm' });
+    expect(pm.authorIdentity).toBeUndefined();
     expect(evaluateReviewPolicy({ ...pm, policy: strict, reviewerIdentity: reviewer }).code).toBe('refused-same-reported-model');
     await save(1, 1); const worker = await facts();
-    expect(worker.authorReportedModelId).toBe('chat-worker');
+    expect(worker).toMatchObject({ authorAgentId: 'worker', authorReportedModelId: 'chat-worker' });
     const different = evaluateReviewPolicy({ ...worker, policy: strict, reviewerIdentity: reviewer });
     expect(different.code).toBe('allowed-different-reported-model'); expect(different.comparison).toBeUndefined();
     // A later real write restores earlier bytes but has no reported identity: do not reuse the old PM author.
     models.delete('pm'); await save(0, 0); const unknown = await facts();
+    expect(unknown.authorAgentId).toBe('pm');
     expect(unknown.authorReportedModelId).toBeUndefined();
     expect(evaluateReviewPolicy({ ...unknown, policy: strict, reviewerIdentity: reviewer }).allowed).toBe(false);
     expect(evaluateReviewPolicy({ ...unknown, policy: recommended, reviewerIdentity: reviewer }).code).toBe('allowed-author-unknown');
     await writeFile(join(h.root, 'reviewed.png'), solidScreenshotPng(3, 1));
-    expect((await facts()).authorReportedModelId).toBeUndefined();
+    expect((await facts()).authorAgentId).toBeUndefined();
   } finally { for (const tool of tools) tool.retire(); await h.assets.dispose(); }
 });

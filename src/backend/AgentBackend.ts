@@ -104,6 +104,8 @@ export type BackendEvent =
    */
   | { kind: 'tool_result'; callId: string; name: string; outcome: ToolResultFact; summary: string; detail?: string; diff?: string;
       claudeObservation?: ClaudeToolObservation | null;
+      /** Assigned by the workspace router after a successful host execution. */
+      hostWorkCategory?: import('./HostToolNames').HostWorkCategory;
       retainedOutput?: string;
       documentWrite?: import('../content/document/DocumentWrite').DocumentWriteFact;
       presentationWrite?: import('../office/PresentationContracts').PresentationWriteFact;
@@ -298,6 +300,7 @@ export interface TurnVerbatim {
 
 /** Evidence gathered by the host while an agent turn ran, never supplied by the model itself. */
 export interface DelegationTurnEvidence {
+  documentReads?: import('./TaskDocumentRead').TaskDocumentEvidence;
   /** The agent invoked at least one framework-visible tool during the turn. */
   hadToolActions: boolean;
   /** Paths reported by successful CheckpointRecorder writes during the turn. */
@@ -580,6 +583,7 @@ export interface BackendStopOutcome {
 /** Who asked for a backend start; CLI backends pin their program by it, the others ignore it. */
 export interface BackendStartLaunch {
   pin: PinMode;
+  taskAttempt?: TaskAttemptCard;
 }
 
 /**

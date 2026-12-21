@@ -11,10 +11,16 @@ import { SessionInfo } from '../types';
 import { csp, esc, escAttr, nonce } from './webviewSecurity';
 import { toConsoleRows } from './parallelConsoleModel';
 import { DELEGATION_STALLED_AFTER_MS, DelegationAgentState } from './orchestrationProgress';
+import type { EvidenceLine } from '../observability/DelegationEvidencePresentation';
+
+function teamEvidenceLine(line: EvidenceLine): string {
+  return `<span class="team-evidence evidence-${line.tone}" title="${escAttr(line.hover)}">${esc(line.text)}</span>`;
+}
 
 /** A settled delegate's result label (Done, Coordinator accepted, …) shows this long, then the row returns to its session state. */
 export const RECENT_DELEGATION_STATUS_MS = 120_000;
 import { renderAgentIcon } from './agentIcon';
+import { importedPermissionsNeedingReview } from '../state/TeamRosterRestore';
 import { Checkpoint } from '../backend/Checkpoints';
 import { ChangedFileSummary, groupChangedFilesByAgent } from './checkpointSummary';
 import { promptTemplateStatus } from '../roles/PromptTemplateState';
@@ -122,6 +128,16 @@ export class TeamViewProvider implements vscode.WebviewViewProvider {
       if (msg && typeof msg === 'object' && msg.command === 'reorderAgents') {
         if (Object.keys(msg).some(key => !['command', 'agentIds', 'revision'].includes(key))) { this.refresh(); return; }
         void this.rosterOrder.reorder(msg.agentIds, msg.revision); return;
+      }
+      if (msg?.command === 'reviewImportedPermissions') {
+        const id = typeof msg.agentId === 'string' ? msg.agentId : undefined;
+        const binding = id ? this.sessionManager.getAll().find(session => session.config.id === id)?.config.importedTeamMember : undefined;
+        if (!binding || msg.reviewToken !== binding.generation + ':' + binding.source) {
+          void showResultNotice('warning', 'This agent or its permissions changed. Open the current review from Team.');
+          return;
+        }
+        void vscode.commands.executeCommand('unode.openAgentBuilder', { agentId: id, focus: 'tools', reviewToken: msg.reviewToken });
+        return;
       }
       if (!isTeamMessage(msg, this.sessionManager.getAll().map((s) => s.config.id))) {
         return;
@@ -309,6 +325,16 @@ export class TeamViewProvider implements vscode.WebviewViewProvider {
       : '';
     const managers = sessions.filter(session => session.config.role === 'pm');
     const mainContactId = managers.length === 1 ? managers[0].config.id : undefined;
+    const coordinatorId = this.sessionManager.coordinatorId?.() ?? mainContactId;
+    const reviewLabels = { execute: 'Run commands', write: 'Write files', delegate: 'Delegate tasks' };
+    const permissionReviews = sessions.map(({ config }) => {
+      const rights = importedPermissionsNeedingReview(config, config.id === coordinatorId).map(tool => reviewLabels[tool]);
+      if (!rights.length) return '';
+      const summary = rights.length === 1 ? rights[0] + ' is' : rights.join(', ') + ' are';
+      const binding = config.importedTeamMember!;
+      return `<div class="imported-permissions"><p>${esc(config.name)}: ${esc(summary)} off on this computer.</p>
+        <button type="button" data-command="reviewImportedPermissions" data-agent-id="${escAttr(config.id)}" data-review-token="${escAttr(binding.generation + ':' + binding.source)}">Review permissions</button></div>`;
+    }).join('');
     const agentCards = sessions.length === 0
       ? this._renderEmptyState()
       : sessions.map((s) => compact
@@ -375,6 +401,9 @@ export class TeamViewProvider implements vscode.WebviewViewProvider {
       transition: border-color 0.2s;
     }
     .agent-card:hover { border-color: var(--vscode-focusBorder); }
+    .imported-permissions { padding: 8px 10px; margin: 6px 0; border-left: 2px solid var(--vscode-editorWarning-foreground); }
+    .imported-permissions p { margin: 0 0 6px; }
+    .team-file-limits { padding: 4px 8px; color: var(--vscode-descriptionForeground); }
     .roster-moving { outline: 2px solid var(--vscode-focusBorder); opacity: .8; }
     .roster-dragging { user-select: none; cursor: grabbing; }
     .roster-drop-before { border-top: 2px solid var(--vscode-focusBorder); }
@@ -517,6 +546,11 @@ export class TeamViewProvider implements vscode.WebviewViewProvider {
     .status-replied-not-verified { background: #ffc10722; color: #b58100; }
     .status-no-evidence { background: #dc354522; color: #dc3545; }
     .status-delegation-timed-out, .status-consent-timed-out { background: #dc354522; color: #dc3545; }
+    .team-evidence { display: block; white-space: normal; }
+    .team-evidence.evidence-neutral, .status-evidence-neutral { color: var(--vscode-descriptionForeground); }
+    .team-evidence.evidence-caution, .status-evidence-caution { color: var(--vscode-charts-yellow, #d29922); }
+    .team-evidence.evidence-negative { color: var(--vscode-errorForeground, #f85149); }
+    .team-evidence.evidence-positive { color: var(--vscode-charts-green, #3fb950); }
     .status-coordinator-accepted { background: #28a74522; color: #28a745; }
     .status-coordinator-rejected, .status-human-intervention-required { background: #dc354522; color: #dc3545; }
     .status-blocked, .status-interrupted, .status-stop-unconfirmed { background: #dc354522; color: #dc3545; }
@@ -541,6 +575,9 @@ export class TeamViewProvider implements vscode.WebviewViewProvider {
     .status-replied-not-verified .status-dot { background: #ffc107; }
     .status-no-evidence .status-dot { background: #dc3545; }
     .status-delegation-timed-out .status-dot, .status-consent-timed-out .status-dot { background: #dc3545; }
+    .status-evidence-neutral .status-dot { background: var(--vscode-descriptionForeground); }
+    .status-evidence-caution .status-dot { background: var(--vscode-charts-yellow, #d29922); }
+    .compact-card.inputs-caution .status-dot { box-shadow: 0 0 0 2px var(--vscode-charts-yellow, #d29922); }
     .status-coordinator-accepted .status-dot { background: #28a745; }
     .status-coordinator-rejected .status-dot, .status-human-intervention-required .status-dot { background: #dc3545; }
     .status-blocked .status-dot, .status-interrupted .status-dot, .status-stop-unconfirmed .status-dot { background: #dc3545; }
@@ -712,11 +749,12 @@ export class TeamViewProvider implements vscode.WebviewViewProvider {
   ${sessions.length > 0 ? '<div class="sidebar-section-title">Sessions</div>' : ''}
   <div id="team-container" class="${compact ? 'compact-grid' : ''}">
     ${spendBadge}
+    ${permissionReviews}
     ${agentCards}
   </div>
   ${showStatusKey ? `<details class="status-legend">
     <summary>Status key</summary>
-    <ul><li>Working (…)</li><li>Delegating (↗)</li><li>Done (✓)</li><li>Task checks passed (V)</li><li>Coordinator accepted (✓)</li><li>Coordinator changed the result to Rejected (!)</li><li>Your decision needed (!)</li><li>Replied, not verified (↩)</li><li>No evidence (!)</li><li>Delivery hasn’t been checked (•)</li><li>Cancelled (■)</li><li>Blocked (×)</li><li>Idle (○)</li><li>Stopped (■)</li><li>Starting / stopping (…)</li><li>Network approval needed (🔒)</li><li>Denied — timed out (⌛)</li></ul>
+    <ul><li>Working (…)</li><li>Delegating (↗)</li><li>Done (✓)</li><li>Task checks passed (V)</li><li>No automatic check applies (—)</li><li>Check failed (!)</li><li>Review (•)</li><li>Coordinator accepted (✓)</li><li>Coordinator changed the result to Rejected (!)</li><li>Your decision needed (!)</li><li>Replied, not verified (↩)</li><li>No evidence (!)</li><li>Delivery hasn’t been checked (•)</li><li>Cancelled (■)</li><li>Blocked (×)</li><li>Idle (○)</li><li>Stopped (■)</li><li>Starting / stopping (…)</li><li>Network approval needed (🔒)</li><li>Denied — timed out (⌛)</li></ul>
   </details>` : ''}
   <div id="roster-order-status" class="roster-order-status" role="status" aria-live="polite" aria-atomic="true"></div>
   <script nonce="${scriptNonce}">
@@ -761,7 +799,8 @@ export class TeamViewProvider implements vscode.WebviewViewProvider {
       const button = event.target.closest('[data-command]');
       if (!button) return;
       const checkpointId = button.dataset.checkpointId ? Number(button.dataset.checkpointId) : undefined;
-      vscode.postMessage({ command: button.dataset.command, agentId: button.dataset.agentId, checkpointId });
+      vscode.postMessage({ command: button.dataset.command, agentId: button.dataset.agentId, checkpointId,
+        ...(button.dataset.reviewToken ? { reviewToken: button.dataset.reviewToken } : {}) });
     });
 
     // A double-click is an explicit request to work with this member, so it opens the Workbench even
@@ -797,7 +836,9 @@ export class TeamViewProvider implements vscode.WebviewViewProvider {
       case 'delegating': return '↗';
       case 'done': return '✓';
       case 'partial': return '◐';
-      case 'verified': return '✓';
+      case 'verified': return 'V';
+      case 'evidence-neutral':
+      case 'evidence-caution': return '•';
       case 'no-applicable-sensor': return '—';
       case 'verification-failed': return '!';
       case 'tool-activity-recorded': return '•';
@@ -822,7 +863,21 @@ export class TeamViewProvider implements vscode.WebviewViewProvider {
     }
   }
 
-  private _statusView(session: SessionInfo): { key: string; label: string; detail?: string; decision?: true } {
+  private _statusView(session: SessionInfo) {
+    const status = this._baseStatusView(session);
+    const delegated = this.delegationStates.get(session.config.id);
+    if (!delegated || !isRecent(delegated.updatedAt, RECENT_DELEGATION_STATUS_MS)
+      || ['consent-required', 'stop-unconfirmed', 'starting', 'stopping', 'queued', 'delegating'].includes(status.key)
+      || (status.key === 'working' && delegated.status !== 'working')) return status;
+    const evidence = delegated.evidenceHeadline;
+    const inputs = delegated.inputHeadline;
+    if (!evidence) return { ...status, inputs };
+    const key = evidence.text === 'No automatic check applies' ? 'no-applicable-sensor' : evidence.tone === 'negative' ? 'verification-failed'
+      : evidence.tone === 'positive' ? 'verified' : `evidence-${evidence.tone}`;
+    return { ...status, key, label: evidence.text, evidence, inputs };
+  }
+
+  private _baseStatusView(session: SessionInfo): { key: string; label: string; detail?: string; decision?: true; evidence?: EvidenceLine; inputs?: EvidenceLine } {
     if (session.pendingStart) return { key: 'queued', label: 'Queued' };
     const attention = this.approvalAttentionForAgent(session.config.id);
     if (attention?.state === 'waiting') {
@@ -960,7 +1015,7 @@ export class TeamViewProvider implements vscode.WebviewViewProvider {
     if (delegated?.status === 'no-applicable-sensor' && isRecent(delegated.updatedAt, RECENT_DELEGATION_STATUS_MS)) {
       return {
         key: 'no-applicable-sensor',
-        label: 'No applicable check',
+        label: 'No automatic check applies',
         detail: delegated.task ? `No automatic check applied on “${delegated.task}” for ${delegated.coordinatorName}.` : `No automatic check applied for ${delegated.coordinatorName}.`,
       };
     }
@@ -1079,6 +1134,13 @@ export class TeamViewProvider implements vscode.WebviewViewProvider {
     ].filter((label): label is string => label !== undefined);
   }
 
+  private _renderTeamFileLimits(session: SessionInfo): string {
+    if (session.status !== 'running' || !session.teamFileLimitsPending) return '';
+    return `<div class="team-file-limits">New team-file limits apply from this agent's next turn.
+      <button type="button" data-command="stopAgent" data-agent-id="${escAttr(session.config.id)}"
+        title="Ends the current turn now. The next turn uses the new limits.">Stop now</button></div>`;
+  }
+
   /** Compact chip: just the agent's icon + a status-colored dot; click starts work with that agent.
    *  Name/role/status live in the tooltip. Frees vertical space for New Task. */
   private _renderCompactCard(session: SessionInfo, mainContact = false): string {
@@ -1088,16 +1150,20 @@ export class TeamViewProvider implements vscode.WebviewViewProvider {
     const row = toConsoleRows([session])[0];
     const meta = [row?.contextLabel, row?.costLabel, row?.turnsLabel].filter(Boolean).join(' · ');
     const media = this.mediaOverrideLabels(config);
-    const tip = `${config.name} - ${config.role}${mainContact ? ' - Your main contact' : ''} - ${status.label}${status.detail ? ` - ${status.detail}` : ''}${meta ? ` - ${meta}` : ''}${media.length ? ` - ${media.join(' - ')}` : ''}`;
-    return /* html */`
-      <button class="compact-card status-${status.key}" data-command="${status.key === 'consent-required' ? 'focusApproval' : 'chatAgent'}" data-agent-id="${id}"
-              aria-label="${escAttr(`${config.name}, ${config.role}, ${status.label}${status.detail ? `, ${status.detail}` : ''}${mainContact ? ', Your main contact' : ''}`)}"
+    const inputText = status.inputs ? `, ${status.inputs.text}` : '';
+    const tip = [config.name, config.role, mainContact ? 'Your main contact' : undefined, status.label, status.evidence?.hover,
+      status.inputs?.text, status.inputs?.hover, status.detail, meta, ...media].filter(Boolean).join(' - ');
+    const limits = this._renderTeamFileLimits(session);
+    const card = /* html */`
+      <button class="compact-card status-${status.key}${status.inputs?.tone === 'caution' ? ' inputs-caution' : ''}" data-command="${status.key === 'consent-required' ? 'focusApproval' : 'chatAgent'}" data-agent-id="${id}"
+              aria-label="${escAttr(`${config.name}, ${config.role}, ${status.label}${inputText}${status.detail ? `, ${status.detail}` : ''}${mainContact ? ', Your main contact' : ''}`)}"
               title="${escAttr(tip)}">
         ${renderAgentIcon(config.icon, 'compact-icon', 'RC')}
         <span class="status-dot"></span>
         <span class="status-marker status-${status.key}" aria-hidden="true">${this._statusMarker(status.key)}</span>
         ${status.key === 'consent-required' ? `<span class="approval-lock" aria-label="${status.decision ? 'Decision needed' : 'Network approval needed'}">🔐</span>` : ''}
       </button>`;
+    return limits ? `<div>${card}${limits}</div>` : card;
   }
 
   /** UX3 roster row: one line of navigation + status. The member's full detail (model, provider,
@@ -1151,7 +1217,7 @@ export class TeamViewProvider implements vscode.WebviewViewProvider {
     const metaStrip = `<span class="member-meta" role="group" aria-label="${effort ? 'Provider, role, status and reasoning effort' : 'Provider, role and status'}">`
       + `<span class="meta-cell meta-clip" title="${escAttr(providerTitle)}">Provider: ${esc(providerName)}</span>`
       + `<span class="meta-cell meta-clip" title="${escAttr(`Role: ${config.role}`)}">Role: ${esc(config.role)}</span>`
-      + `<span class="meta-cell">Status: ${this._stateEmoji(status.key)} ${esc(status.label)}</span>`
+      + `<span class="meta-cell"${status.evidence ? ` title="${escAttr(status.evidence.hover)}"` : ''}>Status: ${this._stateEmoji(status.key)} ${esc(status.label)}</span>`
       + (effort
         ? `<span class="meta-cell" title="${escAttr(`Reasoning effort: ${effort.label}. ${effort.basis}`)}" aria-label="${escAttr(`Reasoning effort: ${effort.label}`)}">Reasoning: ${esc(effort.label)}</span>`
         : '')
@@ -1162,7 +1228,7 @@ export class TeamViewProvider implements vscode.WebviewViewProvider {
         <div class="session-row">
           <div class="session-open" role="button" tabindex="0" data-command="${command}" data-agent-id="${id}"
                   aria-keyshortcuts="Alt+ArrowUp Alt+ArrowDown" aria-description="Drag to reorder, or press Alt+Up or Alt+Down."
-                  aria-label="${escAttr(`${config.name}, ${status.label}, ${responsibility}${mainContact ? ', Your main contact' : ''}`)}"
+                  aria-label="${escAttr(`${config.name}, ${status.label}${status.inputs ? `, ${status.inputs.text}` : ''}, ${responsibility}${mainContact ? ', Your main contact' : ''}`)}"
                   title="${escAttr(`${config.name} — ${status.label}${status.detail ? ` — ${status.detail}` : ''} — ${isWaiting ? (status.decision ? 'open the decision in Chat' : 'open the inline approval') : `open in the Workbench (${providerName})`}`)}">
             <span class="session-avatar">
               ${renderAgentIcon(config.icon, 'agent-icon', 'RC')}
@@ -1172,6 +1238,8 @@ export class TeamViewProvider implements vscode.WebviewViewProvider {
             <span class="session-main">
               <span class="session-name">${esc(config.name)}</span>
               <span class="session-task">${esc(mainContact && !activity ? 'Your main contact' : responsibility)}</span>
+              ${status.evidence ? teamEvidenceLine(status.evidence) : ''}
+              ${status.inputs ? teamEvidenceLine(status.inputs) : ''}
             </span>
           </div>
           <span class="session-trail">
@@ -1181,11 +1249,13 @@ export class TeamViewProvider implements vscode.WebviewViewProvider {
           <button class="session-expand" type="button" data-expand aria-expanded="false"
                   title="Details — model, provider, cost, turns, skills" aria-label="Details for ${escAttr(config.name)}">▾</button>
         </div>
+        ${this._renderTeamFileLimits(session)}
         <div class="session-detail">
           <div class="agent-details">
             <span class="model-line">Model: ${esc(config.model)}${this._smartBadge(config)} ${metricsHtml}</span>
             ${media.map(label => `<span>${esc(label)}</span>`).join('')}
             ${metaStrip}
+            ${status.inputs ? teamEvidenceLine(status.inputs) : ''}
             ${status.detail ? `<span class="status-detail">${esc(status.detail)}</span>` : ''}
             ${commandNarrowing ? `<span>${esc(commandNarrowing)}</span>` : ''}
           </div>
@@ -1221,6 +1291,8 @@ export class TeamViewProvider implements vscode.WebviewViewProvider {
       case 'done': return '✓';
       case 'partial': return '◐';
       case 'verified': return 'V';
+      case 'evidence-neutral':
+      case 'evidence-caution': return '•';
       case 'no-applicable-sensor': return '—';
       case 'verification-failed': return '!';
       case 'tool-activity-recorded': return '•';

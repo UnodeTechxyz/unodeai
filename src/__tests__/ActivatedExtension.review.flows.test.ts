@@ -23,6 +23,8 @@ import { RootScopedWorkspaceState } from '../state/RootScopedWorkspaceState';
 import { buildPortableRunEvidence } from '../observability/PortableRunEvidence';
 import { isReviewSetV1, type ReviewSetV1 } from '../backend/ReviewFindings';
 import { projectReviewLoop } from '../observability/ReviewLoopProjection';
+import { OrchestrationProgressTracker } from '../views/orchestrationProgress';
+import type { WebviewElement } from '../views/__tests__/support/webviewBoot';
 import {
   scripts, requests, latestUser, lastToolResult, replies, installActivatedExtension, pumpWhile, workspace, context,
   storedStateQuiet, type chatScreen, type ModelRequest, type ModelAnswer,
@@ -31,7 +33,6 @@ import {
 vi.setConfig({ testTimeout: 60_000, hookTimeout: 60_000 });
 
 // The window's private storage is a file URI here, so the result bodies are saved as in a real window.
-(context.storageUri as { scheme?: string }).scheme = 'file';
 
 let screen: ReturnType<typeof chatScreen>;
 let chatProvider: any;
@@ -70,6 +71,145 @@ const reviewContract = (file: string) => ({
   required_capabilities: { version: 1, capabilities: ['read'] }, execution_strategy: 'delegate-required' });
 
 const handleIn = (text: string | undefined) => /Handle: ([^\s.]+)/.exec(text ?? '')?.[1];
+
+it('shows review findings, participation and required inputs for a read-only review with no automatic check', async () => {
+  const files = ['headline.md', 'reference.md', 'baseline.md'];
+  for (const file of files) fs.writeFileSync(path.join(workspace, file), 'Review fixture\n');
+  const base = reviewContract(files[0]);
+  const contract = {
+    ...base,
+    inputs: [base.inputs[0], ...files.slice(1).map((file, index) => ({
+      ...base.inputs[0], input_id: `reference${index}`, path: file,
+    }))],
+    verification_plan: { sensors: [], none_applies: 'report-no-applicable-sensor' },
+  };
+  let handle: string | undefined;
+  let result = '';
+  let dispatched = false;
+  let recheckHandle: string | undefined;
+  let recheckResult = '';
+  let recheckDispatched = false;
+  scripts.set('writer-model', (request) => {
+    const done = toolResultsOf(request);
+    if (latestUser(request).includes('Recheck the headline fixture')) {
+      if (done < 3) return { calls: [{ name: 'read_file', args: { path: files[done], line_numbers: true } }] };
+      if (done === 3) return { calls: [{ name: 'close_assignment', args: { review_evidence: {
+        schemaVersion: 1, coverage: 'complete', searches: [], findings: [], rechecks: [{
+          finding: `${handle}#F1`, status: 'resolved', citations: [{ readReceiptId: 'R1', path: files[0], startLine: 1, endLine: 1 }],
+        }],
+      } } }] };
+      return { text: 'Recheck delivered.' };
+    }
+    if (done < 2) return { calls: [{ name: 'read_file', args: { path: files[done], line_numbers: true } }] };
+    if (done === 2) return { calls: [{ name: 'close_assignment', args: { review_evidence: {
+      schemaVersion: 1, coverage: 'partial', searches: [], findings: Array.from({ length: 6 }, (_, index) => ({
+        classification: index < 5 ? 'observed' : 'inferred', statement: `Fixture finding ${index + 1}.`,
+        citations: index < 5 ? [{ readReceiptId: 'R1', path: files[0], startLine: 1, endLine: 1 }] : [],
+      })),
+    } } }] };
+    return { text: 'Review delivered.' };
+  });
+  scripts.set('pm-model', (request) => {
+    handle ??= handleIn(lastToolResult(request));
+    const user = latestUser(request);
+    if (recheckDispatched) recheckHandle ??= handleIn(lastToolResult(request));
+    if (recheckHandle && user.includes('Async delegation result') && user.includes(recheckHandle)) {
+      recheckResult = user;
+      return { text: 'Headline recheck delivered.' };
+    }
+    if (handle && user.includes('Async delegation result') && user.includes(handle)) {
+      result = user;
+      return { text: 'Headline review delivered.' };
+    }
+    if (user === 'Recheck the headline fixture.' && !recheckDispatched) {
+      recheckDispatched = true;
+      return { calls: [{ name: 'dispatch_task', args: { agent: 'writer', instruction: 'Recheck the headline fixture.',
+        contract: { ...contract, review: { input_id: 'target', recheck: [`${handle}#F1`] } } } }] };
+    }
+    if (dispatched) return { text: 'Writer is reviewing the inputs.' };
+    if (!lastToolResult(request)) return { calls: [{ name: 'read_file', args: { path: files[0] } }] };
+    dispatched = true;
+    return { calls: [{ name: 'dispatch_task', args: { agent: 'writer', instruction: 'Review the headline fixture.', contract } }] };
+  });
+  await screen.select('pm');
+  await screen.send('Review the headline fixture.');
+  await pumpWhile(() => !result, screen.pump, { deadlineMs: 40_000 });
+  expect(result).toContain('verification plan result: no-applicable-sensor.');
+  expect(result).toContain('[required input receipts] declared 3; read receipt not observed 1.');
+  expect(result).toContain('6 findings: 5 observed (5 cited)');
+  await screen.pump();
+  expect(screen.transcript()).toContain('Review \u00b7 6 findings, 5 with citations');
+  expect(screen.transcript()).toContain('Required inputs read: 2 of 3');
+
+  const mount = (key: string) => {
+    const provider = host.views.get(key) as { resolveWebviewView(view: unknown): void };
+    const disposable = () => ({ dispose() {} });
+    const view = { visible: true, webview: { cspSource: 'test:', html: '', onDidReceiveMessage: disposable, postMessage: vi.fn() },
+      onDidChangeVisibility: disposable, onDidDispose: disposable };
+    provider.resolveWebviewView(view);
+    return view.webview;
+  };
+  const activity = mount('unode.activityPanel');
+  const team = mount('unode.teamPanel');
+  for (const surface of [activity, team]) {
+    expect(surface.html).toContain('Review \u00b7 6 findings, 5 with citations');
+    expect(surface.html).toContain('Required inputs read: 2 of 3');
+  }
+
+  const page = screen.page();
+  const descendants = (root: WebviewElement | undefined): WebviewElement[] => root
+    ? [root, ...((root.children as WebviewElement[] | undefined) ?? []).flatMap(descendants)] : [];
+  const nodes = () => descendants(page.elements.get('transcript'));
+  const row = nodes().find((node) => node.id === `delegation-attempt-${handle}`);
+  const details = descendants(row).find((node) => node.className === 'delegation-scope'
+    && descendants(node).some((child) => child.textContent === 'Show details'));
+  const showDetails = descendants(details).find((node) => node.textContent === 'Show details');
+  expect(showDetails).toBeDefined();
+  // The disclosure is native HTML. The synthetic webview checks the control and its contained facts.
+  expect(descendants(details).map((node) => node.textContent).join(' '))
+    .toContain('No automatic check applies');
+  const report = vi.fn();
+  host.overrides['vscode.workspace.openTextDocument'] = report;
+  try {
+    const outcome = nodes().find((node) => node.className === 'job-outcome'
+      && descendants(node).some((child) => child.textContent === 'Review \u00b7 6 findings, 5 with citations'));
+    expect(outcome).toBeDefined();
+    const card = (projectedRows(chatProvider) as any[]).find((item) => item.kind === 'jobOutcome'
+      && item.view.headline.some((segment: any) => segment.text === 'Review \u00b7 6 findings, 5 with citations'));
+    expect(card?.view.headline.slice(1, 3)).toMatchObject([
+      { text: 'Review \u00b7 6 findings, 5 with citations' },
+      { text: '2 agents worked on this', tone: 'purple' },
+    ]);
+    expect(card?.view.sections.find((section: any) => section.title === 'Outcome')?.rows.slice(2, 4)).toMatchObject([
+      { label: 'Review', value: 'Review \u00b7 6 findings, 5 with citations' },
+      { label: 'Participation', value: '2 agents worked on this', tone: 'purple' },
+    ]);
+    expect(descendants(outcome).some((node) => node.textContent === '2 agents worked on this')).toBe(true);
+    const open = descendants(outcome).find((node) => node.textContent === 'Open evidence');
+    expect(open).toBeDefined();
+    page.dispatchElementEvent(open!, 'click');
+    await pumpWhile(() => !report.mock.calls.length, screen.pump, { deadlineMs: 10_000 });
+    expect(report).toHaveBeenCalledWith(expect.objectContaining({ content: expect.stringContaining('**Required inputs read: 2 of 3**') }));
+  } finally {
+    delete host.overrides['vscode.workspace.openTextDocument'];
+  }
+
+  await screen.send('Recheck the headline fixture.');
+  await pumpWhile(() => !recheckResult, screen.pump, { deadlineMs: 40_000,
+    detail: () => JSON.stringify({ handle, recheckHandle, replies: replies('pm') }) });
+  expect(recheckResult).toContain('[required input receipts] declared 3; read receipt not observed 0.');
+  const recheckLine = 'Review \u00b7 no findings \u00b7 Recheck: 1 resolved';
+  await pumpWhile(() => !screen.transcript().includes(recheckLine), screen.pump, { deadlineMs: 10_000 });
+  for (const surface of [activity, team]) {
+    expect(surface.html).toContain(recheckLine);
+    expect(surface.html).toContain('Required inputs read: 3 of 3');
+  }
+  const restored = new OrchestrationProgressTracker((id) => id);
+  restored.hydrate((await reloadedLedger()).snapshot());
+  const restoredItems = restored.snapshot().flatMap((summary) => summary.items);
+  expect(restoredItems.find((item) => item.id === handle)?.inputHeadline?.text).toBe('Required inputs read: 2 of 3');
+  expect(restoredItems.find((item) => item.id === recheckHandle)?.evidenceHeadline?.text).toBe(recheckLine);
+});
 /** Tool results since the turn's own message: a teammate's conversation keeps its earlier tasks. */
 const toolResultsOf = (request: ModelRequest) => {
   const lastUser = request.messages.map((message) => message.role).lastIndexOf('user');
@@ -192,6 +332,7 @@ describe('v0.9.106 R1: a review\'s findings are numbered, decided one by one, an
     expect(set.result).toMatchObject({ handle: reviewHandle, revision: 1 });
     expect(set.review.target).toMatchObject({ inputId: 'target' });
     expect(set.review.reviewerAgentId).toBe('writer');
+    expect(set.review.authorAgentId).toBe('dev');
     // Each decision names its finding; nothing else about the findings was decided.
     const ref = (findingId: string) => ({ reviewSetId: set.reviewSetId, findingId });
     expect(review.dispositions.at(-1)).toMatchObject({ disposition: 'accepted', resultRevision: 1,
@@ -523,6 +664,12 @@ describe('v0.9.106 R3: one request from a reproducible error to a delivered, rec
     await pumpWhile(() => !reviewSections().some((section) => (section.items ?? []).some(ours)),
       screen.pump, { ...waitOptions, detail: () => JSON.stringify(reviewSections()) });
     const section = reviewSections().find((entry) => (entry.items ?? []).some(ours))!;
+    const outcome = outcomeViews().find((entry) => entry.sections?.some((candidate: any) => candidate.title === 'Review' && candidate.items?.some(ours)));
+    const participation = outcome?.sections.find((entry: any) => entry.title === 'Outcome')?.rows
+      .find((row: any) => row.label === 'Participation');
+    expect(participation).toMatchObject({ value: '2 agents worked on this', tone: 'purple' });
+    expect(participation.title).toContain('Dev (wrote)');
+    expect(participation.title).toContain('Writer (reviewed)');
     expect(section.rows).toContainEqual({ label: 'Findings', value: `1: 1 ${label}`, ...(sameFile ? {} : { tone: 'caution' }) });
     expect(section.items[0]).toMatch(/^Writer's review F1 \[observed\] add\(\) subtracts its arguments\. — sum1\.js:2-2 · .* · recheck by Writer of the version at \S+/);
     if (!sameFile) expect(section.items[0]).toContain('this file did not change');

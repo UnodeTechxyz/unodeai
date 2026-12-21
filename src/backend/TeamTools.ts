@@ -88,6 +88,7 @@ import {
   TaskInputResolver,
 } from './TaskContract';
 import type { ReviewPolicyPreflightDecision } from '../policy/ReviewPolicyPreflight';
+import { formatTaskDocumentEvidence, type TaskDocumentEvidence } from './TaskDocumentRead';
 import { describeReviewEvidenceState, reviewEvidenceParameter, type ReviewEvidenceState } from './ReviewEvidence';
 import {
   FINDING_ACTIONS, FINDING_REASON_MAX_CHARACTERS, FINDING_REASON_REQUIRED, MAX_FINDING_DISPOSITIONS, parseFindingRefText,
@@ -96,7 +97,7 @@ import {
 import { describeSavedBatches, formatSavedBatches } from './TaskCheckpoints';
 import { isPathInsideOrEqual } from './pathContainment';
 import { accessNeedLabel, needsAccessResult, type AccessNeed, type ResumeReservation, type SettledPreparationInput, type TaskResumeAdmission } from '../host/TaskResumeRefs';
-import type { DocumentDraftCustodian, DraftRef, SourceCheck } from './DocumentDraftCustody';
+import { documentDraftPartSummary, type DocumentDraftCustodian, type DraftRef, type SourceCheck } from './DocumentDraftCustody';
 import { physicalPath } from './workspacePath';
 import { samePath } from './folderAccess';
 import { similarTaskMatch, type SimilarTaskSubject } from './SimilarTaskNotice';
@@ -448,6 +449,7 @@ export type AsyncResultReason = 'delegation-result' | 'rework-reply';
 
 /** Bounded durable facts returned by the host-owned delegation-status query. */
 export interface CoordinatorTaskStatus {
+  executionOutcome?: 'unknown' | 'not-executed' | 'observed';
   /** Live-only overlay; never written to the ledger. */
   nativeSubagent?: NativeSubagentSnapshot;
   pmClosure?: PmTaskClosure;
@@ -491,6 +493,7 @@ export interface CoordinatorTaskStatus {
   completionState?: DelegationCompletionState;
   requiredInputCount?: number;
   requiredInputReadNotObservedCount?: number;
+  documentReads?: TaskDocumentEvidence;
   contextGaps?: Array<{ inputId: string; reason: ContextGapReason }>;
   inputReceipts?: Array<{ inputId: string; supplied: boolean; reachable: boolean; readReceipt: 'observed' | 'not-observed' }>;
   disposition?: { value: CoordinatorDisposition; replacementHandle?: string };
@@ -690,6 +693,7 @@ export interface DelegationEvidenceRecord {
   contextGaps?: TaskContextGap[];
   taskArtifacts?: ReadyTaskArtifact[];
   inputGrants?: InputGrant[];
+  documentReads?: TaskDocumentEvidence;
   /** v0.9.90 §7: the worker backend's typed delivery outcome when it was not an ordinary reply. */
   responseOutcome?: TurnResponseOutcome;
   /**
@@ -730,6 +734,8 @@ export interface RequiredInputReceiptSnapshot {
 
 /** A successful hand-off observed by the host. It is a dispatch receipt, not a worker claim. */
 export interface DelegationDispatchEvent {
+  /** The session host confirmed that the worker took the assignment. */
+  started?: true;
   /** Host token allocated before task.assign can reach a worker, never while handling its final reply. */
   resultCompletion?: { attemptId: string; settledEventId: string };
   coordinatorId: string;
@@ -756,7 +762,7 @@ export interface DelegationDispatchEvent {
    * v0.9.101 (G3): the replaced task is a settled one that did not finish, named by a host-issued resume_ref this
    * dispatch spent at admission. Absent for an interrupted original.
    */
-  replacementBasis?: 'resume-ref';
+  replacementBasis?: 'resume-ref' | 'continuation';
   /** A resume_ref spent at admission for work that was waiting for access before its first dispatch. */
   resumesPreparationHandle?: string;
   /**
@@ -946,11 +952,12 @@ export function undecidedFindingsRefusal(handle: string, disposition: Coordinato
  * v0.9.101 (H2a): a ref of work that waited for access before any dispatch names no task: `handle` is absent, and
  * admission spends the ref and replaces nothing.
  */
-type DispatchReplacement = { handle?: string; reason: string; resume?: ResumeBinding };
+type DispatchReplacement = { handle?: string; reason: string; resume?: ResumeBinding; continuation?: true };
 interface ResumeBinding {
   reservation: ResumeReservation;
   /** The assignment was sent: from here the dispatch spends or releases the reservation. */
   bound: boolean;
+  onAdmitted?: (handle: string) => void;
   /**
    * v0.9.101 (H2b): the kept draft the resumed task takes over, decided before its card was sent. Admission re-keys it to
    * the new attempt in the step that spends the ref and records the replacement.
@@ -3371,7 +3378,7 @@ export class TeamTools {
     };
     const classified = classifyDelegationEvidence(reply, covered, prior?.verificationPlan,
       message.type === 'task.partial' ? 'partial' : 'complete', responseOutcomeOf(metadata));
-    const record = this.settlementEvidence(classified.outcome, classified, this.attemptByHandle.get(handle), false, 'terminal');
+    const record = this.settlementEvidence(classified.outcome, classified, this.attemptByHandle.get(handle), false, 'terminal', reply);
     this.rememberSettledDelegation(handle, agentId, record.outcome, record, true);
     return formatDelegationEvidence(reply, record);
   }
@@ -3567,6 +3574,7 @@ export class TeamTools {
     attempt: TaskAttemptCard | undefined,
     preserveOutcome = false,
     snapshotKind: 'timeout' | 'terminal' | undefined = 'terminal',
+    reply = '',
   ): DelegationEvidenceRecord {
     // v0.9.102 (field fix 4): a required output of the contract that this attempt did not write at its contract path is
     // a required check not passed, whatever else passed. Nothing is refused or moved; the result says where the file is.
@@ -3579,6 +3587,7 @@ export class TeamTools {
       evidence = withRequiredOutputGap(evidence, gap, fails);
     }
     const summary = attempt ? this.taskInputResolver?.requiredInputReadSummary(attempt.attemptId) : undefined;
+    const documentReads = attempt ? this.taskInputResolver?.taskDocumentEvidence(attempt.attemptId, reply) : undefined;
     if (!summary) return evidence;
     const allRequiredReadReceiptsNotObserved = summary.requiredInputCount > 0
       && summary.requiredInputReadNotObservedCount === summary.requiredInputCount;
@@ -3602,6 +3611,7 @@ export class TeamTools {
       requiredInputReadNotObservedCount: summary.requiredInputReadNotObservedCount,
       ...(snapshotKind ? { receiptSnapshots: { ...evidence.receiptSnapshots, [snapshotKind]: snapshot } } : {}),
       ...(reviewTargetChange ? { reviewTargetChange } : {}),
+      ...(documentReads ? { documentReads } : {}),
       ...(reviewEvidence ? { reviewEvidence } : {}),
     };
   }
@@ -3688,7 +3698,7 @@ export class TeamTools {
       // when that work settles, instead of being refused. A queued dispatch that still cannot start reports why.
       const overlapOnly = !!this.claims && evaluated.every((entry) => entry.failures.length > 0
         && entry.failures.every((failure) => failure.startsWith('file-claim:')));
-      if (overlapOnly && !queued) {
+      if (overlapOnly && !queued && !resume?.onAdmitted) {
         // v0.9.101 (G3, audit R7): a retry by resume_ref is queued like any dispatch. The ref is not held meanwhile: the
         // queued start reserves it again, and spends it only at that start's admission.
         return this.queueOverlappingContract(ref, instruction, contract, rawReplacesHandle, rawReplacementReason, reasons,
@@ -3772,6 +3782,7 @@ export class TeamTools {
         this.noteAsyncResultUnlessInterrupted(started.handle, task, `Error: ${String(reason)}`);
       },
     );
+    if (resume?.onAdmitted && !await started.admission) return this.toolFailure('The worker did not admit the replacement.');
     // v0.9.100 (field, 7fc21c4b T2): a scope admitted narrowed said nothing of what it left out, and the coordinator
     // told the user the teammate could read and write what it could not. What was left out is named, and offered.
     const scope = started.requestedScopeNotEnforced ? undefined : contract.effects.writeScope;
@@ -3803,11 +3814,26 @@ export class TeamTools {
    * is terminal, so normal admission issues a fresh correlation-bound card; conversation continuity is
    * provided by routing the new turn to the exact same backend session.
    */
-  private async continueStoppedTask(rawHandle: string, rawFocus?: string): Promise<string> {
+  canContinueStoppedTask(handle: string): boolean {
+    if (!this.stoppedDelegations.has(handle) || this.continuingStoppedDelegations.has(handle) || this.pmFollowUpBlocked(handle)) return false;
+    const status = this.durableTaskStatus(handle);
+    const execution = status?.agentId ? this.view.execution?.(status.agentId, handle)?.state : undefined;
+    return status?.executionOutcome !== 'unknown' && execution !== 'stop-unconfirmed' && execution !== 'stopping';
+  }
+
+  async continueStoppedTask(rawHandle: string, rawFocus?: string, onAdmitted?: (handle: string) => void): Promise<string> {
     if (this.pmFollowUpBlocked(rawHandle.trim())) return 'The user closed this task’s PM follow-up.';
     const handle = rawHandle.trim();
     const recipe = this.stoppedDelegations.get(handle);
+    const status = this.durableTaskStatus(handle);
+    const execution = status?.agentId ? this.view.execution?.(status.agentId, handle)?.state : undefined;
+    if (status?.executionOutcome === 'unknown' || execution === 'stop-unconfirmed' || execution === 'stopping') {
+      return this.toolFailure('Check the affected files before retrying. The previous tool outcome or stop is unconfirmed.');
+    }
     if (!recipe) {
+      if (status?.recordedState === 'settled') {
+        return this.toolFailure(`Task ${handle} has ended. Start a new attempt for the work still needed if the task details are available.`);
+      }
       return this.toolFailure(`Error: ${handle || 'that handle'} is not a resumable stopped task owned by this coordinator.`);
     }
     if (this.continuingStoppedDelegations.has(handle)) {
@@ -3836,12 +3862,11 @@ export class TeamTools {
         recipe.requestedRef,
         continuationInstruction,
         recipe.contract,
-        undefined, undefined, undefined, handle,
+        { handle, reason: 'Continued in the same worker conversation.', continuation: true }, undefined, undefined, handle,
       );
       if (!started.ok) {
         return this.toolFailure(`Error: stopped task ${handle} could not be continued: ${started.error}`);
       }
-      this.stoppedDelegations.delete(handle);
       // The continuation names its relation to the stopped task, so it gets no notice; a later accidental repeat
       // of the work is compared with it.
       this.rememberSimilarTaskCandidate(started.handle, recipe.agentId, recipe.instruction, similarTaskFieldsOf(recipe.contract), focus);
@@ -3862,6 +3887,11 @@ export class TeamTools {
           this.noteAsyncResultUnlessInterrupted(started.handle, task, `Error: ${String(reason)}`);
         },
       );
+      if (onAdmitted && !await started.admission) {
+        return this.toolFailure('The worker did not admit the continuation.');
+      }
+      this.stoppedDelegations.delete(handle);
+      onAdmitted?.(started.handle);
       return `Continued stopped task ${handle} on the same ${recipe.agentId} conversation. New handle: ${started.handle}. `
         + scopeFallbackNote(recipe.agentId, started.requestedScopeNotEnforced)
         + 'The worker has a fresh safety allowance and newly admitted attempt authority. End this turn; UnodeAi will wake you when it settles.';
@@ -3876,7 +3906,12 @@ export class TeamTools {
    * contract sent beside the ref, or a ref the host does not hold valid now, is refused: the ref is not used, nothing is
    * recorded and nobody is started. The ref is spent only when the new attempt is admitted.
    */
-  private async dispatchResumed(ref: string, instruction: string, args: Record<string, unknown>): Promise<string> {
+  retryAdmittedTask(ref: string, instruction: string, resumeRef: string, onAdmitted: (handle: string) => void): Promise<string> {
+    return this.dispatchResumed(ref, instruction, { resume_ref: resumeRef }, onAdmitted);
+  }
+
+  private async dispatchResumed(ref: string, instruction: string, args: Record<string, unknown>,
+    onAdmitted?: (handle: string) => void): Promise<string> {
     if (args.contract !== undefined) return this.toolFailure(RESUME_REF_WITH_CONTRACT_REFUSAL);
     if (args.replaces_handle !== undefined || args.replacement_reason !== undefined) {
       return this.toolFailure('Error: resume_ref already names the task it replaces; send it without replaces_handle and '
@@ -3895,7 +3930,7 @@ export class TeamTools {
       return this.toolFailure(`Error: resume_ref ${resumeRef || '(empty)'} cannot be used: ${reserved.reason}. Dispatch the work `
         + 'without resume_ref, with its contract; the earlier task stays as it is. Nothing was recorded, and no teammate was started.');
     }
-    const binding: ResumeBinding = { reservation: reserved.reservation, bound: false };
+    const binding: ResumeBinding = { reservation: reserved.reservation, bound: false, onAdmitted };
     try {
       const contract: EffectiveTaskContract = {
         ...structuredClone(reserved.reservation.contract),
@@ -4199,7 +4234,7 @@ export class TeamTools {
     /** v0.9.99: the handle a queued dispatch already gave the coordinator. */
     presetHandle?: string,
     followUpHandle?: string,
-  ): Promise<{ ok: true; handle: string; promise: Promise<string>; requestedScopeNotEnforced?: true } | { ok: false; error: string; taskState?: 'policy-refused'; briefConsentDeclined?: true }> {
+  ): Promise<{ ok: true; handle: string; promise: Promise<string>; admission: Promise<boolean>; requestedScopeNotEnforced?: true } | { ok: false; error: string; taskState?: 'policy-refused'; briefConsentDeclined?: true }> {
     const parentHandle = followUpHandle ?? replacement?.handle ?? replacement?.resume?.reservation.preparationHandle ?? retry?.retryOfHandle;
     const followUpClosed = () => !!parentHandle && this.pmFollowUpBlocked(parentHandle);
     if (followUpClosed()) return { ok: false, error: 'The user closed this task’s PM follow-up.' };
@@ -4255,7 +4290,8 @@ export class TeamTools {
       this.contractClaimByHandle.delete(handle);
       return dispatched;
     }
-    return { ok: true, handle: dispatched.handle, promise: dispatched.promise, requestedScopeNotEnforced: attempt.card.requestedScopeNotEnforced };
+    return { ok: true, handle: dispatched.handle, promise: dispatched.promise, admission: dispatched.admission,
+      requestedScopeNotEnforced: attempt.card.requestedScopeNotEnforced };
   }
 
   private async enforceContractCompliance(
@@ -4448,6 +4484,7 @@ export class TeamTools {
     const recorded = held.adoptedDigests ? { digests: held.adoptedDigests, undigested: [] } : resolver.sourceDigestsOf(attempt.attemptId);
     const ref: DraftRef = { agentId: attempt.agentId, attemptId: attempt.attemptId, draftName: held.name, target: held.target,
       ...(held.tool ? { tool: held.tool } : {}),
+      ...(held.markdown ? { markdown: true } : {}),
       targetIdentity: physicalPath(held.target), parts: held.parts, blocks: held.blocks, inputDigests: recorded.digests,
       undigested: recorded.undigested };
     const output: AccessNeed = { target: held.target, access: 'readwrite', label: accessNeedLabel(held.target) };
@@ -4515,8 +4552,8 @@ export class TeamTools {
     if (found.state === 'unreadable') return { kind: 'unreadable', need: source(found.physical || digest?.physical || '') };
     resume.adoption = { custodian, draft: ref, checkSource: draft.checkSource };
     return { kind: 'card', text: `\n\n[UnodeAi] The draft ${name} that ${ref.agentId} prepared for this task in its earlier attempt is yours `
-      + `now, with every part (${ref.parts} parts, ${ref.blocks} ${ref.tool === 'write_presentation' ? 'slides' : 'blocks'}). Do not prepare it again: call ${ref.tool ?? 'write_document'} with draft ${name}, `
-      + `final: true and no new ${ref.tool === 'write_presentation' ? 'slides' : 'blocks'}, to ${ref.target}. The save checks the destination, your access and the source again when it saves.` };
+      + `now, with every part (${documentDraftPartSummary(ref)}). Do not prepare it again: call ${ref.tool ?? 'write_document'} with draft ${name}, `
+      + `final: true and ${ref.markdown ? 'document.markdown set to an empty string' : 'no new ' + (ref.tool === 'write_presentation' ? 'slides' : 'blocks')}, to ${ref.target}. The save checks the destination, your access and the source again when it saves.` };
   }
 
   /** v0.9.101 (H2a): the required outside inputs this teammate may read once the person grants Read for them. */
@@ -5437,7 +5474,9 @@ export class TeamTools {
       if (typeof row.requiredInputCount === 'number' && typeof row.requiredInputReadNotObservedCount === 'number') {
         lines.push(`required inputs: ${row.requiredInputCount} declared · ${row.requiredInputReadNotObservedCount} read receipt(s) not observed`);
       }
+      if (row.documentReads) lines.push(...formatTaskDocumentEvidence(row.documentReads, true));
       for (const input of row.inputReceipts ?? []) {
+        if (row.documentReads?.inputs.some(document => document.inputId === input.inputId)) continue;
         lines.push(`input ${input.inputId}: supplied ${input.supplied ? 'yes' : 'no'} · reachable ${input.reachable ? 'yes' : 'no'} · read receipt ${input.readReceipt}`);
       }
       lines.push((row.contextGaps?.length ?? 0) > 0
@@ -5599,6 +5638,8 @@ export class TeamTools {
     const requiredInputReadNotObservedCount = currentSummary?.requiredInputReadNotObservedCount
       ?? row.requiredInputReadNotObservedCount;
     const readReceiptState = readReceiptStateFor(requiredInputCount, requiredInputReadNotObservedCount);
+    const documentReads = live?.attemptId && this.taskInputResolver?.isAttemptLive(live.attemptId, live.agentId)
+      ? this.taskInputResolver.taskDocumentEvidence(live.attemptId, '') : row.documentReads;
     // Do not trust a snapshot carried by a durable row. Read the exact live assignment afresh.
     const { nativeSubagent: _stale, ...durable } = row;
     let nativeSubagent: NativeSubagentSnapshot | undefined;
@@ -5619,6 +5660,7 @@ export class TeamTools {
       ...(typeof requiredInputCount === 'number' ? { requiredInputCount } : {}),
       ...(typeof requiredInputReadNotObservedCount === 'number' ? { requiredInputReadNotObservedCount } : {}),
       ...(currentInputReceipts ? { inputReceipts: currentInputReceipts } : {}),
+      ...(documentReads ? { documentReads } : {}),
     };
   }
 
@@ -5902,7 +5944,7 @@ export class TeamTools {
      * Slow work is never recorded or shown as timed out.
      */
     waitTimer = false,
-  ): { ok: true; handle: string; ref: string; promise: Promise<string> } | { ok: false; error: string; taskState?: 'policy-refused' } {
+  ): { ok: true; handle: string; ref: string; promise: Promise<string>; admission: Promise<boolean> } | { ok: false; error: string; taskState?: 'policy-refused' } {
     const dispatchTurn = this.turnSequence;
     const target = this.resolveTarget(ref);
     if (!target) {
@@ -6210,7 +6252,7 @@ export class TeamTools {
       if (!lateTask) { return; }
       const classified = classifyDelegationEvidence(reply, delegationEvidenceFromMetadata(metadata), verificationPlan, completionState, responseOutcomeOf(metadata));
       const record = this.evidenceEnabled
-        ? this.settlementEvidence(classified.outcome, classified, taskAttempt, false, 'terminal')
+        ? this.settlementEvidence(classified.outcome, classified, taskAttempt, false, 'terminal', reply)
         : undefined;
       // A completion is a result: its wording never turns it into a failure.
       if (!record) {
@@ -6297,7 +6339,7 @@ export class TeamTools {
       }
       const evidence = delegationEvidenceFromMetadata(metadata);
       const classified = classifyDelegationEvidence(reply, evidence, verificationPlan, completionState, responseOutcomeOf(metadata));
-      const record = this.settlementEvidence(classified.outcome, classified, taskAttempt, false, 'terminal');
+      const record = this.settlementEvidence(classified.outcome, classified, taskAttempt, false, 'terminal', reply);
       const reviewReport = this.reviewReportAtSettlement(taskAttempt, record);
       if (reviewReport) {
         this.reviewReportsByHandle.set(pendingId, reviewReport);
@@ -6552,10 +6594,14 @@ export class TeamTools {
       dispatchedAt,
       ...(replacement?.handle ? { replacesHandle: replacement.handle, replacementReason: replacement.reason } : {}),
       ...(replacement?.resume && replacement.handle ? { replacementBasis: 'resume-ref' as const } : {}),
+      ...(replacement?.continuation ? { replacementBasis: 'continuation' as const } : {}),
       ...this.pathBasesFor(target.id),
       ...(retry ? { retryOfHandle: retry.retryOfHandle, retryStage: retry.retryStage } : {}),
       ...originFields(dispatchOrigin),
     };
+    let resolveAdmission!: (admitted: boolean) => void;
+    const admission = new Promise<boolean>(resolve => { resolveAdmission = resolve; });
+    void promise.then(() => resolveAdmission(false), () => resolveAdmission(false));
     const publishDispatchReceipt = () => {
       if (dispatchReceiptPublished) return;
       dispatchReceiptPublished = true;
@@ -6564,6 +6610,7 @@ export class TeamTools {
       if (replacement?.resume) {
         if (replacement.resume.reservation.spend(pendingId)) {
           this.noteResumedReplacement(replacement.handle, pendingId, replacement.reason);
+          replacement.resume.onAdmitted?.(pendingId);
           if (!replacement.handle && replacement.resume.reservation.preparationHandle) {
             dispatchEvent.resumesPreparationHandle = replacement.resume.reservation.preparationHandle;
           }
@@ -6580,6 +6627,7 @@ export class TeamTools {
         }
       }
       this.onDelegationDispatched?.(dispatchEvent);
+      resolveAdmission(true);
       if (deferredInterruption) {
         this.onDelegationInterrupted?.(deferredInterruption);
         deferredInterruption = undefined;
@@ -6593,11 +6641,12 @@ export class TeamTools {
         // v0.9.102 (Codex's audit of dc03880f, F1): a task queued behind its teammate's other work can start after the
         // coordinator's wait timed out. Its admission still records the delegation and reserves its result, or its
         // finished result would have no identity to be delivered under.
-        if (message.correlationId !== pendingId || admitted || cancelled || executionEnded || (settled && !timedOut)) return;
+        if (message.from !== target.id || message.to !== this.selfId || message.correlationId !== pendingId || admitted || cancelled || executionEnded || (settled && !timedOut)) return;
         admitted = true;
         pendingInReceipt = false;
         offAdmitted();
         this.noteAcceptedDispatch(dispatchTurn);
+        dispatchEvent.started = true;
         publishDispatchReceipt();
       });
     }
@@ -6638,7 +6687,7 @@ export class TeamTools {
     }
 
     returnedHandle = true;
-    return { ok: true, handle: pendingId, ref: target.id, promise };
+    return { ok: true, handle: pendingId, ref: target.id, promise, admission };
   }
 
   /** v0.9.101 (G3, audit R5): see `DelegationDispatchEvent.pathBases`. */
@@ -7352,6 +7401,7 @@ export function formatDelegationEvidence(reply: string, evidence: DelegationEvid
       lines.push('[task state: required-input-read-not-observed] No structured read receipt was observed for any declared required input. This is a sensor boundary, not a claim that bytes were not read.');
     }
   }
+  if (evidence.documentReads) lines.push(...formatTaskDocumentEvidence(evidence.documentReads, true));
   for (const gap of evidence.contextGaps ?? []) {
     lines.push(`[task state: context-gap] input ${gap.inputId}; reason ${gap.reason}; purpose: ${gap.purpose}. `
       + (gap.reason === 'unreadable' ? ' The host observed a read failure; supply, re-scope, or escalate this declared input.' : ' Supply, re-scope, or escalate this declared input.'));
@@ -7360,6 +7410,7 @@ export function formatDelegationEvidence(reply: string, evidence: DelegationEvid
     lines.push(`[artifact-ready] ${artifact.artifactId}; declare it as an upstreamArtifact input and dependency before any downstream can read it.`);
   }
   for (const grant of evidence.inputGrants ?? []) {
+    if (evidence.documentReads?.inputs.some(input => input.inputId === grant.inputId)) continue;
     lines.push(`[input receipt] ${grant.inputId}: supplied yes; reachable ${grant.reachableAt ? 'yes' : 'no'}; read receipt ${grant.readAt ? 'observed' : 'not-observed'}.`);
   }
   // v0.9.94: a review says whether its findings rest on citations the host checked, or on prose alone.

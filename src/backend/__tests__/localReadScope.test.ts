@@ -2,7 +2,9 @@ import * as path from 'path';
 import { homedir, tmpdir } from 'node:os';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { removeTemporaryFolders, temporaryFolder } from './pathSafetyFixtures';
-import { mkdir, mkdtemp, realpath, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, realpath, rename, rm } from 'node:fs/promises';
+import { channel } from 'node:diagnostics_channel';
+import { TASK_TIMING_CHANNEL } from '../../observability/TaskTiming';
 import {
   LOCAL_READ_SCOPE_GRANT_ACTION,
   localReadRootsForScope,
@@ -29,6 +31,48 @@ beforeAll(async () => {
   await mkdir(profile.home);
 });
 afterAll(async () => { await rm(profileRoot, { recursive: true, force: true }); });
+
+it('keeps a missing-parent file separate from an explicitly selected ancestor grant', async () => {
+  const root = await mkdtemp(path.join(profileRoot, 'temp-'));
+  const file = path.join(root, 'icii_cp', 'show.py');
+  const consent = new SessionLocalReadScopeConsent(async () => false);
+  const owner = { requestId: 'missing-parent', isCurrent: () => true };
+  const choose = vi.fn(async () => ({ permission: 'read' as const, lifetime: 'request' as const }));
+  await expect(consent.requestPathAccess(file, owner, choose)).resolves.toBeUndefined();
+  expect(choose).not.toHaveBeenCalled();
+  expect(consent.listPathAccess()).toEqual([]);
+  const explicit = vi.fn(async (_named: string, _target: { realPath: string }) => choose());
+  expect((await consent.requestPathAccess(file, owner, choose, explicit))?.target.realPath).toBe(root);
+  expect(explicit).toHaveBeenCalledWith(file, expect.objectContaining({ kind: 'directory', realPath: root }));
+});
+
+it('invalidates an exact-file picker if its parent is moved and replaced before selection', async () => {
+  const root = await mkdtemp(path.join(profileRoot, 'temp-'));
+  const parent = path.join(root, 'icii_cp');
+  const file = path.join(parent, 'show.py');
+  await mkdir(parent);
+  const consent = new SessionLocalReadScopeConsent(async () => false);
+  const timing = channel(TASK_TIMING_CHANNEL);
+  const marks: Array<{ event: string; elapsedMs: number }> = [];
+  const sample = (mark: unknown) => marks.push(mark as typeof marks[number]);
+  timing.subscribe(sample);
+  try {
+    const choice = await consent.requestPathAccess(file, { requestId: 'moved-parent', isCurrent: () => true }, async target => {
+      expect(target).toMatchObject({ kind: 'file', realPath: file });
+      await rename(parent, path.join(root, 'moved'));
+      await mkdir(parent);
+      return { permission: 'read', lifetime: 'request' };
+    });
+    expect(choice).toBeUndefined();
+    expect(consent.listPathAccess()).toEqual([]);
+    expect(marks.map(mark => mark.event)).toEqual([
+      'access-validation-start', 'access-validation-end', 'picker-open', 'picker-close',
+      'access-validation-start', 'access-validation-end',
+    ]);
+    const ms = (a: number, b: number) => (marks[b].elapsedMs - marks[a].elapsedMs).toFixed(2);
+    process.stdout.write(`S4 access validation=${ms(0, 1)}ms picker=${ms(2, 3)}ms revalidation=${ms(4, 5)}ms\n`);
+  } finally { timing.unsubscribe(sample); }
+});
 
 describe('A9 profile roots require existing discovery consent', () => {
   it('does not imply home, its ancestors or conventional multi-user containers', () => {

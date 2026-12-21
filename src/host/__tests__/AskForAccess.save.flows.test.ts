@@ -129,6 +129,9 @@ function saveContract(source: string, outDir: string, output: string, freshness:
 const part = (target: string, text: string, final = false) => ({ schema_version: 1, path: target, format: 'docx', template: 'contract-v1',
   draft: 'summary', ...(final ? { final: true } : {}),
   document: { title: 'Summary', language: 'en', blocks: text ? [{ type: 'clause', label: [{ text }], content: [{ text }] }] : [] } });
+const markdownPart = (target: string, markdown: string, final = false) => ({
+  ...part(target, '', final), template: 'report-v1', document: { title: 'Summary', language: 'en', markdown },
+});
 const pptPart = (target: string, text: string, final = false) => ({ schema_version: 1, path: target, draft: 'summary', final,
   deck: { title: 'Summary', slides: text ? [{ objects: [{ type: 'text', text, x: 0.5, y: 0.5, w: 10, h: 1 }] }] : [] } });
 
@@ -404,7 +407,7 @@ type Host = Awaited<ReturnType<typeof host>>;
  * turn: it prepares the whole draft, its final save is refused needs-access and nothing is written; it settles; the
  * request keeps waiting, now for the save.
  */
-async function draftWaitingForSave(h: Host, options: { freshness?: 'dispatch-snapshot' | 'current'; readSource?: boolean } = {}) {
+async function draftWaitingForSave(h: Host, options: { freshness?: 'dispatch-snapshot' | 'current'; readSource?: boolean; markdown?: boolean } = {}) {
   const { message, requestId } = await h.ask();
   h.offer('pm', h.outDir);
   const waiting = await h.dispatch({ contract: saveContract(h.source, h.outDir, h.output, options.freshness) });
@@ -422,7 +425,7 @@ async function draftWaitingForSave(h: Host, options: { freshness?: 'dispatch-sna
   const first = h.workerTurn();
   if (options.readSource !== false) expect((await first.tools.run('read_file', { path: h.source })).status).toBe('success');
   const tool = h.output.endsWith('.pptx') ? 'write_presentation' : 'write_document';
-  const makePart = tool === 'write_presentation' ? pptPart : part;
+  const makePart = tool === 'write_presentation' ? pptPart : options.markdown ? markdownPart : part;
   if (tool === 'write_presentation') expect((await first.tools.run('write_document', part(`${h.output}.docx`, 'WORD-SHADOW'))).status).toBe('success');
   const firstPart = makePart(h.output, 'PART-ONE') as Record<string, any>;
   if (h.imageAssetRef) firstPart.deck.slides[0].objects.push({ type: 'image', asset_ref: h.imageAssetRef, altText: 'Two color pixels', x: 1, y: 1, w: 4, h: 4 });
@@ -450,6 +453,22 @@ async function resumeSave(h: Host, agent = 'dev') {
 }
 
 describe('v0.9.101 H2b: a prepared draft waits in its request for its save, and the resumed task saves it once', () => {
+  it('resumes the kept Markdown draft with its original body type and records its outside destination', async () => {
+    const h = await host();
+    const { first } = await draftWaitingForSave(h, { markdown: true });
+    expect(h.results.get(first.handle)).toContain('3 Markdown parts');
+    await resumeSave(h);
+    const adopted = h.workerTurn();
+    expect(adopted.instruction).toContain('final: true and document.markdown set to an empty string');
+    const wrongBody = await adopted.tools.run('write_document', part(h.output, '', true));
+    expect(wrongBody.output).toContain('Keep the same body type for every draft part.');
+    expect(h.renderer.render).not.toHaveBeenCalled();
+    const saved = await adopted.tools.run('write_document', markdownPart(h.output, '', true));
+    expect(saved).toMatchObject({ status: 'success', documentWrite: { code: 'written', receipt: { markdown: true, openPath: h.output } } });
+    expect(h.renderer.render).toHaveBeenCalledOnce();
+    expect(readFileSync(h.output).subarray(0, 2).toString()).toBe('PK');
+    await h.workerReply(adopted.handle, [saved.path!]);
+  });
   it.each([['document', 'access'], ['presentation', 'access'], ['document', 'limit'], ['presentation', 'limit']] as const)(
     'v0.9.107: %s source-bound draft names the actual undigested source for %s', async (format, refusal) => {
     const ppt = format === 'presentation' ? await presentationRouteRenderer() : undefined; const h = await host({ presentationRenderer: ppt });

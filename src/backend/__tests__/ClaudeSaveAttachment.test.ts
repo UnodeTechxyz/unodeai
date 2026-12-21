@@ -61,6 +61,20 @@ async function claudeWithHostTools(withTools = true) {
 
 import { typedXlsxFixture } from '../../content/__tests__/xlsxFixtures';
 describe('D3 actual Claude files bridge to real document worker', () => {
+  it('writes a Markdown report through the registered Claude document handler without transport', async () => {
+    const h = await saveHost();
+    try {
+      const tools = h.tools();
+      tools.setDocumentRenderer(await documentRouteRenderer());
+      const backend = new ClaudeHeadlessBackend(config(h.root), undefined, undefined, { hostFileTools: tools });
+      const doc = (backend as any).buildFilesBridgeTools(tools).find((tool: any) => tool.name === 'write_document');
+      const input = { ...documentInput('docx'), template: 'report-v1', document: { markdown: '# Direct report\n\n**Saved**' } };
+      const result = await doc.handler(input, { signal: new AbortController().signal });
+      expect(result.outcome).toMatchObject({ status: 'success', documentWrite: { code: 'written', receipt: { markdown: true } } });
+      const zip = await JSZip.loadAsync(await fs.readFile(path.join(h.root, input.path)));
+      expect(await zip.file('word/document.xml')!.async('string')).toContain('Direct report');
+    } finally { await h.assets.dispose(); }
+  });
   it('reads and edits original attachment source_ref bytes through authenticated Claude MCP', async () => {
     const h = await saveHost({ capabilities: ['write'] }); const reader = await officeRouteReader(); const editor = await officeRouteEditor(); const bytes = await officeRouteDocument();
     const item = attachment('source.docx', 'application/octet-stream', 'file', bytes); const sources = await admitUserTurn(h.assets, [item]);

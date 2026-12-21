@@ -42,6 +42,11 @@ class CsvRecordEndings {
     let end = text.length;
     for (let index = 0; index < end; index++) {
       const character = text[index];
+      if (character === '\r' && index + 1 === end && !atEnd && !this.quoted) {
+        this.pendingCr = true;
+        end--;
+        break;
+      }
       if (character === '"') {
         if (this.quoted) {
           this.quoted = false;
@@ -59,15 +64,7 @@ class CsvRecordEndings {
 
       let ending: RecordEnding | undefined;
       if (character === '\n') ending = '\n';
-      if (character === '\r') {
-        if (index + 1 === end && !atEnd) {
-          this.pendingCr = true;
-          end--;
-          break;
-        }
-        if (text[index + 1] === '\n') ending = '\r\n';
-        else if (this.first === undefined || this.first === '\r') ending = '\r';
-      }
+      if (character === '\r') ending = text[index + 1] === '\n' ? '\r\n' : '\r';
       if (ending) {
         this.first ??= ending;
         if (ending !== this.first) this.mixed = true;
@@ -82,12 +79,14 @@ class CsvRecordEndings {
         index = after - 1;
         this.fieldStart = true;
         this.separatorTail = '';
-      } else if (this.longestSeparator === 1) {
-        this.fieldStart = this.separators.includes(character);
       } else {
-        this.separatorTail = (this.separatorTail + character).slice(-this.longestSeparator);
-        this.fieldStart = this.separators.some(separator => this.separatorTail.endsWith(separator));
-        if (this.fieldStart) this.separatorTail = '';
+        if (this.longestSeparator === 1) {
+          this.fieldStart = this.separators.includes(character);
+        } else {
+          this.separatorTail = (this.separatorTail + character).slice(-this.longestSeparator);
+          this.fieldStart = this.separators.some(separator => this.separatorTail.endsWith(separator));
+          if (this.fieldStart) this.separatorTail = '';
+        }
       }
     }
     pieces.push(text.slice(pieceStart, end));

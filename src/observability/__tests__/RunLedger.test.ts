@@ -20,6 +20,7 @@ import { compileTaskContract, type EffectiveTaskContract } from '../../backend/T
 import * as nodePath from 'path';
 import * as os from 'os';
 import { finishedRequiredWork } from '../RunRemaining';
+import { attemptCard } from '../AttemptOutcomePresentation';
 
 const evidence: DelegationEvidenceRecord = {
   outcome: 'verified',
@@ -29,6 +30,31 @@ const evidence: DelegationEvidenceRecord = {
   verification: { ran: true, passed: true, command: 'npm test --token=not-for-export' },
   unrecordedWrites: false,
 };
+
+it('detaches imported temporary scope and builds a durable view with the same retained activity and closeout', () => {
+  const seed = new RunLedger();
+  seed.recordDelegationDispatched({ coordinatorId: 'pm', handle: 'stored', requestedAgent: 'dev',
+    agentId: 'dev', instruction: 'Synthetic task', dispatchedAt: '2026-12-20T00:00:00Z' });
+  const saved = seed.snapshot();
+  const run = saved[0];
+  run.status = 'closed';
+  run.closeoutBasis = 'stopped-work-resolved';
+  run.delegations[0].temporaryScope = { readGrants: 1, readwriteGrants: 0 };
+  const live = new RunLedger(saved);
+  run.delegations[0].temporaryScope.readGrants = 2;
+  expect(live.get(run.id)).toMatchObject({
+    closeoutBasis: 'stopped-work-resolved', delegations: [{ temporaryScope: { readGrants: 1 } }],
+  });
+
+  const retained = live.snapshot();
+  const changed = structuredClone(retained);
+  changed[0].activity.push({ ...changed[0].activity[0], content: 'A changed activity entry.' });
+  const expected = new RunLedger();
+  expected.snapshotForPersistence(retained);
+  expected.snapshotForPersistence(changed);
+  expect(live.snapshotForRunConsolidation([retained, changed], {})).toEqual(expected.snapshot());
+  expect(live.snapshot()).toEqual(retained);
+});
 
 const phaseAProgress = {
   schemaVersion: 1 as const,
@@ -66,6 +92,50 @@ function message(from: string, to: string, type: Message['type'], instruction = 
 }
 
 describe('RunLedger', () => {
+  it('retains a joined outcome only for the exact result settlement and ignores a later replay', () => {
+    const ledger = new RunLedger();
+    const runId = ledger.recordDelegationDispatched({ coordinatorId: 'pm', handle: 'd1-attempt', agentId: 'dev',
+      requestedAgent: 'dev', attemptId: 'attempt-d1', instruction: 'Synthetic work' });
+    const identity = ledger.resultIdentity('pm', 'd1-attempt')!;
+    const terminal = (turnId: string, attemptId: string, unknown: boolean, to = 'pm') => {
+      const tools = new TurnOutcomeAccumulator();
+      tools.use('call-1');
+      if (unknown) tools.unjoinedHostDecision();
+      tools.result('call-1', unknown
+        ? { status: 'failed', observedBy: 'host', failureKind: 'outcome_unknown' }
+        : { status: 'success', observedBy: 'host' });
+      const turnOutcome = tools.finish({ turnId, runId, correlationId: 'd1-attempt', agentId: 'dev',
+        recordedAt: '2026-12-20T00:00:00.000Z', delivery: { kind: 'error' } });
+      ledger.observeMessage({ ...message('dev', to, 'system.error', 'fixture', 'd1-attempt'),
+        payload: { metadata: { delegationAttemptId: attemptId, turnId, turnOutcome } } });
+    };
+    terminal('old', 'attempt-previous', true);
+    terminal('unmatched', 'attempt-d1', true, '*');
+    terminal('first-joined', 'attempt-d1', false);
+    expect(ledger.inspectTaskStatus('pm', ['d1-attempt'])[0].executionOutcome).not.toBe('unknown');
+    terminal('exact', 'attempt-d1', true);
+    terminal('later-confirmed', 'attempt-d1', false);
+    expect(ledger.inspectTaskStatus('pm', ['d1-attempt'])[0].executionOutcome).toBe('unknown');
+    expect(ledger.resumePredecessor('pm', 'd1-attempt')?.executionUnknown).toBe(true);
+    ledger.recordResultSettlement(identity, 'failed');
+    terminal('replayed', 'attempt-d1', false);
+    ledger.recordResultSettlement(identity, 'ready');
+    const stored = ledger.snapshot();
+    expect(ledger.liveDelegationInstruction('pm', 'd1-attempt')).toBe('Synthetic work');
+    expect(new RunLedger(stored).liveDelegationInstruction('pm', 'd1-attempt')).toBeUndefined();
+    const expected = { schemaVersion: 1, settledEventId: identity.settledEventId, execution: 'unknown',
+      reasonCode: 'unconfirmed-tool', proofKind: 'incomplete-host-observation' };
+    expect(stored[0].delegations[0].outcomePresentationV1).toEqual(expected);
+    expect(new RunLedger(stored).snapshot()[0].delegations[0]).toMatchObject({ state: 'settled', outcomePresentationV1: expected });
+    const textDelivery = structuredClone(stored[0].delegations[0]);
+    textDelivery.resultHistory![0].state = 'ready';
+    textDelivery.evidence = { ...evidence, changedFiles: [] };
+    const card = attemptCard({ attempt: textDelivery, role: 'Dev', status: 'done' });
+    expect(card.title).toBe('Task completed');
+    expect(card.evidence).toContain('Tool outcome unknown. Check the affected files before repeating the command.');
+    stored[0].delegations[0].outcomePresentationV1!.settledEventId = 'other-settlement';
+    expect(new RunLedger(stored).snapshot()[0].delegations[0].outcomePresentationV1).toBeUndefined();
+  });
   // F7-20: the run a coordinator's turn thread belongs to, as one stable key for its delegation card.
   it('names a run by its origin thread, also from a woken turn that runs on the run id', () => {
     const ledger = new RunLedger();

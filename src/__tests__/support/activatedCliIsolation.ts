@@ -8,7 +8,7 @@ import { isPathStrictlyInside } from '../../backend/pathContainment';
 
 // Each activated test file has its own Vitest module graph. No installed CLI is a permissible child.
 const state = vi.hoisted(() => ({
-  base: '', fake: undefined as undefined | { executable: string; args: () => string[]; started?: (argv: string[]) => void },
+  base: '', fake: undefined as undefined | { executable: string; args: () => string[]; started?: (argv: string[], child: cp.ChildProcess) => void },
   record: undefined as undefined | ((method: string, command: string) => void),
   fixtureCommand: undefined as undefined | { command: string; cwd: string },
   discoverable: [] as string[],
@@ -131,8 +131,9 @@ function guardedChildProcess(actual: typeof cp): typeof cp {
         && samePath(fake.executable, command.replace(/^"|"$/g, ''))) {
       const argv = Array.isArray(args) ? [...args] : [];
       state.record?.('spawn', command);
-      fake.started?.(argv);
-      return actual.spawn(process.execPath, [...fake.args(), ...argv], { ...(Array.isArray(args) ? options : args), shell: false });
+      const child = actual.spawn(process.execPath, [...fake.args(), ...argv], { ...(Array.isArray(args) ? options : args), shell: false });
+      fake.started?.(argv, child);
+      return child;
     }
     guard('spawn', command, [args, options]);
     return (actual.spawn as any)(command, args, options);

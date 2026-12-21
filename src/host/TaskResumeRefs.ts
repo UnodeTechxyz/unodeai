@@ -20,7 +20,7 @@ import { randomBytes } from 'node:crypto';
 import * as path from 'node:path';
 import { matchPathAccess, type SessionPathAccessGrant } from '../backend/localReadScope';
 import type { EffectiveTaskContract } from '../backend/TaskContract';
-import type { DraftRef, SourceCheck, SourceDigest } from '../backend/DocumentDraftCustody';
+import { documentDraftPartSummary, type DraftRef, type SourceCheck, type SourceDigest } from '../backend/DocumentDraftCustody';
 import type { FolderPermission } from '../types';
 
 /** What the run ledger says about the task a ref would retry. */
@@ -30,6 +30,7 @@ export interface ResumePredecessor {
   terminal: boolean;
   /** Its settled result did not do its required work, by the host's facts. */
   unfinished: boolean;
+  executionUnknown?: true;
   contract?: EffectiveTaskContract;
 }
 
@@ -327,6 +328,7 @@ function consumerOf(preparation: WaitingPreparation): { agentId: string; handle:
 export class TaskResumeRefs implements TaskResumeAdmission {
   private readonly preparations = new Map<string, Preparation>();
   private readonly refs = new Map<string, IssuedRef>();
+  private readonly refsByPredecessor = new Map<string, Set<IssuedRef>>();
   /** v0.9.101 (H2a): waiting work, by its handle. */
   private readonly waiting = new Map<string, WaitingPreparation>();
   /** v0.9.101 (H2a): the wake queued and not delivered yet, per coordinator and request. */
@@ -387,8 +389,7 @@ export class TaskResumeRefs implements TaskResumeAdmission {
   /** A waiting preparation is told it can run, by a ref carried now: it is ready, and its wake is consumed. */
   private issueWaiting(preparation: WaitingPreparation): string {
     const ref = this.ports.newRef?.() ?? `rr-${randomBytes(16).toString('hex')}`;
-    this.refs.set(ref, { ref, preparation, requestId: preparation.requestId, grantIds: [], state: 'live' });
-    while (this.refs.size > RETAINED) this.refs.delete(this.refs.keys().next().value!);
+    this.retainRef({ ref, preparation, requestId: preparation.requestId, grantIds: [], state: 'live' });
     preparation.consumedBefore = preparation.consumedWake;
     preparation.consumedWake = preparation.readinessRevision;
     preparation.status = 'ready';
@@ -435,6 +436,26 @@ export class TaskResumeRefs implements TaskResumeAdmission {
     return undefined;
   }
 
+  /** The user's Retry button shares the same issued ref and reservation as the coordinator's dispatch. */
+  retryRef(coordinatorId: string, handle: string): string | undefined {
+    const requestId = this.ports.currentRequestOf(coordinatorId);
+    if (!requestId) return undefined;
+    for (const issued of this.refsByPredecessor.get(`${requestId}\0${handle}`) ?? []) {
+      const p = issued.preparation;
+      if (issued.state !== 'live' || p.coordinatorId !== coordinatorId
+          || p.predecessorHandle !== handle || p.requestId !== requestId) continue;
+      if (!isRetry(p) && (p.step !== 'retry' || p.status !== 'ready' || p.ref !== issued.ref || !p.runnable)) continue;
+      const predecessor = this.ports.predecessor(coordinatorId, handle);
+      if (predecessor?.state !== 'settled' || !predecessor.unfinished || predecessor.terminal || predecessor.executionUnknown
+          || predecessor.contract?.executionStrategy !== 'delegate-required'
+          || predecessor.contract.effects.expectedFileEffect !== 'none' || predecessor.contract.outputs?.length
+          || predecessor.contract.effects.writeScope) return undefined;
+      const active = this.grantsOf(requestId);
+      if (issued.grantIds.every(id => active.some(grant => grant.id === id && grant.current()))) return issued.ref;
+    }
+    return undefined;
+  }
+
   reserve(ref: string, coordinatorId: string, options: { queuedStart?: boolean } = {}): { ok: true; reservation: ResumeReservation } | { ok: false; reason: string; limit?: true } {
     const issued = this.refs.get(ref);
     if (!issued) return { ok: false, reason: 'the host did not issue it, or issued it before UnodeAi was reloaded' };
@@ -448,6 +469,7 @@ export class TaskResumeRefs implements TaskResumeAdmission {
     if (!options.queuedStart && current !== issued.requestId) return { ok: false, reason: 'it belongs to another request' };
     if (!isRetry(preparation)) return this.reserveWaiting(issued, preparation);
     const predecessor = this.predecessorOf(preparation);
+    if (predecessor?.executionUnknown) return { ok: false, reason: 'Check the affected files before retrying. The previous tool outcome is unknown.' };
     if (!predecessor || predecessor.terminal) {
       this.voidRef(issued, `task ${preparation.predecessorHandle} is already replaced or abandoned`);
       return { ok: false, reason: issued.voidReason! };
@@ -470,6 +492,8 @@ export class TaskResumeRefs implements TaskResumeAdmission {
       contract: predecessor.contract,
       spend: () => {
         if (!holds()) return false;
+        const active = this.predecessorOf(preparation);
+        if (!active || active.terminal || active.executionUnknown || active.state !== 'settled') return false;
         issued.state = 'spent';
         return true;
       },
@@ -517,7 +541,8 @@ export class TaskResumeRefs implements TaskResumeAdmission {
     const captured = this.capturedOf(input.coordinatorId, input.handle);
     if (!captured) return undefined;
     const predecessor = this.predecessorOf(captured);
-    if (!predecessor || predecessor.state !== 'settled' || predecessor.terminal || !predecessor.unfinished || !predecessor.contract) return undefined;
+    if (!predecessor || predecessor.state !== 'settled' || predecessor.terminal || predecessor.executionUnknown
+        || !predecessor.unfinished || !predecessor.contract) return undefined;
     const needs = mergeNeeds([...captured.targets].map(([target, access]) => ({ target, access, label: accessNeedLabel(target) })), input.needs ?? []);
     const handle = `wait-${randomBytes(6).toString('hex')}`;
     const preparation: WaitingPreparation = {
@@ -747,7 +772,7 @@ export class TaskResumeRefs implements TaskResumeAdmission {
     if (!preparation.predecessorHandle) return false;
     let predecessor: ResumePredecessor | undefined;
     try { predecessor = this.ports.predecessor(preparation.coordinatorId, preparation.predecessorHandle); } catch { predecessor = undefined; }
-    return !predecessor || predecessor.terminal;
+    return !predecessor || predecessor.terminal || predecessor.executionUnknown === true;
   }
 
   /** It is no longer the request's waiting work; the request's run keeps what else of it waits. */
@@ -817,8 +842,7 @@ export class TaskResumeRefs implements TaskResumeAdmission {
           this.refresh(preparation);
           if (!preparation.runnable || preparation.readinessRevision !== preparation.queuedAt) { preparation.queuedAt = undefined; continue; }
           const ref = this.ports.newRef?.() ?? `rr-${randomBytes(16).toString('hex')}`;
-          this.refs.set(ref, { ref, preparation, requestId: preparation.requestId, grantIds: [], state: 'live' });
-          while (this.refs.size > RETAINED) this.refs.delete(this.refs.keys().next().value!);
+          this.retainRef({ ref, preparation, requestId: preparation.requestId, grantIds: [], state: 'live' });
           opened.push({ preparation, ref });
         }
         if (!opened.length) { finish(); return undefined; }
@@ -905,9 +929,31 @@ export class TaskResumeRefs implements TaskResumeAdmission {
     const ref = this.ports.newRef?.() ?? `rr-${randomBytes(16).toString('hex')}`;
     const issued: IssuedRef = { ref, preparation, requestId: preparation.requestId, grantIds: covering, state: 'live' };
     preparation.state = 'issued';
-    this.refs.set(ref, issued);
-    while (this.refs.size > RETAINED) this.refs.delete(this.refs.keys().next().value!);
+    this.retainRef(issued);
     return issued;
+  }
+
+  private retainRef(issued: IssuedRef): void {
+    const keyOf = (row: IssuedRef) => row.preparation.predecessorHandle
+      ? `${row.requestId}\0${row.preparation.predecessorHandle}` : undefined;
+    const drop = (row: IssuedRef) => {
+      this.refs.delete(row.ref);
+      const key = keyOf(row);
+      if (!key) return;
+      const refs = this.refsByPredecessor.get(key);
+      refs?.delete(row);
+      if (refs?.size === 0) this.refsByPredecessor.delete(key);
+    };
+    const old = this.refs.get(issued.ref);
+    if (old) drop(old);
+    this.refs.set(issued.ref, issued);
+    const key = keyOf(issued);
+    if (key) {
+      const refs = this.refsByPredecessor.get(key) ?? new Set<IssuedRef>();
+      refs.add(issued);
+      this.refsByPredecessor.set(key, refs);
+    }
+    if (this.refs.size > RETAINED) drop(this.refs.values().next().value!);
   }
 
   /** The grants that cover a ready preparation's targets; undefined when it is not ready. Issues nothing. */
@@ -917,7 +963,7 @@ export class TaskResumeRefs implements TaskResumeAdmission {
     if (!predecessor) { preparation.state = 'dropped'; return undefined; }
     // Still running: its settlement evaluates it again.
     if (predecessor.state === 'active') return undefined;
-    if (predecessor.state !== 'settled' || predecessor.terminal || !predecessor.unfinished || !predecessor.contract) {
+    if (predecessor.state !== 'settled' || predecessor.terminal || predecessor.executionUnknown || !predecessor.unfinished || !predecessor.contract) {
       preparation.state = 'dropped';
       return undefined;
     }
@@ -1000,7 +1046,7 @@ function settledRefLine(preparation: WaitingPreparation, ref: string, when: 'gra
 function settledWaitLine(preparation: WaitingPreparation): string {
   const handle = preparation.predecessorHandle!;
   const what = preparation.draft
-    ? `Its draft "${preparation.draft.draftName}" is kept with every part (${preparation.draft.parts} parts, ${preparation.draft.blocks} ${preparation.draft.tool === 'write_presentation' ? 'slides' : 'blocks'}), and its save waits`
+    ? `Its draft "${preparation.draft.draftName}" is kept with every part (${documentDraftPartSummary(preparation.draft)}), and its save waits`
     : 'It waits';
   return `Task ${handle} did not finish. ${what} for the user's ${accessNeedsText(preparation.needs)}. UnodeAi has asked them. `
     + 'Do not dispatch it again. When it can continue, you will be told in this request, with a resume_ref. '

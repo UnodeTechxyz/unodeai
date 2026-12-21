@@ -44,6 +44,7 @@ import { intersectTaskWorkspaceAccess, readablePathCeilings, resolveEffectiveRoo
   type ResolvedWorkspaceScope } from '../../backend/folderAccess';
 import { normalizeAgentReadRoots } from '../../backend/readRoots';
 import { fullAccessTargetRoot } from '../../backend/FullFileAccess';
+import { adminPolicyStatus } from '../../settings/AuthoritySettings';
 import { resolveFileForOpen, resolveRecordedFileForOpen, type FileOpenRefusal } from '../../views/toolReceipt';
 import {
   classifyLinkDestination, type ChatFileLinkReference, type FileLinkAction, type FileLinkPosition, type FileNavigationRefusal,
@@ -559,7 +560,7 @@ export class OrchestrationHostAdapter {
     const state: NeedState = (needed === 'read' ? read === 'explicit-limit' : write === 'explicit-limit') ? 'limit'
       : needed === 'read' ? (reachedRead ? 'met' : 'missing')
       : reachedWrite ? 'met' : reachedRead ? 'partial' : 'missing';
-    const grants = config.folderAccess?.length ? [] : this.runtime.pathGrantsFor?.(requestId) ?? [];
+    const grants = config.folderAccess?.length || config.importedTeamMember?.folderScopeUnavailable ? [] : this.runtime.pathGrantsFor?.(requestId) ?? [];
     const writeGrant = grants.length ? matchPathAccess(grants, named, 'readwrite') : undefined;
     const readGrant = writeGrant ?? (grants.length ? matchPathAccess(grants, named, 'read') : undefined);
     const granted = writeGrant ? 'readwrite' as const : readGrant ? 'read' as const : 'none' as const;
@@ -593,6 +594,7 @@ export class OrchestrationHostAdapter {
     requestId: string | undefined,
     physical: (abs: string) => string = physicalPath,
   ): OutsideOutputAccess {
+    if (config.importedTeamMember?.folderScopeUnavailable) return { status: 'explicit-limit' };
     if (!path.isAbsolute(target)) return { status: 'unavailable', detail: 'it is not a local path on this computer' };
     const lexical = path.resolve(target);
     const ceiling = config.folderAccess?.length ? config.folderAccess : undefined;
@@ -642,6 +644,7 @@ export class OrchestrationHostAdapter {
     requestId: string | undefined,
     probe: { physical(abs: string): string; stat(abs: string): { isFile(): boolean } } = { physical: physicalPath, stat: statSync },
   ): OutsideInputAccess {
+    if (config.importedTeamMember?.folderScopeUnavailable) return { status: 'explicit-limit' };
     // A spelling of another platform names nothing here, and is not called reachable.
     if (!path.isAbsolute(target)) return { status: 'unavailable', detail: 'it is not a local path on this computer' };
     const lexical = path.resolve(target);
@@ -743,6 +746,7 @@ export class OrchestrationHostAdapter {
      */
     outOfReach?: readonly string[];
   } {
+    if (config.importedTeamMember?.folderScopeUnavailable) return { reason: 'The imported team’s folder limits leave this member with no accessible folders.' };
     if (!scope || !Array.isArray(scope.folderAccess) || scope.folderAccess.length === 0) {
       return { reason: 'Task-scoped folder access must name at least one folder or file.' };
     }
@@ -951,6 +955,22 @@ export class OrchestrationHostAdapter {
     );
   }
 
+  /** Bind a button to the resolved local path within the agent's current read scope. */
+  recordedResultFile(agentId: string, candidate: string): { path: string; reference: string } | undefined {
+    if (this.runtime.workspace().fileNavigationLocation() !== 'local' || !path.isAbsolute(candidate)) return undefined;
+    candidate = path.resolve(candidate);
+    if (reachesAnotherComputer(candidate)) return undefined;
+    const config = this.runtime.configForAgent(agentId);
+    if (!config) return undefined;
+    const roots = this.readCeilingsFor(config, candidate);
+    if (!roots) return undefined;
+    const resolved = resolveFileForOpen(candidate, roots, { realpath: realpathSync.native, stat: statSync });
+    // A delivered path must still resolve to itself.
+    if (!resolved.ok || !resolved.path || !samePath(candidate, resolved.path) || reachesAnotherComputer(resolved.path)) return undefined;
+    const reference = createHash('sha256').update(resolved.path).digest('hex');
+    return { path: resolved.path, reference };
+  }
+
   /**
    * Open a host-recorded read_file receipt only after physical resolution and a current read-root check.
    * The webview never controls a filesystem path directly.
@@ -960,6 +980,7 @@ export class OrchestrationHostAdapter {
     filePath: string,
     stillShown?: () => boolean,
     action: FileLinkAction = 'open',
+    unavailable?: () => void,
   ): Promise<void> {
     // v0.9.102: a later Reveal from the notification asks the chat surface again whether the receipt is still shown.
     if (stillShown && !stillShown()) {
@@ -989,6 +1010,10 @@ export class OrchestrationHostAdapter {
       return;
     }
     const resolved = resolveRecordedFileForOpen(filePath, primaryRoot, roots, realpathSync.native, statSync);
+    if (!resolved.ok && resolved.reason === 'missing' && unavailable) {
+      unavailable();
+      return;
+    }
     const warn: NavigationWarning = async (message, revealable) => {
       this.warnFileNavigation(message, filePath, revealable && this.runtime.revealRecordedFile
         && this.runtime.workspace().fileNavigationLocation() === 'local'
@@ -1199,6 +1224,9 @@ export class OrchestrationHostAdapter {
   }
 
   private navigationScopeFor(config: AgentConfig): { scope: ResolvedWorkspaceScope; full: boolean; pinned: boolean } | undefined {
+    // Restored cards can ask for navigation scope before the first policy read completes.
+    if (adminPolicyStatus()?.kind === 'not-read') return undefined;
+    if (config.importedTeamMember?.folderScopeUnavailable) return undefined;
     let primaryRoot: string;
     try {
       primaryRoot = config.workingDirectory || this.runtime.workspace().root();
@@ -1239,7 +1267,7 @@ export class OrchestrationHostAdapter {
 
   private baseFullFileAccess(config: AgentConfig): boolean {
     return this.runtime.fullFileAccess?.(config) === true && this.runtime.workspace().isTrusted()
-      && !config.folderAccess?.length;
+      && !config.folderAccess?.length && config.importedTeamMember?.folderLimit === undefined;
   }
 
   /**
@@ -1482,7 +1510,7 @@ export async function admitDelegationContentSources(
   for (const attachment of binaryFiles) {
     try {
       const stored = await store.storeBinaryAttachment(Buffer.from(attachment.dataBase64, 'base64'),
-        isAudioAttachment(attachment.name, attachment.mime) ? attachment.name : undefined);
+        isAudioAttachment(attachment.name, attachment.mime) ? attachment.name : undefined, attachment.name);
       attachment.contentAssetId = stored.assetId;
       attachment.originalRef = originalRefOf(store, stored.assetId);
       sources.push({ assetId: stored.assetId, kind: 'user-attachment', label: attachment.name, location: 'user binary attachment',

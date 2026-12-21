@@ -160,6 +160,7 @@ describe('committed gateway host follow-up', () => {
           spendHost: { credentialChanged: (ids: string[]) => { expect(ids).toHaveLength(1); } },
           completeUserInitiatedProviderKey,
           customGatewayKeyFollowUpInput,
+          showPriceCoefficientReset: () => {},
           dialogs: {
             writeKeyPriceMultiplier: async (id: string, multiplier: number) => {
               expect(readFileSync(path.join(directory, CUSTOM_GATEWAY_LOCK_FILE_NAME), 'utf8')).toBeTruthy();

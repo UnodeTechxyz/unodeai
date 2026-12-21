@@ -159,7 +159,8 @@ describe('two windows replacing the same key', () => {
           asked[index].resolve();
           return { ownerId: connectionId, multiplier: await answers[index].promise };
         },
-        write: async (ownerId, multiplier) => { settings.set(ownerId, multiplier); },
+        write: async (ownerId, multiplier) => { settings.set(ownerId, multiplier); return false; },
+        onPriceReset: () => {},
         onCredentialChanged: async (secretName) => { refreshed.push(secretName); },
         notice: (message) => { notices.push(message); },
         reportFailure: (step) => { failures.push(step); },
@@ -200,7 +201,8 @@ describe('two windows replacing the same key', () => {
     const notices: string[] = [];
     const deps = (store: CustomGatewayProfileStore, answer: number): CustomGatewayKeyFollowUpDeps => ({
       store, ask: async (connectionId) => ({ ownerId: connectionId, multiplier: answer }),
-      write: async (ownerId, multiplier) => { settings.set(ownerId, multiplier); },
+      write: async (ownerId, multiplier) => { settings.set(ownerId, multiplier); return false; },
+      onPriceReset: () => {},
       onCredentialChanged: async () => {}, notice: (message) => { notices.push(message); }, reportFailure: () => {},
     });
     w.hooks[0] = (identity) => completeCustomGatewayKeyFollowUp(identity, deps(w.a, 0.5));
@@ -225,7 +227,8 @@ describe('customGatewayKeyFollowUpInput through the shared completion boundary',
         return outcome;
       } },
       ask: async () => { events.push('ask'); return answer ?? undefined; },
-      write: async (ownerId, multiplier) => { events.push(`write ${ownerId} ${multiplier}`); },
+      write: async (ownerId, multiplier) => { events.push(`write ${ownerId} ${multiplier}`); return false; },
+      onPriceReset: () => {},
       onCredentialChanged: async (secretName) => { events.push(`refresh ${secretName}`); },
       notice: (message) => { events.push(`notice ${message}`); },
       reportFailure: (step) => { events.push(`failure ${step}`); },

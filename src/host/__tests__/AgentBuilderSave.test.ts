@@ -17,6 +17,7 @@ import { bootWebviewScript } from '../../views/__tests__/support/webviewBoot';
 import * as vscode from 'vscode';
 import { PersistenceManager } from '../../state/PersistenceManager';
 import type { TeamFileDocument } from '../../state/TeamFileSchema';
+import { enforceImportedTeamScope, importedTeamBlocksTool, narrowImportedTeamMember, seedPortableTeamMembers } from '../../state/TeamRosterRestore';
 import { agentExecutionChanged, pureModelEdit } from '../../session/agentExecutionChange';
 import { isCodexNativeImageBinding, parseAgentMediaModels } from '../../models/MediaModelSelection';
 import { pickMediaModelId } from '../../media/mediaCapabilityPrompts';
@@ -60,7 +61,14 @@ function fixture(current?: AgentConfig, backendKind = 'openai-compat') {
     create: vi.fn((config: AgentConfig) => { sessions.push({ id: config.id, config, status: 'stopped' }); revision++; }) };
   const capabilities = { skills: true, playbooks: true, mcp: true, modelParams: new Set() };
   const host = {
+    enforceImportedTeamScope, importedTeamBlocksTool, narrowImportedTeamMember,
+    portableTeamScope: () => ({ workspaceRoot: process.cwd(), trusted: true }),
+    portableTeamRow: new Function(`${declaration('portableTeamRow')}; return portableTeamRow;`)(),
+    teamFileToolOffNotice: new Function(`${declaration('teamFileToolOffNotice')}; return teamFileToolOffNotice;`)(),
+    outputChannel: { warn: vi.fn() },
     persistence: { loadTeamConfig: vi.fn(async (): Promise<TeamFileDocument | undefined> => undefined),
+      loadTeamConfigForStartup: vi.fn<() => ReturnType<PersistenceManager['loadTeamConfigForStartup']>>()
+        .mockResolvedValue({ kind: 'ready', document: undefined }),
       loadTeamConfigForEdit: vi.fn(async (): Promise<TeamFileDocument | undefined> => undefined) }, stopPreparingMessages: vi.fn(),
     agentRosterEdits, agentBuilderTools, isExecutePreference, sessionManager, hostShutdown: { started: false }, effectiveConnectionRegistry: {}, ROLE_TEMPLATES, SKILL_LIBRARY,
     applySavedPermissionRestore, savedCommandPreference, restoredCommandTools, shouldRestartAfterAgentConfigEdit: () => false,
@@ -92,14 +100,88 @@ function fixture(current?: AgentConfig, backendKind = 'openai-compat') {
   };
   const save = new Function('host', `with (host) { ${declaration('handleAgentBuilderSave')}; return handleAgentBuilderSave; }`)(host) as
     (payload: AgentBuilderSavePayload, uri: unknown, isCurrent?: () => boolean, preference?: SavedCommandPreference,
-      sourceCurrent?: () => Promise<boolean>) => Promise<{ ok: boolean; message: string }>;
+      sourceCurrent?: () => Promise<boolean>, reviewingImportedCommands?: boolean) => Promise<{ ok: boolean; message: string }>;
   const payload: AgentBuilderSavePayload = { ...(current ? { id: current.id } : {}), name: 'Edited contract agent', roleKey: 'contract-analyst',
     providerId: 'roam', model: 'test-model', systemPrompt: 'Edited instructions', skillIds: ['documentation'], playbooks: [], mcpServers: [] };
-  return { save: (isCurrent?: () => boolean, preference?: SavedCommandPreference, sourceCurrent?: () => Promise<boolean>) =>
-    save(payload, {}, isCurrent, preference, sourceCurrent), payload, sessions, persist, writes, host };
+  return { save: (isCurrent?: () => boolean, preference?: SavedCommandPreference, sourceCurrent?: () => Promise<boolean>, reviewingImportedCommands?: boolean) =>
+    save(payload, {}, isCurrent, preference, sourceCurrent, reviewingImportedCommands), payload, sessions, persist, writes, host };
 }
 
 describe('actual Agent Builder save boundary', () => {
+  it.each([true, false])('renames a held Codex member without deciding its command review (file offers commands: %s)', async canReview => {
+    const source = new AgentConfigBuilder().fromTemplate('contract-analyst').build();
+    const limits = new Map([[source.id, canReview ? ['read', 'execute'] : ['read']]]);
+    const [current] = seedPortableTeamMembers([source], { workspaceRoot: process.cwd(), trusted: true, limits });
+    const h = fixture(current, 'codex');
+    h.payload.skillIds = current.skills?.map(skill => skill.id) ?? [];
+    h.payload.executePreference = 'deny';
+    await expect(h.save()).resolves.toMatchObject({ ok: true });
+    expect(h.writes[0][0]).toMatchObject({ name: h.payload.name, executePreference: 'deny' });
+    expect(h.writes[0][0].importedTeamMember?.commandsReviewed).toBeUndefined();
+    expect(h.writes[0][0].allowedTools).not.toContain('execute');
+  });
+
+  it.each([
+    { roleKey: 'contract-analyst', skill: 'documentation', label: 'Write files', allowed: ['read'] },
+    { roleKey: 'pm', skill: 'project-management', label: 'Delegate tasks', allowed: ['read', 'write'] },
+  ])('explains a blocked $label choice before saving', async ({ roleKey, skill, label, allowed }) => {
+    const source = { ...new AgentConfigBuilder().fromTemplate(roleKey as keyof typeof ROLE_TEMPLATES).build(),
+      skills: [], allowedTools: allowed };
+    const limits = new Map([[source.id, allowed]]);
+    const [current] = seedPortableTeamMembers([source], { workspaceRoot: process.cwd(), trusted: true, limits });
+    const h = fixture(current);
+    Object.assign(h.payload, { roleKey, skillIds: [skill] });
+    await expect(h.save()).resolves.toEqual({ ok: false, message: `The team file keeps ${label} off for this agent. No changes were saved.` });
+    expect(h.persist).not.toHaveBeenCalled();
+  });
+
+  it.each(['allow', undefined] as const)('saves an imported command review choice %s with the ordinary form edit', async choice => {
+    const source = new AgentConfigBuilder().fromTemplate('contract-analyst').build();
+    const [current] = seedPortableTeamMembers([source], { workspaceRoot: process.cwd(), trusted: true });
+    const h = fixture(current);
+    h.host.persistence.loadTeamConfigForStartup.mockResolvedValue({ kind: 'ready', imported: true,
+      document: { members: [source], mcpServers: [], workflows: [] } });
+    h.payload.executePreference = choice;
+    await expect(h.save(undefined, undefined, undefined, true)).resolves.toMatchObject({ ok: true });
+    expect(h.writes).toHaveLength(1);
+    expect(h.writes[0][0]).toMatchObject({ name: h.payload.name, executePreference: choice ?? 'deny',
+      importedTeamMember: { ...current.importedTeamMember, commandsReviewed: true } });
+    expect(h.writes[0][0].allowedTools?.includes('execute')).toBe(choice === 'allow');
+  });
+
+  it.each([0, 60])('refuses an imported command grant when the portable member changes before commit (%i ms)', async latencyMs => {
+    const source = new AgentConfigBuilder().fromTemplate('contract-analyst').build();
+    const [current] = seedPortableTeamMembers([source], { workspaceRoot: process.cwd(), trusted: true });
+    const h = fixture(current);
+    h.host.persistence.loadTeamConfigForStartup.mockResolvedValueOnce({ kind: 'ready', imported: true,
+      document: { members: [source], mcpServers: [], workflows: [] } });
+    h.host.persistence.loadTeamConfigForStartup.mockImplementation(async () => {
+      if (latencyMs) await new Promise<void>(resolve => setTimeout(resolve, latencyMs));
+      return { kind: 'ready', imported: true,
+        document: { members: [{ ...source, executePreference: 'deny' }], mcpServers: [], workflows: [] } };
+    });
+    h.payload.executePreference = 'allow';
+    await expect(h.save()).resolves.toMatchObject({ ok: false });
+    expect(h.persist).not.toHaveBeenCalled();
+    expect(h.sessions[0].config).toBe(current);
+  });
+
+  it.each([0, 60])('keeps an imported permission off if the local store fails (%i ms)', async latencyMs => {
+    const source = new AgentConfigBuilder().fromTemplate('contract-analyst').build();
+    const [current] = seedPortableTeamMembers([source], { workspaceRoot: process.cwd(), trusted: true });
+    const h = fixture(current);
+    h.host.persistence.loadTeamConfigForStartup.mockResolvedValue({ kind: 'ready', imported: true,
+      document: { members: [source], mcpServers: [], workflows: [] } });
+    h.persist.mockImplementationOnce(async () => {
+      if (latencyMs) await new Promise<void>(resolve => setTimeout(resolve, latencyMs));
+      throw new Error('local test store unavailable');
+    });
+    h.payload.executePreference = 'allow';
+    await expect(h.save()).resolves.toEqual({ ok: false, message: 'Changes were not saved. Try saving again.' });
+    expect(h.sessions[0].config).toBe(current);
+    expect(h.sessions[0].config.allowedTools).not.toContain('execute');
+    expect(h.writes).toEqual([]);
+  });
   it('saves Claude subagents Off then On and stops the old process on each change', async () => {
     const current = { ...new AgentConfigBuilder().fromTemplate('contract-analyst').build(), backend: 'claude' as const };
     const h = fixture(current, 'claude');
@@ -356,16 +438,18 @@ describe('actual Agent Builder save boundary', () => {
     const code = ts.transpileModule(statement.getText(source), { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
     const saved = new AgentConfigBuilder().fromTemplate('contract-analyst').setId('saved').build();
     const live = structuredClone(saved); const publish = vi.fn(async () => {});
-    const host = { AgentRosterEdits, overlayRecoveredMemberChoices, teamRosterRevision: 0, workspaceBinding: { isStale: () => false },
+    const host = { AgentRosterEdits, overlayRecoveredMemberChoices, narrowImportedTeamMember, portableTeamScope: () => ({ workspaceRoot: process.cwd(), trusted: true }),
+      portableTeamRow: () => undefined, teamRosterRevision: 0, rosterPersistence: 'ready', workspaceBinding: { isStale: () => false },
       sessionManager: { getAll: () => [{ config: live }], prepareRosterReplacement: vi.fn(async () => {}), publishStoppedRoster: publish },
-      persistence: { loadTeamConfig: vi.fn(async () => undefined), loadAgents: () => [saved], saveAgents: vi.fn(async () => { throw new Error('disk'); }) }, showResultNotice: vi.fn() };
+      persistence: { loadTeamConfigForStartup: vi.fn(async () => ({ kind: 'ready' })), loadAgents: () => [saved], saveAgents: vi.fn(async () => { throw new Error('disk'); }) }, showResultNotice: vi.fn() };
     const editor = new Function('host', 'refreshAdminPolicy', `with (host) { ${code}; return agentRosterEdits; }`)(host, refreshAdminPolicy) as AgentRosterEdits;
     const off = { ...saved, allowedTools: ['read'], executePreference: 'deny' as const, builtinToolDefaultsRevision: 1 as const };
     await expect(editor.revokeCommands(off, live, () => true, async () => {}, () => {})).rejects.toThrow('disk');
     editor.requireRecovery(); await expect(editor.save()).rejects.toThrow('disk');
-    expect(publish).toHaveBeenCalledWith([expect.objectContaining({ id: 'saved', executePreference: 'deny', allowedTools: expect.not.arrayContaining(['execute']) })], 'reload');
-    expect(host.showResultNotice).toHaveBeenCalledWith('warning', expect.stringContaining('There is no team file'));
-    expect(host.showResultNotice).not.toHaveBeenCalledWith('warning', expect.stringContaining('reloaded the team from the file'));
+    expect(publish).not.toHaveBeenCalled();
+    expect(live.executePreference).toBe('deny');
+    expect(live.allowedTools).not.toContain('execute');
+    expect(host.showResultNotice).toHaveBeenCalledWith('warning', expect.stringContaining('could not be reloaded'));
   });
   it('a failed roster save and project recovery keep explicit image, transcription and search Off', async () => {
     const statement = source.statements.find(node => ts.isVariableStatement(node)
@@ -376,10 +460,12 @@ describe('actual Agent Builder save boundary', () => {
     const publish = vi.fn(async () => {});
     const live = { ...off, mediaModels: { imageGeneration: 'off' as const }, publicSearch: 'off' as const };
     const saved = { ...off, mediaModels: { transcription: 'off' as const } };
-    const host = { AgentRosterEdits, overlayRecoveredMemberChoices, teamRosterRevision: 0, workspaceBinding: { isStale: () => false },
+    const saveAgents = vi.fn(async () => { throw new Error('disk'); }).mockResolvedValueOnce(undefined);
+    const host = { AgentRosterEdits, overlayRecoveredMemberChoices, narrowImportedTeamMember, portableTeamScope: () => ({ workspaceRoot: process.cwd(), trusted: true }),
+      portableTeamRow: () => undefined, teamRosterRevision: 0, rosterPersistence: 'ready', workspaceBinding: { isStale: () => false },
       sessionManager: { getAll: () => [{ config: live }], prepareRosterReplacement: vi.fn(async () => {}), publishStoppedRoster: publish },
-      persistence: { loadTeamConfig: vi.fn(async () => ({ members: [off, inheriting] })), loadAgents: () => [saved],
-        saveAgents: vi.fn(async () => { throw new Error('disk'); }) }, showResultNotice: vi.fn() };
+      persistence: { loadTeamConfigForStartup: vi.fn(async () => ({ kind: 'ready', document: { members: [off] } })),
+        loadAgents: () => [saved, inheriting], saveAgents }, showResultNotice: vi.fn() };
     const editor = new Function('host', 'refreshAdminPolicy', `with (host) { ${code}; return agentRosterEdits; }`)(host, refreshAdminPolicy) as AgentRosterEdits;
     editor.requireRecovery();
     await expect(editor.save()).rejects.toThrow('disk');
@@ -548,16 +634,20 @@ describe('actual Agent Builder save boundary', () => {
     h.payload.executePreference = (roleKey === 'custom' ? 'template' : 'already-approved') as never;
     expect((await h.save()).ok).toBe(false); expect(h.persist).not.toHaveBeenCalled();
   });
-  it('actual host roster lane uses live members, the existing roster revision and workspace binding, and the real persistence port', async () => {
+  it('the actual host roster lane waits for startup and uses live members, roster revision and workspace binding', async () => {
     const statement = source.statements.find(node => ts.isVariableStatement(node)
       && node.declarationList.declarations.some(declaration => declaration.name.getText(source) === 'agentRosterEdits'));
     if (!statement) throw new Error('Missing actual roster editor binding');
     const code = ts.transpileModule(statement.getText(source), { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
     const member = new AgentConfigBuilder().fromTemplate('contract-analyst').build();
     const host = { AgentRosterEdits, overlayRecoveredMemberChoices, teamRosterRevision: 0, sessionManager: { getAll: () => [{ config: member }] },
-      workspaceBinding: { isStale: () => false }, persistence: { saveAgents: vi.fn(async () => {}) } };
+      rosterPersistence: 'loading', workspaceBinding: { isStale: () => false }, persistence: { saveAgents: vi.fn(async () => {}) } };
     const editor: AgentRosterEdits = new Function('host', 'refreshAdminPolicy', `with (host) { ${code}; return agentRosterEdits; }`)(host, refreshAdminPolicy);
-    await new Function('agentRosterEdits', `${declaration('saveRoster')}; return saveRoster();`)(editor);
+    const saveRoster = new Function('agentRosterEdits', `${declaration('saveRoster')}; return saveRoster;`)(editor) as () => Promise<void>;
+    await expect(saveRoster()).rejects.toThrow('The team has not finished loading.');
+    expect(host.persistence.saveAgents).not.toHaveBeenCalled();
+    host.rosterPersistence = 'ready';
+    await saveRoster();
     expect(host.persistence.saveAgents).toHaveBeenCalledExactlyOnceWith([member]);
     const current = editor.capture(); host.teamRosterRevision++; expect(current()).toBe(false);
     host.workspaceBinding.isStale = () => true;
@@ -580,20 +670,22 @@ describe('actual Agent Builder save boundary', () => {
     expect(h.host.sessionManager.configEdited).toHaveBeenCalledExactlyOnceWith(current.id, { backendKindChanged: false, executionChanged: true, modelOnly: false });
     if (preference === 'deny') expect(h.host.sessionManager.prepareToolRevocation).not.toHaveBeenCalled();
   });
-  it('the actual host recovery port reads the current file and publishes that team, not a frozen old roster', async () => {
+  it('the actual host recovery port reads the source but publishes the saved local roster', async () => {
     const statement = source.statements.find(node => ts.isVariableStatement(node)
       && node.declarationList.declarations.some(declaration => declaration.name.getText(source) === 'agentRosterEdits'))!;
     const code = ts.transpileModule(statement.getText(source), { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
     const actual = new AgentConfigBuilder().fromTemplate('contract-analyst').setId('on-disk').build();
-    const read = vi.fn(async () => ({ members: [actual] })); const publish = vi.fn(async () => {});
-    const host = { AgentRosterEdits, overlayRecoveredMemberChoices, teamRosterRevision: 0, workspaceBinding: { isStale: () => false },
+    const saved = new AgentConfigBuilder().fromTemplate('contract-analyst').setId('saved-local').build();
+    const read = vi.fn(async () => ({ kind: 'ready', document: { members: [actual] } })); const publish = vi.fn(async () => {});
+    const host = { AgentRosterEdits, overlayRecoveredMemberChoices, narrowImportedTeamMember, portableTeamScope: () => ({ workspaceRoot: process.cwd(), trusted: true }),
+      portableTeamRow: () => undefined, teamRosterRevision: 0, rosterPersistence: 'ready', workspaceBinding: { isStale: () => false },
       sessionManager: { getAll: () => [], prepareRosterReplacement: vi.fn(async () => {}), publishStoppedRoster: publish },
-      persistence: { loadTeamConfig: read, loadAgents: () => [], saveAgents: vi.fn(async () => {}) }, showResultNotice: vi.fn() };
+      persistence: { loadTeamConfigForStartup: read, loadAgents: () => [saved], saveAgents: vi.fn(async () => {}) }, showResultNotice: vi.fn() };
     const editor = new Function('host', 'refreshAdminPolicy', `with (host) { ${code}; return agentRosterEdits; }`)(host, refreshAdminPolicy) as AgentRosterEdits;
     editor.requireRecovery(); await editor.save();
-    expect(read).toHaveBeenCalledWith({ strict: true }); expect(publish).toHaveBeenCalledWith([actual], 'reload');
+    expect(read).toHaveBeenCalledOnce(); expect(publish).toHaveBeenCalledWith([saved], 'reload');
     expect(editor.admissionAllowed).toBe(true);
-    expect(host.showResultNotice).toHaveBeenCalledWith('warning', expect.stringContaining('reloaded the team'));
+    expect(host.showResultNotice).toHaveBeenCalledWith('warning', expect.stringContaining('restored your saved team'));
   });
   it('failed persistence cannot mutate or restart the active agent', async () => {
     const current = new AgentConfigBuilder().fromTemplate('contract-analyst').build(); const before = structuredClone(current);

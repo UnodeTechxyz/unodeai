@@ -230,12 +230,19 @@ const resumedOrSuspended = (result: NonNullable<CoordinatorTaskStatus['result']>
   result.scope?.state === 'suspended' || result.scope?.state === 'reopened' && result.state === 'historical';
 
 /**
- * v0.9.102 (Codex's audit of 2ddf9c46, F1a): the PM's own accepted decision closed this result's scope (design §4.1).
- * That ends the decision owed, not the report: a result the PM received after its last reply is still owed one.
+ * A PM decision can close the result scope before the PM reports it. Acceptance can also archive the
+ * body before Stop and leave a historical result with no scope event. In both cases the delivery
+ * receipt still establishes whether the PM owes a report.
  */
-const closedByDecision = (result: NonNullable<CoordinatorTaskStatus['result']>): boolean =>
-  result.state === 'historical' && result.scope?.state === 'closed'
-  && (result.scope.cause === 'handle-superseded' || result.scope.cause === 'handle-abandoned');
+function historicalResultCanOweReport(result: NonNullable<CoordinatorTaskStatus['result']>): boolean {
+  if (result.state !== 'historical') return false;
+  if (result.scope) {
+    return result.scope.state === 'closed'
+      && (result.scope.cause === 'handle-superseded' || result.scope.cause === 'handle-abandoned');
+  }
+  return !result.conflict && result.recovery !== 'decision-scope-unknown'
+    && (result.decision?.value === 'accepted' || result.decision?.value === 'accepted-with-caveat');
+}
 
 /** Superseded or abandoned: the task ended for good. Any other decision (a rework asked before it) leaves it open. */
 const endedForGood = (task: CoordinatorTaskStatus): boolean =>
@@ -268,7 +275,7 @@ export function pmLiveRelevant(repliedAt: string): (task: CoordinatorTaskStatus)
     if (pmStatusRelevant(task)) return true;
     const result = task.result;
     if (!result) return false;
-    if ((FINISHED_STATES.has(result.state) || closedByDecision(result)) && result.recovery !== 'delivery-unknown'
+    if ((FINISHED_STATES.has(result.state) || historicalResultCanOweReport(result)) && result.recovery !== 'delivery-unknown'
       && deliveredSince(task, repliedAt)) return true;
     if (result.recovery) return false;
     if (resumedOrSuspended(result)) return task.delivery?.state !== 'delivered' || deliveredSince(task, repliedAt);
@@ -326,8 +333,7 @@ const BY_RESULT_STATE = {
   // A result Stop suspended is read before this table; a stopped attempt with no result is interrupted work.
   stopped: () => reminder('interrupted'),
   cancelled: () => undefined,
-  // The PM's own decision closed it: the decision is not owed any more, the report may be (F1a).
-  historical: (task) => (task.result && closedByDecision(task.result) && task.delivery?.state === 'delivered' ? FINISHED : undefined),
+  historical: (task) => (task.result && historicalResultCanOweReport(task.result) && task.delivery?.state === 'delivered' ? FINISHED : undefined),
 } satisfies Record<DelegationResultProjection['state'], (task: CoordinatorTaskStatus, facts: PmStripTaskFacts) => Item | undefined>;
 
 /** What one task record is on the strip: live status, an obligation, or nothing. */

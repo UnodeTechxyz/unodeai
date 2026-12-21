@@ -2,7 +2,9 @@ import { afterEach, describe, expect, it } from 'vitest';
 import * as fs from 'fs/promises';
 import * as os from 'os';
 import * as path from 'path';
-import { SessionManager } from '../SessionManager';
+import type { TeamTools } from '../../backend/TeamTools';
+import { hostToolSucceeded } from '../../backend/toolSummary';
+import { SessionManager, type TurnEndedEvent } from '../SessionManager';
 import { MessageBus } from '../../bus/MessageBus';
 import type { AgentBackend, BackendEvent, BackendEventHandler } from '../../backend/AgentBackend';
 import { OpenAICompatBackend } from '../../backend/OpenAICompatBackend';
@@ -119,6 +121,8 @@ describe('actual session turn-activity wiring', () => {
   });
   it('pairs real backend events and carries a separate delegate projection without minting a root closeout', async () => {
     const { bus, manager, backends, records } = await setup();
+    const ended: TurnEndedEvent[] = [];
+    manager.on('session.turnEnded', event => ended.push(event.data));
     bus.send('user', 'pm', 'ask.question', { instruction: 'PRIVATE_REQUEST', mode: 'act' });
     const requestId = manager.currentRequestId('pm')!;
     const pmTurn = manager.currentTurnId('pm')!;
@@ -135,6 +139,7 @@ describe('actual session turn-activity wiring', () => {
     manager.noteFileEffect(requestId, { key: 'pm', path: 'pm.md', operation: 'write', grade: 'host-verified' }, { agentId: 'pm', turnId: pmTurn });
     backends.get('pm')!.emit(error);
     expect(records).toHaveLength(1);
+    expect(ended.map(turn => turn.work)).toEqual([{ categories: [], confirmedFileWrite: true }, { categories: [], confirmedFileWrite: true }]);
     expect(records[0].observations.changes.files.map(file => file.path)).toEqual(['worker.md', 'pm.md']);
     expect(records[0].observations.turnActivity).toMatchObject({ reads: ['plan.md'], changes: [{ path: 'pm.md', operation: 'write', evidence: 'host-verified' }] });
     expect(terminalActivity(bus, 'pm')).toEqual(records[0].observations.turnActivity);
@@ -199,27 +204,32 @@ describe('actual session turn-activity wiring', () => {
     expect(records[0].observations.turnActivity?.coverage).toBe('partial');
   });
 
-  it('carries an actual WorkspaceTools read through the OpenAI router into the terminal record, not its contents', async () => {
+  it.each(['read_file', 'run_checks'] as const)('keeps categories only for actual workspace work in the OpenAI router (%s)', async tool => {
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'unode-itr-read-'));
     try {
       await fs.writeFile(path.join(dir, 'source.txt'), 'PRIVATE_FILE_CONTENT');
       const bus = new MessageBus();
       let count = 0;
+      const ended: TurnEndedEvent[] = [];
+      const team = { specs: () => [], has: (name: string) => name === 'run_checks', interruptPending: () => undefined,
+        runOutcome: async () => hostToolSucceeded('Checks passed') } as unknown as TeamTools;
       const manager = new SessionManager(5, bus, { resolveEnv: async () => ({ ROAM_API_KEY: 'PRIVATE_KEY' }),
         createBackend: agent => {
           const backend = new OpenAICompatBackend(agent, async () => ({ ok: true, status: 200, text: async () => JSON.stringify({ choices: [{ message: count++ === 0
-            ? { role: 'assistant', content: null, tool_calls: [{ id: 'read', type: 'function', function: { name: 'read_file', arguments: '{"path":"source.txt"}' } }] }
-            : { role: 'assistant', content: 'done' } }] }) }));
+            ? { role: 'assistant', content: null, tool_calls: [{ id: 'read', type: 'function', function: { name: tool, arguments: tool === 'read_file' ? '{"path":"source.txt"}' : '{}' } }] }
+            : { role: 'assistant', content: 'done' } }] }) }), tool === 'run_checks' ? team : undefined);
           return backend;
         } });
       managers.push(manager); manager.create({ ...config('dev'), workingDirectory: dir });
+      manager.on('session.turnEnded', event => ended.push(event.data));
       await manager.start('dev', { pin: 'take' });
       const complete = new Promise<Message>(resolve => bus.subscribe({ from: 'dev', type: 'task.complete' }, resolve));
       bus.send('user', 'dev', 'ask.question', { instruction: 'read source.txt', mode: 'act' });
       const terminal = await complete;
       const activity = (terminal.payload.metadata as { turnActivity: TurnActivityV1 }).turnActivity;
-      expect(activity.reads).toEqual(['source.txt']);
-      expect(activity.tools).toContainEqual({ tool: 'read_file', success: 1, refused: 0, failed: 0, unfinished: 0 });
+      expect(activity.reads).toEqual(tool === 'read_file' ? ['source.txt'] : []);
+      expect(activity.tools).toContainEqual({ tool, success: 1, refused: 0, failed: 0, unfinished: 0 });
+      expect(ended.map(turn => turn.work)).toEqual([tool === 'read_file' ? { categories: ['read'] } : undefined]);
       expect(JSON.stringify(activity)).not.toContain('PRIVATE_FILE_CONTENT');
       expect(count).toBe(2);
     } finally { await fs.rm(dir, { recursive: true, force: true }); }

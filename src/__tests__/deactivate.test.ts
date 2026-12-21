@@ -24,6 +24,7 @@ function closingWindow(
   persistRunLedger: () => Promise<void>,
   chatDraftMirror?: { writePending(): boolean; flush(): Promise<boolean> },
   resultDrain: () => Promise<void> = async () => {},
+  rosterPersistence: 'loading' | 'ready' = 'ready',
 ) {
   const did: string[] = [];
   const warnings: string[] = [];
@@ -37,6 +38,7 @@ function closingWindow(
   const terminalDispose = vi.fn(async () => { did.push('terminals'); });
   let closeCalls = 0;
   const state = {
+    rosterPersistence,
     agentRosterEdits: { retryUnsaved: vi.fn(async () => {}) },
     // v0.9.99: shutdown also closes the host, clearing its recovery reminders.
     resultDeliveryHost: { drain: resultDrain, close: vi.fn() },
@@ -93,6 +95,13 @@ it('the actual shutdown starts the pending Off-save retry without delaying proce
   const window = closingWindow(async () => {});
   await window.deactivate();
   expect(window.retryUnsaved).toHaveBeenCalledOnce();
+  expect(window.did).toEqual(expect.arrayContaining(EVERY_STOP));
+});
+
+it('the actual shutdown skips the Off-save retry when startup left an incomplete roster', async () => {
+  const window = closingWindow(async () => {}, undefined, undefined, 'loading');
+  await window.deactivate();
+  expect(window.retryUnsaved).not.toHaveBeenCalled();
   expect(window.did).toEqual(expect.arrayContaining(EVERY_STOP));
 });
 const DISPOSAL = ['sessions disposed', 'native renderer disposed', 'workbook recalc disposed', 'message bus disposed', 'terminals', 'final persistence drain', 'final conversation drain'];

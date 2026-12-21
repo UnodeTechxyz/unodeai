@@ -39,6 +39,7 @@ export function runtimeLicenseText(name, packageDir) {
     return Buffer.concat([readFileSync(join(packageDir, 'LICENSE')), Buffer.from('\n\n'), embedded]);
   }
   const files = readdirSync(packageDir).sort();
+  if (name === 'punycode.js' && files.includes('LICENSE-MIT.txt')) return readFileSync(join(packageDir, 'LICENSE-MIT.txt'));
   const license = files.find(file => /^licen[sc]e(?:\.|$)/i.test(file));
   if (license) return readFileSync(join(packageDir, license));
   // This fixed archive omitted LICENSE; preserve its exact upstream file, including inherited notices.

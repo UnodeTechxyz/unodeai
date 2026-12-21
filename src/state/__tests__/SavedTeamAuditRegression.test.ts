@@ -25,7 +25,7 @@ vi.mock('vscode', () => ({
 }));
 vi.mock('../../backend/CommandApprovalPrompter', () => ({ promptCommandApproval: vi.fn(async () => false) }));
 import * as vscode from 'vscode';
-import { PersistenceManager, TeamReplacementRecoveryError } from '../PersistenceManager';
+import { PersistenceManager, TeamLibraryFolderUnavailableError, TeamReplacementRecoveryError } from '../PersistenceManager';
 import { type TeamFileDocument } from '../TeamFileSchema';
 import { AgentRosterEdits } from '../../host/AgentRosterEdits';
 import { migrateLegacyCommandTools, legacyCommandMigrationNotice } from '../../host/LegacyCommandTools';
@@ -76,7 +76,8 @@ function fixture() {
   sessions.create(document('old').members[0]);
   const host: Record<string, unknown> = { agentRosterEdits: editor, sessionManager: sessions, persistence, hostShutdown: { started: false },
     get teamRosterRevision() { return revision; }, set teamRosterRevision(value: number) { revision = value; },
-    rosterNotifyTimer: undefined, defaultBackendKind: () => 'openai-compat', effectiveConnectionRegistry: {}, TeamReplacementRecoveryError,
+    rosterNotifyTimer: undefined, defaultBackendKind: () => 'openai-compat', effectiveConnectionRegistry: {},
+    TeamLibraryFolderUnavailableError, TeamReplacementRecoveryError,
     workflowEngine: { getActiveWorkflows: () => [], cancel: vi.fn() }, worktreeCoordinator: undefined,
     SettingsPanel: { refreshTeamCurrent: vi.fn() }, teamViewProvider: { refresh: vi.fn() }, chatViewProvider: { refresh: vi.fn() },
     // v0.9.106: openSavedTeam records which saved team was opened last.
@@ -169,6 +170,21 @@ describe('audit regression: saved-team snapshots and legacy native command ceili
     expect(vscode.window.showWarningMessage).not.toHaveBeenCalled();
     expect(h.host.showResultNotice).toHaveBeenCalledWith('warning', expect.stringMatching(/current team couldn’t be saved for undo\. Switching will continue\./));
   });
+  it('keeps source bindings and acknowledgements out of saved teams', async () => {
+    const h = fixture();
+    const member = { ...document('seeded').members[0], importedTeamMember: {
+      source: 'fixture-source', generation: 'fixture-generation', commandsReviewed: true as const,
+    } };
+    for (const scope of ['global', 'workspace'] as const) {
+      const ref = { scope, slug: 'original-team' };
+      await h.persistence.saveTeamToLibrary(ref, 'Original team', [member]);
+      const stored = await h.persistence.loadSavedTeamWithTrust(ref);
+      expect(stored?.document.members).toHaveLength(1);
+      expect(stored?.document.members[0]).not.toHaveProperty('importedTeamMember');
+      expect(stored?.permissionSource?.[0]).not.toHaveProperty('importedTeamMember');
+    }
+  });
+
   it('unknown saved settings show one reminder instead of an extra confirmation', async () => {
     const h = fixture(); const ref = { scope: 'global' as const, slug: 'unknown-settings' };
     await h.persistence.saveTeamToLibrary(ref, 'Unknown settings', document('new').members);

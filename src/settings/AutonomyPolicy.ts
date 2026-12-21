@@ -92,7 +92,7 @@ export function resolveAutonomyPolicy(input: AutonomyPolicyInput) {
   const choice: AutonomyChoice = isAutonomyMode(config.autonomyMode) ? config.autonomyMode : 'inherit';
   const savedRequested = choice === 'inherit' ? input.defaultMode : choice;
   const requested = effectiveAdminAutonomy(input.defaultMode, savedRequested);
-  const restricted = !!config.folderAccess?.length;
+  const restricted = !!config.folderAccess?.length || config.importedTeamMember?.folderLimit !== undefined;
   const fullFileAccess = requested === 'full-access' && input.trusted && !restricted;
   // v0.9.101 (the Owner, 2026-11-05): review comes only from what a person chose. Claude's legacy `autoApprove` is
   // false on every role Create team makes and no screen sets it, so it is no one's choice and adds no review; it

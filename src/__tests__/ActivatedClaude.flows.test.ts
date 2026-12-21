@@ -1,3 +1,5 @@
+import { WorkspaceTools } from '../backend/WorkspaceTools';
+import { docxClauses, docxInputs, taskDocumentContract, writeTaskDocuments } from './support/taskDocumentFixture';
 import { configureActivatedCli, isolateActivatedCli, proveActivatedCliGuard } from './support/activatedCliIsolation';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import * as fs from 'fs';
@@ -63,11 +65,14 @@ vi.mock('../backend/processTree', async (importOriginal) => {
     ...actual,
     terminateChildProcessTree: async (...args: Parameters<typeof actual.terminateChildProcessTree>) => {
       const [child] = args;
-      const relay = ['trust-claude', 'trust-teammate'].map(cliOf).find((cli) => cli?.pid === child.pid);
-      if (!relay || child.exitCode !== null) return actual.terminateChildProcessTree(...args);
-      // The test owns this idle relay and its socket. Observe its real exit without machine-wide process listing.
+      if (child.spawnargs[1] !== host.relay || child.exitCode !== null || child.signalCode !== null) {
+        return actual.terminateChildProcessTree(...args);
+      }
+      const relay = clis.find(cli => cli.pid === child.pid && !cli.closed);
+      // The fake CLI has no child processes. Stop it directly and observe its real exit.
       const exited = once(child, 'exit');
-      relay.socket.end();
+      if (relay) relay.socket.end();
+      else child.kill();
       await exited;
       return { status: 'confirmed-stopped' as const };
     },
@@ -213,40 +218,50 @@ const cliResult = (cli: Cli, text: string, total: number, fields: Record<string,
 });
 
 /** The CLI must obtain a real PreToolUse decision before the fixture reports an executed call. */
-async function beforeTool(cli: Cli, id: string, name: string, input: Record<string, unknown>): Promise<void> {
+async function beforeTool(cli: Cli, id: string, name: string, input: Record<string, unknown>, deadlineMs?: number): Promise<void> {
   send(cli, { fixtureHook: { tool_use_id: id, tool_name: name, tool_input: input } });
-  await until(() => cli.hookResults.has(id), 'the CLI received its PreToolUse decision');
+  await until(() => cli.hookResults.has(id), 'the CLI received its PreToolUse decision', deadlineMs);
   expect(cli.hookResults.get(id)).toEqual({ id, allowed: true });
 }
 
 /** A loopback MCP call the CLI makes to one of the bridges the extension gave it in its --mcp-config. */
-async function callBridge(cli: Cli, prefix: string, tool: string, args: Record<string, unknown>, toolUseId: string): Promise<{ text: string; isError: boolean }> {
+function fixtureMcpConfig(cli: Cli) {
   const at = cli.argv.indexOf('--mcp-config');
-  const config = JSON.parse(fs.readFileSync(path.resolve(cli.cwd, cli.argv[at + 1]), 'utf8')) as { mcpServers: Record<string, { url: string; headers?: Record<string, string> }> };
+  return JSON.parse(fs.readFileSync(path.resolve(cli.cwd, cli.argv[at + 1]), 'utf8')) as { mcpServers: Record<string, { url: string; headers?: Record<string, string>; alwaysLoad?: boolean }> };
+}
+
+async function bridgeRequest(cli: Cli, prefix: string, method: string, params?: Record<string, unknown>, deadlineMs?: number) {
+  const config = fixtureMcpConfig(cli);
   const entry = Object.entries(config.mcpServers).find(([id]) => id.startsWith(prefix));
-  expect(entry, `the CLI was given a ${prefix} bridge`).toBeDefined();
-  const url = new URL(entry![1].url);
-  const body = JSON.stringify({ jsonrpc: '2.0', id: randomUUID(), method: 'tools/call',
-    params: { name: tool, arguments: args, _meta: { 'claudecode/toolUseId': toolUseId } } });
-  const response = await new Promise<any>((resolve, reject) => {
+  if (!entry) return undefined;
+  const url = new URL(entry[1].url);
+  const body = JSON.stringify({ jsonrpc: '2.0', id: randomUUID(), method, params });
+  return new Promise<any>((resolve, reject) => {
     const req = http.request({ host: '127.0.0.1', port: Number(url.port), path: url.pathname, method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body), ...(entry![1].headers ?? {}) } }, (res) => {
+      headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body), ...(entry[1].headers ?? {}) } }, (res) => {
       let out = ''; res.setEncoding('utf8'); res.on('data', (chunk) => { out += chunk; }); res.on('end', () => resolve(out ? JSON.parse(out) : undefined));
     });
     req.on('error', reject);
+    if (deadlineMs) req.setTimeout(deadlineMs, () => req.destroy(new Error('No MCP response within 10 s')));
     req.end(body);
   });
+}
+
+async function callBridge(cli: Cli, prefix: string, tool: string, args: Record<string, unknown>, toolUseId: string, deadlineMs?: number) {
+  const response = await bridgeRequest(cli, prefix, 'tools/call', { name: tool, arguments: args, _meta: { 'claudecode/toolUseId': toolUseId } }, deadlineMs);
+  expect(response, `the CLI was given a ${prefix} bridge`).toBeDefined();
   return { text: textOf(response?.result?.content), isError: response?.result?.isError === true };
 }
 
 /** The model calls a bridge tool: its tool_use, the MCP call, then the CLI's tool_result with exactly what came back. */
-async function bridgeTool(cli: Cli, prefix: string, tool: string, args: Record<string, unknown>): Promise<{ text: string; isError: boolean }> {
+async function bridgeTool(cli: Cli, prefix: string, tool: string, args: Record<string, unknown>, options: { delayMs?: number; deadlineMs?: number } = {}): Promise<{ text: string; isError: boolean }> {
   const toolUseId = `toolu_${randomUUID().replace(/-/g, '')}`;
   const serverId = Object.keys(JSON.parse(fs.readFileSync(path.resolve(cli.cwd, cli.argv[cli.argv.indexOf('--mcp-config') + 1]), 'utf8')).mcpServers)
     .find((id) => id.startsWith(prefix))!;
   send(cli, { type: 'assistant', message: { id: `msg-${randomUUID()}`, content: [{ type: 'tool_use', id: toolUseId, name: `mcp__${serverId}__${tool}`, input: args }] } });
-  await beforeTool(cli, toolUseId, `mcp__${serverId}__${tool}`, args);
-  const result = await callBridge(cli, prefix, tool, args, toolUseId);
+  await beforeTool(cli, toolUseId, `mcp__${serverId}__${tool}`, args, options.deadlineMs);
+  const result = await callBridge(cli, prefix, tool, args, toolUseId, options.deadlineMs);
+  if (options.delayMs) await new Promise(resolve => setTimeout(resolve, options.delayMs));
   send(cli, { type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: toolUseId, content: [{ type: 'text', text: result.text }],
     ...(result.isError ? { is_error: true } : {}) }] } });
   const receiptId = /receipt-[0-9a-f-]{36}/.exec(result.text)?.[0];
@@ -496,6 +511,8 @@ beforeAll(async () => {
     claudeAgent('senior-dev', 'wake-j', 'Jo'),
     claudeAgent('senior-dev', 'trust-claude', 'Claude trust'),
     claudeAgent('senior-dev', 'trust-teammate', 'Claude teammate'),
+    claudeAgent('senior-dev', 'docx-worker', 'Document worker'),
+    claudeAgent('senior-dev', 'docx-older', 'Existing document worker'),
   ]);
   const extension = await import('../extension');
   await extension.activate(context as never);
@@ -923,6 +940,7 @@ it.each([
   }
 });
 
+
 describe.runIf(process.platform === 'win32')('v0.9.103 F2 through activate(): a turn the Claude CLI began on its own', () => {
   it('(h) one offer with Continue, none for a second wake while it is open; Continue sends one message; each wake is its own receipt of the request before it', async () => {
     const window = offerWindow();
@@ -1028,4 +1046,84 @@ describe.runIf(process.platform === 'win32')('v0.9.103 F2 through activate(): a 
 
 it('rejects every unexpected CLI executable before spawning it', async () => {
   await proveActivatedCliGuard(base);
+});
+
+it.each([false, true])('D2 joins Word reads on a Claude worker (existing conversation: %s)', async older => {
+  // Previous flows leave idle CLI sessions occupying the activation's agent slots.
+  await host.commands.get('unode.stopAllAgents')!();
+  await until(() => clis.every(cli => cli.closed), 'the previous CLI connections close', 10_000);
+  const workerId = older ? 'docx-older' : 'docx-worker';
+  const marker = `Compare three synthetic files on ${workerId}`;
+  await writeTaskDocuments(workspace);
+  const bytes = docxInputs.map(file => fs.readFileSync(path.join(workspace, file)));
+  if (older) {
+    await screen.select(workerId);
+    await screen.send('Prepare to compare files.');
+    await until(() => !!cliOf(workerId), 'the ordinary worker gets its initial request', 10_000);
+    const worker = cliOf(workerId)!;
+    expect((await bridgeRequest(worker, 'unode_team_bridge', 'tools/list', undefined, 10_000))?.result?.tools ?? []).toHaveLength(0);
+    acknowledge(worker, userPackets(worker)[0]);
+    cliResult(worker, 'Ready to compare files.', 0);
+    await until(() => replies(workerId).includes('Ready to compare files.'), 'the ordinary reply settles', 10_000);
+  }
+  await screen.select('pm');
+  await screen.send(`${marker}: ${docxInputs.join(', ')}.`);
+  const pmRequest = () => {
+    const cli = cliOf('pm');
+    return cli && userPackets(cli).find(packet => textOf(packet.message?.content).includes(marker));
+  };
+  await until(() => !!pmRequest(), 'the PM receives this document request', 10_000);
+  const pm = cliOf('pm')!;
+  acknowledge(pm, pmRequest()!);
+  const coordinator = await bridgeRequest(pm, 'unode_team_bridge', 'tools/list', undefined, 10_000);
+  expect(coordinator.result.tools).toHaveLength(14);
+  const dispatched = await bridgeTool(pm, 'unode_team_bridge', 'dispatch_task', {
+    agent: workerId, instruction: marker, contract: taskDocumentContract(),
+  }, { deadlineMs: 10_000 });
+  expect(dispatched.isError, dispatched.text).toBe(false);
+  cliResult(pm, 'The Word comparison is underway.', 0);
+  await until(() => !!cliOf(workerId) && userPackets(cliOf(workerId)!).some(packet => textOf(packet.message?.content).includes(marker)),
+    'the new worker attempt is received', 10_000);
+  const worker = cliOf(workerId)!;
+  const turn = userPackets(worker).at(-1)!;
+  acknowledge(worker, turn);
+  const bridge = await bridgeRequest(worker, 'unode_team_bridge', 'tools/list', undefined, 10_000);
+  expect(bridge?.result?.tools.map((tool: { name: string }) => tool.name) ?? []).toEqual(older ? [] : ['read_task_document']);
+  expect(textOf(turn.message?.content)).toContain(older ? 'line_numbers: true' : '__read_task_document with input ID doc-2');
+  if (!older) {
+    const mcp = fixtureMcpConfig(worker);
+    const entry = Object.entries(mcp.mcpServers).find(([id]) => id.startsWith('unode_team_bridge'));
+    expect(entry?.[1].alwaysLoad).toBe(true);
+  }
+  const deliveries = vi.spyOn(WorkspaceTools.prototype, 'observeTaskDocumentDelivery');
+  try {
+    for (const [index, file] of docxInputs.entries()) {
+      const result = older
+        ? await bridgeTool(worker, 'unode_files', 'read_file', { path: file, line_numbers: true }, { delayMs: 60, deadlineMs: 10_000 })
+        : await bridgeTool(worker, 'unode_team_bridge', 'read_task_document', { input_id: `doc-${index}` }, { delayMs: 60, deadlineMs: 10_000 });
+      expect(result.isError, result.text).toBe(false);
+      expect(result.text).toContain(docxClauses[index]);
+      await until(() => deliveries.mock.calls.some(([text]) => text === result.text), `the result for ${file} joined`, 10_000);
+    }
+    if (!older) {
+      const denied = await bridgeTool(worker, 'unode_team_bridge', 'read_task_document', { input_id: 'undeclared' }, { deadlineMs: 10_000 });
+      expect(denied.isError).toBe(true);
+      expect(denied.text).toContain('Use only a declared input ID');
+    }
+  } finally {
+    deliveries.mockRestore();
+  }
+  const comparison = `${workerId}: Clause 4 conflicts [[D1:1-1]] [[D2:1-1]]. Currency [[D3:3-3]].`;
+  cliResult(worker, comparison, 0);
+  await until(() => userPackets(pm).some(packet => textOf(packet.message?.content).includes(comparison)),
+    'the coordinator receives the new result and read record', 10_000);
+  const report = textOf(userPackets(pm).at(-1)?.message?.content);
+  expect(report).toContain('3 of 3 files read');
+  expect(report).toContain('a.docx · lines 1–1 · source version');
+  expect(report).toContain('b.docx · lines 1–1 · source version');
+  expect(report).toContain('Some document content may be missing.');
+  expect(docxInputs.map(file => fs.readFileSync(path.join(workspace, file)))).toEqual(bytes);
+  acknowledge(pm, userPackets(pm).at(-1)!);
+  cliResult(pm, `Comparison received from ${workerId}.`, 0);
+  await until(() => replies('pm').some(text => text.startsWith(`Comparison received from ${workerId}.`)), 'the coordinator finishes its result turn', 10_000);
 });

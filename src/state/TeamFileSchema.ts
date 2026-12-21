@@ -122,6 +122,7 @@ export const AGENT_CONFIG_FIELD_AUTHORITY: { [K in keyof Required<AgentConfig>]:
   allowedTools: 'narrow-only',
   toolCeiling: 'host-only',
   executePreference: 'host-only', // Positive grants are host-only; the reader retains an explicit deny as narrowing.
+  importedTeamMember: 'host-only',
   builtinToolDefaultsRevision: 'host-only',
   maxTokens: 'data',
   temperature: 'data',

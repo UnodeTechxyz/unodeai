@@ -959,12 +959,12 @@
     },
     {
       "id": "main-v09100-grant-pending-identity",
-      "boundary": "a changed physical target inherits a pending scope choice",
+      "boundary": "a file in a replaced parent folder inherits a pending access choice",
       "sourceFile": "src/backend/localReadScope.ts",
       "proof": {
         "kind": "vitest",
         "testFile": "src/backend/__tests__/localPathAccess.test.ts",
-        "testName": "deliberate path access in the existing session scope owner refuses a grant whose file was replaced by a link during the decision"
+        "testName": "deliberate path access in the existing session scope owner refuses a grant when the target's parent was replaced during the decision"
       }
     },
     {
@@ -15853,8 +15853,8 @@
       "sourceFile": "src/extension.ts",
       "proof": {
         "kind": "vitest",
-        "testFile": "src/host/__tests__/PathAccessOffer.test.ts",
-        "testName": "recoverable path access over the real chat cancellation and scope stores the agents' notice answers by the decision, and each grant is told on its own"
+        "testFile": "src/__tests__/ActivatedPathAccess.flows.test.ts",
+        "testName": "outside file access through activation offers Read first for a refused read with the request ended"
       }
     },
     {
@@ -17917,8 +17917,8 @@
       "sourceFile": "src/extension.ts",
       "proof": {
         "kind": "vitest",
-        "testFile": "src/host/__tests__/PathAccessOffer.test.ts",
-        "testName": "recoverable path access over the real chat cancellation and scope stores the extension offers what a starting request names, in the named words"
+        "testFile": "src/__tests__/ActivatedPathAccess.flows.test.ts",
+        "testName": "outside file access through activation offers a named file at request start and continues the original request after a grant (0 ms)"
       }
     },
     {
@@ -19583,12 +19583,12 @@
     },
     {
       "id": "main-v09102-r3-recovery-reload-revives-off",
-      "boundary": "the team-file recovery reload runs the old-role command migration and turns a saved Off back on",
+      "boundary": "the recovery reload ignores the choices made in this window and turns an unsaved Off back on",
       "sourceFile": "src/extension.ts",
       "proof": {
         "kind": "vitest",
         "testFile": "src/state/__tests__/RoleEntryRoundTrip.test.ts",
-        "testName": "v0.9.102 R3 T102-3: a save and reload keeps what the person chose the team-file recovery reload keeps Off and a typed prompt, and never gives back a tool, for all 53 templates"
+        "testName": "v0.9.102 R3 T102-3: a save and reload keeps what the person chose the team-file recovery reload keeps a media model chosen in this window and Off, and takes neither from the file"
       }
     },
     {

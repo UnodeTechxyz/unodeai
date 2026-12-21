@@ -1,8 +1,10 @@
 import { mkdirSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import * as path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { ChatFileLinkReference, FileLinkClickResult } from '../../../views/fileLinks';
 import type { TaskWorkspaceAccess } from '../../../types';
+import { AdminPolicyLoader } from '../../../settings/AdminPolicyLoader';
+import { effectiveAdminAutonomy, installAdminPolicy } from '../../../settings/AuthoritySettings';
 import { agentConfig, navigationHost, tempFolder } from '../../../views/__tests__/support/fileNavigationHost';
 
 /*
@@ -19,6 +21,48 @@ function folder(files: Record<string, string>): string {
   cleanups.push(made.cleanup);
   return made.root;
 }
+
+it('withholds delivered-file references until the organization policy can decide the navigation scope', async () => {
+  const ws = folder({ 'report.md': 'delivered' });
+  const outside = folder({ 'outside.md': 'outside the workspace' });
+  const file = path.join(ws, 'report.md');
+  const outsideFile = path.join(outside, 'outside.md');
+  const fullFileAccess = vi.fn(() => effectiveAdminAutonomy('full-access', 'full-access') === 'full-access');
+  const { adapter } = navigationHost([ws], [agentConfig('dev', { folderAccess: [{ path: ws, permission: 'read' }] })], { fullFileAccess });
+  const loader = new AdminPolicyLoader({ read: async () => ({ kind: 'bytes',
+    bytes: Buffer.from(JSON.stringify({ schemaVersion: 1, revision: 'fixture', autonomy: 'workspace' })) }) });
+  const stop = await installAdminPolicy(loader, () => {});
+  try {
+    expect(adapter.recordedResultFile('dev', file)).toBeUndefined();
+    expect(adapter.recordedResultFile('dev', outsideFile)).toBeUndefined();
+    expect(fullFileAccess).not.toHaveBeenCalled();
+    await loader.ensureRead();
+    expect(loader.state.kind).toBe('verified');
+    expect(adapter.recordedResultFile('dev', file)).toEqual({ path: file, reference: expect.any(String) });
+    expect(adapter.recordedResultFile('dev', outsideFile)).toBeUndefined();
+  } finally {
+    stop();
+  }
+});
+
+it('D3 B7 keeps saved document actions on scope, location and opener failures', async () => {
+  const ws = folder({ 'report.docx': 'doc' });
+  const outside = folder({ 'other.docx': 'other doc' });
+  const host = navigationHost([ws], [agentConfig('dev')]);
+  const unavailable = vi.fn();
+  await host.adapter.openRecordedWorkspaceFile('dev', path.join(outside, 'other.docx'), undefined, 'open', unavailable);
+  expect(host.notices.at(-1)?.message).toContain('outside this agent');
+  host.location.value = 'virtual';
+  await host.adapter.openRecordedWorkspaceFile('dev', 'report.docx', undefined, 'open', unavailable);
+  expect(host.notices.at(-1)?.message).toContain('virtual workspace');
+  host.location.value = 'local';
+  host.notText.value = true;
+  await host.adapter.openRecordedWorkspaceFile('dev', 'report.docx', undefined, 'open', unavailable);
+  expect(host.notices.at(-1)?.reveal).toEqual(expect.any(Function));
+  expect(unavailable).not.toHaveBeenCalled();
+  await host.adapter.openRecordedWorkspaceFile('dev', 'missing.docx', undefined, 'open', unavailable);
+  expect(unavailable).toHaveBeenCalledOnce();
+});
 
 // FOPEN-N1: a reply now also records the agent's read ceiling when it was written. Here it defaults to the recorded
 // folders (the agent's scope in these tests), and a test passes it explicitly to model a later widening/narrowing.

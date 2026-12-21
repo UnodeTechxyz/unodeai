@@ -1,5 +1,5 @@
 import { projectedRows } from '../views/__tests__/support/transcriptFixture';
-import { describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi, type MockInstance } from 'vitest';
 import * as fs from 'fs';
 import * as path from 'path';
 
@@ -16,9 +16,9 @@ const host = await vi.hoisted(async () => (await import('./support/activatedVsco
 vi.mock('vscode', async () => (await import('./support/activatedVscode')).activatedVscodeModule(host));
 vi.mock('../host/postWriteDiagnosticsSettle', () => ({ POST_WRITE_DIAGNOSTICS_SETTLE_MS: 0 }));
 
-import { scripts, lastToolResult, replies, installActivatedExtension, pumpWhile, workspace, context, type chatScreen } from './support/activatedHarness';
-import { bundledReferenceCatalog } from '../models/spend/BundledCatalogs';
-import { catalogIsStale } from '../models/spend/PriceCatalog';
+import { scripts, lastToolResult, replies, installActivatedExtension, pumpWhile, workspace, context, fakeFetch, type chatScreen } from './support/activatedHarness';
+import { ModelPricing } from '../models/ModelPricing';
+import { recordPanels } from './support/setupGuidePage';
 import { TeamViewProvider } from '../views/TeamViewProvider';
 
 vi.setConfig({ testTimeout: 60_000, hookTimeout: 60_000 });
@@ -33,6 +33,22 @@ host.overrides['vscode.workspace.onDidChangeConfiguration'] = (listener: (event:
 // Every command the extension runs, by name: opening Settings or enabling commands would show here.
 const executed: string[] = [];
 host.overrides['vscode.commands.executeCommand'] = async (name: string) => { executed.push(name); return undefined; };
+
+const panels = recordPanels(host);
+let startupSpendRefreshes = 0;
+const realTimeout = globalThis.setTimeout;
+const realNow = Date.now;
+let pickerReference: MockInstance<ModelPricing['setReference']>;
+beforeAll(() => {
+  const offset = Date.parse('2026-12-20T00:00:00Z') - realNow();
+  vi.spyOn(Date, 'now').mockImplementation(() => realNow() + offset);
+  pickerReference = vi.spyOn(ModelPricing.prototype, 'setReference');
+  vi.spyOn(globalThis, 'setTimeout').mockImplementation(((callback: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) => {
+    if (ms !== 300) return realTimeout(callback, ms, ...args);
+    return realTimeout(() => { callback(...args); startupSpendRefreshes++; }, ms + 60);
+  }) as typeof setTimeout);
+});
+afterAll(() => { vi.restoreAllMocks(); });
 
 let screen: ReturnType<typeof chatScreen>;
 let chatProvider: any;
@@ -133,20 +149,34 @@ describe('v0.9.106 F-1: a check of the PM\'s that commands Off blocked is told o
   });
 });
 
-// v0.9.106 quiet first screen: what first use hides while the roster is empty is shown as before in a window that opens
-// with agents (the PM, Dev and Writer here). The empty-roster side is in ActivatedFirstUse.flows.test.ts.
-describe('v0.9.106 a window that opens with agents: the Status key and the stale reference-price reminder as before', () => {
-  it('the Team panel has its Status key, and the stale reminder is shown once, when the reference is stale', async () => {
-    const team = String((host.views.get(TeamViewProvider.viewType) as any)._getHtml({ cspSource: 'test:', asWebviewUri: (u: unknown) => u }));
-    expect(team).toContain('<summary>Status key</summary>');
-    // Whether the bundled Unode reference is stale depends on today's date; the reminder follows it.
-    const catalog = bundledReferenceCatalog('unode')!;
-    const stale = catalogIsStale(catalog, Date.now());
-    const reminder = `The Unode reference prices UnodeAi shows were captured ${catalog.capturedAt.slice(0, 10)} and are now stale. Update them to keep estimates current.`;
-    if (stale) {
-      await pumpWhile(() => !host.infos.includes(reminder), screen.pump, { detail: () => JSON.stringify(host.infos) });
-      expect(context.globalState.get<Record<string, string>>('unode.spend.staleReferenceRemindedAt')).toHaveProperty(catalog.catalogId);
-    }
-    expect(host.infos.filter((text) => text === reminder)).toHaveLength(stale ? 1 : 0);
-  });
+it('opens with restored agents and labels stale reference prices without a startup notice', async () => {
+  const team = String((host.views.get(TeamViewProvider.viewType) as any)._getHtml({ cspSource: 'test:', asWebviewUri: (u: unknown) => u }));
+  expect(team).toContain('<summary>Status key</summary>');
+  // Wait for activation's debounced Spend refresh, including the 60 ms delay at its timer edge.
+  await pumpWhile(() => startupSpendRefreshes === 0, screen.pump, { deadlineMs: 5_000 });
+  expect(host.infos.filter(text => /reference prices UnodeAi shows were captured.*are now stale/.test(text))).toEqual([]);
+  expect(context.globalState.get('unode.spend.staleReferenceRemindedAt')).toBeUndefined();
+  expect(pickerReference).toHaveBeenCalledWith(expect.any(Object), 'Unode reference 2026-09-27, stale');
+  await host.commands.get('unode.openSettings')!('spend');
+  const spend = panels.findLast(panel => panel.viewType === 'unodeSettings');
+  await vi.waitFor(() => {
+    expect(spend?.webview.html).toMatch(/Unode reference: .*captured 2026-09-27.*<strong>stale<\/strong>/);
+  }, { timeout: 5_000 });
+
+  const quickPick = host.overrides['vscode.window.showQuickPick'];
+  host.overrides['vscode.window.showQuickPick'] = async (items: Array<{ host: string }>) =>
+    items.filter(item => item.host === 'www.unodetech.xyz');
+  const requested = vi.fn(async () => new Response('Unavailable', { status: 503 }));
+  vi.stubGlobal('fetch', requested);
+  try {
+    const warningsBefore = host.warnings.length;
+    await host.commands.get('unode.updateUnodeReferencePrices')!();
+    expect(requested).toHaveBeenCalledOnce();
+    expect(host.warnings.slice(warningsBefore)).toEqual([
+      expect.stringContaining('Unode reference prices were not updated; the previous capture stays in use.'),
+    ]);
+  } finally {
+    host.overrides['vscode.window.showQuickPick'] = quickPick;
+    vi.stubGlobal('fetch', fakeFetch);
+  }
 });

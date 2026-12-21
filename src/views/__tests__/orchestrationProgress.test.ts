@@ -4,8 +4,50 @@ import { MessageBus } from '../../bus/MessageBus';
 import { OrchestrationProgressTracker } from '../orchestrationProgress';
 import { RunLedger } from '../../observability/RunLedger';
 import { compileTaskContract } from '../../backend/TaskContract';
+import { requiredInputsLine, type DelegationEvidencePresentation } from '../../observability/DelegationEvidencePresentation';
 
 describe('OrchestrationProgressTracker', () => {
+  it('defers a review headline until correlated completion and republishes late facts under the same outcome', () => {
+    const bus = new MessageBus();
+    const tracker = new OrchestrationProgressTracker(id => id);
+    bus.on('message.sent', message => tracker.recordMessage(message));
+    const counts = { required: 3, read: 2, timeoutAt: '2026-12-20T12:00:00.000Z' };
+    const first: DelegationEvidencePresentation = { counts, inputs: requiredInputsLine(counts), details: [],
+      headline: { text: 'Review \u00b7 no findings \u00b7 Recheck results unavailable', hover: 'Review', tone: 'neutral' } };
+    tracker.recordEvidencePresentation('review', first);
+    bus.send('pm', 'dev', 'task.assign', { instruction: 'Review' }, 'normal', 'review');
+    tracker.recordEvidence('review', 'no-applicable-sensor');
+    const item = () => tracker.snapshot()[0].items[0];
+    expect(item().evidenceHeadline).toBeUndefined();
+    expect(item().inputHeadline?.text).toBe('At timeout \u00b7 Required inputs read: 2 of 3');
+    bus.send('other', 'pm', 'task.complete', { instruction: 'Wrong agent' }, 'normal', 'review');
+    expect(item().status).toBe('working');
+    bus.send('dev', 'pm', 'task.complete', { instruction: 'Review finished' }, 'normal', 'review');
+    expect(item().evidenceHeadline).toEqual(first.headline);
+    const terminal = { required: 3, read: 3 };
+    const late: DelegationEvidencePresentation = { ...first, counts: terminal, inputs: requiredInputsLine(terminal),
+      headline: { ...first.headline!, text: 'Review \u00b7 no findings \u00b7 Recheck: 1 resolved' } };
+    expect(tracker.recordEvidencePresentation('review', late)).toBe(true);
+    expect(item().status).toBe('no-applicable-sensor');
+    expect(item().inputHeadline).toEqual(late.inputs);
+    expect(tracker.agentStates()[0].evidenceHeadline).toEqual(late.headline);
+    bus.dispose();
+  });
+
+  it('keeps the same failed row when a different session closes first and progress arrives last', () => {
+    const bus = new MessageBus();
+    const tracker = new OrchestrationProgressTracker(id => id);
+    bus.on('message.sent', message => tracker.recordMessage(message));
+    bus.send('pm', 'dev', 'task.assign', { instruction: 'Work on the fixture' }, 'normal', 'bound-attempt');
+    bus.send('other', 'pm', 'task.complete', { instruction: 'Different session' }, 'normal', 'bound-attempt');
+    bus.send('dev', 'pm', 'system.error', { instruction: 'Worker failed' }, 'normal', 'bound-attempt');
+    bus.send('dev', 'pm', 'task.status', { instruction: 'Earlier progress' }, 'normal', 'bound-attempt');
+    bus.send('dev', 'pm', 'task.complete', { instruction: 'Repeated close' }, 'normal', 'bound-attempt');
+    expect(tracker.snapshot()[0].items).toEqual([expect.objectContaining({
+      id: 'bound-attempt', status: 'blocked', result: 'Worker failed',
+    })]);
+    bus.dispose();
+  });
   it('tracks coordinator fan-out as done/total progress', () => {
     const bus = new MessageBus();
     const tracker = new OrchestrationProgressTracker((id) => ({ pm: 'PM', dev: 'Developer', qa: 'QA' }[id] ?? id));

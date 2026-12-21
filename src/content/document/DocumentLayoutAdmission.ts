@@ -1,6 +1,7 @@
 import { documentChartTexts, documentTexts, type CanonicalDocument, type DocumentText } from './DocumentContracts';
 import { projectDocumentChart } from './DocumentChartProjection';
 import { DOCUMENT_UNICODE_FLAGS as F, DOCUMENT_UNICODE_RANGES, DOCUMENT_UNICODE_DIGEST } from './DocumentUnicodeData';
+import { markdownGlyphPosition, markdownLocation } from './DocumentMarkdownSource';
 
 export const DOCUMENT_LAYOUT_POLICY = 'pdf-layout-v1/ucd-17.0.0' as const;
 export { DOCUMENT_UNICODE_DIGEST };
@@ -11,6 +12,7 @@ export interface DocumentLayoutIssue {
 }
 export interface DocumentCluster {
   text: string; language: string; bold: boolean;
+  italic?: true; code?: true; href?: string;
   source: Array<{ runIndex: number; start: number; end: number }>;
 }
 const scriptTags = ['Arab', 'Hebr', 'Mymr', 'Sinh', 'Syrc', 'Thaa', 'Grek', 'Cyrl', 'Deva', 'Thai', 'Khmr'];
@@ -58,7 +60,8 @@ export function admitDocumentText(text: readonly DocumentText[number][], fieldIn
       const runIndex = cursor; let scalarIndex = 0;
       for (const char of text[cursor].text) scalars.push({ char, cp: char.codePointAt(0)!, bits: flags(char.codePointAt(0)!), runIndex, scalarIndex: scalarIndex++ });
       cursor++;
-    } while (cursor < text.length && text[cursor].language === first.language && text[cursor].bold === first.bold);
+    } while (cursor < text.length && text[cursor].language === first.language && text[cursor].bold === first.bold
+      && text[cursor].italic === first.italic && text[cursor].code === first.code && text[cursor].href === first.href);
     const issue = (index: number, reason: Reason, code: DocumentLayoutIssue['code'] = 'unsupported-text-layout', script?: string) => {
       const scalar = scalars[index];
       const tag = script ?? (reason === 'script' ? scriptTags[(scalar.bits >>> 12) - 1] ?? 'Other' : undefined);
@@ -95,7 +98,7 @@ export function admitDocumentText(text: readonly DocumentText[number][], fieldIn
       else if (cjkPunctuation(cp)) {
         if (!regional(first.language)) { issue(index++, 'symbol', 'document-language-required'); continue; }
         allowed = true;
-      } else if (range(cp, 0x20, 0x7e) || cp === 0x0a || [0xa0, 0x202f, 0x3000].includes(cp)
+      } else if (range(cp, 0x20, 0x7e) || cp === 0x0a || (cp === 0x09 && first.code) || [0xa0, 0x202f, 0x3000].includes(cp)
         || !(bits & F.mark) && (range(cp, 0xa0, 0xff) || range(cp, 0x2000, 0x206f)
           || range(cp, 0x20a0, 0x22ff) || range(cp, 0x2700, 0x27bf))) allowed = true;
       if (!allowed) { issue(index++, bits & F.mark ? 'mark-sequence' : bits & F.letter ? 'script' : 'symbol'); continue; }
@@ -106,7 +109,8 @@ export function admitDocumentText(text: readonly DocumentText[number][], fieldIn
         else source.push({ runIndex: scalar.runIndex, start: scalar.scalarIndex, end: scalar.scalarIndex + 1 });
       }
       index += length;
-      clusters.push({ text: scalars.slice(start, index).map(scalar => scalar.char).join(''), language: first.language, bold: first.bold, source });
+      clusters.push({ text: scalars.slice(start, index).map(scalar => scalar.char).join(''), language: first.language, bold: first.bold, source,
+        ...(first.italic ? { italic: true } : {}), ...(first.code ? { code: true } : {}), ...(first.href ? { href: first.href } : {}) });
     }
   }
   return { clusters, issues: [...issues.values()] };
@@ -130,6 +134,8 @@ export function admitDocumentLayout(document: CanonicalDocument) {
 export function documentIssueLocation(document: CanonicalDocument, issue: DocumentLayoutIssue): string {
   const texts = documentTexts(document);
   const text = texts[issue.fieldIndex];
+  const position = text && markdownGlyphPosition(text, issue.runIndex, issue.scalarIndex);
+  if (position) return markdownLocation(position);
   if (issue.fieldIndex >= texts.length) {
     const generated = generatedChartFields(document)[issue.fieldIndex - texts.length];
     if (generated) return `${generated.location}, run ${issue.runIndex + 1}, character ${issue.scalarIndex + 1}`;

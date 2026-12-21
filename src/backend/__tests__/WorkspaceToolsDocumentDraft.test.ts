@@ -89,6 +89,71 @@ const draftFiles = async (tools: any): Promise<string[]> => {
   return root ? fs.readdir(root).catch(() => []) : [];
 };
 
+it.each([
+  { name: 'part 1 syntax', before: 'Intro [^1]', last: 'Done', corrected: ['Intro', 'Done'], format: 'docx', line: 1, column: 7, code: 'invalid-input' },
+  { name: 'final part syntax', before: 'Intro', last: 'Done [^1]', corrected: ['Intro', 'Done'], format: 'docx', line: 2, column: 6, code: 'invalid-input' },
+  { name: 'earlier part PDF glyph', before: 'Intro 🙂', last: '', corrected: ['Intro', ''], format: 'pdf', line: 1, column: 7, code: 'unsupported-text-layout' },
+])('D3 I2 follows both recovery routes after $name', async ({ before, last, corrected, format, line, column, code }) => {
+  const h = await host();
+  const file = 'out/recovered.' + format;
+  const write = (markdown: string, draft?: string, final?: boolean, destination = file) =>
+    h.tools.run('write_document', { schema_version: 1, path: destination, format, template: 'report-v1',
+      document: { language: 'en', markdown }, ...(draft ? { draft, final } : {}) });
+  expect(await write(before, 'original')).toMatchObject({ status: 'success' });
+  const failure = await write(last, 'original', true);
+  expect(failure).toMatchObject({ status: 'failed', documentWrite: {
+    code, targetEffect: 'none', issues: [{ location: 'Line ' + line + ', column ' + column,
+      ...(format === 'pdf' ? { issue: expect.stringContaining('Replace or remove this character') } : {}) }],
+  } });
+  await expect(fs.stat(path.join(h.root, file))).rejects.toMatchObject({ code: 'ENOENT' });
+  expect(failure.output).toContain('Line and column numbers count across all joined Markdown parts.');
+  expect(failure.output).toContain('Send the whole corrected document in one call without draft, or start a new draft name');
+  expect(failure.output).not.toMatch(/retry the same content|resend it with the same draft name/i);
+
+  expect(await write(corrected.filter(Boolean).join('\n'))).toMatchObject({ status: 'success', documentWrite: { code: 'written' } });
+  const second = 'out/restarted.' + format;
+  expect(await write(corrected[0], 'corrected', false, second)).toMatchObject({ status: 'success' });
+  expect(await write(corrected[1], 'corrected', true, second)).toMatchObject({ status: 'success', documentWrite: { code: 'written' } });
+  for (const target of [file, second]) {
+    const saved = path.join(h.root, target);
+    if (format === 'docx') {
+      expectInOrder(await readDocx(saved), corrected);
+    } else {
+      const { getDocument } = await import('pdfjs-dist/legacy/build/pdf.mjs');
+      const reader = await getDocument({ data: Uint8Array.from(await fs.readFile(saved)), useSystemFonts: false }).promise;
+      try {
+        const { items } = await (await reader.getPage(1)).getTextContent();
+        expect(items.flatMap(item => 'str' in item ? [item.str] : [])).toContain(corrected[0]);
+      } finally { await reader.destroy(); }
+    }
+  }
+});
+
+it('D3 F2 asks for corrected Markdown after a draft table exceeds the PDF page width', async () => {
+  const h = await host();
+  const file = 'out/recovered.pdf';
+  const write = (markdown: string, draft?: string, final?: boolean) => h.tools.run('write_document', {
+    schema_version: 1, path: file, format: 'pdf', template: 'report-v1',
+    document: { language: 'en', markdown }, ...(draft ? { draft, final } : {}),
+  });
+  // The allowed column count still requires more than a page width in cell padding alone.
+  const wideTable = `|${' A |'.repeat(60)}\n|${' --- |'.repeat(60)}\n|${' B |'.repeat(60)}`;
+  expect(await write('Intro', 'wide')).toMatchObject({ status: 'success' });
+  const failure = await write('\n' + wideTable, 'wide', true);
+  expect(failure, failure.output).toMatchObject({ status: 'failed', documentWrite: {
+    code: 'layout-unrepresentable', stage: 'render', targetEffect: 'none',
+  } });
+  await expect(fs.stat(path.join(h.root, file))).rejects.toMatchObject({ code: 'ENOENT' });
+  expect(failure.output).toContain('The draft is kept.');
+  expect(failure.output).toContain('Send the whole corrected document in one call without draft, or start a new draft name');
+  expect(failure.output).not.toContain('To retry the same content');
+
+  expect(await write('Intro\n\n| A |\n| --- |\n| B |')).toMatchObject({ status: 'success', documentWrite: {
+    code: 'written', receipt: { format: 'pdf', tables: 1 },
+  } });
+  expect((await fs.stat(path.join(h.root, file))).size).toBeGreaterThan(0);
+});
+
 describe('v0.9.99 CF-1: one complete document, no length ceiling', () => {
   it('writes the 126,490-character contract as ONE DOCX in one call; every section reads back in order', async () => {
     const h = await host(); const input = syntheticContract('docx');

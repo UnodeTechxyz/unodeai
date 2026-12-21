@@ -4,11 +4,16 @@ import { DOCX_MAX_TABLE_COLUMNS, DocumentFailure, DocumentInputFailure, Document
 import { canonicalDocumentLanguage } from './DocumentLanguage';
 import { validateDocumentSourceBindings } from './DocumentDataBinding';
 import { canonicalDocumentTextContent } from './DocumentTextContent';
+import { parseDocumentMarkdown } from './DocumentMarkdown';
+import { isDocumentLink, markdownLocation } from './DocumentMarkdownSource';
+import { MARKDOWN_BODY_INPUT_ISSUE } from './DocumentTool';
+import { tableBodyWidth } from './DocumentTableLayout';
 
 const MAX_DISPLAYED_ISSUES = 20;
 const BLOCK_FIELDS = {
   heading: ['level', 'content'], paragraph: ['content'], clause: ['label', 'content'], 'page-break': [],
   table: ['headers', 'rows'], signature: ['parties'], chart: ['kind', 'title', 'categories', 'series', 'x_label', 'y_label', 'source_note', 'data_table'],
+  rule: [],
 };
 const blockType = (type: unknown): type is keyof typeof BLOCK_FIELDS => typeof type === 'string' && Object.hasOwn(BLOCK_FIELDS, type);
 
@@ -94,7 +99,14 @@ export function validateDocumentRequest(value: unknown, options: { part?: boolea
   }
 
   const doc = problems.object(raw.document, 'document');
-  if (doc) problems.fields(doc, 'document', ['title', 'subtitle', 'language', 'page', 'header', 'footer', 'blocks']);
+  const markdown = doc && Object.hasOwn(doc, 'markdown');
+  const rich = options.canonical && doc?.markdownBody === true;
+  if (doc) problems.fields(doc, 'document', ['title', 'subtitle', 'language', 'page', 'header', 'footer', 'blocks',
+    ...(options.canonical ? ['markdownBody'] : ['markdown'])]);
+  if (markdown && (Object.hasOwn(doc!, 'blocks') || typeof doc!.markdown !== 'string'
+    || raw.template !== 'report-v1' || raw.source_bindings !== undefined)) {
+    problems.add('document.markdown', MARKDOWN_BODY_INPUT_ISSUE);
+  }
   const language = doc?.language === undefined ? 'und' : problems.check('document.language', () => canonicalDocumentLanguage(doc.language)) ?? 'und';
   if (doc?.page !== undefined && doc.page !== 'a4' && doc.page !== 'letter') problems.add('document.page', 'Use a4 or letter.');
 
@@ -103,22 +115,27 @@ export function validateDocumentRequest(value: unknown, options: { part?: boolea
       const content = problems.check(location, () => canonicalDocumentTextContent(value, options.multiline === true), blockIndex);
       return content === undefined ? [] : [{ text: content, bold: false, language }];
     }
-    const parts = problems.array(value, 1, location, blockIndex,
+    const parts = problems.array(value, rich ? 0 : 1, location, blockIndex,
       ' Text content in a block uses an array of {text:"..."} runs.');
     const runs: DocumentText = [];
     for (const [index, part] of (parts ?? []).entries()) {
       const field = location + '[' + index + ']';
       const run = problems.object(part, field, blockIndex);
       if (!run) continue;
-      problems.fields(run, field, ['text', 'bold', 'language'], blockIndex);
+      problems.fields(run, field, ['text', 'bold', 'language', ...(rich ? ['italic', 'code', 'href'] : [])], blockIndex);
       const content = problems.check(field + '.text', () => {
         if (typeof run.text !== 'string') throw new DocumentInputFailure('', 'Each text run needs a string text field.');
-        return canonicalDocumentTextContent(run.text, options.multiline === true);
+        return canonicalDocumentTextContent(run.text, options.multiline === true || !!rich, !!rich);
       }, blockIndex);
       if (run.bold !== undefined && typeof run.bold !== 'boolean') problems.add(field + '.bold', 'Use boolean true or false.', 'invalid-input', blockIndex);
       const runLanguage = run.language === undefined ? language
         : problems.check(field + '.language', () => canonicalDocumentLanguage(run.language), blockIndex) ?? language;
-      if (content !== undefined) runs.push({ text: content, bold: run.bold === true, language: runLanguage });
+      if (rich && run.href !== undefined && (typeof run.href !== 'string' || !isDocumentLink(run.href))) {
+        problems.add(field + '.href', 'Use a valid HTTP or HTTPS link.');
+      }
+      if (content !== undefined) runs.push({ text: content, bold: run.bold === true, language: runLanguage,
+        ...(rich && run.italic === true ? { italic: true } : {}), ...(rich && run.code === true ? { code: true } : {}),
+        ...(rich && typeof run.href === 'string' ? { href: run.href } : {}) });
     }
     return runs;
   };
@@ -129,18 +146,20 @@ export function validateDocumentRequest(value: unknown, options: { part?: boolea
   const subtitle = optionalText(doc?.subtitle, 'document.subtitle');
   const header = optionalText(doc?.header, 'document.header');
   const footer = optionalText(doc?.footer, 'document.footer');
-  const rawBlocks = doc && problems.array(doc.blocks, options.part || (options.canonical && title) ? 0 : 1, 'document.blocks');
+  const rawBlocks = doc && !markdown ? problems.array(doc.blocks, options.part || (options.canonical && title) ? 0 : 1, 'document.blocks') : undefined;
   const blocks: Array<DocumentBlock | undefined> = [];
   let previousPageBreak = false;
-  for (const [index, value] of (rawBlocks ?? []).entries()) {
+  for (const [index, value] of (rawBlocks || []).entries()) {
     const at = 'document.blocks[' + index + ']';
     const before = problems.count;
     const block = problems.object(value, at, index);
     const type = block?.type;
-    if (block && !blockType(type)) problems.add(at + '.type',
+    if (block && (!blockType(type) || (type === 'rule' && !rich))) problems.add(at + '.type',
       'Use heading, paragraph, clause, page-break, table, signature or chart. Keep list markers as text in consecutive paragraphs.', 'invalid-input', index);
     if (block && blockType(type)) {
-      problems.fields(block, at, ['type', ...BLOCK_FIELDS[type]], index);
+      problems.fields(block, at, ['type', ...BLOCK_FIELDS[type], ...(rich ? ['indent', 'alignments'] : [])], index);
+      // These layout values originate only from the host's Markdown conversion.
+      const indent = rich && block.indent ? { indent: block.indent as import('./DocumentContracts').DocumentIndent } : {};
       if (type === 'page-break' && !options.part &&
         ((index === 0 && !(options.canonical && title)) || index === rawBlocks!.length - 1 || previousPageBreak)) {
         problems.add(at, 'A page-break cannot be first, last or consecutive.', 'invalid-input', index);
@@ -152,12 +171,12 @@ export function validateDocumentRequest(value: unknown, options: { part?: boolea
       let canonical: DocumentBlock;
       switch (type) {
         case 'heading':
-          if (![1, 2, 3].includes(block.level as number)) problem('level', 'Use heading level 1, 2 or 3.');
-          canonical = { type, level: block.level as 1 | 2 | 3, content: content(false) };
+          if (!(rich ? [1, 2, 3, 4, 5, 6] : [1, 2, 3]).includes(block.level as number)) problem('level', 'Use heading level 1, 2 or 3.');
+          canonical = { type, level: block.level as 1 | 2 | 3 | 4 | 5 | 6, content: content(false), ...indent };
           break;
         case 'paragraph':
           // A misplaced text field already explains the missing content in this block.
-          canonical = { type, content: block.content === undefined && Object.hasOwn(block, 'text') ? [] : content(true) };
+          canonical = { type, content: block.content === undefined && Object.hasOwn(block, 'text') ? [] : content(true), ...indent };
           break;
         case 'clause':
           canonical = { type, label: blockText(block.label, 'label'), content: content(true) };
@@ -165,17 +184,21 @@ export function validateDocumentRequest(value: unknown, options: { part?: boolea
         case 'page-break':
           canonical = { type };
           break;
+        case 'rule':
+          canonical = { type, ...indent };
+          break;
         case 'table': {
           const rawHeaders = array(block.headers, 'headers');
           if (rawHeaders && rawHeaders.length > DOCX_MAX_TABLE_COLUMNS) problem('headers', 'Use at most 63 table columns.', 'layout-unrepresentable');
           const headers = Array.from(rawHeaders ?? [], (cell, cellIndex) => blockText(cell, 'headers[' + cellIndex + ']'));
-          const rows = Array.from(array(block.rows, 'rows') ?? [], (value, rowIndex) => {
+          const rows = Array.from((rich ? problems.array(block.rows, 0, at + '.rows', index) : array(block.rows, 'rows')) ?? [], (value, rowIndex) => {
             const field = 'rows[' + rowIndex + ']';
             if (!Array.isArray(value)) { problem(field, 'Expected a table row array.'); return []; }
             if (rawHeaders && value.length !== rawHeaders.length) problem(field, 'Each table row must have exactly as many cells as headers.');
             return Array.from(value, (cell, cellIndex) => blockText(cell, field + '[' + cellIndex + ']'));
           });
-          canonical = { type, headers, rows };
+          canonical = { type, headers, rows, ...indent,
+            ...(rich && Array.isArray(block.alignments) ? { alignments: block.alignments } : {}) };
           break;
         }
         case 'signature': {
@@ -246,19 +269,31 @@ export function validateDocumentRequest(value: unknown, options: { part?: boolea
   const bindings = raw.source_bindings === undefined ? undefined : validateDocumentSourceBindings(raw.source_bindings, blocks,
     error => problems.add(error.location, error.issue, error.code), rawBlocks === undefined);
   problems.finish();
+  let parsed: DocumentBlock[] | undefined;
+  if (markdown && !options.part) {
+    parsed = parseDocumentMarkdown(doc!.markdown as string, language, tableBodyWidth(doc?.page === 'letter' ? 'letter' : 'a4'), (position, construct) => {
+      const nextStep = construct === 'Math syntax' ? 'To show a dollar sign, write \\$.' : 'Remove it or use a supported document input.';
+      problems.add(markdownLocation(position), construct + ' is unsupported. ' + nextStep);
+    });
+    if (!parsed.length && !problems.count) problems.add('document.markdown', 'Supply Markdown with visible document content.');
+    problems.finish();
+  }
   const request: CanonicalDocumentRequest = { schema_version: 1, path: path as string, format: format!, template: raw.template as 'contract-v1' | 'report-v1',
     ...(bindings?.length ? { source_bindings: bindings } : {}),
     document: { ...(title ? { title } : {}), ...(subtitle ? { subtitle } : {}), language, page: doc?.page === 'letter' ? 'letter' : 'a4',
-      ...(header ? { header } : {}), ...(footer ? { footer } : {}), blocks: blocks as DocumentBlock[] } };
+      ...(header ? { header } : {}), ...(footer ? { footer } : {}), blocks: parsed ?? blocks as DocumentBlock[],
+      ...(rich || parsed ? { markdownBody: true as const } : {}),
+      ...(markdown && options.part ? { markdown: doc!.markdown as string } : {}) } };
   return options.finalizeTitle && !options.part ? finalizeDocumentTitle(request) : request;
 }
 
 /** Once, at render admission after draft assembly; never while capturing an individual draft part. */
 function finalizeDocumentTitle(request: CanonicalDocumentRequest): CanonicalDocumentRequest {
   const first = request.document.blocks[0];
-  if (first?.type !== 'heading' || first.level !== 1) return request;
+  if (first?.type !== 'heading' || first.level !== 1 || first.indent) return request;
   const plain = (value: DocumentText) => documentPlainText(value).trim().replace(/\s+/g, ' ');
   const title = request.document.title;
+  if (request.document.markdownBody && title) return request;
   if (!title && !plain(first.content)) return request;
   if (title && plain(title) !== plain(first.content)) return request;
   return { ...request,

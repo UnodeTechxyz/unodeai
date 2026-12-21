@@ -15,11 +15,13 @@ import { samePath } from './folderAccess';
 import { windowsNameProblem } from './workspacePath';
 import { isPathInsideOrEqual } from './pathContainment';
 import { fileToolReachesAnotherComputer, heldBySpelling } from '../host/namedOutsidePaths';
+import { taskTiming } from '../observability/TaskTiming';
 
 export type PathAccessLifetime = 'request' | 'session';
 export interface PathAccessChoice { permission: FolderPermission; lifetime: PathAccessLifetime }
 export interface PathAccessRequest {
   requestId?: string;
+  delegation?: { coordinatorId: string; current(): boolean };
   /** The host's captured request/Stop identity, never a model-supplied flag. */
   isCurrent(): boolean;
   /** A logical request can continue through several turns and delegates after the presentation's turn ends. */
@@ -99,7 +101,9 @@ export function matchPathAccess(
 }
 
 /** Resolve only the named target. No drive enumeration or filesystem scan. */
-function pathAccessTarget(target: string): ResolvedPathGrant {
+class MissingAccessParent extends Error {}
+
+function pathAccessTarget(target: string, allowAncestor = false): ResolvedPathGrant {
   const lexicalPath = path.resolve(target);
   const realPath = accessPhysicalPath(lexicalPath);
   let stat;
@@ -109,8 +113,7 @@ function pathAccessTarget(target: string): ResolvedPathGrant {
       return { kind: 'file', permission: 'read', lexicalPath, realPath, realParent: realpathSync.native(path.dirname(lexicalPath)) };
     } catch (parentError) {
       if ((parentError as NodeJS.ErrnoException).code !== 'ENOENT') throw parentError;
-      // Creating parent directories needs a folder grant, not an exact-file grant that silently creates above
-      // itself. Propose the nearest existing folder explicitly in the same picker before granting anything.
+      if (!allowAncestor) throw new MissingAccessParent();
       let ancestor = path.dirname(lexicalPath);
       for (;;) {
         const next = path.dirname(ancestor);
@@ -133,7 +136,7 @@ function pathAccessTarget(target: string): ResolvedPathGrant {
  * the window froze for about 21 seconds when the server did not answer, before the picker opened. The same rules, read
  * through the asynchronous file system calls.
  */
-async function pathAccessTargetAsync(target: string): Promise<ResolvedPathGrant> {
+async function pathAccessTargetAsync(target: string, allowAncestor = false): Promise<ResolvedPathGrant> {
   const lexicalPath = path.resolve(target);
   const nameProblem = windowsNameProblem(lexicalPath);
   if (nameProblem) throw new Error(nameProblem);
@@ -162,6 +165,7 @@ async function pathAccessTargetAsync(target: string): Promise<ResolvedPathGrant>
       return { kind: 'file', permission: 'read', lexicalPath, realPath, realParent: await fsp.realpath(path.dirname(lexicalPath)) };
     } catch (parentError) {
       if ((parentError as NodeJS.ErrnoException).code !== 'ENOENT') throw parentError;
+      if (!allowAncestor) throw new MissingAccessParent();
       let ancestor = path.dirname(lexicalPath);
       for (;;) {
         const next = path.dirname(ancestor);
@@ -179,8 +183,19 @@ async function pathAccessTargetAsync(target: string): Promise<ResolvedPathGrant>
 }
 
 /** The target a Grant access choice is for: resolved without blocking when the spelling reaches another computer. */
-async function grantTarget(named: string): Promise<ResolvedPathGrant> {
-  return fileToolReachesAnotherComputer(path.resolve(named)) ? pathAccessTargetAsync(named) : pathAccessTarget(named);
+function grantTarget(named: string, allowAncestor = false): ResolvedPathGrant | Promise<ResolvedPathGrant> {
+  return fileToolReachesAnotherComputer(path.resolve(named))
+    ? pathAccessTargetAsync(named, allowAncestor) : pathAccessTarget(named, allowAncestor);
+}
+
+function grantParentIdentity(target: ResolvedPathGrant): string | Promise<string> {
+  const anchor = target.kind === 'directory' ? target.realPath : target.realParent;
+  const identity = (stat: { dev: bigint; ino: bigint; birthtimeNs: bigint }) =>
+    // Some filesystems report zero identifiers. The resolved path is still compared, with birth time as a
+    // best-effort replacement check. A changed nonzero identifier fails validation, including on unstable shares.
+    stat.dev === 0n || stat.ino === 0n ? `birth:${stat.birthtimeNs}` : `${stat.dev}:${stat.ino}`;
+  return fileToolReachesAnotherComputer(anchor) ? fsp.stat(anchor, { bigint: true }).then(identity)
+    : identity(statSync(anchor, { bigint: true }));
 }
 
 function sameAccessTarget(left: ResolvedPathGrant, right: ResolvedPathGrant): boolean {
@@ -303,30 +318,61 @@ export class SessionLocalReadScopeConsent implements LocalReadScopeConsentGate {
     named: string,
     owner: PathAccessRequest,
     choose: (target: Readonly<ResolvedPathGrant>) => Promise<PathAccessChoice | undefined>,
+    chooseMissingParent?: (named: string, ancestor: Readonly<ResolvedPathGrant>) => Promise<PathAccessChoice | undefined>,
   ): Promise<SessionPathAccessGrant | undefined> {
-    // A local path stays resolved before any wait, so two clicks for one target still share one decision.
-    const target = fileToolReachesAnotherComputer(path.resolve(named)) ? await pathAccessTargetAsync(named) : pathAccessTarget(named);
-    const key = `${process.platform === 'win32' ? target.realPath.toLowerCase() : target.realPath}\0${owner.requestId ?? ''}`;
+    const trace = taskTiming('access-validation-start');
+    const generation = this.pathAccessGeneration;
+    let target: ResolvedPathGrant;
+    let missingParent = false;
+    try {
+      try {
+        const resolved = grantTarget(named);
+        target = resolved instanceof Promise ? await resolved : resolved;
+      } catch (error) {
+        if (!(error instanceof MissingAccessParent)) throw error;
+        if (!chooseMissingParent) return undefined;
+        target = await grantTarget(named, true);
+        if (target.kind !== 'directory' || samePath(target.lexicalPath, named)) return undefined;
+        missingParent = true;
+      }
+    } finally {
+      trace?.('access-validation-end');
+    }
+    const keyPath = missingParent ? path.resolve(named) : target.realPath;
+    const key = `${process.platform === 'win32' ? keyPath.toLowerCase() : keyPath}\0${owner.requestId ?? ''}`;
     const pending = this.pendingPathAccess.get(key);
     if (pending) return pending;
-    const generation = this.pathAccessGeneration;
     // The person's choice still stands: no Stop, cleared chat or revocation since the picker opened.
     const decided = () => owner.isCurrent() && generation === this.pathAccessGeneration;
-    let decision: Promise<SessionPathAccessGrant | undefined>;
-    decision = Promise.resolve().then(async () => {
-      if (!owner.isCurrent()) return undefined;
-      const choice = await choose(Object.freeze({ ...target }));
+    const decision: Promise<SessionPathAccessGrant | undefined> = Promise.resolve().then(async () => {
+      if (!decided()) return undefined;
+      const identity = grantParentIdentity(target);
+      const parentIdentity = typeof identity === 'string' ? identity : await identity;
+      if (!decided()) return undefined;
+      const pickerTarget = Object.freeze({ ...target });
+      trace?.('picker-open');
+      let choice: PathAccessChoice | undefined;
+      try { choice = missingParent ? await chooseMissingParent!(named, pickerTarget) : await choose(pickerTarget); }
+      finally { trace?.('picker-close'); }
       if (!choice || (choice.permission !== 'read' && choice.permission !== 'readwrite')
         || (choice.lifetime !== 'request' && choice.lifetime !== 'session')) return undefined;
       if (!decided()) return undefined;
       if (choice.lifetime === 'request' && !owner.requestId) return undefined;
       let now: ResolvedPathGrant;
-      try { now = await grantTarget(target.lexicalPath); } catch { return undefined; }
+      trace?.('access-validation-start');
+      try {
+        if (missingParent) {
+          try { await grantTarget(named); return undefined; } catch (error) {
+            if (!(error instanceof MissingAccessParent)) return undefined;
+          }
+        }
+        now = await grantTarget(missingParent ? named : target.lexicalPath, missingParent);
+        if (parentIdentity !== await grantParentIdentity(now)) return undefined;
+      } catch { return undefined; } finally { trace?.('access-validation-end'); }
       if (!sameAccessTarget(target, now)) return undefined;
       const id = randomUUID();
-      const realParent = fileToolReachesAnotherComputer(target.realPath)
-        ? await fsp.realpath(path.dirname(target.realPath)) : realpathSync.native(path.dirname(target.realPath));
-      const admitted = { ...target, lexicalPath: target.realPath, realParent };
+      // The validated physical spelling already includes the resolved parent, including for a new file.
+      const admitted = { ...now, lexicalPath: now.realPath, realParent: path.dirname(now.realPath) };
       // v0.9.101 (audit R6): a share target is checked again through awaits; a Stop, a cleared chat or a revocation
       // during them cancels the decision, so the decision is looked at once more right before authority is committed.
       if (!decided()) return undefined;

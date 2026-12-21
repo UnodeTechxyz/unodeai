@@ -127,6 +127,21 @@ describe('saving a team and bringing it back', () => {
   const chatAudio = { ...chatBinding, method: 'chat-audio' as const };
   const endpoint = { ...endpointBinding, method: 'transcription-endpoint' as const };
 
+  it.each([
+    { scope: 'global', slug: 'crew' }, { scope: 'workspace', slug: 'crew' },
+    { scope: 'workspace', slug: automaticSnapshotSlug(new Date('2026-12-20T00:00:00Z')) },
+  ] as const)('cannot save and reload an empty restricted scope through $scope/$slug', async ref => {
+    const manager = new PersistenceManager(context());
+    const held = agent('held', {
+      folderAccess: [],
+      importedTeamMember: { source: 'fixture', generation: 'one', folderLimit: [], folderScopeUnavailable: true },
+    });
+    await expect(manager.saveTeamToLibrary(ref, 'Held team', [held])).rejects
+      .toThrow(/Agent held has no available folders/);
+    expect(await manager.loadSavedTeamWithTrust(ref)).toBeUndefined();
+    expect(state.files.size).toBe(0);
+  });
+
   it('writes rollback-compatible global model bindings and restores chat audio', async () => {
     const manager = new PersistenceManager(context());
     const ref = { scope: 'global' as const, slug: 'mixed-transcription' };

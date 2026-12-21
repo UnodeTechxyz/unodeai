@@ -108,6 +108,7 @@ import {
 } from './testing/E2EFixture';
 import { ProjectConventions, resolveVerifyCommand } from './session/ProjectConventions';
 import { completionVerificationFields, type TeamFileDocument } from './state/TeamFileSchema';
+import { enforceImportedTeamScope, importedPermissionsNeedingReview, importedTeamBlocksTool, narrowImportedTeamMember, seedPortableTeamMembers } from './state/TeamRosterRestore';
 import { isSameAgentDirectory } from './backend/CompletionVerificationCheck';
 import { readHostCompletionGatePolicy, readHostVerificationEligibility, readHostVerificationPolicy, runHostVerificationCheck } from './host/HostCompletionVerification';
 import { TeamVerificationEditor } from './host/TeamVerificationEditor';
@@ -116,6 +117,7 @@ import { sameVerificationBinding, verificationExplicitlyRequired, type Verificat
 import { policyVerifyResult } from './backend/CompletionPolicyVerifier';
 import { liveCommandCapability } from './backend/LiveCommandCapability';
 import { createPathAccessOffer, PathAccessRequestItems, pathAccessItemView, pathAccessNoticeText } from './host/PathAccessOffer';
+import { attemptCard, attemptOutputFiles } from './observability/AttemptOutcomePresentation';
 import { TaskResumeRefs } from './host/TaskResumeRefs';
 import { AccessTable } from './host/AccessTable';
 import { connectPmLive, pmReplyStore } from './host/pmLiveView';
@@ -273,7 +275,7 @@ import {
   completeUserInitiatedProviderKey,
   type UserInitiatedProviderKeyStoreInput,
 } from './secrets/UserInitiatedProviderKeyStore';
-import { PersistenceManager, TeamReplacementRecoveryError } from './state/PersistenceManager';
+import { PersistenceManager, TeamLibraryFolderUnavailableError, TeamReplacementRecoveryError, type StartupTeamConfig } from './state/PersistenceManager';
 import {
   classifyLegacyWorkspaceStateHost,
   RootScopedWorkspaceState,
@@ -308,7 +310,7 @@ import { UNODE_SEARCH_CALLS_PER_TURN, UNODE_SEARCH_MODEL, UNODE_SEARCH_USES_PER_
 import { requireHttpsCustomEndpoint, resolveOpenAICompatBaseUrl, OPENAI_COMPAT_DEFAULT_BASE_URL, ROAM_DEFAULT_BASE_URL, UNODE_DEFAULT_BASE_URL } from './backend/openAICompatBaseUrl';
 import { webFetch } from './backend/webFetch';
 import { AgentBackend, EgressConsentPending, type TurnUsage } from './backend/AgentBackend';
-import { ReworkContinueOutcome, TaskScopeCapability, TeamRosterEntry, taskScopeForBackend } from './backend/TeamTools';
+import { ReworkContinueOutcome, TaskScopeCapability, TeamRosterEntry, taskScopeForBackend, type TeamTools } from './backend/TeamTools';
 import { offerContinueRework } from './host/orchestration/continueRework';
 import { fetchMentionWithReminders } from './session/mentionFetch';
 import { prepareAndSubmit, stopPreparing, UserRequestPreparations } from './host/userRequestPreparations';
@@ -758,7 +760,7 @@ import { ResultDeliveryHost, resultDeliveryMarkerMatches } from './host/orchestr
 import { DocumentRenderer } from './content/document/DocumentRenderer';
 import { PresentationRenderer } from './office/PresentationRenderer';
 import {
-  RunLedger,
+  type RunLedger,
   RunPermissionDecision,
   RunPermissionKind,
   RunRouteReceipt,
@@ -978,21 +980,28 @@ const resolvedModelCredentials = new Map<string, { current: string; previous?: s
 let persistence: PersistenceManager;
 let teamVerificationEditor: TeamVerificationEditor;
 let teamRosterRevision = 0;
+// The live roster is not a persistence source until startup has finished loading it.
+let rosterPersistence: 'loading' | 'ready' | 'interrupted' = 'loading';
 const agentRosterEdits = new AgentRosterEdits({
   beforeDecision: refreshAdminPolicy,
   members: () => sessionManager.getAll().map(s => s.config),
   revision: () => teamRosterRevision,
   currentWorkspace: () => !workspaceBinding.isStale(),
-  persist: members => persistence.saveAgents(members),
+  persist: async members => {
+    if (rosterPersistence !== 'ready') throw new Error('The team has not finished loading.');
+    await persistence.saveAgents(members);
+  },
   reloadFromFile: async () => {
-    const actual = await persistence.loadTeamConfig({ strict: true });
+    const source = await persistence.loadTeamConfigForStartup();
     const saved = persistence.loadAgents();
     // Off stays Off, and a media model chosen in this window stays chosen where the file names none (0.9.111).
-    const recovered = overlayRecoveredMemberChoices(actual?.members ?? saved, saved,
+    const recovered = overlayRecoveredMemberChoices(saved.map(member => narrowImportedTeamMember(member, portableTeamRow(source, member.id), portableTeamScope(source))), saved,
       sessionManager.getAll().map(session => session.config));
     await sessionManager.prepareRosterReplacement();
-    await sessionManager.publishStoppedRoster(agentRosterEdits.overlayUnsavedOff(recovered), 'reload');
-    if (!actual) return 'There is no team file. UnodeAi kept your saved team; you can continue working.';
+    const restored = agentRosterEdits.overlayUnsavedOff(recovered);
+    await persistence.saveAgents(restored);
+    await sessionManager.publishStoppedRoster(restored, 'reload');
+    return 'UnodeAi restored your saved team. You can continue working.';
   },
   notice: message => { void showResultNotice('warning', message); },
 });
@@ -1075,6 +1084,7 @@ const agentFileWrites = new Map<string, AgentFileWrites>();
 const agentPersonPdfExports = new Map<string, () => PersonPdfExportPorts>();
 /** What each agent offers the person for a path it could not reach. */
 const agentPathAccessOffers = new Map<string, (named: string, cause?: import('./host/PathAccessOffer').PathAccessOfferCause, access?: 'read' | 'readwrite', consumer?: { agentId: string; handle?: string }) => void>();
+const coordinatorRecoveryTools = new Map<string, () => TeamTools | undefined>();
 /**
  * v0.9.101 (G3): the retries of tasks a refused file call stopped, and (H2a) the work that waits for access. In memory:
  * a reload issues nothing again and accepts no ref from before it; the run ledger keeps only what the outcome says.
@@ -1555,7 +1565,7 @@ function admitArtifactReviewAttempt(
     authorReportedModelId: facts.authorReportedModelId,
     reviewerIdentity,
   });
-  if (decision.allowed) taskInputResolver.recordReviewAdmission(attempt.attemptId, decision);
+  if (decision.allowed) taskInputResolver.recordReviewAdmission(attempt.attemptId, decision, facts.authorAgentId);
   return decision;
 }
 /** Team-level MCP server registry (id -> config), loaded from host-owned workspaceState. */
@@ -1653,6 +1663,11 @@ function publishDelegationProgress(): void {
   chatViewProvider?.setDelegationProgress(summaries);
   messageLogProvider?.setDelegationProgress(summaries);
   teamViewProvider?.setDelegationProgress(orchestrationProgress.agentStates());
+}
+
+function refreshDelegationEvidence(handle: string): boolean {
+  const presentation = runLedger.delegationEvidencePresentation(handle);
+  return !!presentation && orchestrationProgress.recordEvidencePresentation(handle, presentation);
 }
 
 function resolveAgentName(id: string): string {
@@ -2814,6 +2829,7 @@ const workspaceTrustActions = {
 };
 
 export async function activate(context: vscode.ExtensionContext) {
+  rosterPersistence = 'loading';
   const activation = activateHost(context);
   activationFinished = activation;
   return activation;
@@ -2916,9 +2932,8 @@ async function activateWithAdminPolicy(
   agentToolAlwaysAllow = new AgentToolAlwaysAllow(rootWorkspaceState, () => {
     outputChannel.warn('An "Always allow this tool" answer could not be saved; it still applies until the window closes.');
   });
-  const importedLegacyWorkspaceKeys = await rootWorkspaceState.importLegacyWorkspaceLocalState(
-    classifyLegacyWorkspaceStateHost(vscode.env.appName),
-  );
+  const workspaceStateHost = classifyLegacyWorkspaceStateHost(vscode.env.appName);
+  const importedLegacyWorkspaceKeys = await rootWorkspaceState.importLegacyWorkspaceLocalState(workspaceStateHost);
   if (importedLegacyWorkspaceKeys.length > 0) {
     outputChannel.info(
       `[workspace-state] imported ${importedLegacyWorkspaceKeys.length} v0.9.81 key(s) into the bound-root namespace.`,
@@ -2982,6 +2997,11 @@ async function activateWithAdminPolicy(
   // Refresh eligible idle API launches and mount referenced servers when trust is granted.
   context.subscriptions.push(vscode.workspace.onDidGrantWorkspaceTrust(() => {
     workspaceTrustNotice.onDidGrantWorkspaceTrust();
+    for (const session of sessionManager?.getAll() ?? []) {
+      if (session.config.importedTeamMember?.folderLimit !== undefined) {
+        Object.assign(session.config, enforceImportedTeamScope(session.config, portableTeamScope()));
+      }
+    }
     sessionManager?.workspaceTrustGranted();
     accessInputsChanged();
     SetupGuidePanel.refreshCurrent();
@@ -3043,6 +3063,7 @@ async function activateWithAdminPolicy(
     runHostIdentity,
     undefined,
     rootWorkspaceState,
+    workspaceStateHost === 'vscode',
   );
   teamPolicyStore = new TeamPolicyStore(rootWorkspaceState);
   teamVerificationEditor = new TeamVerificationEditor({
@@ -3054,7 +3075,7 @@ async function activateWithAdminPolicy(
     readDocument: () => persistence.loadTeamConfigForEdit(),
     updateDocument: edit => persistence.updateTeamConfig(edit),
   });
-  runLedger = new RunLedger(await persistence.loadRuns(runOwnershipActivatedAt), {
+  runLedger = await persistence.restoreRunLedger(runOwnershipActivatedAt, {
     fileCommitFacts: persistence.loadFileCommitFacts(),
     saveFileCommitFacts: facts => persistence.saveFileCommitFacts(facts),
     host: runHostIdentity,
@@ -3125,11 +3146,13 @@ async function activateWithAdminPolicy(
     saveLedger: () => persistRunLedger(),
     saveArchive: async () => { await persistence.saveMessages(messageBus.exportMessages()); },
     recoveryReady: (id, results) => { if (sessionManager?.get(id)) orchestrationHost?.offerRecoveredResults(id, results); },
+    saveStateChanged: () => chatViewProvider?.refresh(),
     notice: (id, result) => {
       if (!chatViewProvider) return false;
-      chatViewProvider.postRuntimeNotice(id, result === 'unavailable'
-        ? 'A teammate\'s finished result is not available after this reload. If it was saved, run Developer: Reload Window later to try again. To go on without it, ask the coordinator to run that work again or to abandon it. Pressing Stop while the coordinator is running closes this result, and it can no longer be recovered; if no other work or usable result is left, the task ends as partial.'
-        : 'Work is continuing. Result recovery is unavailable or still saving; a reload may lose or repeat an unsaved result.');
+      const text = result === 'unavailable'
+        ? 'The saved result is unavailable. Check the files already delivered.'
+        : 'The result could not be saved for recovery.';
+      if (!chatViewProvider.postRuntimeNotice(id, text)) void showResultNotice('warning', text);
       return true;
     },
     logRecoveryWarning: (id, source) => outputChannel.warn(`[result-recovery] coordinator=${id} source=${source}`),
@@ -3342,6 +3365,7 @@ async function activateWithAdminPolicy(
       recoveredAsyncResults: (coordinatorId) => resultDeliveryHost.recover(coordinatorId),
       retainAsyncResult: (coordinatorId, result) => {
         resultDeliveryHost.retain(coordinatorId, result);
+        if (refreshDelegationEvidence(result.handle)) publishDelegationProgress();
       },
       resultRevisionFor: (id, handle) => runLedger.resultIdentity(id, handle)?.ref.revision,
       resolveFindingRefs: (handle, refs, coordinatorId) => runLedger.resolveFindingRefs(handle, refs, coordinatorId),
@@ -3448,15 +3472,13 @@ async function activateWithAdminPolicy(
             })
           : false;
         const evidenceVisible = orchestrationProgress.recordEvidence(handle, outcome);
+        const presentationVisible = refreshDelegationEvidence(handle);
+        const documentReadsVisible = evidence.documentReads ? orchestrationProgress.recordDocumentReads(handle, evidence.documentReads) : false;
         const taskStateVisible = (evidence.contextGaps ?? []).reduce(
           (visible, gap) => orchestrationProgress.recordTaskState(handle, { kind: 'context-gap', ...gap }) || visible,
           false,
         );
-        if (!effectsVisible && !evidenceVisible && !taskStateVisible) { return; }
-        const summaries = orchestrationProgress.snapshot();
-        chatViewProvider?.setDelegationProgress(summaries);
-        messageLogProvider?.setDelegationProgress(summaries);
-        teamViewProvider?.setDelegationProgress(orchestrationProgress.agentStates());
+        if (effectsVisible || evidenceVisible || presentationVisible || taskStateVisible || documentReadsVisible) publishDelegationProgress();
       },
       recordDisposition: (event) => {
         runLedger.recordDisposition(event);
@@ -3516,9 +3538,15 @@ async function activateWithAdminPolicy(
     },
   );
   taskInputResolver = orchestrationHost.createTaskInputResolver(delegationContentAssets);
+  taskInputResolver.observeDocumentReads((handle, evidence) => {
+    if (!orchestrationProgress?.recordDocumentReads(handle, evidence)) return;
+    const summaries = orchestrationProgress.snapshot();
+    chatViewProvider?.setDelegationProgress(summaries);
+    messageLogProvider?.setDelegationProgress(summaries);
+  });
   const reviewAuthorWorkspace = firstWorkspaceRoot();
   taskInputResolver.setWorkspaceAuthorLookup((_workspace, physicalKey, digest) => reviewAuthorWorkspace
-    ? runLedger?.fileCommits.author(reviewAuthorWorkspace, physicalKey, digest)?.reportedModelId : undefined);
+    ? runLedger?.fileCommits.currentWriter(reviewAuthorWorkspace, physicalKey, digest) : undefined);
   // v0.9.97: saved task batches live in this workspace's own extension storage on this machine: not in the project,
   // not synced, never uploaded. Like all project state they are kept apart by the first folder's root identity. A
   // window without a workspace folder has none, and a task there is told it cannot save.
@@ -3867,6 +3895,10 @@ async function activateWithAdminPolicy(
   // The backend factory decides "how an agent runs", keyed off config.backend (falling back to
   // a provider-based default). Add codex/gemini/etc. factories here as they land.
   const createBackend = (config: AgentConfig, launchId: string, registry = effectiveConnectionRegistry): AgentBackend => {
+    if (config.importedTeamMember?.folderLimit !== undefined) config = enforceImportedTeamScope(config, portableTeamScope());
+    if (config.importedTeamMember?.folderScopeUnavailable) {
+      throw new Error('This agent has no folder access within the imported team’s limits. Review the team file and its Folder Access.');
+    }
     const onControlFiles = (locations: readonly SecurityControlArtifactLocation[]) => publishRuntimeControlFiles(config.id, launchId, locations);
     // Load-bearing host boundary: config can originate in a webview, team.json, or an older roster.
     // Presentation may hide a control; this assertion makes bypassing that presentation ineffective.
@@ -3898,6 +3930,9 @@ async function activateWithAdminPolicy(
       isTrusted,
     });
     const effectiveRoots = resolveRoots(launchTrusted);
+    if (runtimeConfig.importedTeamMember?.folderLimit !== undefined && effectiveRoots.readRoots.length === 0 && effectiveRoots.readFiles.length === 0) {
+      throw new Error('This agent has no accessible folder within the imported team’s limits. Review its Folder Access before starting it.');
+    }
     for (const issue of effectiveRoots.issues) {
       outputChannel.warn(`[folderAccess:${runtimeConfig.id}] ${issue.message}`);
     }
@@ -3979,6 +4014,25 @@ async function activateWithAdminPolicy(
       return localReadScopeConsent.pathAccessFor(undefined);
     };
     // v0.9.101 (H2a, H3): this agent's offer adds to the request's own items, shared with every agent of the request.
+    const chooseFileAccess: import('./host/PathAccessOffer').PathAccessOfferPorts['choose'] = async (target, forRequest, needed) => {
+      const wholeVolume = path.parse(target.realPath).root === target.realPath;
+      const choices = (['request', 'session'] as const).filter((lifetime) => lifetime !== 'request' || forRequest)
+        .flatMap((lifetime) => (['read', 'readwrite'] as const).map((permission) => ({
+          label: `${permission === 'read' ? 'Read' : 'Read + Write'} — For this ${lifetime}`,
+          description: (target.kind === 'file' ? 'This file only' : 'This folder and its contents') + ' · Shared by the crew.',
+          detail: (wholeVolume ? 'This drive or share may include other users’ folders.\n' : '')
+            + (lifetime === 'request' ? 'Ends with this request. ' : 'Ends when this editor window closes or reloads. ')
+            + 'Files agents read may go to their model providers.',
+          permission, lifetime,
+        })));
+      if (needed === 'read') choices.sort((a, b) => a.permission.localeCompare(b.permission));
+      const chosen = await vscode.window.showQuickPick(choices, {
+        title: `Grant ${target.kind === 'file' ? 'file' : 'folder'} access: ${target.realPath}`,
+        placeHolder: 'Choose what the team can do and how long access lasts.',
+        ignoreFocusOut: true,
+      });
+      return chosen ? { permission: chosen.permission, lifetime: chosen.lifetime } : undefined;
+    };
     const fileOutsideRoot = createPathAccessOffer({
       owner: localReadScopeConsent,
       agentId: scopedConfig.id,
@@ -3988,7 +4042,10 @@ async function activateWithAdminPolicy(
         const turnId = sessionManager.currentTurnId(scopedConfig.id);
         if (!requestId || !turnId) return undefined;
         const scopeDecisionCurrent = chatViewProvider?.captureScopeDecision(scopedConfig.id) ?? (() => true);
-        return { requestId, isCurrent: () => sessionManager.isCurrentBackendLaunch(scopedConfig.id, launchId)
+        const delegation = sessionManager.captureDelegatedAccess(scopedConfig.id, requestId);
+        return { requestId, delegation: delegation && { ...delegation,
+          current: () => delegation.current() && sessionManager.isCurrentBackendLaunch(scopedConfig.id, launchId) },
+          isCurrent: () => sessionManager.isCurrentBackendLaunch(scopedConfig.id, launchId)
           && scopeDecisionCurrent()
           && sessionManager.currentRequestId(scopedConfig.id) === requestId
           && sessionManager.currentTurnId(scopedConfig.id) === turnId,
@@ -4001,33 +4058,35 @@ async function activateWithAdminPolicy(
         pathAccessNoticeText(scopedConfig.name, named, cause, notice),
         'Grant access',
       ) === 'Grant access',
-      item: (item) => chatViewProvider?.showPathAccessItem(scopedConfig.id, pathAccessItemView(item)),
+      item: (item) => {
+        const view = pathAccessItemView(item, scopedConfig.name);
+        chatViewProvider?.showPathAccessItem(scopedConfig.id, view);
+        if (item.delegation) chatViewProvider?.showPathAccessItem(item.delegation.coordinatorId, view);
+      },
       satisfied: (label, permission) => {
         void showResultNotice('information', `${label} already has ${permission === 'readwrite' ? 'Read + Write' : 'Read'} access. Nothing was changed.`);
       },
       // A share, device or /net spelling is not asked about: asking would contact that computer (v0.9.101, E2).
       isDirectory: (target) => reachesAnotherComputer(path.resolve(target)) ? undefined
         : statSync(target, { throwIfNoEntry: false })?.isDirectory(),
+      missingParent: (target) => {
+        if (reachesAnotherComputer(path.resolve(target))) return false;
+        try { return !statSync(path.dirname(target), { throwIfNoEntry: false }); }
+        catch { return false; }
+      },
       // v0.9.101 (G3): the task this agent's turn executes now is the one a later grant lets the PM retry.
       refused: (named, request, access) => taskResumeRefs.capture(scopedConfig.id, request.requestId, named, access),
-      choose: async (target, forRequest, needed) => {
-        const wholeVolume = path.parse(target.realPath).root === target.realPath;
-        const choices = (['request', 'session'] as const).filter((lifetime) => lifetime !== 'request' || forRequest)
-          .flatMap((lifetime) => (['read', 'readwrite'] as const).map((permission) => ({
-            label: `${permission === 'read' ? 'Read' : 'Read + Write'} — For this ${lifetime}`,
-            description: (target.kind === 'file' ? 'This exact file only' : 'This folder and its contents') + ' · Shared by the crew',
-            detail: (wholeVolume ? 'This drive or share may include other users’ folders.\n' : '')
-              + 'Files agents read may go to their model providers.',
-            permission, lifetime,
-          })));
-        // The single-select picker starts on its first item.
-        if (needed === 'read') choices.sort((a, b) => a.permission.localeCompare(b.permission));
-        const chosen = await vscode.window.showQuickPick(choices, {
-          title: `Grant ${target.kind === 'file' ? 'file' : 'folder'} access: ${target.realPath}`,
-          placeHolder: 'Choose what the team can do and how long access lasts.',
+      choose: chooseFileAccess,
+      chooseMissingParent: async (named, ancestor, forRequest, needed, current) => {
+        const choice = await vscode.window.showQuickPick([{
+          label: 'Grant folder access',
+          detail: `Grant ${needed === 'read' ? 'Read' : 'Read + Write'} access to the existing folder ${ancestor.realPath}. This includes its other files.`,
+        }], {
+          title: 'The agent asked for a file in a folder that does not exist yet.',
+          placeHolder: named,
           ignoreFocusOut: true,
         });
-        return chosen ? { permission: chosen.permission, lifetime: chosen.lifetime } : undefined;
+        return choice && current() ? chooseFileAccess(ancestor, forRequest, needed) : undefined;
       },
       // v0.9.101 (§4.2): a grant made once its request ended offers Continue, unless a structured preparation of the
       // request continues it: the person's original message, sent again to this agent as a new request, once.
@@ -4090,6 +4149,7 @@ async function activateWithAdminPolicy(
     const bridgedTeamTools = () => {
       const tools = orchestrationHost.createCoordinatorTeamTools(scopedConfig, { launchId }, agentCommandPolicy);
       tools.setRequestBoundary(requestBoundary);
+      coordinatorRecoveryTools.set(scopedConfig.id, () => sessionManager.isCurrentBackendLaunch(scopedConfig.id, launchId) ? tools : undefined);
       return tools;
     };
     const approveForAgent: CommandApprover = (command, context) => requestCommandApproval(command, scopedConfig.name, context, approvalOrigin);
@@ -4254,6 +4314,7 @@ async function activateWithAdminPolicy(
       const team = canDelegate(scopedConfig)
         ? orchestrationHost.createCoordinatorTeamTools(scopedConfig, { launchId }, agentCommandPolicy)
         : undefined;
+      if (team) coordinatorRecoveryTools.set(scopedConfig.id, () => sessionManager.isCurrentBackendLaunch(scopedConfig.id, launchId) ? team : undefined);
       // In-process agents host MCP via the shared Hub (default-deny: only granted servers).
       const mcp = grants.length > 0 ? { hub: mcpHub, grants: currentMcpGrants } : undefined;
       // Agent robustness: rewrite direct runner calls (e.g. `npx vitest`) into the project's scripts.
@@ -4716,7 +4777,6 @@ async function activateWithAdminPolicy(
     workRunning: () => sessionManager?.getAll().some((session) => session.status === 'running' || session.status === 'starting') ?? false,
     requestRunning: (requestId) => sessionManager?.requestRunning(requestId) ?? false,
     premiumCostModel: DEFAULT_MODEL_TIERS.premium.roam,
-    rosterAgentCount: () => sessionManager?.getAll().length ?? 0,
   });
   context.subscriptions.push(spendHost, ...spendHost.registerCommands());
   spendHost.start();
@@ -4775,6 +4835,7 @@ async function activateWithAdminPolicy(
       createBackend,
       resolveEnv,
       prepareBackendStart: prepareManagedIntegrations,
+      refreshImportedTeamAuthority,
       // Worktree fan-out (v0.6.x): isolate eligible agents in their own worktree. When NOT isolated, root
       // the agent at the CURRENT workspace folder — never a stale per-agent workingDirectory pinned at
       // creation in a different folder (that caused "outside my working folder" on the open project), and
@@ -5125,16 +5186,26 @@ async function activateWithAdminPolicy(
     refreshAutonomyOnConfigurationChange(event);
   }));
 
-  // F4/B1: reload compatible repository instructions when they change so new turns pick up edits.
-  // Policy consumers already re-read strictly before execution. This watcher refreshes only the visible
-  // Team projection; it must not publish a second policy cache or overwrite edits in Model Tuning.
+  // An imported team file can narrow the live roster. The watcher only publishes settings and notices.
+  // Backend replacement belongs to turn admission.
   const teamConfigurationWatcher = vscode.workspace.createFileSystemWatcher('**/.unode/team.json');
+  let teamFileRevision = 0;
   const refreshTeamConfiguration = () => {
-    // v0.9.101: Folder Access and every other reach input of the roster may have changed, here or outside UnodeAi.
-    accessInputsChanged();
+    const revision = ++teamFileRevision;
     // The queued read cannot refresh a projection from the middle of a replacement publication.
-    void persistence.loadTeamConfig({ strict: true }).then(() => {
-      if (!workspaceBinding.isStale() && agentRosterEdits.admissionAllowed) SettingsPanel.refreshTeamCurrent();
+    void persistence.loadTeamConfigForStartup().then(source => {
+      if (revision !== teamFileRevision || workspaceBinding.isStale() || hostShutdown.started) return;
+      if (!agentRosterEdits.admissionAllowed) {
+        agentRosterEdits.afterReplacement(() => {
+          if (revision === teamFileRevision && !workspaceBinding.isStale() && !hostShutdown.started) refreshTeamConfiguration();
+        });
+        return;
+      }
+      const changed = publishImportedTeamAuthority(source);
+      accessTable.inputsChanged();
+      SettingsPanel.refreshTeamCurrent();
+      teamViewProvider?.refresh();
+      if (changed) AgentBuilderPanel.refreshCurrent();
     }).catch(() => { if (agentRosterEdits.admissionAllowed) SettingsPanel.refreshTeamCurrent(); });
   };
   teamConfigurationWatcher.onDidChange(refreshTeamConfiguration);
@@ -5416,7 +5487,93 @@ async function activateWithAdminPolicy(
       outputChannel.warn(`[workbench] could not show the sidebar: ${String(error)}`);
     });
   };
+  const attemptResultFile = (attempt: NonNullable<ReturnType<RunLedger['delegationAttempt']>>, recordedPath: string) => {
+    const candidate = path.isAbsolute(recordedPath) ? recordedPath
+      : attempt.pathBases?.changes ? path.resolve(attempt.pathBases.changes, recordedPath) : undefined;
+    return candidate ? orchestrationHost.recordedResultFile(attempt.agentId, candidate) : undefined;
+  };
+  const unavailableAttemptFile = () => { void showResultNotice('warning', 'File is no longer available.'); };
+  type Attempt = NonNullable<ReturnType<RunLedger['delegationAttempt']>>;
+  const retrySource = (coordinatorId: string, handle: string, attempt: Attempt) => {
+    const standing = attempt.resultHistory?.find(row => row.ref.revision === attempt.currentResultRevision);
+    if (standing?.state !== 'ready' || standing.conflict || attempt.evidence?.changedFiles.length
+        || attempt.evidence?.unrecordedWrites || attempt.evidence?.outputsObservedOnDisk?.length) return undefined;
+    const ref = taskResumeRefs.retryRef(coordinatorId, handle);
+    const instruction = ref && runLedger.liveDelegationInstruction(coordinatorId, handle);
+    return ref && instruction !== undefined && attempt.route && isDeepStrictEqual(attempt.route, runRouteReceipt(attempt.agentId))
+      ? { ref, instruction } : undefined;
+  };
+  const attemptCards = new Map<string, { attempt?: Attempt; state?: string; card?: ReturnType<typeof attemptCard> }>();
+  let cardLedgerRevision = runLedger.delegationPresentationRevision;
+  let cardPolicyState = adminPolicyStatus();
   chatViewProvider = new ChatViewProvider(context.extensionUri, {
+    delegationAttemptCard: (item, viewer) => {
+      const policyState = adminPolicyStatus();
+      if (cardLedgerRevision !== runLedger.delegationPresentationRevision || cardPolicyState !== policyState) {
+        attemptCards.clear();
+        cardLedgerRevision = runLedger.delegationPresentationRevision;
+        cardPolicyState = policyState;
+      }
+      const key = `${viewer}\0${item.coordinatorId}\0${item.id}`;
+      const cached = attemptCards.get(key) ?? { attempt: runLedger.delegationAttempt(item.coordinatorId, item.id) };
+      const attempt = cached.attempt;
+      const identity = attempt?.resultReservation;
+      const execution = sessionManager.delegationExecution(item.agentId, item.id).state;
+      const save = identity && resultDeliveryHost.saveState(item.coordinatorId, item.id, identity.settledEventId);
+      const tools = viewer === item.coordinatorId && !item.replacementHandle && attempt?.state === 'settled'
+        && sessionManager.canRecoverDelegationExecution(item.agentId, item.id) && coordinatorRecoveryTools.get(viewer)?.();
+      const canRetry = tools && attempt && !!retrySource(item.coordinatorId, item.id, attempt);
+      const canContinue = tools && !canRetry && tools.canContinueStoppedTask(item.id);
+      const state = [identity?.settledEventId, item.status, item.agentName, execution, save,
+        canRetry ? 'retry' : canContinue ? 'continue' : '', item.replacementHandle].join('\0');
+      if (cached.state === state && cached.card) return cached.card;
+      const card = attemptCard({ attempt, role: item.agentName, status: item.status, execution, save,
+        ...(attempt ? { fileReference: (recordedPath: string) => attemptResultFile(attempt, recordedPath)?.reference } : {}),
+      });
+      if (item.replacementHandle) card.replacementHandle = item.replacementHandle;
+      else if (canRetry) card.canRetry = true;
+      else if (canContinue) card.canContinue = true;
+      if (attempt?.state === 'settled' && !attempt.outcomePresentationV1 && !attempt.contract)
+        card.evidence.push('Task details are unavailable for retry.');
+      if (item.coordinatorId !== viewer && item.agentId !== viewer && card.files)
+        card.files = card.files.map(file => ({ text: file.text }));
+      attemptCards.set(key, { attempt, state, card });
+      if (attemptCards.size > 512) attemptCards.delete(attemptCards.keys().next().value!);
+      return card;
+    },
+    openDelegationFile: async (coordinatorId, handle, reference) => {
+      const attempt = runLedger.delegationAttempt(coordinatorId, handle);
+      if (attempt) for (const { recordedPath } of attemptOutputFiles(attempt)) {
+        const current = recordedPath && attemptResultFile(attempt, recordedPath);
+        if (current && current.reference === reference) {
+          await orchestrationHost.openRecordedWorkspaceFile(attempt.agentId, current.path, undefined, 'open', unavailableAttemptFile);
+          return;
+        }
+      }
+      unavailableAttemptFile();
+    },
+    unavailableDelegationFile: unavailableAttemptFile,
+    recoverDelegationAttempt: async (coordinatorId, handle, action) => {
+      const refusal = action === 'retry' ? 'Could not start a new attempt.' : 'Could not continue this task.';
+      const tools = coordinatorRecoveryTools.get(coordinatorId)?.();
+      const attempt = runLedger.delegationAttempt(coordinatorId, handle);
+      if (!tools || attempt?.state !== 'settled') return `${refusal} The original attempt is no longer available here.`;
+      if (attempt.dispositions.some(row => row.disposition === 'superseded' || row.disposition === 'abandoned'))
+        return `${refusal} The Project Manager already replaced or closed this attempt.`;
+      if (!sessionManager.canRecoverDelegationExecution(attempt.agentId, handle))
+        return `${refusal} The previous worker may still be running. Check its status.`;
+      const source = action === 'retry' ? retrySource(coordinatorId, handle, attempt) : undefined;
+      if (action === 'retry' ? !source : !tools.canContinueStoppedTask(handle))
+        return `${refusal} Recovery is no longer available for this attempt. Check the current task details.`;
+      let admitted = false;
+      const observe = () => { admitted = true; };
+      const result = await (source ? tools.retryAdmittedTask(attempt.agentId, source.instruction, source.ref, observe)
+        : tools.continueStoppedTask(handle, undefined, observe)).catch(() => undefined);
+      if (!admitted && result) outputChannel.info('[task-recovery] ' + result);
+      if (!admitted) return `${refusal} The worker did not take the task. Check the current task details.`;
+      chatViewProvider.postRuntimeNotice(coordinatorId, source ? 'New attempt started.' : 'Task continued.');
+      return undefined;
+    },
     bindProblemReport: fields => reportProblem.bindFailure(fields),
     voiceInput: voiceInputHost,
     osDictation: () => osDictationHint(process.platform, !vscode.env.remoteName && vscode.env.uiKind === vscode.UIKind.Desktop),
@@ -5735,7 +5892,7 @@ async function activateWithAdminPolicy(
     getCheckpoints: () => checkpointStore.list(),
     fileNavigationLocation: currentFileNavigationLocation,
     warnFileNavigation: (message, reference) => orchestrationHost.warnFileNavigation(message, reference),
-    openWorkspaceFile: (agentId, filePath, stillShown, action) => orchestrationHost.openRecordedWorkspaceFile(agentId, filePath, stillShown, action),
+    openWorkspaceFile: (agentId, filePath, stillShown, action, unavailable) => orchestrationHost.openRecordedWorkspaceFile(agentId, filePath, stillShown, action, unavailable),
     openFileReference: (agentId, reference, action) => guard(async () => {
       await handleTrustedInteraction();
       await orchestrationHost.openFileReference(agentId, reference, action);
@@ -6008,6 +6165,15 @@ async function activateWithAdminPolicy(
   let rosterRestored = false;
   try {
     rosterRestored = await restoreRoster();
+    if (rosterPersistence === 'loading') {
+      rosterPersistence = 'ready';
+      const restoredMembers = sessionManager.getAll();
+      if (rosterRestored && restoredMembers.length > 0) {
+        // Capture the completed roster before a shutdown can dispose the sessions.
+        const saved = persistence.saveAgents(restoredMembers.map(session => session.config));
+        runBackgroundPersistence(() => saved, backgroundRosterSaveReporter, 'save the agent roster');
+      }
+    }
   } finally {
     if (rosterRestored) chatViewProvider.rosterLoaded();
     else chatViewProvider.rosterNotLoaded();
@@ -6018,9 +6184,6 @@ async function activateWithAdminPolicy(
   // Delegation cards were restored before the roster existed; give them their names now (F7-20).
   if (orchestrationProgress.refreshNames()) publishDelegationProgress();
   hasAgents.sync();
-  // v0.9.106 quiet first screen: the stale-reference reminder waited for the restored roster; an empty one keeps it
-  // quiet in this window.
-  spendHost?.rosterSettled();
   // v0.9.106 (first use): an interrupted start is recovered (never resent), then the presentation is settled.
   try {
     await firstUseController?.rosterLoaded();
@@ -6268,6 +6431,7 @@ export async function deactivate(): Promise<void> {
     // leaves the child's descendants out of reach. From here no direct command starts, and every tree stop sends its
     // kill before it lists.
     beginShutdown: () => {
+      if (rosterPersistence === 'loading') rosterPersistence = 'interrupted';
       voiceInputHost?.dispose();
       hostShutdown.begin();
       outputChannel?.info('UnodeAi deactivating, stopping all agents...');
@@ -6285,7 +6449,7 @@ export async function deactivate(): Promise<void> {
     pendingSaves: () => {
       const saves: Array<() => unknown> = [];
       if (resultDeliveryHost) saves.push(() => resultDeliveryHost.drain());
-      if (persistence && sessionManager) saves.push(() => agentRosterEdits.retryUnsaved());
+      if (persistence && sessionManager && rosterPersistence === 'ready') saves.push(() => agentRosterEdits.retryUnsaved());
       if (persistence) saves.push(() => persistence.closePersistence());
       if (taskHistory) saves.push(() => taskHistory?.flush());
       if (checkpointSaveTimer) {
@@ -7533,6 +7697,9 @@ function makeFileWritePolicy(context: vscode.ExtensionContext): FileWritePolicy 
         operation: effect.operation,
         grade: effect.grade,
       }, effect.turnId ? { agentId: effect.agentId, turnId: effect.turnId } : undefined);
+      if (effect.turnId && effect.operation === 'write' && effect.grade !== 'effect-uncertain') {
+        runLedger?.recordConfirmedTurnWrite(effect.agentId, effect.turnId);
+      }
       // v0.9.106: the same fact, with its version, for a file a review was bound to (order and version of a fix).
       runLedger?.noteReviewTargetEffect(effect);
       const authorWorkspace = firstWorkspaceRoot();
@@ -9149,7 +9316,7 @@ function selectedAgentCanAttachSelection(uri: vscode.Uri): boolean {
   const agentId = chatViewProvider.getSelectedAgentId();
   const session = agentId ? sessionManager.get(agentId) : undefined;
   const documentPath = selectionDocumentPath(uri);
-  if (!session || !documentPath) {
+  if (!session || !documentPath || session.config.importedTeamMember?.folderScopeUnavailable) {
     return false;
   }
   let physicalDocumentPath: string;
@@ -9327,7 +9494,7 @@ async function stepRevertCommand(action: 'undo' | 'redo'): Promise<void> {
  */
 function recoveryNoticeReadable(agentId: string, physical: string): boolean {
   const config = sessionManager.get(agentId)?.config;
-  if (!config) return false;
+  if (!config || config.importedTeamMember?.folderScopeUnavailable) return false;
   if (autonomyForAgent(config).fullFileAccess) return true;
   const primaryRoot = config.workingDirectory || workspaceRoot();
   const roots = readablePathCeilings(resolveEffectiveRoots({
@@ -12580,17 +12747,13 @@ async function migrateToProviderSplit(context: vscode.ExtensionContext): Promise
     };
     try {
       const last = persistence.loadAgents();
-      const workspaceMigration = migrate(last);
-      const team = await persistence.loadTeamConfig();
-      if (team?.members?.length) {
-        const r = migrate(team.members);
-        if (r.changed) {
-          await persistence.updateTeamConfig((current) => ({ ...current!, members: r.configs }), team.members);
-          agentsMoved += r.changed;
-        }
-      }
+      const startupTeam = await persistence.loadTeamConfigForStartup();
+      const team = startupTeam.kind === 'ready' ? startupTeam.document : undefined;
+      const source = persistence.hasSavedRoster() || !team ? last
+        : seedPortableTeamMembers(team.members, portableTeamScope(startupTeam), startupTeam.kind === 'ready' && !startupTeam.imported);
+      const workspaceMigration = migrate(source);
       if (workspaceMigration.changed) {
-        await persistence.saveAgents(workspaceMigration.configs);
+        await persistence.saveAgents(workspaceMigration.configs, team?.members);
         agentsMoved += workspaceMigration.changed;
       }
       await rootWorkspaceState.update(ROSTER_FLAG, true);
@@ -12607,15 +12770,9 @@ async function migrateToProviderSplit(context: vscode.ExtensionContext): Promise
   }
 }
 
-/** True once the roster is loaded, even an empty one; false when a route was refused and no agent was started. */
+/** True once the roster is loaded, even an empty one. */
 async function restoreRoster(): Promise<boolean> {
-  const authorityMigrationWarnings = await persistence.migrateLegacyAgentAuthority();
-  if (authorityMigrationWarnings.length > 0) {
-    void showResultNotice('warning',
-      `UnodeAi removed legacy roster authority that might have come from .unode/team.json: ${authorityMigrationWarnings.join('; ')} `
-      + 'Re-enable trusted capabilities in the Agent Builder and approvals in the chat controls; project files cannot set a process environment.'
-    );
-  }
+  const authorityMigration = persistence.prepareLegacyAgentAuthorityMigration();
   // Load the host-owned MCP server registry first, so backends built below can resolve grants.
   const startupTeam = await persistence.loadTeamConfigForStartup();
   const teamConfig = startupTeam.kind === 'ready' ? startupTeam.document : undefined;
@@ -12625,16 +12782,21 @@ async function restoreRoster(): Promise<boolean> {
     mcpRegistry.set(cfg.id, cfg);
   }
 
-  const lastUsed = persistence.loadAgents();
-  const fromFile = teamConfig?.members ?? [];
-  const sourceAgents = lastUsed.length > 0 ? lastUsed : fromFile;
+  const lastUsed = authorityMigration?.members ?? persistence.loadAgents();
+  const scope = portableTeamScope(startupTeam);
+  const fileOnly = !persistence.hasSavedRoster() && !!teamConfig;
+  // A saved 1.0.2 roster is local. An edited file never gives those members a new source binding.
+  const sourceAgents = fileOnly
+    ? seedPortableTeamMembers(teamConfig.members, scope, startupTeam.kind === 'ready' && !startupTeam.imported)
+    : lastUsed.map(member => narrowImportedTeamMember(member, portableTeamRow(startupTeam, member.id), scope));
   let agents: AgentConfig[];
   let routeMigrationChanged = false;
   try {
     const migrated = sourceAgents.map((config) => migrateAgentConfigOrRepair(config, effectiveConnectionRegistry));
     agents = migrated.map((result) => result.config);
-    const forcedOff = new Set(fromFile.filter(member => member.disableNativeSubagents === true).map(member => member.id));
-    agents = agents.map(agent => forcedOff.has(agent.id) ? { ...agent, disableNativeSubagents: true } : agent);
+    // Preserve the existing project-wide Native subagents Off enforcement independently of D4 provenance.
+    const subagentsOff = new Set((teamConfig?.members ?? []).filter(member => member.disableNativeSubagents === true).map(member => member.id));
+    agents = agents.map(agent => subagentsOff.has(agent.id) ? { ...agent, disableNativeSubagents: true } : agent);
     routeMigrationChanged = migrated.some((result) => result.changed);
   } catch (error) {
     const message = error instanceof RouteMigrationError || error instanceof Error ? error.message : String(error);
@@ -12642,18 +12804,28 @@ async function restoreRoster(): Promise<boolean> {
     void vscode.window.showErrorMessage(`UnodeAi couldn’t load the team.\n${message} Edit the connection in .unode/team.json or recreate the affected agent.`);
     return false;
   }
-  const legacyCommands = migrateLegacyCommandTools(agents);
-  agents = legacyCommands.members;
+  const legacyCommands = migrateLegacyCommandTools(agents.filter(agent => !agent.importedTeamMember));
+  const migratedLegacy = new Map(legacyCommands.members.map(agent => [agent.id, agent]));
+  agents = agents.map(agent => migratedLegacy.get(agent.id) ?? agent);
   if (legacyCommands.added > 0) outputChannel.info(legacyCommandMigrationNotice(legacyCommands.added));
   const promptMigrationChanged = agents.reduce((changed, config) => migratePromptTemplateSource(config) || changed, false);
-  if (routeMigrationChanged || promptMigrationChanged || legacyCommands.changed) {
-    // Persist the explicit source marker immediately. This makes future upgrades deterministic while
+  if (rosterPersistence === 'interrupted') return false;
+  for (const config of agents) {
+    sessionManager.create(config, { restoring: true });
+  }
+  await authorityMigration?.commit();
+  if (authorityMigration?.warnings.length) {
+    void showResultNotice('warning',
+      `UnodeAi removed legacy roster authority that might have come from .unode/team.json: ${authorityMigration.warnings.join('; ')} `
+      + 'Re-enable trusted capabilities in the Agent Builder and approvals in the chat controls; project files cannot set a process environment.'
+    );
+  }
+  if (fileOnly || routeMigrationChanged || promptMigrationChanged || legacyCommands.changed
+    || sourceAgents.some((agent, index) => agent !== lastUsed[index])) {
+    // Persist the explicit source marker after the whole roster loads. This makes future upgrades deterministic while
     // preserving every prompt we could not prove was an untouched shipped default.
     try {
-      if (lastUsed.length === 0 && teamConfig) {
-        await persistence.updateTeamConfig((current) => ({ ...current!, members: agents }), teamConfig.members);
-      }
-      await persistence.saveAgents(agents);
+      await persistence.saveAgents(agents, teamConfig?.members);
     } catch (error) {
       outputChannel.error(`Roster migration persistence refused: ${String(error)}`);
       void showResultNotice('warning', 'This team is available in this window, but its updated settings could not be saved. You can save the team again later.');
@@ -12661,9 +12833,6 @@ async function restoreRoster(): Promise<boolean> {
     if (routeMigrationChanged) {
       void vscode.window.showInformationMessage('Team connection settings updated. The team still uses the same connections.');
     }
-  }
-  for (const config of agents) {
-    sessionManager.create(config, { restoring: true });
   }
   // v0.9.99: an agent whose saved connection this machine cannot migrate no longer stops the roster. It is held in
   // the repair state on its card, the others load, and one non-modal line says which agent and what to do.
@@ -12687,6 +12856,41 @@ async function restoreRoster(): Promise<boolean> {
   return true;
 }
 
+async function refreshImportedTeamAuthority(): Promise<void> {
+  const owner = sessionManager;
+  const revision = teamRosterRevision;
+  const source = await persistence.loadTeamConfigForStartup();
+  if (sessionManager !== owner || revision !== teamRosterRevision || workspaceBinding.isStale()
+    || hostShutdown.started || !agentRosterEdits.admissionAllowed) return;
+  if (publishImportedTeamAuthority(source)) {
+    try { accessTable.inputsChanged(); } catch { /* The next event judges again; each call is checked at use anyway. */ }
+    AgentBuilderPanel.refreshCurrent();
+    teamViewProvider?.refresh();
+  }
+}
+
+function publishImportedTeamAuthority(source: StartupTeamConfig): boolean {
+  const scope = portableTeamScope(source);
+  let changed = false;
+  for (const { id, config } of sessionManager.getAll()) {
+    const restricted = narrowImportedTeamMember(config, portableTeamRow(source, id), scope);
+    if (restricted === config) continue;
+    sessionManager.publishTeamFileLimits(id, restricted);
+    changed = true;
+  }
+  if (changed) saveRosterInBackground();
+  return changed;
+}
+
+function portableTeamRow(source: StartupTeamConfig, id: string): AgentConfig | undefined {
+  return source.kind === 'ready' && source.imported ? source.document?.members.find(member => member.id === id) : undefined;
+}
+
+function portableTeamScope(source?: StartupTeamConfig) {
+  return { limits: source?.kind === 'ready' ? source.toolLimits : undefined,
+    workspaceRoot: firstWorkspaceRoot() ?? folderlessChatRoot(), trusted: vscode.workspace.isTrusted };
+}
+
 
 async function saveRoster(): Promise<void> {
   await agentRosterEdits.save();
@@ -12699,6 +12903,7 @@ const backgroundRosterSaveReporter = new BackgroundPersistenceReporter({
 
 /** Session events cannot await persistence, so rejected saves must be made visible rather than dropped. */
 function saveRosterInBackground(): void {
+  if (rosterPersistence !== 'ready') return;
   runBackgroundPersistence(saveRoster, backgroundRosterSaveReporter, 'save the agent roster');
 }
 
@@ -13250,7 +13455,9 @@ function withReviewLoop(view: JobOutcomeViewV1, run: RunRecord | undefined, agen
     if (!section) return view;
     const after = view.sections.findIndex((entry) => entry.title === 'Checks');
     const sections = [...view.sections];
-    sections.splice(after >= 0 ? after + 1 : sections.length, 0, section);
+    const review = sections.findIndex((entry) => entry.title === 'Review');
+    if (review >= 0) sections[review] = { ...section, rows: [...sections[review].rows, ...section.rows] };
+    else sections.splice(after >= 0 ? after + 1 : sections.length, 0, section);
     return { ...view, sections };
   } catch {
     return view;
@@ -13275,10 +13482,11 @@ function currentJobOutcome(runId: string): JobOutcomeV1 {
     usage = noJobUsage;
   }
   const root = firstWorkspaceRoot();
-  return projectJobOutcome(runId, runLedger?.get(runId), usage, (recorded) => {
+  const run = runLedger?.get(runId);
+  return projectJobOutcome(runId, run, usage, (recorded) => {
     if (!root || !path.isAbsolute(recorded)) return undefined;
     try { return requestEffectPath(physicalPath(path.resolve(root)), physicalPath(recorded)); } catch { return undefined; }
-  });
+  }, run && runLedger?.requestRunsOf(run), resolveAgentName);
 }
 
 /**
@@ -13399,7 +13607,7 @@ async function maintainRunOwnership(): Promise<void> {
   try {
     const result = await maintainRunOwnershipTick(
       runLedger,
-      (at) => persistence.loadRuns(at),
+      (at) => persistence.refreshRunLedger(runLedger, at),
       runOwnershipMaintenanceState,
       observedAt,
     );
@@ -14073,7 +14281,11 @@ function registerCommands(context: vscode.ExtensionContext, reportProblem: Repor
     const saved = await saveMarkdownPayload(
       `unode-run-${safeFilePart(resolveAgentName(run.coordinatorId))}-${timestampForFile()}.md`,
       // v0.9.94: with what the limits of the run's request did, from the record of its closing turn.
-      renderRunEvidencePack(run, undefined, { requestLimits: requestLimitSection(closingTurnCloseout(run, storedRequestCloseout)) }),
+      renderRunEvidencePack(run, undefined, {
+        requestLimits: requestLimitSection(closingTurnCloseout(run, storedRequestCloseout)),
+        requestRuns: runLedger.requestRunsOf(run),
+        agentName: resolveAgentName,
+      }),
     );
     if (saved) {
       void showResultNotice('information', runEvidenceExportConfirmation(run));
@@ -14305,12 +14517,22 @@ function registerCommands(context: vscode.ExtensionContext, reportProblem: Repor
   }));
 
   // Existing callers pass an agent id; the roster gear's Smart compaction row passes { agentId, focus }.
-  reg('unode.openAgentBuilder', (target?: string | { agentId?: unknown; focus?: unknown }) =>
+  reg('unode.openAgentBuilder', (target?: string | { agentId?: unknown; focus?: unknown; reviewToken?: unknown }) =>
     guard(async () => {
       const agentId = typeof target === 'string'
         ? target
         : typeof target?.agentId === 'string' ? target.agentId : undefined;
-      const focus = typeof target === 'object' && (target?.focus === 'smart-compaction' || target?.focus === 'instructions') ? target.focus : undefined;
+      const focus = typeof target === 'object' && (target?.focus === 'smart-compaction'
+        || target?.focus === 'instructions' || target?.focus === 'tools') ? target.focus : undefined;
+      const reviewCurrent = () => {
+        if (focus !== 'tools') return true;
+        const binding = agentId ? sessionManager.get(agentId)?.config.importedTeamMember : undefined;
+        return !!binding && typeof target === 'object' && target.reviewToken === binding.generation + ':' + binding.source;
+      };
+      if (!reviewCurrent()) {
+        void showResultNotice('warning', 'This agent or its permissions changed. Open its settings from Team.');
+        return;
+      }
       const creation = agentId ? undefined : await connectionForCreation();
       if (!agentId && !creation) return;
       return AgentBuilderPanel.createOrShow(context.extensionUri, {
@@ -14319,7 +14541,8 @@ function registerCommands(context: vscode.ExtensionContext, reportProblem: Repor
       chooseMediaModel: (capability, current) => pickMemberMediaModel(capability, current, undefined, undefined, agentId),
       setNativeImageSwitch: async (on) => { await nativeImageSwitch?.set(on); },
       loadModels: (providerId) => loadCodexModelsForPicker(providerId),
-      save: (payload) => handleAgentBuilderSave(payload, context.extensionUri),
+      save: (payload) => reviewCurrent() ? handleAgentBuilderSave(payload, context.extensionUri, reviewCurrent, undefined, undefined, focus === 'tools')
+        : Promise.resolve({ ok: false, message: 'The team settings changed. Open the agent’s settings from Team.' }),
       pickIcon: () => pickAgentBuilderIcon(),
       pickFolderAccessFolder: () => pickAgentBuilderFolderAccessFolder(),
       resolveFolderAccessIssues: (grants) => resolveAgentBuilderFolderAccessIssues(grants),
@@ -14370,10 +14593,8 @@ function registerCommands(context: vscode.ExtensionContext, reportProblem: Repor
    * written before the confirmation backs up a switch that may never happen, and ten of those would prune a
    * restore point someone actually needs.
    *
-   * A snapshot that cannot be written does not block the switch — being unable to back a team up is not a
-   * reason to trap someone in it — but it is not swallowed either. The user is told what failed and decides,
-   * because "your safety net is gone" is exactly the fact you cannot leave in an output channel. Returns
-   * false only when the user answers that they would rather not switch after all.
+   * If a team-file folder limit prevents saving the outgoing roster, stop before replacing it.
+   * Unexpected snapshot errors still warn and let the switch continue.
    */
   async function snapshotRosterBeforeReplace(verificationSource?: { document: TeamFileDocument | undefined }, protectedRef?: TeamLibraryRef): Promise<boolean> {
     const members = sessionManager.getAll().map((session) => session.config);
@@ -14396,6 +14617,11 @@ function registerCommands(context: vscode.ExtensionContext, reportProblem: Repor
       }
       return true;
     } catch (err) {
+      if (err instanceof TeamLibraryFolderUnavailableError) {
+        const name = err.memberName.replace(/[\r\n\u2028\u2029]+/g, ' ');
+        void showResultNotice('warning', `Before switching, give ${name} an available folder in Agent Builder → Folder Access or remove that agent. The team file’s limits leave it no folders.`);
+        return false;
+      }
       outputChannel.error(`Could not snapshot the current team before replacing it: ${String(err)}`);
       void showResultNotice('warning', 'The current team couldn’t be saved for undo. Switching will continue.');
       return true;
@@ -16819,7 +17045,7 @@ function getPriceCoefficient(connectionId: string): number | undefined {
   return readPriceMultiplierSetting(configuredSetting<unknown>('priceMultiplier', {}))(connectionId);
 }
 
-function writeConnectionPriceCoefficient(connectionId: string, coefficient: number): Promise<void> {
+function writeConnectionPriceCoefficient(connectionId: string, coefficient: number): Promise<boolean> {
   const connectionIds = effectiveConnectionRegistry.profiles.filter(profile => profile.authKind === 'api-key').map(profile => profile.id);
   return dialogs.writeKeyPriceMultiplier(connectionId, coefficient, connectionIds);
 }
@@ -16849,7 +17075,7 @@ async function editPriceCoefficient(provider: ProviderStatus): Promise<ProviderA
     if (!currentProviderCardProfile(provider)) return STALE_PROVIDER_ACTION;
     const applied = await customGatewayProfileStore.withCurrentKeyGeneration({
       connectionId: profile.id as `custom:${string}`, secretName,
-    }, () => writeConnectionPriceCoefficient(profile.id, parsed.value));
+    }, async () => { await writeConnectionPriceCoefficient(profile.id, parsed.value); });
     if (applied === 'superseded') return STALE_PROVIDER_ACTION;
   } else {
     const applied = await queueProviderKeyUpdate(async () => {
@@ -16876,9 +17102,15 @@ async function handleFirstUseKeySaved(secretName: string, connectionId?: string)
   SetupGuidePanel.refreshCurrent();
 }
 
+function showPriceCoefficientReset(): void {
+  void showResultNotice('information', 'The price coefficient is back to 1 (list price). Change it in Settings > Spend.');
+}
+
 function providerKeyFollowUpPorts(localOnly = false) {
   return {
-    promptForPriceMultiplier: (connectionId: string) => writeConnectionPriceCoefficient(connectionId, 1),
+    promptForPriceMultiplier: async (connectionId: string) => {
+      if (await writeConnectionPriceCoefficient(connectionId, 1)) showPriceCoefficientReset();
+    },
     onCredentialChanged: localOnly ? handleFirstUseKeySaved : handleCredentialChanged,
   };
 }
@@ -16919,6 +17151,7 @@ async function completeCommittedCustomGatewayKey(identity: CommittedCustomGatewa
     store: customGatewayProfileStore,
     ask: async (ownerId) => ({ ownerId, multiplier: 1 }),
     write: writeConnectionPriceCoefficient,
+    onPriceReset: showPriceCoefficientReset,
     onCredentialChanged: async (secretName, connectionId) => {
       if (await reloadCommittedCustomGatewayRegistry()) await handleCredentialChanged(secretName, connectionId);
       else incomplete.add('registry reload');
@@ -17150,6 +17383,11 @@ async function saveCompactionProfileTable(
   return { ok: true, message: 'Saved the team work-profile table in .unode/team.json. Smart agents use it from their next turn.' };
 }
 
+function teamFileToolOffNotice(tool: string): string | null {
+  const labels = { write: 'Write files', execute: 'Run commands', delegate: 'Delegate tasks' };
+  return Object.hasOwn(labels, tool) ? `The team file keeps ${labels[tool as keyof typeof labels]} off for this agent.` : null;
+}
+
 async function agentBuilderViewModel(extensionUri: vscode.Uri, agentId?: string, creationProvider?: string): Promise<AgentBuilderViewModel> {
   const catalog = await loadMarketplaceCatalog(extensionUri);
   const agent = agentId ? sessionManager.get(agentId)?.config : undefined;
@@ -17234,6 +17472,12 @@ async function agentBuilderViewModel(extensionUri: vscode.Uri, agentId?: string,
     category: skill.category,
     requiredTools: skillResolver.allowedToolsForIds([skill.id]),
   }));
+  const binding = agent?.importedTeamMember;
+  const importedToolBlocks = binding ? Object.fromEntries(
+    [...new Set(capabilities.flatMap(capability => capability.requiredTools))]
+      .filter(tool => importedTeamBlocksTool(binding, tool))
+      .map(tool => [tool, teamFileToolOffNotice(tool)]),
+  ) : undefined;
   const pausedServers = new Set(agent ? persistence.integrationGrantRepairs()
     .filter(repair => repair.agentIds.includes(agent.id)).map(repair => repair.serverId) : []);
   const mcpServers = [...mcpRegistry.values()].map((cfg) => ({
@@ -17258,6 +17502,11 @@ async function agentBuilderViewModel(extensionUri: vscode.Uri, agentId?: string,
   }
   return {
     mode: agent ? 'edit' : 'new',
+    importedTeam: !!agent?.importedTeamMember && !agent.importedTeamMember.locallyAuthored,
+    importedCommandsLocked: !!agent?.importedTeamMember && !agent.importedTeamMember.commandsAvailable,
+    importedToolBlocks,
+    importedFolderLimit: agent?.importedTeamMember?.folderLimit !== undefined,
+    importedReviewTools: agent ? importedPermissionsNeedingReview(agent, isCoordinator(agent, sessionManager.coordinatorId())) : [],
     mediaModelsAvailable: true,
     publicSearchAvailable: true,
     managedPolicy: managedPermissions(agent),
@@ -17290,7 +17539,7 @@ async function agentBuilderViewModel(extensionUri: vscode.Uri, agentId?: string,
       ...(builderCarriesInstanceTools(agent) ? { savedTools: [...agent.allowedTools!] } : {}),
       executePreference: agent.executePreference,
       backend: agent.backend ?? defaultBackendKind(agent, effectiveConnectionRegistry),
-      folderAccess: agent.folderAccess ?? [],
+      folderAccess: (agent.importedTeamMember?.folderLimit === undefined ? agent.folderAccess : agent.importedTeamMember.localFolderAccess) ?? [],
       folderAccessIssues,
       commandNarrowing: agent.commandNarrowing,
       modelParams: agent.modelParams,
@@ -17995,6 +18244,7 @@ async function handleAgentBuilderSave(
   isCurrent: () => boolean = () => true,
   commandPreference?: SavedCommandPreference,
   sourceCurrent?: () => Promise<boolean>,
+  reviewingImportedCommands = false,
 ): Promise<MemberAddResult> {
   const saveTarget = agentRosterEdits.capture();
   const connectionId = connectionIdForProviderId(payload.providerId, effectiveConnectionRegistry);
@@ -18020,6 +18270,16 @@ async function handleAgentBuilderSave(
   const systemPrompt = applyPlaybooks(payload.systemPrompt, payload.playbooks, catalog.skills);
   const existing = payload.id ? sessionManager.get(payload.id) : undefined;
   if (payload.id && !existing) return { ok: false, message: 'Agent no longer exists. No changes were saved.' };
+  const imported = existing?.config.importedTeamMember;
+  const editSource = existing?.config;
+  const importedSourceCurrent = imported && existing ? async () => {
+    const source = await persistence.loadTeamConfigForStartup();
+    return existing.config === editSource && existing.config.importedTeamMember === imported
+      && narrowImportedTeamMember(existing.config, portableTeamRow(source, existing.id), portableTeamScope(source)) === existing.config;
+  } : undefined;
+  if (importedSourceCurrent && !await importedSourceCurrent()) {
+    return { ok: false, message: 'Changes were not saved. The team changed. Review its current settings.' };
+  }
   const baseline = payload.mcpGrantBaseline;
   if (payload.mcpServers.some(id => removingIntegrations.has(id))) {
     return { ok: false, message: 'An integration is being removed. Refresh Agent Builder before saving its assignment.' };
@@ -18125,12 +18385,23 @@ async function handleAgentBuilderSave(
   }
   const toolSelection = agentBuilderTools({ roleKey: payload.roleKey, skills,
     current: existing?.config, backend: profileForSave.backendKind,
-    executePreference: payload.executePreference });
-  if (profileForSave.backendKind === 'codex' && toolSelection.executePreference === 'deny') {
+    executePreference: imported
+      ? imported.commandsAvailable && payload.executePreference === 'allow' ? 'allow'
+        : payload.executePreference === 'deny' || existing?.config.executePreference !== 'allow' ? 'deny' : undefined
+      : payload.executePreference });
+  if (imported && !imported.commandsAvailable && payload.executePreference === 'allow') {
+    return { ok: false, message: teamFileToolOffNotice('execute')! };
+  }
+  if (!imported && profileForSave.backendKind === 'codex' && toolSelection.executePreference === 'deny') {
     return { ok: false, message: 'This Codex connection cannot disable native commands independently. No changes were saved. Choose a connection that can enforce Run commands off.' };
   }
   const requestedTools = allowedToolCeiling
     ? toolSelection.allowedTools!.filter(tool => allowedToolCeiling.has(tool)) : toolSelection.allowedTools!;
+  const blockedTool = (['write', 'delegate'] as const).find(tool =>
+    imported && importedTeamBlocksTool(imported, tool) && requestedTools.includes(tool) && !priorTools.includes(tool));
+  if (blockedTool) {
+    return { ok: false, message: `${teamFileToolOffNotice(blockedTool)} No changes were saved.` };
+  }
   const requestedToolCeiling = allowedToolCeiling && profileForSave.backendKind === 'codex'
     ? 'bounded' as const : toolSelection.toolCeiling;
   const persistedModelParams = existing
@@ -18179,6 +18450,15 @@ async function handleAgentBuilderSave(
   config.allowedTools = requestedTools;
   config.executePreference = toolSelection.executePreference;
   config.builtinToolDefaultsRevision = toolSelection.builtinToolDefaultsRevision;
+  if (imported) {
+    const changedCommandChoice = payload.executePreference !== undefined
+      && payload.executePreference !== existing?.config.executePreference;
+    const commandReviewed = imported.commandsAvailable && (reviewingImportedCommands || changedCommandChoice);
+    const reviewedTools = reviewingImportedCommands && existing && imported.requestedTools?.length
+      ? imported.requestedTools.filter(tool => tool !== 'delegate' || isCoordinator(existing.config, sessionManager.coordinatorId())) : [];
+    config.importedTeamMember = { ...imported, ...(commandReviewed ? { commandsReviewed: true } : {}),
+      ...(reviewedTools.length ? { reviewedTools: [...new Set([...(imported.reviewedTools ?? []), ...reviewedTools])] } : {}) };
+  }
   if (profileForSave.backendKind === 'codex') {
     config.toolCeiling = requestedToolCeiling;
   } else {
@@ -18237,7 +18517,7 @@ async function handleAgentBuilderSave(
   const publicSearch = payload.publicSearch ?? existing?.config.publicSearch;
   if (publicSearch === 'inherit' || publicSearch === 'off') config.publicSearch = publicSearch;
   if (profileForSave.backendKind === 'claude' && !payload.permissionRestoreOnly) {
-    const forcedOff = !!existing && (await persistence.loadTeamConfigForEdit())?.members.some(
+    const forcedOff = imported ? imported.subagentsDeniedByFile === true : !!existing && (await persistence.loadTeamConfigForEdit())?.members.some(
       member => member.id === existing.id && member.disableNativeSubagents === true) === true;
     if (forcedOff) config.disableNativeSubagents = true;
     else if (typeof payload.disableNativeSubagents === 'boolean' && (payload.disableNativeSubagents || config.disableNativeSubagents !== undefined)) {
@@ -18246,6 +18526,10 @@ async function handleAgentBuilderSave(
   }
   config.playbooks = payload.playbooks;
   config.folderAccess = payload.folderAccess && payload.folderAccess.length > 0 ? payload.folderAccess : undefined;
+  if (config.importedTeamMember) {
+    config.importedTeamMember.localFolderAccess = config.folderAccess;
+    Object.assign(config, enforceImportedTeamScope(config, portableTeamScope()));
+  }
   config.commandNarrowing = payload.commandNarrowing;
   // Do NOT pin/persist a workingDirectory here. It used to be set to the workspace-at-save, which went stale
   // when the agent later ran in a different folder ("outside working folder"). The runtime resolves the root
@@ -18318,6 +18602,7 @@ async function handleAgentBuilderSave(
     };
     let commitFailure = 'The team changed while saving. This edit was not applied; reopen the agent and try again.';
     const commitEdit = async (): Promise<boolean> => {
+      if (importedSourceCurrent && !await importedSourceCurrent()) return false;
       let committed: boolean;
       if (existing.config.allowedTools?.includes('execute') && !config.allowedTools?.includes('execute') && config.executePreference === 'deny') {
       if (!rosterCurrent()) { commitFailure = 'The team changed. Run commands was not changed.'; return false; }
@@ -18331,7 +18616,13 @@ async function handleAgentBuilderSave(
         return false;
       }
     } else {
-      committed = await agentRosterEdits.commit(config, existing.config, rosterCurrent, publish);
+      try { committed = await agentRosterEdits.commit(config, existing.config, rosterCurrent, publish, importedSourceCurrent); }
+      catch (error) {
+        if (!imported) throw error;
+        outputChannel.warn(`Imported team settings could not be saved: ${String(error)}`);
+        commitFailure = 'Changes were not saved. Try saving again.';
+        return false;
+      }
     }
       return committed;
     };
@@ -18440,7 +18731,7 @@ async function handleMarketplaceInstall(
       // Stage and validate before stopping anything. Never remove members one by one or inherit the
       // outgoing verification command: use the same snapshot/stop/policy/rollback lane as saved teams.
       if (!await replaceTeam({ version: '1.0', members: [config], mcpServers: [], workflows: [] }, rosterCurrent)) {
-        return { ok: false, message: 'The new team was not applied; the current team was retained.' };
+        return undefined; // The replacement already showed the refusal.
       }
     } else if (!await agentRosterEdits.commit(config, undefined, rosterCurrent, () => sessionManager.create(config))) {
       return { ok: false, message: 'The team changed while saving. Reopen the marketplace; no agent was added.' };
@@ -18942,6 +19233,9 @@ async function migrateLegacySingletonCustomGateways(): Promise<void> {
   const teamLegacy = teamAgents.filter(isLegacySingletonCustomAgent);
   let state = readLegacyCustomGatewayMigrationState();
   const terminalRepairs = state ? undefined : readLegacyCustomGatewayTerminalRepairs();
+  if (!state && workspaceLegacy.length === 0 && teamLegacy.length > 0
+    && teamLegacy.every(agent => workspaceAgents.some(local =>
+      local.id === agent.id && (!startupTeam.imported || local.importedTeamMember !== undefined)))) return;
   if (workspaceLegacy.length === 0 && teamLegacy.length === 0) {
     // A crash after both roster writes but before clearing the journal is already fully applied.
     const snapshot = state ? await loadCustomGatewayRegistryOrFallback() : undefined;
@@ -19100,10 +19394,13 @@ async function migrateLegacySingletonCustomGateways(): Promise<void> {
     }
     await reloadEffectiveConnectionRegistry();
     const migrated = applyLegacyCustomGatewayMigration(canonicalAgents, state.plan);
-    if (teamConfig) {
-      await persistence.updateTeamConfig((current) => ({ ...current!, members: migrated }), teamConfig.members);
-    }
-    await persistence.saveAgents(migrated);
+    const migratedById = new Map(migrated.map(member => [member.id, member]));
+    const local = !persistence.hasSavedRoster() && teamConfig ? seedPortableTeamMembers(teamConfig.members, portableTeamScope(startupTeam), !startupTeam.imported).map(member => {
+      const converted = migratedById.get(member.id);
+      return converted ? { ...member, provider: converted.provider, route: converted.route,
+        baseUrl: converted.baseUrl, model: converted.model, backend: converted.backend, routeRepair: converted.routeRepair } : member;
+    }) : migrated;
+    await persistence.saveAgents(local, teamConfig?.members);
     const configuredDefault = resolveDefaultProvider(true)?.trim().toLowerCase();
     if (configuredDefault === LEGACY_CUSTOM_PROVIDER_ID && state.plan.entries.length === 1) {
       await makeConfigStore().update('defaultProvider', state.plan.entries[0].connectionId);

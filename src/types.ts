@@ -105,6 +105,23 @@ export interface AgentConfig {
   /** Host-only command preference; repository template names never authorize this choice. */
   executePreference?: 'template' | 'allow' | 'deny';
   builtinToolDefaultsRevision?: 1;
+  /** Host-owned binding between a local Agent Builder save and its imported source member. */
+  importedTeamMember?: {
+    source: string;
+    generation: string;
+    locallyAuthored?: true;
+    toolLimit?: string[];
+    folderLimit?: FolderGrant[];
+    additionalFolderLimits?: FolderGrant[][];
+    folderScopeUnavailable?: true;
+    localFolderAccess?: FolderGrant[];
+    commandDeniedByFile?: true;
+    subagentsDeniedByFile?: true;
+    commandsReviewed?: true;
+    commandsAvailable?: true;
+    requestedTools?: ('write' | 'delegate')[];
+    reviewedTools?: ('write' | 'delegate')[];
+  };
   /** @deprecated v0.1.1 — prefer `modelParams.max_tokens`; kept as a fallback for old team.json. */
   maxTokens?: number;
   /** @deprecated v0.1.1 — prefer `modelParams.temperature`; kept as a fallback for old team.json. */
@@ -616,6 +633,8 @@ export interface SessionInfo {
   startWaitMessage?: string;
   /** True when start was requested but deferred by the concurrency cap. */
   pendingStart?: boolean;
+  /** The running turn began before the current team-file limits were published. */
+  teamFileLimitsPending?: boolean;
   /**
    * v0.9.97: the stop of this agent's last process, while it is under way or after it could not be confirmed.
    * Absent once the stop was seen to end the process tree. `stopped` alone never says the process is gone.

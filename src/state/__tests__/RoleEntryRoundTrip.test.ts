@@ -47,6 +47,7 @@ import type { AgentConfig } from '../../types';
 import type { AgentBuilderSavePayload } from '../../views/AgentBuilderPanel';
 import { PersistenceManager, TeamReplacementRecoveryError } from '../PersistenceManager';
 import { AgentRosterEdits } from '../../host/AgentRosterEdits';
+import { importedTeamBlocksTool, narrowImportedTeamMember } from '../TeamRosterRestore';
 import { overlayRecoveredMemberChoices } from '../../host/rosterRecoveryChoices';
 import { migrateLegacyCommandTools, legacyCommandMigrationNotice } from '../../host/LegacyCommandTools';
 import { SessionManager } from '../../session/SessionManager';
@@ -127,8 +128,11 @@ function window(): Host {
     globalStorageUri: { fsPath: '/global' } } as never, undefined, () => '/workspace');
   const host = {
     AgentRosterEdits, refreshAdminPolicy, overlayRecoveredMemberChoices, persistence, workspaceBinding: { isStale: () => false },
+    importedTeamBlocksTool, narrowImportedTeamMember, portableTeamRow: actual('portableTeamRow', {}),
+    teamFileToolOffNotice: actual('teamFileToolOffNotice', {}),
+    portableTeamScope: () => ({ workspaceRoot: '/workspace', trusted: true }),
     get teamRosterRevision() { return revision; }, set teamRosterRevision(value: number) { revision = value; },
-    hostShutdown: { started: false }, rosterNotifyTimer: undefined, TeamReplacementRecoveryError,
+    hostShutdown: { started: false }, rosterPersistence: 'ready', rosterNotifyTimer: undefined, TeamReplacementRecoveryError,
     effectiveConnectionRegistry: BUILTIN_CONNECTION_REGISTRY, defaultBackendKind,
     workflowEngine: { getActiveWorkflows: () => [], cancel: vi.fn() }, worktreeCoordinator: undefined,
     SettingsPanel: { refreshTeamCurrent: vi.fn(), refreshProvidersCurrent: vi.fn() }, teamViewProvider: { refresh: vi.fn() }, chatViewProvider: { refresh: vi.fn() },
@@ -356,7 +360,7 @@ describe('v0.9.102 R3 T102-3: a save and reload keeps what the person chose', ()
       expect(after.allowedTools, key).not.toContain('execute');
       expect(after.systemPrompt, key).toBe(`My own instructions for ${key}.`);
     }
-    expect(h.showResultNotice).toHaveBeenCalledWith('warning', expect.stringContaining('reloaded the team from the file'));
+    expect(h.showResultNotice).toHaveBeenCalledWith('warning', expect.stringContaining('restored your saved team'));
   });
 
   // Owner, 2026-11-27 (0.9.111): the reload kept only Off from this window, so a media model chosen here that the
@@ -381,7 +385,7 @@ describe('v0.9.102 R3 T102-3: a save and reload keeps what the person chose', ()
     expect(after.get(first.id)!.mediaModels).toEqual({ imageGeneration: model });
     expect(after.get(second.id)!.mediaModels).toEqual({ transcription: 'off' });
     expect(after.get(second.id)!.publicSearch).toBe('off');
-    expect(h.showResultNotice).toHaveBeenCalledWith('warning', expect.stringContaining('reloaded the team from the file'));
+    expect(h.showResultNotice).toHaveBeenCalledWith('warning', expect.stringContaining('restored your saved team'));
   });
 });
 

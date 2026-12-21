@@ -2,6 +2,7 @@ import { DelegationCompletionState, DelegationTaskScope, Message, type RunCloseo
 import { runPresentationKey, type RunCardCloseout, type RunRecord } from '../observability/RunLedger';
 import { pmCancellationStatus, type PmCancellationStatus } from '../observability/PmTaskClosure';
 import type { DelegationInterruptionEvent } from '../backend/TeamTools';
+import { presentDelegationEvidence, type DelegationEvidencePresentation, type EvidenceLine } from '../observability/DelegationEvidencePresentation';
 import type { RetryLinkGap, RetryStage } from '../backend/TaskContract';
 import {
   projectStandingWork,
@@ -9,6 +10,7 @@ import {
   type StandingWorkAttempt,
   type StandingWorkLifecycle,
 } from '../observability/StandingWork';
+import { TaskDocumentReads, type TaskDocumentEvidence } from '../backend/TaskDocumentRead';
 import { describeEmptyReply, emptyReplyReason, parseResponseOutcome } from '../backend/emptyReplyOutcome';
 
 /**
@@ -111,6 +113,10 @@ export function interruptionStatusLabel(
 }
 
 export interface DelegationProgressItem {
+  documentReads?: TaskDocumentEvidence;
+  evidencePresentation?: DelegationEvidencePresentation;
+  evidenceHeadline?: EvidenceLine;
+  inputHeadline?: EvidenceLine;
   id: string;
   coordinatorId: string;
   coordinatorName: string;
@@ -201,6 +207,8 @@ export interface DelegationProgressSummary {
 export interface DelegationAgentState {
   agentId: string;
   status: DelegationStatus;
+  evidenceHeadline?: EvidenceLine;
+  inputHeadline?: EvidenceLine;
   completionState?: DelegationCompletionState;
   task: string;
   coordinatorName: string;
@@ -238,6 +246,7 @@ export class OrchestrationProgressTracker {
   private sequence = 0;
   /** TeamTools can finish before the MessageBus listener receives task.complete; retain the verdict. */
   private readonly pendingEvidence = new Map<string, EvidenceDelegationStatus>();
+  private readonly pendingEvidencePresentation = new Map<string, DelegationEvidencePresentation>();
   /** A disposition can race the bus completion in the same way evidence can; retain it until the item settles. */
   private readonly pendingDispositions = new Map<string, { disposition: CoordinatorDisposition; reason?: string; recordedAt: string; replacementHandle?: string }>();
   private readonly pendingTaskStates = new Map<string, ContextGapTaskState>();
@@ -299,6 +308,7 @@ export class OrchestrationProgressTracker {
     this.currentByCoordinator.clear();
     this.summaryByRunKey.clear();
     this.pendingEvidence.clear();
+    this.pendingEvidencePresentation.clear();
     this.pendingDispositions.clear();
     this.pendingTaskStates.clear();
     this.pendingScopeApplications.clear();
@@ -351,6 +361,8 @@ export class OrchestrationProgressTracker {
             : delegation.state === 'cancelled' ? 'cancelled'
             : delegation.state === 'interrupted' ? 'interrupted'
             : 'done',
+          ...(delegation.evidence?.documentReads ? { documentReads: delegation.evidence.documentReads } : {}),
+          evidencePresentation: presentDelegationEvidence(delegation),
           ...(delegation.evidence?.completionState ? { completionState: delegation.evidence.completionState } : {}),
           startedAt: delegation.dispatchedAt,
           stepCount: delegation.progress?.modelRequests ?? 0,
@@ -482,7 +494,7 @@ export class OrchestrationProgressTracker {
       .filter((summary) => delegationRunning(summary) || shownFinished.has(summary))
       .map((summary) => ({
         ...summary,
-        items: summary.items.map((item) => ({ ...item })),
+        items: summary.items.map((item) => ({ ...item, ...visibleEvidence(item) })),
       }));
   }
 
@@ -512,6 +524,7 @@ export class OrchestrationProgressTracker {
         latest.set(item.agentId, {
           agentId: item.agentId,
           status: item.status,
+          ...visibleEvidence(item),
           ...(item.completionState ? { completionState: item.completionState } : {}),
           task: item.taskState?.kind === 'context-gap'
             ? `Context gap ${item.taskState.reason}: ${item.taskState.inputId} — ${item.taskState.purpose}`
@@ -568,6 +581,13 @@ export class OrchestrationProgressTracker {
   }
 
   /** Apply the TeamTools framework verdict to a delegation, even if task.complete has not arrived yet. */
+  recordDocumentReads(id: string, documentReads: TaskDocumentEvidence): boolean {
+    const item = this.itemToSummary.get(id)?.items.find(candidate => candidate.id === id);
+    if (!item) return false;
+    item.documentReads = documentReads;
+    return true;
+  }
+
   recordEvidence(id: string, status: EvidenceDelegationStatus): boolean {
     const summary = this.itemToSummary.get(id);
     const item = summary?.items.find((candidate) => candidate.id === id);
@@ -581,6 +601,16 @@ export class OrchestrationProgressTracker {
     }
     this.applyEvidence(summary, item, status);
     return true;
+  }
+
+  recordEvidencePresentation(id: string, presentation: DelegationEvidencePresentation): boolean {
+    const item = this.itemToSummary.get(id)?.items.find((candidate) => candidate.id === id);
+    if (!item) {
+      this.pendingEvidencePresentation.set(id, presentation);
+      return false;
+    }
+    item.evidencePresentation = presentation;
+    return item.status !== 'working' || !!presentation.counts?.timeoutAt;
   }
 
   recordTaskState(id: string, state: ContextGapTaskState): boolean {
@@ -747,6 +777,12 @@ export class OrchestrationProgressTracker {
       startedAt: message.timestamp,
       stepCount: 0,
     };
+    if (message.payload.taskAttempt) item.documentReads = new TaskDocumentReads().evidence(message.payload.taskAttempt, '');
+    const presentation = this.pendingEvidencePresentation.get(id);
+    if (presentation) {
+      this.pendingEvidencePresentation.delete(id);
+      item.evidencePresentation = presentation;
+    }
     if (this.pendingScopeApplications.delete(id) && item.scope) {
       item.scopeMode = 'per-turn-enforced';
     }
@@ -772,7 +808,7 @@ export class OrchestrationProgressTracker {
       return false;
     }
     const item = summary.items.find((candidate) => candidate.id === id);
-    if (!item || item.status !== 'working') {
+    if (!item || item.status !== 'working' || item.agentId !== message.from || item.coordinatorId !== message.to) {
       return false;
     }
 
@@ -995,6 +1031,20 @@ type OptionalCount = 'cancelled' | 'historical' | 'notStarted' | 'verified' | 't
   | 'verificationFailed' | 'noApplicableSensor' | 'noEvidence' | 'requiredInputReadReceiptsNotObserved';
 
 /** An optional counter is absent while it is zero, as it was when counters were bumped one event at a time. */
+function visibleEvidence(item: DelegationProgressItem): Pick<DelegationProgressItem, 'evidenceHeadline' | 'inputHeadline'> {
+  const presentation = item.evidencePresentation;
+  if (!presentation) return {};
+  const inputHeadline = item.status !== 'working' || presentation.counts?.timeoutAt ? presentation.inputs : undefined;
+  const lifecycleFirst = item.status === 'working' || item.status === 'interrupted' || item.status === 'timed-out'
+    || item.status === 'policy-refused' || item.status === 'not-started' || !!item.taskState || !!item.coordinatorDisposition
+    || (!presentation.review && (item.stopped || item.status === 'blocked' || item.status === 'cancelled'
+      || item.completionState === 'partial' || item.status === 'required-input-read-not-observed'));
+  return {
+    ...(!lifecycleFirst && presentation.headline ? { evidenceHeadline: presentation.headline } : {}),
+    ...(inputHeadline ? { inputHeadline } : {}),
+  };
+}
+
 function setCount(summary: DelegationProgressSummary, key: OptionalCount, value: number, keepZero = false): void {
   if (value > 0 || keepZero) summary[key] = value; else delete summary[key];
 }

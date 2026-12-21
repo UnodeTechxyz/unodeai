@@ -280,6 +280,17 @@ describe('requestVerification', () => {
 });
 
 describe('projectRequestSummary', () => {
+  it('explains unknown execution separately from delivered replies and known tool results', () => {
+    const card = view(parsed({ turnOutcome: { ...RECEIPT, tools: {
+      ...RECEIPT.tools, coverage: 'partial', unmatchedUses: 1,
+    } } }));
+    expect(card.state).toBe('answered');
+    expect(section(card, 'Work').rows).toContainEqual({
+      label: 'Execution outcome', value: 'Tool outcome unknown', tone: 'caution',
+      title: 'UnodeAi did not get reliable evidence that the tool ran or was blocked.',
+    });
+  });
+
   it('shows the nine sections in their fixed order', () => {
     expect(view(parsed()).sections.map((entry) => entry.title)).toEqual([...REQUEST_SUMMARY_SECTIONS]);
   });

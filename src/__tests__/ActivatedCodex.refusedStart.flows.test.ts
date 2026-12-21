@@ -28,7 +28,6 @@ import { jobOutcomeView, projectJobOutcome } from '../observability/JobOutcome';
 import { TeamViewProvider } from '../views/TeamViewProvider';
 
 vi.setConfig({ testTimeout: 60_000, hookTimeout: 60_000 });
-(context.storageUri as { scheme?: string }).scheme = 'file';
 
 const reviewer = new AgentConfigBuilder().fromTemplate('reviewer').setProviderById('codex-cli').setId('reviewer')
   .setName('Codex Reviewer').setModel('gpt-test').build();

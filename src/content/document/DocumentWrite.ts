@@ -1,6 +1,7 @@
+import { extname, isAbsolute } from 'node:path';
 import type { CanonicalDocument, DocumentFailureCode, DocumentRenderStats } from './DocumentContracts';
 import { DocumentInputFailure, DocumentInputIssues, type DocumentInputIssue } from './DocumentContracts';
-import { DOCUMENT_PARAGRAPH_EXAMPLE } from './DocumentTool';
+import { DOCUMENT_PARAGRAPH_EXAMPLE, MARKDOWN_BODY_INPUT_ISSUE } from './DocumentTool';
 import { DOCUMENT_LAYOUT_POLICY, parseDocumentLayoutWarnings, type documentLayoutWarnings } from './DocumentLayoutAdmission';
 import { parseDocumentDataFacts } from './DocumentDataFacts';
 import { documentChartText } from './DocumentChartText';
@@ -11,11 +12,47 @@ export interface DocumentReceiptV1 extends DocumentRenderStats {
   effect: 'created' | 'replaced' | 'unchanged'; restorePointId?: string;
   layoutAdmissionPolicy: typeof DOCUMENT_LAYOUT_POLICY;
   layoutWarnings: ReturnType<typeof documentLayoutWarnings>;
+  markdown?: true;
+  openPath?: string;
 }
 export type DocumentWriteFact =
   | { code: 'written'; receipt: DocumentReceiptV1 }
+  | { code: 'draft-part'; markdown: true }
   | { code: DocumentFailureCode; stage: 'input' | 'render' | 'commit'; targetEffect: 'none' | 'uncertain'; blockIndex?: number;
-    issues?: readonly DocumentInputIssue[]; omittedIssues?: number };
+    issues?: readonly DocumentInputIssue[]; omittedIssues?: number; markdown?: true; draftKept?: true };
+
+export type MarkdownDocumentCard =
+  | { state: 'draft' }
+  | { state: 'saved'; receipt: DocumentReceiptV1 }
+  | { state: 'invalid'; lines: string[] }
+  | { state: 'body' }
+  | { state: 'failed'; draftKept: boolean };
+
+export function markdownDocumentCard(fact: DocumentWriteFact | undefined): MarkdownDocumentCard | undefined {
+  if (!fact) return undefined;
+  if (fact.code === 'written') return fact.receipt.markdown ? { state: 'saved', receipt: fact.receipt } : undefined;
+  if (!fact.markdown) return undefined;
+  if (fact.code === 'draft-part') return { state: 'draft' };
+  const lines = fact.issues?.filter(issue => /^Line \d+, column \d+$/.test(issue.location))
+    .map(issue => issue.location + ' · ' + issue.issue) ?? [];
+  if (lines.length) return { state: 'invalid', lines: [...lines, ...(fact.omittedIssues ? [fact.omittedIssues + ' more input issue(s) omitted.'] : [])] };
+  if (fact.issues?.some(issue => issue.location === 'document.markdown' && issue.issue === MARKDOWN_BODY_INPUT_ISSUE)) return { state: 'body' };
+  return { state: 'failed', draftKept: fact.draftKept === true };
+}
+
+export function parseMarkdownDocumentCard(raw: unknown): MarkdownDocumentCard | undefined {
+  if (!raw || typeof raw !== 'object' || !('state' in raw)) return undefined;
+  if (raw.state === 'draft' || raw.state === 'body') return { state: raw.state };
+  if (raw.state === 'saved' && 'receipt' in raw) {
+    const receipt = parseDocumentReceipt(raw.receipt);
+    if (receipt?.markdown) return { state: 'saved', receipt };
+  }
+  if (raw.state === 'invalid' && 'lines' in raw && Array.isArray(raw.lines)) {
+    return { state: 'invalid', lines: raw.lines.slice(0, 21).filter((value): value is string => typeof value === 'string').map(value => value.slice(0, 500)) };
+  }
+  if (raw.state === 'failed' && 'draftKept' in raw) return { state: 'failed', draftKept: raw.draftKept === true };
+  return undefined;
+}
 
 export function documentInputReceipt(error: DocumentInputFailure): { text: string; issues: readonly DocumentInputIssue[]; omittedIssues?: number } {
   const issues = error instanceof DocumentInputIssues ? error.issues : [{ location: error.location, issue: error.issue }];
@@ -32,11 +69,15 @@ export const DOCUMENT_LAYOUT_WARNING_TEXT = 'File written; reader layout for the
 export function parseDocumentReceipt(raw: unknown): DocumentReceiptV1 | undefined {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
   const r = raw as Record<string, any>;
+  const markdownPath = r.markdown === true && typeof r.openPath === 'string' && r.openPath.length <= 32_768
+    && !/[\x00-\x1f]/.test(r.openPath) && isAbsolute(r.openPath) && extname(r.openPath).toLowerCase() === '.' + r.format
+    ? r.openPath as string : undefined;
   // v0.9.99: no document-size ceiling here either; a receipt for a long document reloads like any other.
   const count = (n: unknown) => Number.isSafeInteger(n) && (n as number) >= 0;
   if (r.kind !== 'document-written' || r.version !== 1 || !['docx', 'pdf'].includes(r.format)
     || !['contract-v1', 'report-v1'].includes(r.template) || typeof r.path !== 'string' || r.path.length > 1024
-    || !r.path || /[\\:\x00-\x1f]/.test(r.path) || r.path.split('/').some((p: string) => !p || p === '..' || p === '.')
+    || !r.path || (r.markdown === true ? !markdownPath
+      : /[\\:\x00-\x1f]/.test(r.path) || r.path.split('/').some((p: string) => !p || p === '..' || p === '.'))
     || !count(r.bytes) || r.bytes === 0 || !/^[a-f0-9]{64}$/.test(r.sha256)
     || !['created', 'replaced', 'unchanged'].includes(r.effect) || r.rendererRevision !== 2
     || !/^[a-f0-9]{64}$/.test(r.fontManifestDigest) || r.layoutAdmissionPolicy !== DOCUMENT_LAYOUT_POLICY
@@ -53,7 +94,7 @@ export function parseDocumentReceipt(raw: unknown): DocumentReceiptV1 | undefine
     ...(r.charts !== undefined ? { charts: r.charts } : {}),
     ...(r.format === 'pdf' ? { pages: r.pages } : {}), ...(r.restorePointId ? { restorePointId: r.restorePointId } : {}),
     rendererRevision: 2, fontManifestDigest: r.fontManifestDigest, layoutAdmissionPolicy: DOCUMENT_LAYOUT_POLICY, layoutWarnings: warnings,
-    ...(dataBindings?.length ? { dataBindings } : {}) };
+    ...(dataBindings?.length ? { dataBindings } : {}), ...(markdownPath ? { markdown: true, openPath: markdownPath } : {}) };
 }
 /**
  * v0.9.102 (field fix 4): `physicalPath` is the absolute path the host wrote. The receipt names it, because a relative

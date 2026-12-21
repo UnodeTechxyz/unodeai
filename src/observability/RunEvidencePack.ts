@@ -1,8 +1,11 @@
+import { formatTaskDocumentEvidence } from '../backend/TaskDocumentRead';
 import { describeRunVerdictWithholding, latestRunVerdictResolution, RunRecord } from './RunLedger';
 import { sanitizeContentReceipt } from '../content/ContentReceipt';
 import { describeReviewEvidence } from '../backend/ReviewEvidence';
 import { projectRetryTopology } from './RetryTopology';
 import { UTC_TIMESTAMPS_NOTE } from './evidenceTimes';
+import { presentDelegationEvidence } from './DelegationEvidencePresentation';
+import { projectJobParticipation } from './JobOutcome';
 import {
   deriveWorkerTaskProgressDistribution,
   LONG_TASK_THRESHOLDS_MS,
@@ -56,6 +59,8 @@ export interface RunEvidencePackAdditions {
    * the closeout record of the run's closing turn. Absent when that request had no limit or its record is not kept.
    */
   requestLimits?: { rows: ReadonlyArray<{ label: string; value: string }>; note?: string };
+  requestRuns?: readonly RunRecord[];
+  agentName?: (agentId: string) => string | undefined;
 }
 
 /** A self-contained Markdown artifact: it has no extension-only schema or viewer dependency. */
@@ -67,6 +72,7 @@ export function renderRunEvidencePack(
   const accounting = deriveRunMechanicalAccounting(run);
   const verdictResolution = latestRunVerdictResolution(run);
   const humanVerdict = verdictResolution.status === 'accepted' ? verdictResolution.verdict : undefined;
+  const participation = projectJobParticipation(run, additions.requestRuns, additions.agentName);
   const lines = [
     '# UnodeAi run evidence pack',
     '',
@@ -94,6 +100,7 @@ export function renderRunEvidencePack(
         ? 'This run closed when its coordinator ended a correlated turn with unfinished, stopped or interrupted work and no live delegation left. Closure records ownership finalization, not completion or acceptance.'
         : 'This run closed when its coordinator completed a correlated closeout with no live delegation left.',
     '',
+    ...(participation ? [`- **${escapeText(participation.text)}** ${escapeText(participation.hover)}`, ''] : []),
     '## Human acceptance',
     '',
     humanVerdict
@@ -153,6 +160,11 @@ export function renderRunEvidencePack(
   for (const delegation of run.delegations) {
     const evidence = delegation.evidence;
     lines.push(`### ${escapeText(delegation.requestedAgent)} -> ${escapeText(delegation.agentId)}`);
+    const display = presentDelegationEvidence(delegation);
+    lines.push('');
+    for (const line of [display.headline, display.inputs]) {
+      if (line) lines.push(`- **${escapeText(line.text)}** ${escapeText(line.hover)}`);
+    }
     lines.push('', `- Handle: \`${escapeCode(delegation.handle)}\``, `- Dispatched: ${escapeText(delegation.dispatchedAt)}`);
     lines.push(`- Task: ${escapeText(delegation.instruction)}`);
     if (delegation.retryOfHandle && delegation.retryStage) {
@@ -232,6 +244,7 @@ export function renderRunEvidencePack(
       if (evidence.unrecordedWrites) {
         lines.push('- Evidence caveats: writes were observed outside the recorded file list.');
       }
+      if (evidence.documentReads) lines.push(...formatTaskDocumentEvidence(evidence.documentReads).map(line => `- ${escapeText(line)}`));
       if (typeof evidence.requiredInputCount === 'number' && typeof evidence.requiredInputReadNotObservedCount === 'number') {
         lines.push(`- Required input receipts: declared **${evidence.requiredInputCount}**; read receipt not observed **${evidence.requiredInputReadNotObservedCount}**.`);
       }
@@ -242,6 +255,7 @@ export function renderRunEvidencePack(
         lines.push(`- Task artifact **artifact-ready**: \`${escapeCode(artifact.artifactId)}\`; producer attempt \`${escapeCode(artifact.producerAttemptId)}\`; delegable by ${artifact.delegableByAgentIds.map((id) => `\`${escapeCode(id)}\``).join(', ') || 'nobody'}; provenance entries ${artifact.provenance.length}.`);
       }
       for (const grant of evidence.inputGrants ?? []) {
+        if (evidence.documentReads?.inputs.some(input => input.inputId === grant.inputId)) continue;
         lines.push(`- Input receipt \`${escapeCode(grant.inputId)}\`: supplied **yes**; reachable **${grant.reachableAt ? 'yes' : 'no'}**; read receipt **${grant.readAt ? 'observed' : 'not-observed'}**. The host never claims understood.`);
       }
       // A review's evidence record, in the host's own sentence: counts, the coverage the reviewer reported, and

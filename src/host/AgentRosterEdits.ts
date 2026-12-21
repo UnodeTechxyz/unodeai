@@ -18,11 +18,14 @@ export interface AgentRosterEditPort {
  * repair the store from the live roster and refuse the stale edit. This is not cross-window CAS. */
 export class AgentRosterEdits {
   private tail: Promise<unknown> = Promise.resolve();
-  private replacing = false;
+  private replacement: Promise<unknown> | undefined;
   private readonly unsavedRevocations = new Set<string>();
   constructor(private readonly port: AgentRosterEditPort) {}
 
-  get admissionAllowed(): boolean { return !this.replacing; }
+  get admissionAllowed(): boolean { return this.replacement === undefined; }
+  afterReplacement(refresh: () => void): void {
+    void this.replacement?.then(refresh, refresh);
+  }
   requireRecovery(): void {
     void this.enqueue(async () => {
       try {
@@ -54,7 +57,7 @@ export class AgentRosterEdits {
   revokeCommands(candidate: AgentConfig, current: AgentConfig, isCurrent: () => boolean,
     stop: () => Promise<void>, publish: () => void, scopeCurrent: () => boolean = () => true): Promise<boolean> {
     if (candidate.id !== current.id || candidate.executePreference !== 'deny' || candidate.allowedTools?.includes('execute')
-      || candidate.toolCeiling === 'native-default' || this.replacing || !isCurrent() || !this.port.members().includes(current)) return Promise.resolve(false);
+      || candidate.toolCeiling === 'native-default' || !this.admissionAllowed || !isCurrent() || !this.port.members().includes(current)) return Promise.resolve(false);
     this.unsavedRevocations.add(current.id);
     current.allowedTools = (current.allowedTools ?? []).filter(tool => tool !== 'execute');
     current.executePreference = 'deny'; current.builtinToolDefaultsRevision = BUILTIN_TOOL_DEFAULTS_REVISION;
@@ -84,15 +87,16 @@ export class AgentRosterEdits {
   /** Reserve admission before waiting for earlier ordinary saves. No nested calls to this lane. */
   replace<T>(isCurrent: () => boolean, operation: () => Promise<T>): Promise<T> {
     if (!this.admissionAllowed || !isCurrent()) return Promise.reject(new Error('The team changed. Reopen the team picker and try again.'));
-    this.replacing = true;
-    return this.enqueue(async () => {
+    const replacement = this.enqueue(async () => {
       if (this.port.beforeDecision) await this.port.beforeDecision();
       if (!isCurrent()) throw new Error('The team changed. Reopen the team picker and try again.');
       if (this.unsavedRevocations.size > 0) {
         try { await this.persist(this.port.members()); } catch { /* Retry without blocking the switch. */ }
       }
       return operation();
-    }).finally(() => { this.replacing = false; });
+    }).finally(() => { this.replacement = undefined; });
+    this.replacement = replacement;
+    return replacement;
   }
 
   private enqueue<T>(work: () => Promise<T>): Promise<T> {

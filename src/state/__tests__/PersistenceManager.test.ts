@@ -31,7 +31,7 @@ vi.mock('vscode', () => ({
 
 import { migrateAgentConfigOrRepair } from '../../routes/RouteMigration';
 import { CUSTOM_GATEWAY_ID, CUSTOM_GATEWAY_SECRET_REF, customGatewayResolver } from '../../routes/__tests__/customGatewayFixture';
-import { RunLedger } from '../../observability/RunLedger';
+import { RunLedger, type RunRecord } from '../../observability/RunLedger';
 import { PersistenceManager } from '../PersistenceManager';
 import * as vscode from 'vscode';
 import { approvalKey } from '../../mcp/McpApproval';
@@ -92,6 +92,199 @@ beforeEach(() => {
   state.values.clear();
   state.files.clear();
   state.updates.length = 0;
+});
+
+describe('run maintenance sources', () => {
+  const host = { hostInstanceId: 'local', epoch: 'local-epoch' };
+  const foreign = { hostInstanceId: 'peer', epoch: 'peer-epoch' };
+  const baseline = 'roam.runs.merged.v8';
+  const legacy = 'roam.runs';
+  const ownKey = 'roam.runs.host.local';
+  const peerKey = 'roam.runs.host.peer';
+  const at = (ms: number) => new Date(Date.UTC(2026, 11, 20) + ms).toISOString();
+
+  function fixture(cloneReads = false) {
+    const ctx = context();
+    const { get: read, update: write } = ctx.workspaceState;
+    const get = vi.spyOn(ctx.workspaceState, 'get');
+    if (cloneReads) get.mockImplementation((key, fallback) => structuredClone(read(key, fallback)));
+    const update = vi.spyOn(ctx.workspaceState, 'update');
+    const manager = new PersistenceManager(ctx, undefined, undefined, host, undefined, undefined, true);
+    return { manager, get, update, write };
+  }
+
+  function delegation(identity: typeof host, handle: string): RunRecord[] {
+    const ledger = new RunLedger([], { host: identity });
+    ledger.recordDelegationDispatched({ coordinatorId: 'pm', handle, requestedAgent: 'dev', agentId: 'dev',
+      dispatchedAt: at(0), instruction: 'Synthetic task', originCorrelationId: handle });
+    return ledger.snapshot();
+  }
+
+  function freeze<T>(value: T): T {
+    if (value && typeof value === 'object') {
+      Object.values(value).forEach(freeze);
+      Object.freeze(value);
+    }
+    return value;
+  }
+
+  it('primes frozen sources, skips only stable identities, and forgets removed sources or a replaced ledger', async () => {
+    const { manager, get, update } = fixture();
+    const peer = freeze(delegation(foreign, 'peer-row'));
+    const legacyRuns = freeze(delegation(foreign, 'legacy-row'));
+    state.values.set(peerKey, peer);
+    state.values.set(legacy, legacyRuns);
+    const live = await manager.restoreRunLedger(at(0), { host });
+    const merge = vi.spyOn(live, 'mergePersistedRuns');
+    const local = freeze(delegation(host, 'authoritative-live'));
+    live.mergePersistedRuns(local);
+    await manager.saveRuns(local);
+    merge.mockClear(); get.mockClear(); update.mockClear();
+    await manager.refreshRunLedger(live, at(5_000));
+    expect(merge).not.toHaveBeenCalled();
+    expect(get).not.toHaveBeenCalledWith(ownKey);
+    expect(update).not.toHaveBeenCalled();
+
+    state.values.set(peerKey, freeze(structuredClone(peer)));
+    await manager.refreshRunLedger(live, at(10_000));
+    expect(merge).toHaveBeenCalledExactlyOnceWith(state.values.get(peerKey));
+    expect(live.snapshot().flatMap(run => run.delegations.map(row => row.handle)))
+      .toEqual(expect.arrayContaining(['peer-row', 'legacy-row', 'authoritative-live']));
+    merge.mockClear();
+    state.values.delete(peerKey);
+    state.values.delete(legacy);
+    await manager.refreshRunLedger(live, at(12_000));
+    expect(merge).not.toHaveBeenCalled();
+    state.values.set(peerKey, peer);
+    state.values.set(legacy, legacyRuns);
+    await manager.refreshRunLedger(live, at(15_000));
+    expect(merge.mock.calls).toEqual([[peer], [state.values.get(baseline)], [legacyRuns]]);
+    const replacement = new RunLedger([], { host });
+    await manager.refreshRunLedger(replacement, at(16_000));
+    expect(replacement.get(peer[0].id)).toBeDefined();
+    await manager.resetWorkspaceState();
+    update.mockClear();
+    await manager.refreshRunLedger(live, at(35_000));
+    expect(update).not.toHaveBeenCalled();
+    expect(state.values.size).toBe(0);
+  });
+
+  it('matches full restore on a copied read and incorporates a foreign disposition without trusting an older own row', async () => {
+    const { manager, get } = fixture(true);
+    const local = delegation(host, 'local-row');
+    const peer = delegation(foreign, 'peer-row');
+    state.values.set(peerKey, peer);
+    const live = await manager.restoreRunLedger(at(0), { host });
+    live.mergePersistedRuns(local);
+    live.recordHostHeartbeat(at(5_000));
+    await manager.saveRuns(local);
+    const changed = structuredClone(peer);
+    changed[0].delegations[0].dispositions.push({
+      handle: 'peer-row', agentId: 'dev', disposition: 'abandoned', recordedAt: at(5_000), outcome: 'no-evidence',
+    });
+    state.values.set(peerKey, freeze(changed));
+    const expected = new RunLedger(live.snapshot(), { host });
+    expected.mergePersistedRuns(await manager.loadRuns(at(5_000)));
+    get.mockClear();
+    await manager.refreshRunLedger(live, at(5_000));
+    expect(live.snapshot()).toEqual(expected.snapshot());
+    expect(live.get(local[0].id)?.delegations[0].owner?.heartbeatAt).toBe(at(5_000));
+    expect(live.get(peer[0].id)?.delegations[0].dispositions).toMatchObject([{ disposition: 'abandoned' }]);
+    expect(get).not.toHaveBeenCalledWith(ownKey);
+  });
+
+  it('waits for the unchanged shard deadline and a durable baseline before collecting', async () => {
+    const { manager, get, update, write } = fixture();
+    const peer = freeze(delegation(foreign, 'expiring'));
+    const own = delegation(host, 'own');
+    state.values.set(peerKey, peer);
+    const live = await manager.restoreRunLedger(at(0), { host });
+    live.mergePersistedRuns(own);
+    live.recordHostHeartbeat(at(29_999));
+    await manager.saveRuns(live.snapshot());
+    get.mockClear(); update.mockClear();
+    await manager.refreshRunLedger(live, at(29_999));
+    expect(update).not.toHaveBeenCalled();
+    expect(get.mock.calls.filter(([key]) => key === peerKey)).toHaveLength(1);
+    let finish!: () => void;
+    const ack = new Promise<void>(resolve => { finish = resolve; });
+    update.mockImplementation(async (key, value) => {
+      if (key === baseline) await ack;
+      await write(key, value);
+    });
+    const expected = new RunLedger([], { host });
+    for (const snapshot of [state.values.get(ownKey), peer, state.values.get(baseline)]) {
+      if (Array.isArray(snapshot)) expected.mergePersistedRuns(snapshot);
+    }
+    const refresh = manager.refreshRunLedger(live, at(30_000));
+    await Promise.resolve();
+    expect(update).toHaveBeenCalledWith(baseline, expected.snapshot());
+    expect(state.values.get(peerKey)).toBe(peer);
+    finish();
+    await refresh;
+    expect(state.values.get(baseline)).toEqual(expected.snapshot());
+    expect(state.values.has(peerKey)).toBe(false);
+    expect(state.values.has(ownKey)).toBe(true);
+    expect(get).not.toHaveBeenCalledWith(ownKey);
+  });
+
+  it('keeps the shard when a baseline write fails and when a resumed writer changes the reread', async () => {
+    const { manager, update, write } = fixture();
+    const peer = freeze(delegation(foreign, 'resumed'));
+    state.values.set(peerKey, peer);
+    const live = await manager.restoreRunLedger(at(0), { host });
+    // Make the baseline differ so both refreshes need to publish it.
+    state.values.delete(baseline);
+    update.mockImplementationOnce(async (key, value) => {
+      await write(key, value);
+      throw new Error('Synthetic baseline failure after local update');
+    });
+    await expect(manager.refreshRunLedger(live, at(30_000))).rejects.toThrow('Synthetic baseline failure');
+    expect(state.values.get(peerKey)).toBe(peer);
+    expect(live.reconcileRestoredActiveDelegations(at(30_000))).toHaveLength(1);
+    const resumed = structuredClone(peer);
+    resumed[0].delegations[0].owner!.heartbeatAt = at(30_001);
+    update.mockImplementation(async (key, value) => {
+      await write(key, value);
+      if (key === baseline) state.values.set(peerKey, resumed);
+    });
+    await manager.refreshRunLedger(live, at(30_001));
+    expect(state.values.get(peerKey)).toBe(resumed);
+    await manager.refreshRunLedger(live, at(30_002));
+    expect(live.get(peer[0].id)?.delegations[0]).toMatchObject({
+      state: 'active', owner: { heartbeatAt: at(30_001) },
+    });
+  });
+
+  it('keeps a still-expired shard if its reread has a new terminal fact', async () => {
+    const { manager, update, write } = fixture();
+    const peer = freeze(delegation(foreign, 'expiring'));
+    state.values.set(peerKey, peer);
+    const live = await manager.restoreRunLedger(at(0), { host });
+    state.values.delete(baseline);
+    const changed = structuredClone(peer);
+    changed[0].activity.push({ timestamp: at(29_999), from: 'dev', to: 'pm', type: 'chat.log', content: 'Late result' });
+    update.mockImplementation(async (key, value) => {
+      await write(key, value);
+      if (key === baseline) state.values.set(peerKey, changed);
+    });
+    await manager.refreshRunLedger(live, at(30_000));
+    expect(state.values.get(peerKey)).toBe(changed);
+    expect(live.get(peer[0].id)?.activity.every(row => row.content !== 'Late result')).toBe(true);
+  });
+
+  it('collects a heartbeat-free shard appearing after restore and keeps the legacy key available', async () => {
+    const { manager } = fixture();
+    const live = await manager.restoreRunLedger(at(0), { host });
+    const legacyRuns = delegation(foreign, 'migration-row');
+    delete legacyRuns[0].delegations[0].owner;
+    state.values.set(peerKey, freeze(legacyRuns));
+    state.values.set(legacy, legacyRuns);
+    await manager.refreshRunLedger(live, at(5_000));
+    expect(state.values.has(peerKey)).toBe(false);
+    expect(state.values.get(legacy)).toBe(legacyRuns);
+    expect(state.values.get(baseline)).toEqual(live.snapshot());
+  });
 });
 
 describe('PersistenceManager workspace binding', () => {
@@ -200,6 +393,7 @@ describe('PersistenceManager workspace binding', () => {
   });
 
   it('clears only immediate authority from a source-unknown legacy roster and preserves user configuration', async () => {
+    const transcription = { connectionId: 'openai', modelId: 'gpt-audio' };
     state.values.set('roam.agents', [{
       ...addedAgent(),
       autoApprove: true,
@@ -213,11 +407,17 @@ describe('PersistenceManager workspace binding', () => {
       toolProtocol: 'xml',
       editToolDialect: 'apply-patch',
       allowedTools: ['read', 'execute'],
+      mediaModels: { transcription },
+      transcriptionChatAudio: transcription,
     }]);
     const manager = new PersistenceManager(context());
 
-    const warnings = await manager.migrateLegacyAgentAuthority();
-    const migrated = manager.loadAgents()[0] as unknown as Record<string, unknown>;
+    const migration = manager.prepareLegacyAgentAuthorityMigration()!;
+    await migration.commit();
+    const loaded = manager.loadAgents();
+    expect(migration.members).toEqual(loaded);
+    const { warnings } = migration;
+    const migrated = loaded[0] as unknown as Record<string, unknown>;
 
     for (const field of ['autoApprove', 'env']) {
       expect(warnings.join(' ')).toContain(field);
@@ -234,6 +434,7 @@ describe('PersistenceManager workspace binding', () => {
       playbooks: ['skills/review'],
       toolProtocol: 'xml',
       editToolDialect: 'apply-patch',
+      mediaModels: { transcription: { ...transcription, method: 'chat-audio' } },
     });
     expect(warnings.join(' ')).not.toMatch(/backend|baseUrl|autoRestart|skills|mcpServers|playbooks|toolProtocol|editToolDialect/);
     // A legitimate host UI capability choice likewise remains intact.
@@ -454,6 +655,7 @@ describe('PersistenceManager workspace binding', () => {
     expect(loaded.get(runId)?.delegations[0]).toMatchObject({
       handle: 'owned-row', state: 'active', owner: ownerHost,
     });
+    expect(state.values.has('roam.runs.host.window-owner')).toBe(true);
   });
 });
 

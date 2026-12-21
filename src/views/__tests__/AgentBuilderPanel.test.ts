@@ -833,11 +833,11 @@ describe('renderAgentBuilderHtml', () => {
     expect(htmlFor()).toContain('const savedTools = null;');
     expect(htmlFor(architect)).toContain('const savedTools = null;');
 
-    const source = saved.match(/function syncToolWidening\(boxes\) \{[\s\S]*?\r?\n    \}\r?\n/)?.[0];
-    expect(source).toBeTruthy();
     const notice = { hidden: true, textContent: '' };
     const run = (savedTools: string[] | null, boxes: Array<{ checked: boolean; tools: string; id?: string; name?: string }>,
-      preference = '') => {
+      preference = '', html = saved) => {
+      const source = html.match(/function syncToolWidening\(boxes\) \{[\s\S]*?\r?\n    \}\r?\n/)?.[0];
+      expect(source).toBeTruthy();
       new Function('byId', 'savedTools', 'initialSkillIds', 'roles', 'providers', `${source}\nreturn syncToolWidening;`)(
         (id: string) => id === 'executePreference' ? { value: preference }
           : id === 'role' ? { value: 'architect' } : notice,
@@ -879,6 +879,49 @@ describe('renderAgentBuilderHtml', () => {
       .toBe('Saving also lets this agent run commands. To prevent this, set Run commands to Off.');
     expect(run([], [documentation], 'allow').textContent)
       .toBe('Saving also lets this agent write files and run commands. To prevent this, untick “Documentation” and set Run commands to Off.');
+    const narrowed = renderAgentBuilderHtml({ cspSource: 'test:' } as never, {
+      ...view, mode: 'edit', agent: architect,
+      importedToolBlocks: {
+        write: 'The team file keeps Write files off for this agent.',
+        execute: 'The team file keeps Run commands off for this agent.',
+        delegate: 'The team file keeps Delegate tasks off for this agent.',
+        search: null,
+      },
+    });
+    expect(run(['read'], [{ ...testing, tools: 'read,write,search,execute,delegate,message' }], '', narrowed)).toEqual({
+      hidden: false,
+      textContent: [
+        'Saving also lets this agent send messages. To prevent this, untick “Testing”.',
+        'The team file keeps Write files off for this agent.',
+        'The team file keeps Run commands off for this agent.',
+        'The team file keeps Delegate tasks off for this agent.',
+      ].join('\n'),
+    });
+    expect(run(['read'], [documentation], '', narrowed)).toEqual({
+      hidden: false, textContent: 'The team file keeps Write files off for this agent.',
+    });
+  });
+
+  it('shows the permissions Documentation keeps after a team-file limit and preserves the normal copy', () => {
+    const documentation = {
+      id: 'documentation', name: 'Documentation', category: 'documentation', description: 'Write docs',
+      requiredTools: ['read', 'write', 'search', 'message'],
+    };
+    const render = (importedToolBlocks?: Record<string, string>) =>
+      renderAgentBuilderHtml({ cspSource: 'test:' } as never, {
+        ...view, mode: 'edit', capabilities: [documentation],
+        agent: { id: 'a', name: 'Generalist', role: 'generalist', providerId: 'roam',
+          model: 'test-model', systemPrompt: '', skillIds: ['documentation'], playbooks: [], mcpServers: [] },
+        importedToolBlocks,
+      }).match(/<label class="check">\s*<input[^>]*data-capability-id="documentation"[\s\S]*?<\/label>/)?.[0];
+    const keepOff = 'The team file keeps Write files off for this agent.';
+    const normal = render();
+    const narrowed = render({ write: keepOff });
+    expect(normal).toContain('Resulting permissions: read files, write files, search, message</span>');
+    expect(normal).not.toContain(keepOff);
+    expect(narrowed).toMatch(/data-capability-id="documentation"[^>]* checked>/);
+    expect(narrowed).toContain('Resulting permissions: read files, search, message</span>');
+    expect(narrowed).toContain(keepOff);
   });
 
   it('never uses a blocking browser dialog — a VS Code webview stubs confirm/alert/prompt out', () => {

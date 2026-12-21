@@ -54,6 +54,7 @@ export interface HeldDocumentDraft {
   format: string;
   parts: number;
   blocks: number;
+  markdown?: true;
   /** Why its last final save was refused, when it was refused for access. */
   refusedFor?: DraftSaveRefusal;
   /** The source digests it was prepared from, when it was adopted from an earlier attempt. */
@@ -109,8 +110,14 @@ export interface DraftRef {
   targetIdentity: string;
   parts: number;
   blocks: number;
+  markdown?: true;
   /** One per required input with a recorded digest. */
   inputDigests: SourceDigest[];
   /** Required file inputs of the contract for which no digest was recorded: the draft cannot be confirmed. */
   undigested: string[];
+}
+
+export function documentDraftPartSummary(draft: DraftRef): string {
+  return draft.markdown ? `${draft.parts} Markdown parts`
+    : `${draft.parts} parts, ${draft.blocks} ${draft.tool === 'write_presentation' ? 'slides' : 'blocks'}`;
 }

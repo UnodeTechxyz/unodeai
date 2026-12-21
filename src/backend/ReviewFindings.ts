@@ -74,6 +74,8 @@ export interface ReviewSetTargetV1 {
 export interface ReviewSetReviewV1 {
   attemptId: string;
   reviewerAgentId: string;
+  /** Host-established author of the version bound to this review, when available at admission. */
+  authorAgentId?: string;
   admission: { policyId: string; code: string };
   target?: ReviewSetTargetV1;
   targetChangedAtSettlement?: { changedByTeammate: boolean };
@@ -273,6 +275,7 @@ function parseReview(value: unknown): ReviewSetReviewV1 | undefined {
   return {
     attemptId: value.attemptId,
     reviewerAgentId: value.reviewerAgentId,
+    ...(boundedString(value.authorAgentId) ? { authorAgentId: value.authorAgentId } : {}),
     admission: { policyId: value.admission.policyId, code: value.admission.code },
     ...(target ? { target } : {}),
     ...(isRecord(changed) ? { targetChangedAtSettlement: { changedByTeammate: changed.changedByTeammate as boolean } } : {}),

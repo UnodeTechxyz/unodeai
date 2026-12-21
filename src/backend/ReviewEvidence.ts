@@ -213,6 +213,7 @@ function exactSearchScope(scope: readonly string[]): string[] {
 export class ReviewReceiptRegistry {
   readonly workbooks = new WorkbookDeliveryRegistry();
   private readonly reads = new Map<string, ReviewReadReceipt>();
+  private readonly undeliveredReads = new WeakSet<ReviewReadReceipt>();
   private readonly searches = new Map<string, ReviewSearchReceipt>();
   private readonly binarySources = new Map<string, ReviewBinarySource>();
   private readonly visuals = new Map<string, { lookup(): OfficeVisualReceipt | undefined; source?: ReviewBinarySource }>();
@@ -242,7 +243,7 @@ export class ReviewReceiptRegistry {
   }
 
   /** Record a displayed view. Returns nothing when the view is not a real interval or the attempt holds its limit. */
-  issueRead(view: Omit<ReviewReadReceipt, 'id'>): ReviewReadReceipt | undefined {
+  issueRead(view: Omit<ReviewReadReceipt, 'id'>, pendingDelivery = false): ReviewReadReceipt | undefined {
     if (this.reads.size >= MAX_ATTEMPT_RECEIPTS) return undefined;
     // The receipt names the file the way its result line prints it, so the spelling a model copies is the one
     // a citation is checked against. The exact spelling stays accepted as an alias.
@@ -263,6 +264,7 @@ export class ReviewReceiptRegistry {
       coverage: view.coverage,
     });
     this.reads.set(receipt.id, receipt);
+    if (pendingDelivery) this.undeliveredReads.add(receipt);
     return receipt;
   }
 
@@ -294,8 +296,13 @@ export class ReviewReceiptRegistry {
     return receipt;
   }
 
+  confirmReadDelivery(receipt: ReviewReadReceipt): boolean {
+    return this.reads.get(receipt.id) === receipt && this.undeliveredReads.delete(receipt);
+  }
+
   read(id: string): ReviewReadReceipt | undefined {
-    return this.reads.get(id);
+    const receipt = this.reads.get(id);
+    return receipt && !this.undeliveredReads.has(receipt) ? receipt : undefined;
   }
 
   search(id: string): ReviewSearchReceipt | undefined {
@@ -303,7 +310,7 @@ export class ReviewReceiptRegistry {
   }
 
   readReceipts(): ReviewReadReceipt[] {
-    return [...this.reads.values()];
+    return [...this.reads.values()].filter(receipt => !this.undeliveredReads.has(receipt));
   }
 
   searchReceipts(): ReviewSearchReceipt[] {

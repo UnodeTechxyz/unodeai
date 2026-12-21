@@ -129,11 +129,13 @@ export type ChatWebviewInboundMessage =
   | { command: 'repairAction'; kind: 'no-team' | 'missing-connection' | 'missing-credential' }
   | {
       command: 'repairAction';
-      kind: 'configure-agent-model' | 'retry-delegation' | 'retry-same-route' | 'switch-route' | 'stop-request' | 'grant-path-access'
+      kind: 'configure-agent-model' | 'retry-delegation' | 'retry-same-route' | 'switch-route' | 'stop-request' | 'grant-path-access' | 'decline-path-access'
         | 'continue-request';
       outcomeId: string;
     }
   | { command: 'chatCommand'; target: string }
+  | { command: 'recoverDelegationAttempt'; handle: string; action: 'continue' | 'retry' }
+  | { command: 'openDelegationFile'; handle: string; reference: string }
   | { command: 'handoffToSolo'; id: string }
   /** v0.9.93: one explicit action on a Job outcome card. The card is named by its id; the host resolves the run. */
   | { command: 'jobOutcomeAction'; outcomeId: string; action: JobOutcomeCardAction }
@@ -376,6 +378,8 @@ const INBOUND_FIELDS: Record<string, readonly string[]> = {
   openCheckpointDiff: ['command', 'checkpointId'],
   restoreCheckpoint: ['command', 'checkpointId'],
   openToolFile: ['command', 'agentId', 'toolId'],
+  openDelegationFile: ['command', 'handle', 'reference'],
+  recoverDelegationAttempt: ['command', 'handle', 'action'],
   requestCardOpen: ['command', 'agentId', 'recordId', 'entry'],
   revertToRequest: ['command', 'agentId', 'historyId'],
   requestCardFileAction: ['command', 'agentId', 'recordId', 'entry', 'action'],
@@ -655,7 +659,7 @@ export function parseChatWebviewInboundMessage(value: unknown): ChatWebviewInbou
         return value.outcomeId === undefined ? accept({ command, kind }) : reject('readiness repair cannot name an outcome');
       }
       if (kind === 'configure-agent-model' || kind === 'retry-delegation'
-        || kind === 'retry-same-route' || kind === 'switch-route' || kind === 'stop-request' || kind === 'grant-path-access'
+        || kind === 'retry-same-route' || kind === 'switch-route' || kind === 'stop-request' || kind === 'grant-path-access' || kind === 'decline-path-access'
         || kind === 'continue-request') {
         const outcomeId = stringField(value.outcomeId, CHAT_WEBVIEW_PROTOCOL_LIMITS.opaqueId, 'outcomeId');
         return outcomeId.ok ? accept({ command, kind, outcomeId: outcomeId.value }) : outcomeId;
@@ -665,6 +669,18 @@ export function parseChatWebviewInboundMessage(value: unknown): ChatWebviewInbou
     case 'chatCommand': {
       const target = stringField(value.target, CHAT_WEBVIEW_PROTOCOL_LIMITS.opaqueId, 'target');
       return target.ok ? accept({ command, target: target.value }) : target;
+    }
+    case 'openDelegationFile': {
+      const handle = stringField(value.handle, CHAT_WEBVIEW_PROTOCOL_LIMITS.opaqueId, 'handle');
+      if (!handle.ok) return handle;
+      return typeof value.reference === 'string' && /^[a-f0-9]{64}$/.test(value.reference)
+        ? accept({ command, handle: handle.value, reference: value.reference }) : reject('invalid result file reference');
+    }
+    case 'recoverDelegationAttempt': {
+      const handle = stringField(value.handle, CHAT_WEBVIEW_PROTOCOL_LIMITS.opaqueId, 'handle');
+      if (!handle.ok) return handle;
+      return value.action === 'continue' || value.action === 'retry'
+        ? accept({ command, handle: handle.value, action: value.action }) : reject('invalid task recovery action');
     }
     case 'handoffToSolo': {
       const id = stringField(value.id, CHAT_WEBVIEW_PROTOCOL_LIMITS.opaqueId, 'id');

@@ -4,6 +4,8 @@
 // brings the diff/output half of it to parity.
 
 import { parseToolResultFact, toolFactDisplayKind, toolFactSucceeded, type ToolResultFact } from '../backend/toolSummary';
+import { parseMarkdownDocumentCard, type MarkdownDocumentCard } from '../content/document/DocumentWrite';
+import { isDocumentToolCardName } from '../content/document/DocumentTool';
 
 export const CHAT_TOOLS_LIMIT = 60;
 export const CHAT_TOOLS_KEY_PREFIX = 'roam.chat.tools.';
@@ -39,6 +41,9 @@ export interface ChatToolActivity {
   ok?: boolean;
   failureKind?: ChatToolFailureKind;
   detail?: string;
+  documentCard?: MarkdownDocumentCard;
+  documentUnavailable?: true;
+  documentFormatting?: 'docx' | 'pdf';
   /** A live provider quote is omitted from the stored card. */
   retainedOutput?: string;
   diff?: string;
@@ -121,6 +126,7 @@ function parse(value: unknown): ChatToolActivity | undefined {
     ok: typeof c.ok === 'boolean' ? c.ok : undefined,
     failureKind: (c.failureKind && FAILURE_KINDS.has(c.failureKind)) ? c.failureKind : undefined,
     detail: typeof c.detail === 'string' ? c.detail : undefined,
+    documentCard: c.documentCard,
     diff: typeof c.diff === 'string' ? c.diff : undefined,
     humanWaitMs: c.humanWaitMs,
   });
@@ -132,6 +138,8 @@ function normalize(t: ChatToolActivity): ChatToolActivity {
   // is never consulted in that outcome's place.
   const hasOutcome = t.outcome !== undefined;
   const outcome = parseToolResultFact(t.outcome);
+  const documentCard = isDocumentToolCardName(t.name) && outcome?.observedBy === 'host'
+    ? parseMarkdownDocumentCard(t.documentCard) : undefined;
   const callId = typeof t.callId === 'string' && CALL_ID_PATTERN.test(t.callId) ? t.callId : undefined;
   return {
     kind: 'tool',
@@ -157,6 +165,7 @@ function normalize(t: ChatToolActivity): ChatToolActivity {
             failureKind: t.failureKind && FAILURE_KINDS.has(t.failureKind) ? t.failureKind : undefined,
           }),
     detail: t.retainedOutput ?? (typeof t.detail === 'string' ? t.detail : undefined),
+    ...(documentCard && ((outcome?.status === 'success') === ['saved', 'draft'].includes(documentCard.state)) ? { documentCard } : {}),
     diff: typeof t.diff === 'string' ? t.diff : undefined,
     ...(humanWaitOf(t.humanWaitMs) ? { humanWaitMs: humanWaitOf(t.humanWaitMs) } : {}),
   };

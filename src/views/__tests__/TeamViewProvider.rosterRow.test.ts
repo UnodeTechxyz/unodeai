@@ -72,6 +72,62 @@ function resolve(provider: TeamViewProvider) {
 }
 
 describe('TeamViewProvider roster row', () => {
+  it('routes Stop now through agent Stop and shows the stop outcome', async () => {
+    const session = { ...SESSION, teamFileLimitsPending: true, stopEvidence: undefined as
+      { state: 'stopping' | 'unconfirmed'; detail?: string } | undefined };
+    const { provider } = makeProvider(session);
+    const view = resolve(provider);
+    const notice = "New team-file limits apply from this agent's next turn.";
+    const hover = 'Ends the current turn now. The next turn uses the new limits.';
+    expect(view.html()).toContain(notice);
+    expect(view.html()).toContain(`title="${hover}">Stop now</button>`);
+    provider.setCompact(true);
+    expect(view.html()).toContain(notice);
+    provider.setCompact(false);
+
+    const execute = vi.mocked(vscode.commands.executeCommand);
+    execute.mockImplementationOnce(async () => {
+      session.status = 'stopped';
+      session.stopEvidence = { state: 'stopping' };
+      provider.refresh();
+      return undefined;
+    });
+    const button = view.html().match(/data-command="([^"]+)" data-agent-id="([^"]+)"\s+title="[^"]+">Stop now<\/button>/);
+    expect(button).toBeTruthy();
+    view.post({ command: button![1], agentId: button![2] });
+    expect(execute).toHaveBeenCalledWith('unode.agentStop', SESSION.config.id);
+    expect(view.html()).not.toContain(notice);
+    expect(view.html()).toContain('Stopping');
+
+    session.stopEvidence = { state: 'unconfirmed' };
+    provider.refresh();
+    expect(view.html()).toContain('Stop unconfirmed');
+    session.stopEvidence = undefined;
+    provider.refresh();
+    expect(view.html()).toContain('Stopped');
+    expect(view.html()).not.toContain('Stop now');
+  });
+  it('shows the review and input lines in the roster, details and accessible compact chip', () => {
+    const { provider } = makeProvider();
+    const view = resolve(provider);
+    const now = new Date().toISOString();
+    const text = 'Review \u00b7 6 findings, 5 with citations';
+    const inputs = 'Required inputs read: 2 of 3';
+    provider.setDelegationProgress([{ agentId: SESSION.config.id, status: 'no-applicable-sensor', task: 'Review contract',
+      coordinatorName: 'PM', updatedAt: now, startedAt: now, stepCount: 1,
+      evidenceHeadline: { text, hover: 'Review "citation"', tone: 'neutral' },
+      inputHeadline: { text: inputs, hover: 'Input <details>', tone: 'caution' } }]);
+    expect(view.html()).toContain(`title="Review &quot;citation&quot;">${text}`);
+    expect(view.html().split(`title="Input &lt;details&gt;">${inputs}`)).toHaveLength(3);
+    expect(view.html()).toContain('No automatic check applies (—)');
+    provider.setCompact(true);
+    expect(view.html()).toContain('compact-card status-evidence-neutral inputs-caution');
+    expect(view.html()).toContain(`aria-label="Backend Dev, developer, ${text}, ${inputs}`);
+    expect(view.html()).toContain('Input &lt;details&gt;');
+    view.post({ command: 'chatAgent', agentId: SESSION.config.id });
+    expect(vscode.commands.executeCommand).toHaveBeenCalledWith('unode.chatWithAgent', SESSION.config.id);
+  });
+
   it.each([
     [undefined, 'Your main contact'],
     ['Review changes', 'on Review changes'],

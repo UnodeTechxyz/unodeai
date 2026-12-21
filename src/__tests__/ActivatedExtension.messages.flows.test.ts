@@ -32,6 +32,7 @@ import { MessageBus } from '../bus/MessageBus';
 import type { Message } from '../types';
 import { OpenAICompatBackend } from '../backend/OpenAICompatBackend';
 import { TaskInputResolver } from '../backend/TaskContract';
+import type { SessionManager } from '../session/SessionManager';
 
 import {
   endFakeTimers, flush, memento, scripts, requests, textOf, latestUser, lastToolResult, chatScreen, base, workspace, sibling, elsewhere, context, agent, reloadedStrip, readReloadedStrip, storedDelegations, storedDelegationIn, replies, installActivatedExtension, type ModelRequest, type ModelAnswer, pumpWhile, wallDeadline, beforeDeadline,
@@ -589,12 +590,10 @@ describe('v0.9.103 the extension through activate(): a teammate\'s message bound
     const devMayFinishA = gate();
     const devMayDoA2 = gate();
     const writerMayDoB2 = gate();
+    const pmMayReportA1 = gate();
+    const pmMayReportB1 = gate();
     let inB!: () => void;
     const pmInB = new Promise<void>((resolve) => { inB = resolve; });
-    let firstA!: () => void;
-    const devDoneA = new Promise<void>((resolve) => { firstA = resolve; });
-    let firstB!: () => void;
-    const writerDoneB = new Promise<void>((resolve) => { firstB = resolve; });
     const handles: Record<string, string> = {};
     const reviewTurns: string[] = [];
     const decided: string[] = [];
@@ -607,8 +606,14 @@ describe('v0.9.103 the extension through activate(): a teammate\'s message bound
         return tool ? { text: `Review ${reviewTurns.length} of R done.` } : { calls: [{ name: 'record_task_disposition', args: { handle, disposition: 'accepted' } }] };
       }
       if (said.includes('Async delegation result')) {
-        if (said.includes('Saved r-b1.txt.')) return { text: 'Writer finished R-B1.' };
-        if (said.includes('Saved r-a1.txt.')) return { text: 'Dev finished R-A1.' };
+        if (said.includes('Saved r-b1.txt.')) {
+          await pmMayReportB1.shut;
+          return { text: 'Writer finished R-B1.' };
+        }
+        if (said.includes('Saved r-a1.txt.')) {
+          await pmMayReportA1.shut;
+          return { text: 'Dev finished R-A1.' };
+        }
         const [handle, done] = said.includes('Saved r-b2.txt.') ? [handles.b2, 'R-B2 is accepted.'] : [handles.a2, 'R-A2 is accepted.'];
         return tool ? { text: done } : { calls: [{ name: 'record_task_disposition', args: { handle, disposition: 'accepted' } }] };
       }
@@ -626,26 +631,39 @@ describe('v0.9.103 the extension through activate(): a teammate\'s message bound
       const n = sent ? 2 : 1;
       return { calls: [{ name: 'dispatch_task', args: { agent, instruction: `Write r-${which}${n}.txt.`, contract: contractFor(`r-${which}${n}.txt`) } }] };
     });
-    const teammate = (part: string, mayWork: Promise<void>, done: () => void, second: Promise<void>) => async (request: ModelRequest) => {
+    const teammate = (part: string, mayWork: Promise<void>, second: Promise<void>) => async (request: ModelRequest) => {
       const isSecond = latestUser(request).includes(`Write r-${part}2.txt.`);
-      if (lastToolResult(request)) { if (!isSecond) done(); return { text: `Saved r-${part}${isSecond ? 2 : 1}.txt.` }; }
+      if (lastToolResult(request)) return { text: `Saved r-${part}${isSecond ? 2 : 1}.txt.` };
       await (isSecond ? second : mayWork);
       return { calls: [{ name: 'write_file', args: { path: `r-${part}${isSecond ? 2 : 1}.txt`, content: `${part}.` } }] };
     };
-    scripts.set('dev-model', teammate('a', devMayFinishA.shut, firstA, devMayDoA2.shut));
-    scripts.set('writer-model', teammate('b', Promise.resolve(), firstB, writerMayDoB2.shut));
+    scripts.set('dev-model', teammate('a', devMayFinishA.shut, devMayDoA2.shut));
+    scripts.set('writer-model', teammate('b', Promise.resolve(), writerMayDoB2.shut));
+    const { sessionManager } = host.views.get('unode.teamPanel') as { sessionManager: SessionManager };
+    const facts = () => sessionManager.coordinatorLiveFacts('pm');
+    const resultQueued = (handle: string) => facts()?.queued.has(handle);
+    const deliveryRecorded = (handle: string) => {
+      const result = facts()?.tasks.find(task => task.handle === handle)?.result;
+      return result?.delivery === 'delivered' && !result.recovery;
+    };
     await screen.select('pm');
     await screen.send('Please write A1 and A2.');
     await pumpWhile(() => !replies('pm').includes('Dev is on R-A.'), screen.pump);
     expect(replies('pm')).toContain('Dev is on R-A.');
     await screen.send('Please write B1 and B2.');
     await reach(pmInB, 'the PM never dispatched B');
-    await reach(writerDoneB, 'Writer never finished B1');
+    // Returning a model answer precedes settling its task and queuing the result for the PM.
+    await pumpWhile(() => !resultQueued(handles.b1), screen.pump);
     devMayFinishA.open();
-    await reach(devDoneA, 'Dev never finished A1');
-    for (let i = 0; i < 5; i++) await screen.pump();
+    await pumpWhile(() => !resultQueued(handles.a1), screen.pump);
     // Both results wait for the PM; it reports each without a decision, so both reviews are owed.
     pmMayEndB.open();
+    // The model sees each result before the host finishes saving its delivery receipt. Keep the fake
+    // reply open until that receipt is recorded, so turn close can schedule review of that result.
+    await pumpWhile(() => !deliveryRecorded(handles.b1), screen.pump);
+    pmMayReportB1.open();
+    await pumpWhile(() => !deliveryRecorded(handles.a1), screen.pump);
+    pmMayReportA1.open();
     await pumpWhile(() => reviewTurns.length < 2, screen.pump);
     await pumpWhile(() => !replies('pm').includes('Review 2 of R done.'), screen.pump);
     expect(replies('pm'), JSON.stringify(replies('pm').slice(-8))).toEqual(expect.arrayContaining(['Writer finished R-B1.', 'Dev finished R-A1.', 'Review 2 of R done.']));

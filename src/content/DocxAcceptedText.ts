@@ -1,5 +1,5 @@
 import { SaxesParser } from 'saxes';
-const WORD = new Set(['http://schemas.openxmlformats.org/wordprocessingml/2006/main', 'http://purl.oclc.org/ooxml/wordprocessingml/main']);
+export const WORD_NAMESPACES = new Set(['http://schemas.openxmlformats.org/wordprocessingml/2006/main', 'http://purl.oclc.org/ooxml/wordprocessingml/main']);
 const W14 = 'http://schemas.microsoft.com/office/word/2010/wordml';
 const W15 = 'http://schemas.microsoft.com/office/word/2012/wordml';
 const revisions = new Set(['ins', 'del', 'moveFrom', 'moveTo', 'rPrChange', 'pPrChange']);
@@ -7,7 +7,7 @@ const hidden = new Set(['del', 'moveFrom', 'delText', 'delInstrText']);
 /** Elements that may sit between two paragraphs without preventing a removed paragraph mark from joining them. */
 const betweenParagraphs = new Set(['bookmarkStart', 'bookmarkEnd', 'commentRangeStart', 'commentRangeEnd', 'permStart', 'permEnd', 'proofErr',
   'moveFromRangeStart', 'moveFromRangeEnd', 'moveToRangeStart', 'moveToRangeEnd']);
-function scan(parser: SaxesParser<{ xmlns: true }>, xml: string, progress: () => void) {
+export function scanDocxXml(parser: Pick<SaxesParser, 'on' | 'write' | 'close'>, xml: string, progress: () => void) {
   parser.on('doctype', () => { throw Error('unsupported-xml-dtd'); });
   for (let at = 0; at < xml.length; at += 65536) { progress(); parser.write(xml.slice(at, at + 65536)); }
   parser.close();
@@ -15,12 +15,12 @@ function scan(parser: SaxesParser<{ xmlns: true }>, xml: string, progress: () =>
 export function docxContainsComments(xml: string, progress = () => {}): boolean {
   if (!/<(?:[^\s<>/]+:)?comment(?=[\s/>])/.test(xml)) return false;
   let found = false; const parser = docxCommentParser(() => { found = true; });
-  scan(parser, xml, progress); return found;
+  scanDocxXml(parser, xml, progress); return found;
 }
 export function docxCommentParser(found: () => void) {
   const parser = new SaxesParser({ xmlns: true });
   parser.on('doctype', () => { throw Error('unsupported-xml-dtd'); });
-  parser.on('opentag', tag => { if (WORD.has(tag.uri) && tag.local === 'comment') found(); }); return parser;
+  parser.on('opentag', tag => { if (WORD_NAMESPACES.has(tag.uri) && tag.local === 'comment') found(); }); return parser;
 }
 /** Streaming comment facts for a plain-text read: the count and each comment's last paragraph identity. No comment text is kept. */
 export function docxCommentCollector() {
@@ -28,8 +28,8 @@ export function docxCommentCollector() {
   parser.on('doctype', () => { throw Error('unsupported-xml-dtd'); });
   parser.on('opentag', tag => {
     depth++;
-    if (WORD.has(tag.uri) && tag.local === 'comment' && !commentDepth) { commentDepth = depth; lastParaIds.push(undefined); }
-    else if (commentDepth && WORD.has(tag.uri) && tag.local === 'p') lastParaIds[lastParaIds.length - 1] = Object.values(tag.attributes).find(item => item.uri === W14 && item.local === 'paraId')?.value;
+    if (WORD_NAMESPACES.has(tag.uri) && tag.local === 'comment' && !commentDepth) { commentDepth = depth; lastParaIds.push(undefined); }
+    else if (commentDepth && WORD_NAMESPACES.has(tag.uri) && tag.local === 'p') lastParaIds[lastParaIds.length - 1] = Object.values(tag.attributes).find(item => item.uri === W14 && item.local === 'paraId')?.value;
   });
   parser.on('closetag', () => { if (depth === commentDepth) commentDepth = 0; depth--; });
   return { parser, lastParaIds };
@@ -58,8 +58,8 @@ export function docxUnresolvedComments(lastParaIds: Array<string | undefined>, t
 
 /**
  * The current (all revisions accepted) view for the legacy plain-text extraction: the rejected side of tracked changes is
- * removed, a removed paragraph mark joins its paragraph to the next one and a deleted table row is omitted. Everything else
- * keeps the legacy extraction byte-for-byte. Streaming, so large bodies stay within the worker's bounded heap.
+ * removed, a removed paragraph mark joins its paragraph to the next one and a deleted table row is omitted. Other XML is
+ * preserved byte-for-byte. Streaming, so large bodies stay within the worker's bounded heap.
  */
 export function docxAcceptedText(xml: string, progress = () => {}): { xml: string; revisions: boolean; comments: boolean } {
   if (!/<(?:[^\s<>/]+:)?(?:ins|del|moveFrom|moveTo|rPrChange|pPrChange|delText|delInstrText|commentRangeStart|commentRangeEnd|commentReference)(?=[\s/>])/.test(xml))
@@ -71,7 +71,7 @@ export function docxAcceptedText(xml: string, progress = () => {}): { xml: strin
   let merge: { closeStart: number; closeEnd: number } | undefined;
   parser.on('opentagstart', () => { start = xml.lastIndexOf('<', parser.position - 1); });
   parser.on('opentag', tag => {
-    depth++; const local = WORD.has(tag.uri) ? tag.local : undefined; path.push({ local, start });
+    depth++; const local = WORD_NAMESPACES.has(tag.uri) ? tag.local : undefined; path.push({ local, start });
     if (local === 'p' && merge && !hiddenDepth && kept <= merge.closeStart) {
       // Drop the earlier paragraph's end and this paragraph's start; a self-closing paragraph keeps the earlier end.
       chunks.push(xml.slice(kept, merge.closeStart), xml.slice(merge.closeEnd, start), tag.isSelfClosing ? xml.slice(merge.closeStart, merge.closeEnd) : '');
@@ -94,7 +94,7 @@ export function docxAcceptedText(xml: string, progress = () => {}): { xml: strin
     else if (entry.local === 'p' && entry.markRemoved && !hiddenDepth) merge = { closeStart: xml.lastIndexOf('</', parser.position - 1), closeEnd: parser.position };
     depth--;
   });
-  scan(parser, xml, progress);
+  scanDocxXml(parser, xml, progress);
   if (changed) chunks.push(xml.slice(kept));
   return { xml: changed ? chunks.join('') : xml, revisions: hasRevisions, comments };
 }

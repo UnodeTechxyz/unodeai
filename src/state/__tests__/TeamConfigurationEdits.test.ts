@@ -132,8 +132,8 @@ describe('same-host team configuration edits', () => {
     const first = order === 'profile-first' ? profile() : saveWorkflows();
     await entered.promise;
     const second = order === 'profile-first' ? saveWorkflows() : profile();
-    // The second editor has been called, but must not even read the pre-write document.
-    expect(vscode.workspace.fs.readFile).toHaveBeenCalledTimes(1);
+    // These are the first editor's snapshot and identity recheck. The second editor has not read the document.
+    expect(vscode.workspace.fs.readFile).toHaveBeenCalledTimes(2);
     release.resolve();
     await Promise.all([first, second]);
     expect(vscode.workspace.fs.writeFile).toHaveBeenCalledTimes(2);

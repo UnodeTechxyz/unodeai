@@ -455,6 +455,32 @@ describe('S1a native continuity', () => {
     } finally { await h.manager.shutdown(); }
   });
 
+  it('resumes the same native conversation when a waiting access turn needs the new team-file limits', async () => {
+    const h = sessionFixture();
+    const id = h.config.id;
+    try {
+      await h.first();
+      const previous = h.manager.get(id)!.config;
+      h.manager.publishTeamFileLimits(id, { ...previous, executePreference: 'deny' });
+      expect(h.launches).toHaveLength(1);
+      const delivered = vi.fn();
+      const notDelivered = vi.fn();
+      h.manager.queueAccessWake(id, {
+        coordinatorId: id, requestId: 'existing-request', correlationId: 'existing-task',
+        open: () => 'Continue after the access decision', delivered, notDelivered, live: () => true,
+      });
+      await vi.waitFor(() => expect(h.launches[1]?.packets).toHaveLength(1));
+      const replacement = h.launches[1];
+      expect(replacement.transport.calls[0].args).toEqual(expect.arrayContaining(['--resume', nativeId]));
+      expect(JSON.stringify(replacement.packets[0])).toContain('Continue after the access decision');
+      expect(delivered).toHaveBeenCalledTimes(1);
+      expect(notDelivered).not.toHaveBeenCalled();
+      await replacement.receive(init());
+      await replacement.receive(terminal);
+      expect(h.store.get(id)?.claudeNative).toEqual(restored().claudeNative);
+    } finally { await h.manager.shutdown(); }
+  });
+
   it('does not start a replacement when the controlled idle stop was unconfirmed', async () => {
     const h = sessionFixture(true);
     const notices: string[] = [];

@@ -26,9 +26,12 @@ import {
   type RunRecord,
 } from './RunLedger';
 import { logicalTasks, remainingReason, terminalDisposition, type JobRemainingReason } from './RunRemaining';
+import { CHECK_FAILED, NO_AUTOMATIC_CHECK, presentDelegationEvidence, REQUIRED_OUTPUT_MISSING, requiredInputsLine,
+  type DelegationEvidencePresentation, type EvidenceLine } from './DelegationEvidencePresentation';
 import { pmCancellationStatus } from './PmTaskClosure';
 import { UTC_TIMESTAMPS_NOTE } from './evidenceTimes';
 import { isPortableRelativePath } from './PortableRunEvidence';
+import { projectRunParticipation } from './RunParticipation';
 
 export const JOB_OUTCOME_SCHEMA_VERSION = 1 as const;
 export type JobOutcomeId = `outcome:${string}`;
@@ -245,6 +248,8 @@ export interface JobOutcomeProjectionV1 {
   closeoutBasis?: RunCloseoutBasis;
   work: JobWorkV1;
   verification: JobVerificationV1;
+  participation?: EvidenceLine;
+  taskEvidence?: Array<{ agentId: string; evidence: DelegationEvidencePresentation }>;
   changes: JobChangesV1;
   tools: JobToolSummaryV1;
   usage: JobUsageV1;
@@ -282,11 +287,14 @@ export function projectJobOutcome(
   usage: JobUsageLookup,
   /** Where a recorded absolute path is, relative to the workspace, when it is inside it. A record holds what its route reported. */
   workspacePath?: (recorded: string) => string | undefined,
+  requestRuns: readonly RunRecord[] = run ? [run] : [],
+  agentName?: (agentId: string) => string | undefined,
 ): JobOutcomeV1 {
   if (!run || run.id !== runId) return unavailableJobOutcome(runId, 'run-not-retained');
   if (run.status !== 'closed' || !run.endedAt) return unavailableJobOutcome(runId, 'run-not-closed');
   const expected = expectedTurns(run);
   const verdict = latestRunVerdictResolution(run);
+  const participation = projectJobParticipation(run, requestRuns, agentName);
   return {
     schemaVersion: JOB_OUTCOME_SCHEMA_VERSION,
     state: 'available',
@@ -298,6 +306,8 @@ export function projectJobOutcome(
     ...(run.closeoutBasis ? { closeoutBasis: run.closeoutBasis } : {}),
     work: projectWork(run),
     verification: projectVerification(run),
+    ...(participation ? { participation } : {}),
+    ...projectTaskEvidence(run),
     changes: projectChanges(run, workspacePath),
     tools: projectTools(run, expected),
     usage: projectUsage(run, expected, usage),
@@ -453,14 +463,34 @@ function taskVerification(delegation: RunDelegation): {
   return { state: evidence.outcome === 'no-applicable-sensor' ? 'no-applicable-sensor' : 'not-run', checks };
 }
 
-function projectVerification(run: RunRecord): JobVerificationV1 {
+function standingTasks(run: RunRecord): RunDelegation[] {
   // The tasks the checks apply to: those whose result is still the job's result. A superseded or abandoned task
   // has no result to verify.
-  const applicable = logicalTasks(run).tasks.filter((task) => terminalDisposition(task.final) === undefined);
+  return logicalTasks(run).tasks.map((task) => task.final).filter((task) => terminalDisposition(task) === undefined);
+}
+
+/** The participation summary shared by the outcome and the evidence pack. */
+export function projectJobParticipation(
+  run: RunRecord,
+  requestRuns: readonly RunRecord[] = [run],
+  agentName?: (agentId: string) => string | undefined,
+): EvidenceLine | undefined {
+  // Restored runs can lack correlation IDs while still holding their own task evidence.
+  const chain = requestRuns.some((entry) => entry.id === run.id) ? requestRuns : [run, ...requestRuns];
+  return projectRunParticipation(chain, agentName);
+}
+
+function projectTaskEvidence(run: RunRecord): Pick<JobOutcomeProjectionV1, 'taskEvidence'> {
+  const taskEvidence = standingTasks(run).map((task) => ({ agentId: task.agentId, evidence: presentDelegationEvidence(task) }));
+  return taskEvidence.some(({ evidence }) => evidence.review || evidence.counts || evidence.output) ? { taskEvidence } : {};
+}
+
+function projectVerification(run: RunRecord): JobVerificationV1 {
+  const applicable = standingTasks(run);
   const checks = { planned: 0, passed: 0, failed: 0, notRun: 0 };
   const states: TaskVerification[] = [];
   for (const task of applicable) {
-    const result = taskVerification(task.final);
+    const result = taskVerification(task);
     states.push(result.state);
     checks.planned += result.checks.planned;
     checks.passed += result.checks.passed;
@@ -805,12 +835,12 @@ function projectPhases(run: RunRecord, expected: ExpectedTurns): JobPhaseBreakdo
 
 // ─── One view model for the card, its expanded state and the report ─────────────────────
 
-export type JobOutcomeTone = 'positive' | 'caution' | 'negative' | 'neutral';
+export type JobOutcomeTone = EvidenceLine['tone'];
 
 export interface JobOutcomeSegment {
   text: string;
   tone: JobOutcomeTone;
-  /** v1.0.0: optional one-line hover. */
+  /** Optional hover text. */
   title?: string;
 }
 
@@ -832,6 +862,7 @@ export interface JobOutcomeSection {
     label: string;
     value: string;
     tone?: JobOutcomeTone;
+    title?: string;
     /**
      * Set when the value is one instant: the same instant in UTC, ISO 8601. `value` is that UTC text. A renderer
      * on the person's machine may show the instant in local time with its zone; one that shows `value` says UTC.
@@ -892,17 +923,23 @@ export function jobOutcomeView(outcome: JobOutcomeV1, labels: JobOutcomeLabels =
       actions: [],
     };
   }
+  const evidence = jobEvidence(outcome);
+  const reviewRows = evidence.review && evidence.tasks.length > 1 ? evidence.reviews.flatMap(({ agentId, evidence: task }) => [
+    { label: labels.agentName?.(agentId) ?? agentId, ...asRow(asSegment(task.headline ?? task.review!)) },
+    ...(task.inputs ? [{ label: 'Inputs', ...asRow(asSegment(task.inputs)) }] : []),
+  ]) : [];
   return {
     schemaVersion: JOB_OUTCOME_SCHEMA_VERSION,
     id: outcome.id,
     runId: outcome.runId,
     available: true,
-    headline: headline(outcome),
+    headline: headline(outcome, evidence),
     sections: [
-      outcomeSection(outcome),
+      outcomeSection(outcome, evidence),
       workSection(outcome),
       changesSection(outcome),
       checksSection(outcome),
+      ...(reviewRows.length ? [{ title: 'Review' as const, rows: reviewRows }] : []),
       remainingSection(outcome, labels),
       usageSection(outcome),
       approvalsSection(outcome),
@@ -940,7 +977,7 @@ const VERIFICATION_TEXT: Record<JobVerificationState, JobOutcomeSegment> = {
   verified: { text: 'Task checks passed', tone: 'positive' },
   failed: { text: 'Checks failed', tone: 'negative' },
   'not-run': { text: 'Checks not run', tone: 'caution' },
-  'no-applicable-sensor': { text: 'No applicable check', tone: 'neutral' },
+  'no-applicable-sensor': asSegment(NO_AUTOMATIC_CHECK),
   'coverage-incomplete': { text: 'Verification coverage incomplete', tone: 'caution' },
 };
 
@@ -978,8 +1015,38 @@ const COST_LABEL: Record<DisplayClass, string> = {
   unavailable: 'Price unavailable (tokens only)',
 };
 
-function headline(outcome: JobOutcomeProjectionV1): JobOutcomeSegment[] {
-  const segments: JobOutcomeSegment[] = [COMPLETION_TEXT[outcome.completion], VERIFICATION_TEXT[outcome.verification.state]];
+function asSegment(line: EvidenceLine): JobOutcomeSegment {
+  return { text: line.text, tone: line.tone, title: line.hover };
+}
+
+function jobEvidence(outcome: JobOutcomeProjectionV1) {
+  const tasks = outcome.taskEvidence ?? [];
+  const reviews = tasks.filter(({ evidence }) => evidence.review);
+  const single = tasks.length === 1 ? tasks[0].evidence : undefined;
+  let review = single?.review ? single.headline ?? single.review : undefined;
+  if (reviews.length && !single) {
+    review = { text: `Reviews recorded: ${reviews.filter(({ evidence }) => evidence.reviewRecorded).length} of ${reviews.length}`,
+      tone: 'neutral', hover: 'Open Review for each task’s findings and rechecks.' };
+    for (const issue of [outcome.verification.state === 'failed' ? CHECK_FAILED : undefined,
+      tasks.some(({ evidence }) => evidence.output) ? REQUIRED_OUTPUT_MISSING : undefined]) {
+      if (issue) review = { text: `${review.text} \u00b7 ${issue.text}`, tone: issue.tone, hover: `${review.hover} ${issue.hover}` };
+    }
+  }
+  const pairs = tasks.flatMap(({ evidence }) => evidence.counts ? [evidence.counts] : []);
+  const inputs = single ? single.inputs : requiredInputsLine(pairs.reduce((sum, pair) => ({
+    read: sum.read + pair.read, required: sum.required + pair.required,
+  }), { read: 0, required: 0 }), pairs.length < tasks.length);
+  const output = tasks.some(({ evidence }) => evidence.output) ? asSegment(REQUIRED_OUTPUT_MISSING) : undefined;
+  const completion = COMPLETION_TEXT[outcome.completion];
+  return { tasks, reviews, review, inputs, output,
+    completion: review && reviews.length === tasks.length && completion.tone === 'positive' ? { ...completion, tone: 'neutral' as const } : completion };
+}
+
+function headline(outcome: JobOutcomeProjectionV1, evidence: ReturnType<typeof jobEvidence>): JobOutcomeSegment[] {
+  const segments: JobOutcomeSegment[] = [evidence.completion, evidence.review ? asSegment(evidence.review) : VERIFICATION_TEXT[outcome.verification.state]];
+  if (!evidence.review && evidence.output) segments.push(evidence.output);
+  if (outcome.participation) segments.push(asSegment(outcome.participation));
+  if (evidence.inputs) segments.push(asSegment(evidence.inputs));
   // How the run was closed is the ledger's word and is not changed here. A task that did not finish is said
   // beside it, so that a closed line never hides one.
   const unfinished = outcome.remaining.items.length + outcome.remaining.omittedItems;
@@ -1001,7 +1068,7 @@ function headline(outcome: JobOutcomeProjectionV1): JobOutcomeSegment[] {
   }
   segments.push(changesSegment(outcome.changes));
   const { checks } = outcome.verification;
-  if (checks.planned > 0) {
+  if (!evidence.review && checks.planned > 0) {
     segments.push({
       text: `${count(checks.passed)}/${count(checks.planned)} checks passed`,
       tone: checks.failed > 0 ? 'negative' : checks.passed === checks.planned ? 'positive' : 'caution',
@@ -1054,7 +1121,7 @@ function costSegment(usage: JobUsageV1): JobOutcomeSegment {
   }
 }
 
-function outcomeSection(outcome: JobOutcomeProjectionV1): JobOutcomeSection {
+function outcomeSection(outcome: JobOutcomeProjectionV1, evidence: ReturnType<typeof jobEvidence>): JobOutcomeSection {
   const verdict: Record<JobHumanVerdictV1, string> = {
     accepted: 'Accepted by a person',
     'accepted-with-exceptions': 'Accepted by a person, with exceptions',
@@ -1066,8 +1133,12 @@ function outcomeSection(outcome: JobOutcomeProjectionV1): JobOutcomeSection {
     title: 'Outcome',
     rows: [
       { label: 'Lifecycle', value: 'Closed' },
-      { label: 'Completion', ...asRow(COMPLETION_TEXT[outcome.completion]) },
-      { label: 'Verification', ...asRow(VERIFICATION_TEXT[outcome.verification.state]) },
+      { label: 'Completion', ...asRow(evidence.completion) },
+      evidence.review ? { label: 'Review', ...asRow(asSegment(evidence.review)) }
+        : { label: 'Verification', ...asRow(VERIFICATION_TEXT[outcome.verification.state]) },
+      ...(!evidence.review && evidence.output ? [{ label: 'Output', ...asRow(evidence.output) }] : []),
+      ...(outcome.participation ? [{ label: 'Participation', ...asRow(asSegment(outcome.participation)) }] : []),
+      ...(evidence.inputs ? [{ label: 'Inputs', ...asRow(asSegment(evidence.inputs)) }] : []),
       {
         label: 'Closed by',
         value: outcome.closeoutBasis === 'interrupted-work-resolved' ? 'UnodeAi, after every interrupted task was superseded or abandoned'
@@ -1137,6 +1208,10 @@ function checksSection(outcome: JobOutcomeProjectionV1): JobOutcomeSection {
     { label: 'Failed', value: count(checks.failed), ...(checks.failed > 0 ? { tone: 'negative' as const } : {}) },
     { label: 'Not run', value: count(checks.notRun), ...(checks.notRun > 0 ? { tone: 'caution' as const } : {}) },
   ];
+  if (verification.state === 'coverage-incomplete') {
+    rows.push({ label: 'Coverage', value: 'Some check results are missing', tone: 'caution',
+      title: 'See Checks for the recorded results and what is missing.' });
+  }
   const note = verification.coverage === 'complete'
     ? 'Checks are the sensors declared for each task before it started, as the host evaluated them. A statement that tests pass is not a check.'
     : verification.coverage === 'not-recorded'
@@ -1435,7 +1510,7 @@ export function renderJobOutcomeMarkdown(view: JobOutcomeViewV1, exportedAt: str
   for (const section of view.sections) {
     lines.push(`## ${section.title}`, '');
     for (const row of section.rows) {
-      lines.push(`- ${markdownText(row.instant ? `${row.label} (UTC)` : row.label)}: **${markdownText(row.value)}**`);
+      lines.push(`- ${markdownText(row.instant ? `${row.label} (UTC)` : row.label)}: **${markdownText(row.value)}**${row.title ? ` ${markdownText(row.title)}` : ''}`);
     }
     if (section.items?.length) {
       if (section.rows.length > 0) lines.push('');
@@ -1457,8 +1532,8 @@ function instantRow(label: string, at: string): JobOutcomeSection['rows'][number
   return { label, value: utc, instant: utc };
 }
 
-function asRow(segment: JobOutcomeSegment): { value: string; tone: JobOutcomeTone } {
-  return { value: segment.text, tone: segment.tone };
+function asRow(segment: JobOutcomeSegment): Omit<JobOutcomeSection['rows'][number], 'label'> {
+  return { value: segment.text, tone: segment.tone, ...(segment.title ? { title: segment.title } : {}) };
 }
 
 function count(value: number): string {

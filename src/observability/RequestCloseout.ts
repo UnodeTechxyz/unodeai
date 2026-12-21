@@ -21,6 +21,7 @@ import { parseTurnActivity, unavailableTurnActivity, type TurnActivityV1 } from 
 import { completionCheckLabel, parseCompletionCheckObservation, type CompletionCheckObservation } from './CompletionCheckObservation';
 import { parseTurnTimingPhases } from '../session/TurnTiming';
 import { parseTurnOutcomeReceipt, type TurnOutcomeReceiptV1 } from '../session/turnOutcomeReceipt';
+import { executionFact, UNKNOWN_TOOL_OUTCOME, UNKNOWN_TOOL_OUTCOME_HOVER } from './AttemptOutcomePresentation';
 import { formatUsd, parseNanoUsd } from '../models/spend/Money';
 import {
   APPROVAL_KIND_LABEL,
@@ -834,7 +835,7 @@ export const REQUEST_SUMMARY_SECTIONS: readonly RequestSummarySectionTitle[] = [
 
 export interface RequestSummarySection {
   title: RequestSummarySectionTitle;
-  rows: Array<{ label: string; value: string; tone?: JobOutcomeTone; instant?: string }>;
+  rows: Array<{ label: string; value: string; tone?: JobOutcomeTone; instant?: string; title?: string }>;
   items?: string[];
   note?: string;
 }
@@ -1107,6 +1108,12 @@ function workSection(observed: RequestCloseoutRecordV1): RequestSummarySection {
   if (tools) {
     rows.push({ label: 'Tool calls', value: `${whole(tools.total)}: ${whole(tools.success)} succeeded, ${whole(tools.refused)} refused, ${whole(tools.failed)} failed` });
     rows.push({ label: 'Tool event record', value: TOOL_RECORD_WORD[tools.coverage], ...(tools.coverage === 'complete' ? {} : { tone: 'caution' as const }) });
+    const execution = executionFact(observed.turnOutcome)?.execution;
+    if (execution === 'unknown') rows.push({
+      label: 'Execution outcome', value: UNKNOWN_TOOL_OUTCOME, tone: 'caution', title: UNKNOWN_TOOL_OUTCOME_HOVER,
+    });
+    else if (execution === 'not-executed') rows.push({ label: 'Execution outcome', value: 'The requested tool actions were refused.', tone: 'caution' });
+    else if (execution === 'observed') rows.push({ label: 'Execution outcome', value: 'At least one tool result was confirmed.' });
     if (tools.excludedNativeActivities > 0) {
       rows.push({ label: 'Provider-native activity', value: `${whole(tools.excludedNativeActivities)}, observed and not mediated by UnodeAi`, tone: 'caution' });
     }

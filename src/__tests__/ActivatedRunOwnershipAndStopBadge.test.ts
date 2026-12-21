@@ -5,7 +5,7 @@ vi.mock('vscode', async () => (await import('./support/activatedVscode')).activa
 // The stop-all flow waits for multiple agents to start and for the badge to refresh.
 vi.setConfig({ testTimeout: 60_000 });
 
-import { RunLedger } from '../observability/RunLedger';
+import { RunLedger, type RunRecord } from '../observability/RunLedger';
 import { maintainRunOwnershipTick } from '../observability/RunOwnershipMaintenance';
 import { PersistenceManager } from '../state/PersistenceManager';
 import { RootScopedWorkspaceState } from '../state/RootScopedWorkspaceState';
@@ -19,11 +19,13 @@ const badge = {
 beforeAll(() => {
   host.overrides['vscode.env.sessionId'] = 'someValue.sessionId';
   host.overrides['vscode.window.createOutputChannel'] = () => ({
-    info: (line: string) => log.push(line), warn() {}, error() {}, debug() {}, appendLine() {}, show() {}, dispose() {},
+    info: (line: string) => log.push(line), warn: (line: string) => log.push(line),
+    error() {}, debug() {}, appendLine() {}, show() {}, dispose() {},
   });
   host.overrides['vscode.window.createStatusBarItem'] = (_alignment: unknown, priority: number) =>
     priority === 102 ? badge : { show() {}, hide() {}, dispose() {} };
 });
+
 let screen: ReturnType<typeof chatScreen>;
 installActivatedExtension(host, (ready) => { screen = ready.screen; });
 
@@ -115,5 +117,77 @@ it('isolates two activations under the telemetry-off placeholder and honors the 
     await peer.deactivate();
     for (const sub of peerContext.subscriptions.splice(0)) sub.dispose();
     await firstExtension.deactivate();
+  }
+});
+
+it.each([false, true])('renews and reconciles through the activated interval (cloned reads: %s)', async (cloneReads) => {
+  const started = Date.now();
+  const at = (age: number) => new Date(started + age).toISOString();
+  const values = new Map<string, unknown>();
+  const workspaceState = {
+    keys: () => [...new Set([...context.workspaceState.keys(), ...values.keys()])]
+      .filter(key => !key.includes('.roam.runs') || values.has(key)),
+    get: (key: string, fallback?: unknown) => key.includes('.roam.runs')
+      ? (cloneReads ? structuredClone(values.get(key)) : values.get(key)) ?? fallback
+      : context.workspaceState.get(key, fallback),
+    update: async (key: string, value: unknown) => {
+      if (!key.includes('.roam.runs')) return context.workspaceState.update(key, value);
+      if (value === undefined) values.delete(key);
+      else values.set(key, JSON.parse(JSON.stringify(value)));
+    },
+  };
+  const peerContext = { ...context, workspaceState, subscriptions: [] as typeof context.subscriptions };
+  const stored = new RootScopedWorkspaceState(workspaceState as never, workspace);
+  const foreign = { hostInstanceId: 'synthetic-peer', epoch: 'synthetic-peer-epoch' };
+  const seed = new RunLedger([], { host: foreign });
+  seed.recordDelegationDispatched({ coordinatorId: 'pm', handle: 'expiring-peer', requestedAgent: 'dev', agentId: 'dev',
+    dispatchedAt: at(-15_000), instruction: 'Synthetic foreign work', originCorrelationId: 'peer' });
+  const foreignKey = `roam.runs.host.${foreign.hostInstanceId}`;
+  await stored.update(foreignKey, seed.snapshot());
+
+  vi.resetModules();
+  const activatedLedgerType = (await import('../observability/RunLedger')).RunLedger;
+  const reconcile = vi.spyOn(activatedLedgerType.prototype, 'reconcileRestoredActiveDelegations');
+  const extension = await import('../extension');
+  vi.useFakeTimers({ toFake: ['Date', 'setInterval', 'clearInterval'] });
+  vi.setSystemTime(started);
+  try {
+    await extension.activate(peerContext as never);
+    const ledger = reconcile.mock.contexts[0] as RunLedger;
+    const identity = resolvedIdentities().at(-1)!;
+    const ownKey = `roam.runs.host.${identity.hostInstanceId}`;
+    ledger.recordDelegationDispatched({ coordinatorId: 'pm', handle: 'local-interval', requestedAgent: 'dev', agentId: 'dev',
+      dispatchedAt: at(0), instruction: 'Synthetic local work', originCorrelationId: 'local' });
+    const merge = vi.spyOn(ledger, 'mergePersistedRuns');
+    const row = (handle: string) => ledger.snapshot().flatMap(run => run.delegations).find(item => item.handle === handle);
+    const heartbeat = () => stored.get<RunRecord[]>(ownKey)?.flatMap(run => run.delegations)
+      .find(item => item.handle === 'local-interval')?.owner?.heartbeatAt;
+
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(heartbeat()).toBe(at(5_000));
+    expect(merge).toHaveBeenCalledTimes(cloneReads ? 2 : 0);
+    expect(row('expiring-peer')?.state).toBe('active');
+
+    const changed = structuredClone(stored.get<RunRecord[]>(foreignKey)!);
+    changed[0].activity.push({ timestamp: at(5_001), from: 'dev', to: 'pm', type: 'chat.log', content: 'Peer activity' });
+    await stored.update(foreignKey, changed);
+    merge.mockClear();
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(heartbeat()).toBe(at(10_000));
+    expect(merge).toHaveBeenCalledTimes(cloneReads ? 2 : 1);
+    expect(ledger.get(changed[0].id)?.activity.at(-1)?.content).toBe('Peer activity');
+
+    const beforeExpiry = log.length;
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(heartbeat()).toBe(at(15_000));
+    expect(row('expiring-peer')).toMatchObject({ state: 'interrupted', interruption: { detectedAt: at(15_000) } });
+    expect(log.slice(beforeExpiry)).toContain('Marked 1 delegation(s) interrupted after their owning host lease expired.');
+    expect(stored.keys()).not.toContain(foreignKey);
+    expect(row('local-interval')?.state).toBe('active');
+  } finally {
+    reconcile.mockRestore();
+    await extension.deactivate();
+    for (const sub of peerContext.subscriptions.splice(0)) sub.dispose();
+    vi.useRealTimers();
   }
 });

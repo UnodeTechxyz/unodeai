@@ -12,7 +12,10 @@ vi.mock('vscode', () => ({}));
 function chat() {
   const store = new Map<string, unknown>();
   const deps: ChatViewDeps = {
-    listAgents: () => [{ id: 'pm', name: 'PM', role: 'pm', backend: 'openai', status: 'stopped' }],
+    listAgents: () => [
+      { id: 'pm', name: 'PM', role: 'pm', backend: 'openai', status: 'stopped' },
+      { id: 'worker', name: 'Worker', role: 'developer', backend: 'openai', status: 'stopped' },
+    ],
     send: vi.fn(), interject: vi.fn(), interrupt: vi.fn(), onReply: () => () => {},
     state: { get: <T>(key: string) => store.get(key) as T | undefined,
       update: async (key, value) => { store.set(key, value); } },
@@ -67,6 +70,15 @@ function wireFirstAction(provider: ChatViewProvider) {
 }
 
 describe('terminal outcomes are transcript records, not pending decisions', () => {
+  it.each([['worker', 'pm'], ['pm', 'worker']])('projects one shared offer to %s and %s', (...viewers) => {
+    const { provider } = chat();
+    const offer = { id: 'path-access-shared', title: 'Waiting for your access', detail: 'File', actionable: true, grant: vi.fn() };
+    for (const viewer of viewers) provider.showPathAccessItem(viewer, offer);
+    for (const viewer of viewers) {
+      provider.selectAgent(viewer);
+      expect(projectedRows(provider).filter((row: any) => row.outcomeCard)).toHaveLength(1);
+    }
+  });
   it.each(['stop-request', 'retry-same-route'] as const)('does not claim earlier work never happened when a compaction card settles via %s', async kind => {
     const { provider } = chat();
     provider.postRuntimeNoticeOnce('pm', 'prior-work', 'Earlier tool work is recorded here');

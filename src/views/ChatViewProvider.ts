@@ -1,9 +1,11 @@
+import { TASK_DOCUMENT_COVERAGE, TASK_DOCUMENT_READ_TITLE } from '../backend/TaskDocumentRead';
 import { metadataRedirectText } from '../models/MetadataRedirectNotice';
 import { randomUUID as voiceGenerationId } from 'node:crypto';
 import type { VoiceInputHost } from '../media/voice/VoiceInputHost';
 import { osDictationHint } from '../media/voice/platform/OsDictationPlatform';
 import { VOICE_UNSUPPORTED } from '../media/voice/VoiceCaptureAdapter';
 import * as path from 'node:path';
+import type { AttemptCard } from '../observability/AttemptOutcomePresentation';
 import { correctionFor, systemClockBias, systemClockZone, type ClockFacts } from './systemClock';
 import { observeSurfaceInteraction } from './surfaceInteraction';
 import { observeDisplayedClock } from './displayedClock';
@@ -54,6 +56,8 @@ import {
   serializeArchives,
 } from './chatArchive';
 import { summarizeToolUse, type ToolResultFact } from '../backend/toolSummary';
+import { hasMarkdownDocumentBody, isDocumentToolCardName } from '../content/document/DocumentTool';
+import { markdownDocumentCard } from '../content/document/DocumentWrite';
 import { AgentBackendKind, ChatMode, CodexActPermissionProfile, ContextMeterState, type DelegationCompletionState } from '../types';
 import { LiveMarkdown, MarkdownBlock, renderMarkdown } from './markdown';
 import {
@@ -285,6 +289,10 @@ export interface ChatReplySuggestionPort {
 export type ChatRepairState = 'no-team' | 'missing-connection' | 'missing-credential';
 
 export interface ChatViewDeps {
+  delegationAttemptCard?: (item: DelegationProgressSummary['items'][number], viewer: string) => AttemptCard;
+  recoverDelegationAttempt?: (coordinatorId: string, handle: string, action: 'continue' | 'retry') => Promise<string | undefined>;
+  openDelegationFile?: (coordinatorId: string, handle: string, reference: string) => Promise<void>;
+  unavailableDelegationFile?: () => void;
   bindProblemReport?: (fields: ReportProblemFields) => () => void;
   voiceInput?: VoiceInputHost;
   osDictation?: () => ReturnType<typeof osDictationHint>;
@@ -414,7 +422,7 @@ export interface ChatViewDeps {
    * Opens a host-recorded read_file target after the host re-applies this agent's read-root boundary. v0.9.102:
    * `stillShown` is asked again when a later Reveal from the notification is clicked.
    */
-  openWorkspaceFile?: (agentId: string, filePath: string, stillShown?: () => boolean, action?: FileLinkAction) => Promise<void> | void;
+  openWorkspaceFile?: (agentId: string, filePath: string, stillShown?: () => boolean, action?: FileLinkAction, unavailable?: () => void) => Promise<void> | void;
   /**
    * v0.9.108 (L1): the platform the file actions are offered for: the Reveal button's words and whether Export PDF
    * exists. The running platform when absent.
@@ -528,12 +536,14 @@ interface ChatToolViewActivity extends ChatToolActivity {
   detailBlocks?: MarkdownBlock[];
   detailTruncatedChars?: number;
   canOpenFile?: boolean;
+  documentFilename?: string;
 }
 
 /** v0.9.91: a tool card's start or its typed result, paired by the host's turn-local call id. */
 export type ChatToolEvent =
   | { phase: 'use'; callId: string; name: string; input?: unknown; epoch?: number }
-  | { phase: 'result'; callId: string; name: string; outcome: ToolResultFact; summary?: string; detail?: string; diff?: string; retainedOutput?: string; humanWaitMs?: number; epoch?: number };
+  | { phase: 'result'; callId: string; name: string; outcome: ToolResultFact; summary?: string; detail?: string; diff?: string; retainedOutput?: string; humanWaitMs?: number; epoch?: number;
+      documentWrite?: import('../content/document/DocumentWrite').DocumentWriteFact };
 
 interface ChatMarker {
   kind: 'marker';
@@ -564,6 +574,9 @@ interface ChatDelegationItem extends DelegationProgressSummary {
   seq?: number;
   /** Changes whenever a status/activity event changes card content, so the webview replaces its DOM node. */
   renderKey: string;
+  items: Array<DelegationProgressSummary['items'][number] & {
+    attemptCard?: AttemptCard; recoveryNotice?: string; recoveryPending?: boolean;
+  }>;
 }
 
 interface ChatContextManifestItem {
@@ -828,7 +841,7 @@ type OutcomeRepairAction =
   | 'configure-agent-model' | 'retry-delegation'
   | 'retry-same-route' | 'switch-route' | 'stop-request'
   /** v0.9.101 (F2): a request's item for one outside target. */
-  | 'grant-path-access'
+  | 'grant-path-access' | 'decline-path-access'
   /** v0.9.101 (§4.2): that item, after a grant made once its request ended, continues the request once. */
   | 'continue-request';
 
@@ -839,6 +852,7 @@ interface ChatOutcomeRepairCard {
   state: 'offered' | 'invoked' | 'unavailable';
   title: string;
   detail: string;
+  expandedDetail?: string;
   action?: { kind: OutcomeRepairAction; label: string };
   /** A first-action deadline offers its next steps together, and the person chooses one. */
   actions?: Array<{ kind: OutcomeRepairAction; label: string }>;
@@ -855,6 +869,7 @@ interface ChatOutcomeRepairRecord extends ChatOutcomeRepairCard {
   correlationId?: string;
   retry: () => Promise<boolean>;
   retryInFlight?: Promise<boolean>;
+  declinePathAccess?: () => void;
 }
 
 /** The adapter passes this structural host event without exposing TeamTools to the renderer. */
@@ -1661,14 +1676,17 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
    * answer an older notice to find out. The handler stays in the host; state carries an opaque id and labels only.
    */
   showPathAccessItem(agentId: string, item: {
-    id: string; title: string; detail: string; actionable: boolean; grant(): void | Promise<boolean>; continueRequest?(): void;
+    id: string; title: string; detail: string; expandedDetail?: string; actionable: boolean;
+    grant(viewCurrent: () => boolean): void | Promise<boolean>; continueRequest?(): void; decline?(): void;
   }): void {
     this.syncAgents();
     if (!this.agentIds.has(agentId)) return;
-    const existing = this.outcomeRepairs.get(item.id);
-    if (existing && existing.sessionId !== agentId) return;
+    const primary = this.outcomeRepairs.get(item.id);
+    const viewerId = `${item.id}:${agentId}`;
+    const outcomeId = this.outcomeRepairs.has(viewerId) || (primary && primary.sessionId !== agentId) ? viewerId : item.id;
+    const existing = this.outcomeRepairs.get(outcomeId);
     const record: ChatOutcomeRepairRecord = existing ?? {
-      outcomeId: item.id, category: 'path-access', state: 'offered', agentId, sessionId: agentId, title: '', detail: '',
+      outcomeId, category: 'path-access', state: 'offered', agentId, sessionId: agentId, title: '', detail: '',
       retry: async () => false,
     };
     // v0.9.101 (§4.2): a granted item may offer Continue instead; the host's handler decides again when it is chosen.
@@ -1676,10 +1694,16 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     record.state = item.actionable || continueRequest ? 'offered' : 'invoked';
     record.title = item.title;
     record.detail = item.detail;
+    record.expandedDetail = item.expandedDetail;
+    record.declinePathAccess = item.decline;
     record.action = item.actionable ? { kind: 'grant-path-access', label: 'Grant access' }
       : continueRequest ? { kind: 'continue-request', label: 'Continue' } : undefined;
-    record.retry = continueRequest ? async () => { continueRequest(); return true; } : async () => (await item.grant()) === true;
-    this.outcomeRepairs.set(item.id, record);
+    record.actions = item.actionable && item.decline && record.action
+      ? [record.action, { kind: 'decline-path-access', label: 'Decline' }] : undefined;
+    const viewCurrent = this.captureScopeDecision(agentId);
+    record.retry = continueRequest ? async () => { continueRequest(); return true; }
+      : async () => (await item.grant(viewCurrent)) === true;
+    this.outcomeRepairs.set(outcomeId, record);
     this.postOutcomeRepairState(record, !existing);
   }
 
@@ -1711,7 +1735,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       const record = this.outcomeRepairs.get(message.noticeKey.slice('outcome-repair/'.length));
       if (record?.sessionId === agentId) {
         const { agentId: _agent, sessionId: _session, correlationId: _correlation, retry: _retry,
-          retryInFlight: _flight, category: _category, ...card } = record;
+          retryInFlight: _flight, category: _category, declinePathAccess: _decline, ...card } = record;
         return card;
       }
     } else if (!message.noticeKey.startsWith('request-limit/') && !message.noticeKey.startsWith('approval-expired/')) {
@@ -1793,14 +1817,27 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
   /** Re-check both target identity and host reachability at click time; a rendered offer is never authority. */
   private async runOutcomeRepair(outcomeId: string, kind: OutcomeRepairAction, source?: ChatContainer): Promise<void> {
     const record = this.outcomeRepairs.get(outcomeId);
-    if (!record || !this.loadHistory(record.sessionId).some((message) => message.noticeKey === `outcome-repair/${outcomeId}`)) return;
+    const fileAccessAction = kind === 'grant-path-access' || kind === 'decline-path-access';
+    const unavailableAccess = 'This file access choice is no longer available. Check the current access card.';
+    if (!record || !this.loadHistory(record.sessionId).some((message) => message.noticeKey === `outcome-repair/${outcomeId}`)) {
+      if (fileAccessAction && this.selectedAgentId) this.postRuntimeNotice(this.selectedAgentId, unavailableAccess);
+      return;
+    }
     if (record.category === 'first-action-deadline' || record.category === 'compaction-deadline') {
       await this.runFirstActionDeadlineAction(record, kind);
       return;
     }
     // The item's Grant access is the notice's: the one handler looks at the grants again when it runs.
     if (record.category === 'path-access') {
-      if (record.action?.kind !== kind) return;
+      if (this.selectedAgentId !== record.sessionId) {
+        if (fileAccessAction && this.selectedAgentId) this.postRuntimeNotice(this.selectedAgentId, unavailableAccess);
+        return;
+      }
+      if (kind === 'decline-path-access' && record.declinePathAccess) { record.declinePathAccess(); return; }
+      if (record.action?.kind !== kind) {
+        this.postRuntimeNotice(record.sessionId, unavailableAccess);
+        return;
+      }
       // v0.9.103 (the Owner's field test of c51e3bb3): the access picker takes focus, and VS Code does not give it back to
       // the chat when it closes, so Tab did nothing there. Once the person's choice is over, the chat their click came
       // from takes focus back; the page's kept place then puts it on the card again (restorePendingTranscriptFocus).
@@ -2756,9 +2793,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
         notes.push(image.name + ' was left out of the model request because ' + image.imageOmission + '.');
         continue;
       }
-      notes.push(`${image.name} (${attachmentSizeLabel(image.size ?? 0)}) was attached. Its bytes exceed the local image request limit. An image goes to `
-        + `the model whole, in one request, and this one is larger than the ${attachmentSizeLabel(MAX_INLINE_IMAGE_BYTES)} that allows. `
-        + 'The agent was told, and can save the file into the workspace to work on it.');
+      notes.push(`${image.name} (${attachmentSizeLabel(image.size ?? 0)}) was attached and exceeds the ${attachmentSizeLabel(MAX_INLINE_IMAGE_BYTES)} inline image limit. `
+        + 'The agent did not see the image itself. With Write access, the agent can save the file to the workspace to work on it.');
     }
     return { attachments, notes };
   }
@@ -2824,14 +2860,15 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
   }
 
   /** Append a host-observed runtime event without ending the active turn. */
-  postRuntimeNotice(agentId: string, text: string, liveDetail?: string): void {
+  postRuntimeNotice(agentId: string, text: string, liveDetail?: string): boolean {
     this.syncAgents();
-    if (!this.agentIds.has(agentId)) return;
+    if (!this.agentIds.has(agentId)) return false;
     const noticeKey = `runtime:${randomUUID()}`;
     if (liveDetail) this.liveRuntimeDetails.set(agentId, { noticeKey, text: liveDetail });
     this.append(agentId, { role: 'agent', text, ts: new Date().toISOString(), fromName: 'UnodeAi', runtimeNotice: true,
       noticeKey });
     if (agentId === this.selectedAgentId) this.postState();
+    return true;
   }
 
   private readonly liveRuntimeDetails = new Map<string, { noticeKey: string; text: string }>();
@@ -3572,11 +3609,50 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     if (msg.command === 'repairAction') {
       if (msg.kind === 'configure-agent-model' || msg.kind === 'retry-delegation'
         || msg.kind === 'retry-same-route' || msg.kind === 'switch-route' || msg.kind === 'stop-request'
-        || msg.kind === 'grant-path-access' || msg.kind === 'continue-request') {
+        || msg.kind === 'grant-path-access' || msg.kind === 'decline-path-access' || msg.kind === 'continue-request') {
         void this.runOutcomeRepair(msg.outcomeId, msg.kind, source);
       } else {
         this.deps.runRepairAction?.(msg.kind, this.selectedAgentId);
       }
+      return;
+    }
+    if (msg.command === 'openDelegationFile') {
+      const viewer = this.selectedAgentId;
+      const item = viewer && this.delegations.flatMap(summary => summary.items)
+        .find(row => row.id === msg.handle && (row.coordinatorId === viewer || row.agentId === viewer));
+      if (item && this.deps.openDelegationFile) {
+        void this.deps.openDelegationFile(item.coordinatorId, item.id, msg.reference).catch(() => this.deps.unavailableDelegationFile?.());
+      } else this.deps.unavailableDelegationFile?.();
+      return;
+    }
+    if (msg.command === 'recoverDelegationAttempt') {
+      const coordinatorId = this.selectedAgentId;
+      if (!coordinatorId) return;
+      const item = this.delegations.flatMap(summary => summary.items)
+        .find(item => item.coordinatorId === coordinatorId && item.id === msg.handle);
+      const unavailable = msg.action === 'retry' ? 'Could not start a new attempt.' : 'Could not continue this task.';
+      if (!item || !this.deps.recoverDelegationAttempt) {
+        this.postRuntimeNotice(coordinatorId, `${unavailable} The original attempt is no longer available here.`);
+        return;
+      }
+      const key = `${coordinatorId}\0${item.id}`;
+      if (this.pendingRecoveries.has(key)) return;
+      this.pendingRecoveries.add(key);
+      this.recoveryNotices.delete(key);
+      this.postRuntimeNotice(coordinatorId, msg.action === 'retry' ? 'Starting a new attempt…' : 'Continuing task…');
+      void this.deps.recoverDelegationAttempt(coordinatorId, item.id, msg.action)
+        .catch(() => `${unavailable} Check the current task details.`)
+        .then(notice => {
+          this.pendingRecoveries.delete(key);
+          const current = notice && this.delegations.flatMap(summary => summary.items)
+            .find(row => row.coordinatorId === coordinatorId && row.id === item.id);
+          if (notice && current && !current.replacementHandle) {
+            const card = this.deps.delegationAttemptCard?.(current, coordinatorId);
+            this.recoveryNotices.set(key, { text: notice, state: this.recoveryNoticeState(current, card) });
+          }
+          if (this.recoveryNotices.size > 512) this.recoveryNotices.delete(this.recoveryNotices.keys().next().value!);
+          this.postState();
+        });
       return;
     }
     // The webview supplies only opaque host-issued ids. It never supplies a path: resolve the path from
@@ -3588,7 +3664,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       }
       const receiptPath = (agentId: string, toolId: string) => {
         const tool = this.loadTools(agentId).find((candidate) =>
-          candidate.id === toolId && candidate.phase === 'result' && candidate.ok !== false
+          candidate.id === toolId && candidate.phase === 'result' && toolCardOk(candidate) !== false
         );
         return tool ? readFilePathFromActivity(tool) : undefined;
       };
@@ -3596,8 +3672,23 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       if (filePath) {
         const { agentId, toolId } = msg;
         // v0.9.102: asked again when a later Reveal from the notification is clicked.
-        void this.deps.openWorkspaceFile?.(agentId, filePath, () => this.agentIds.has(agentId)
-          && agentId === this.selectedAgentId && receiptPath(agentId, toolId) === filePath);
+        const stillShown = () => this.agentIds.has(agentId) && agentId === this.selectedAgentId && receiptPath(agentId, toolId) === filePath;
+        const isDocument = this.loadTools(agentId).some(tool => tool.id === toolId && tool.documentCard?.state === 'saved');
+        const unavailable = isDocument ? () => {
+          if (!stillShown()) return;
+          this.toolActivities.set(agentId, this.loadTools(agentId).map(tool => tool.id === toolId
+            ? { ...tool, documentUnavailable: true } : tool));
+          this.postState();
+        } : undefined;
+        if (!unavailable) void this.deps.openWorkspaceFile?.(agentId, filePath, stillShown);
+        else {
+          const open = this.deps.openWorkspaceFile;
+          const warn = () => {
+            if (stillShown()) this.deps.warnFileNavigation?.('UnodeAi could not open the saved document. Open the saved file from your file manager.', filePath);
+          };
+          if (open) void Promise.resolve().then(() => open(agentId, filePath, stillShown, undefined, unavailable)).catch(warn);
+          else warn();
+        }
       } else {
         this.deps.fileNavigationRefused?.('unknown-receipt');
       }
@@ -5834,20 +5925,43 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     });
   }
 
+  private readonly pendingRecoveries = new Set<string>();
+  private readonly recoveryNotices = new Map<string, { text: string; state: string }>();
+  private readonly attemptCardRevisions = new WeakMap<AttemptCard, number>();
+  private nextAttemptCardRevision = 0;
+
+  private recoveryNoticeState(item: DelegationProgressSummary['items'][number], card?: AttemptCard): string {
+    return JSON.stringify([item.status, item.taskState, item.completionState, item.replacementHandle, card]);
+  }
+
   private delegationItems(agentId: string): ChatDelegationItem[] {
     return this.delegations
       .filter((summary) =>
         summary.coordinatorId === agentId ||
         summary.items.some((item) => item.agentId === agentId)
       )
-      .map((summary) => ({
-        ...summary,
-        kind: 'delegation',
-        ts: summary.startedAt,
-        seq: this.delegationSeq(agentId, summary),
-        renderKey: delegationRenderKey(summary),
-        items: summary.items.map((item) => ({ ...item })),
-      }));
+      .map((summary) => {
+        const items = summary.items.map(item => {
+          const attemptCard = this.deps.delegationAttemptCard?.(item, agentId);
+          const key = `${agentId}\0${item.id}`;
+          const notice = this.recoveryNotices.get(key);
+          if (notice && notice.state !== this.recoveryNoticeState(item, attemptCard)) this.recoveryNotices.delete(key);
+          const recoveryNotice = this.recoveryNotices.get(key)?.text;
+          const recoveryPending = this.pendingRecoveries.has(key);
+          if (attemptCard && !this.attemptCardRevisions.has(attemptCard))
+            this.attemptCardRevisions.set(attemptCard, ++this.nextAttemptCardRevision);
+          return { ...item, attemptCard, recoveryNotice, recoveryPending };
+        });
+        return {
+          ...summary,
+          kind: 'delegation',
+          ts: summary.startedAt,
+          seq: this.delegationSeq(agentId, summary),
+          renderKey: delegationRenderKey(summary) + items.map(({ attemptCard, recoveryNotice, recoveryPending }) =>
+            `|${attemptCard ? this.attemptCardRevisions.get(attemptCard) : 0}:${recoveryNotice ?? ''}:${recoveryPending}`).join(''),
+          items,
+        };
+      });
   }
 
   private ensureTranscriptSeq(agentId: string, item: ChatTranscriptItem): void {
@@ -5883,7 +5997,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     const notRunReason = recordedReason && pdfPreviewNotRunDisplay(card.detail, recordedReason);
     const tool: ChatToolViewActivity = { ...rest, ok: notRunReason ? undefined : toolCardOk(card), failureKind: toolCardFailureKind(card),
       ...(notRunReason ? { notRunReason, summary: notRunReason } : {}) };
-    const filePath = readFilePathFromActivity(tool);
+    const filePath = readFilePathFromActivity(card);
     if (!filePath || tool.phase !== 'result' || tool.ok === false) {
       return tool;
     }
@@ -5892,6 +6006,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     return {
       ...tool,
       canOpenFile: !fileActionLocationRefusal(this.fileNavigationLocation(), 'open', filePath),
+      ...(tool.documentCard?.state === 'saved' ? { documentFilename: path.basename(filePath) } : {}),
       detailTruncatedChars: truncated.truncatedChars,
       detailBlocks: markdown && truncated.preview
         ? this.renderedBlocksForTool(agentId, tool, truncated.preview)
@@ -6654,6 +6769,23 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       color: var(--vscode-descriptionForeground);
       font-size: 10px;
     }
+    .delegation-attempt-lines {
+      min-width: 0;
+      white-space: pre-line;
+      overflow-wrap: anywhere;
+    }
+    details.delegation-scope,
+    .delegation-attempt-file {
+      white-space: normal;
+      overflow-wrap: anywhere;
+    }
+    .delegation-attempt-file {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: baseline;
+      gap: 4px 8px;
+      margin-block: 4px;
+    }
     .delegation-status {
       border: 1px solid var(--vscode-panel-border);
       border-radius: 999px;
@@ -6677,6 +6809,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     .delegation-status.interrupted { color: var(--vscode-errorForeground, #f85149); }
     .delegation-status.cancelled { color: var(--vscode-descriptionForeground); }
     .delegation-status.completion-partial { color: var(--vscode-charts-yellow, #d29922); }
+    .delegation-evidence { grid-column: 2 / -1; }
+    .delegation-status.evidence-neutral, .delegation-evidence.evidence-neutral { color: var(--vscode-descriptionForeground); }
+    .delegation-status.evidence-caution, .delegation-evidence.evidence-caution { color: var(--vscode-charts-yellow, #d29922); }
+    .delegation-status.evidence-negative { color: var(--vscode-errorForeground, #f85149); }
+    .delegation-status.evidence-positive { color: var(--vscode-charts-green, #3fb950); }
     body.compact .delegation-list { display: none; }
     body.compact .delegation-head { border-bottom: none; padding: 5px 7px; }
     .context-manifest {
@@ -6734,6 +6871,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     }
     .job-outcome-line { min-width: 0; overflow-wrap: anywhere; color: var(--vscode-descriptionForeground); }
     .job-outcome .tone-positive { color: var(--vscode-charts-green, #3fb950); }
+    .job-outcome .tone-info { color: var(--vscode-charts-blue, #3794ff); }
+    .job-outcome .tone-purple { color: var(--vscode-charts-purple, #b180d7); }
     .job-outcome .tone-caution { color: var(--vscode-charts-yellow, #d29922); }
     .job-outcome .tone-negative { color: var(--vscode-errorForeground, #f85149); }
     .job-outcome-segment.tone-positive, .job-outcome-segment.tone-negative { font-weight: 600; }
@@ -11278,9 +11417,12 @@ ${WEBVIEW_TRANSCRIPT_RENDERER_SOURCE}
       const fields = ['Instruction', 'Activity', 'Result', 'Disposition reason', 'Stop reason'];
       const task = facts.taskText;
       const gap = item.taskState?.kind === 'context-gap' ? item.taskState : undefined;
-      return mdJoin(['### ' + mdInline(item.agentName), mdField('Status', facts.statusText),
+      return mdJoin(['### ' + mdInline(item.agentName), mdField('Status', facts.evidenceBesideAttempt ? item.attemptCard.title : facts.statusText),
+        facts.evidenceBesideAttempt ? mdInline(facts.statusText) : '',
+        item.inputHeadline ? mdInline(item.inputHeadline.text) : '',
         mdField('Task', task, [gap?.reason, gap?.purpose, ...projected].some(value => capped(value) && task.includes(value))),
         mdField('Scope', facts.scopeText, capped(item.scope)),
+        ...(item.attemptCard?.files || []).map(file => mdInline(file.text)),
         ...projected.map((value, index) => value && !task.includes(value) && projected.indexOf(value) === index ? mdField(fields[index], value, capped(value)) : ''),
       ]);
     }
@@ -11375,6 +11517,15 @@ ${WEBVIEW_TRANSCRIPT_RENDERER_SOURCE}
       const detail = document.createElement('div');
       detail.textContent = repair.detail;
       card.append(title, detail);
+      if (repair.expandedDetail) {
+        const evidence = document.createElement('details');
+        const summary = document.createElement('summary');
+        summary.textContent = 'Show details';
+        const text = document.createElement('div');
+        text.textContent = repair.expandedDetail;
+        evidence.append(summary, text);
+        card.appendChild(evidence);
+      }
       card.appendChild(copyButton(() => repairMarkdown(repair, notice), 'Copy repair notice'));
       const actions = repair.actions || (repair.action ? [repair.action] : []);
       if (actions.length) {
@@ -11784,7 +11935,7 @@ ${WEBVIEW_TRANSCRIPT_RENDERER_SOURCE}
         : status === 'blocked' ? 'Blocked'
         : status === 'not-started' ? 'Did not start'
         : status === 'verified' ? 'Task checks passed'
-        : status === 'no-applicable-sensor' ? 'No applicable check'
+        : status === 'no-applicable-sensor' ? 'No automatic check applies'
         : status === 'verification-failed' ? 'Verification failed'
         : status === 'tool-activity-recorded' ? 'Delivery hasn’t been checked'
         : status === 'replied-not-verified' ? 'Replied, not verified'
@@ -11831,10 +11982,15 @@ ${WEBVIEW_TRANSCRIPT_RENDERER_SOURCE}
       const title = document.createElement('div');
       title.className = 'delegation-title';
       const needsEvidence = summary.closeoutCompletionState === 'partial' || (summary.items || []).some((item) =>
-        item.completionState === 'partial' || item.taskState?.kind === 'context-gap' || item.status === 'interrupted' || item.status === 'replied-not-verified' || item.status === 'verification-failed' || item.status === 'no-evidence' || item.status === 'required-input-read-not-observed' || item.status === 'timed-out' || item.status === 'coordinator-rejected' || item.status === 'human-intervention-required'
+        item.evidenceHeadline?.tone === 'negative' || item.completionState === 'partial' || item.taskState?.kind === 'context-gap'
+        || item.status === 'interrupted' || item.status === 'verification-failed' || item.status === 'required-input-read-not-observed'
+        || item.status === 'timed-out' || item.status === 'coordinator-rejected' || item.status === 'human-intervention-required'
+        || (!item.evidencePresentation?.review && (item.status === 'replied-not-verified' || item.status === 'no-evidence'))
       );
-      const deliveryUnchecked = (summary.items || []).some((item) => item.status === 'tool-activity-recorded');
-      title.appendChild(statusDot(summary.working > 0, deliveryUnchecked ? undefined : summary.blocked === 0 && (summary.cancelled ?? 0) === 0 && (summary.notStarted ?? 0) === 0 && !needsEvidence));
+      const unsuccessful = needsEvidence || summary.blocked > 0 || (summary.cancelled ?? 0) > 0 || (summary.notStarted ?? 0) > 0;
+      const neutral = (summary.items || []).some((item) => item.status === 'tool-activity-recorded' || item.status === 'no-applicable-sensor'
+        || item.evidenceHeadline?.tone === 'neutral' || item.evidenceHeadline?.tone === 'caution' || item.evidencePresentation?.review);
+      title.appendChild(statusDot(summary.working > 0, unsuccessful ? false : neutral ? undefined : true));
       const titleText = document.createElement('span');
       titleText.textContent = delegationTitle(summary);
       title.appendChild(titleText);
@@ -11849,31 +12005,140 @@ ${WEBVIEW_TRANSCRIPT_RENDERER_SOURCE}
       for (const item of summary.items || []) {
         const row = document.createElement('div');
         row.className = 'delegation-row';
+        row.id = 'delegation-attempt-' + item.id;
         const agent = document.createElement('span');
         agent.className = 'delegation-agent';
         agent.textContent = item.agentName;
         const status = document.createElement('span');
         status.className = 'delegation-status ' + item.status + (item.completionState === 'partial' ? ' completion-partial' : '');
+        const live = item.attemptCard ? document.createElement('span') : status;
         if (item.status === 'working') {
-          status.dataset.delegationLive = 'true';
-          status.dataset.startedAt = item.startedAt || '';
-          status.dataset.updatedAt = item.updatedAt || item.startedAt || '';
-          status.dataset.stepCount = String(item.stepCount || 0);
-          status.dataset.waitingOn = item.waitingOn || '';
+          live.dataset.delegationLive = 'true';
+          live.dataset.startedAt = item.startedAt || '';
+          live.dataset.updatedAt = item.updatedAt || item.startedAt || '';
+          live.dataset.stepCount = String(item.stepCount || 0);
+          live.dataset.waitingOn = item.waitingOn || '';
         }
-        const { statusText, taskText, scopeText } = delegationRowFacts(item);
-        status.textContent = statusText;
+        const { statusText, taskText, scopeText, evidenceBesideAttempt } = delegationRowFacts(item);
+        const evidenceInStatus = item.evidenceHeadline && !evidenceBesideAttempt;
+        status.textContent = evidenceInStatus || !item.attemptCard ? statusText : item.attemptCard.title;
+        if (evidenceInStatus) {
+          status.className += ' evidence-' + item.evidenceHeadline.tone;
+          status.title = item.evidenceHeadline.hover;
+        }
+        const inputLine = item.inputHeadline && document.createElement('span');
+        const retainedHeadline = !item.evidenceHeadline && item.evidencePresentation?.review && item.evidencePresentation.headline?.text;
+        if (inputLine) {
+          inputLine.className = 'delegation-evidence evidence-' + item.inputHeadline.tone;
+          inputLine.textContent = item.inputHeadline.text;
+          inputLine.title = item.inputHeadline.hover;
+        }
         const task = document.createElement('span');
         task.className = 'delegation-task';
         task.title = [taskText, scopeText].filter(Boolean).join(' — ');
         task.textContent = taskText;
-        row.append(agent, status, task, copyButton(() => delegationRowMarkdown(item), 'Copy task row'));
+        let details;
+        if (item.attemptCard || item.evidenceHeadline || item.inputHeadline || retainedHeadline) {
+          if (!evidenceInStatus && item.attemptCard?.hover) status.title = item.attemptCard.hover;
+          const detail = document.createElement('span');
+          detail.className = 'delegation-attempt-lines';
+          detail.textContent = (item.attemptCard?.lines || []).join(String.fromCharCode(10));
+          row.append(agent, status, detail);
+          if (item.status === 'working' && live !== status) {
+            live.textContent = statusText;
+            row.appendChild(live);
+          }
+          if (inputLine) row.appendChild(inputLine);
+          const evidence = document.createElement('details');
+          details = evidence;
+          evidence.className = 'delegation-scope';
+          const toggle = document.createElement('summary');
+          toggle.textContent = 'Show details';
+          const facts = document.createElement('div');
+          facts.textContent = [...new Set([statusText, retainedHeadline, ...(item.evidencePresentation?.details || []),
+            ...(item.attemptCard?.evidence || [])].filter(Boolean))].join(' \u00b7 ');
+          evidence.append(toggle, facts);
+          for (const file of item.attemptCard?.files || []) {
+            const fileRow = document.createElement('div');
+            fileRow.className = 'delegation-attempt-file';
+            const label = document.createElement('span');
+            label.textContent = file.text;
+            fileRow.appendChild(label);
+            if (file.reference) {
+              const open = document.createElement('button');
+              open.type = 'button';
+              open.textContent = 'Open file';
+              open.setAttribute('aria-label', 'Open file · ' + file.text);
+              open.addEventListener('click', () => vscode.postMessage({
+                command: 'openDelegationFile', handle: item.id, reference: file.reference,
+              }));
+              fileRow.appendChild(open);
+            }
+            evidence.appendChild(fileRow);
+          }
+          evidence.append(task, copyButton(() => delegationRowMarkdown(item), 'Copy task row'));
+          row.appendChild(evidence);
+          if (item.attemptCard && (item.attemptCard.canContinue || item.attemptCard.canRetry || item.attemptCard.replacementHandle)) {
+            const button = document.createElement('button');
+            button.type = 'button';
+            button.textContent = item.attemptCard.canContinue ? 'Continue task' : item.attemptCard.canRetry ? 'Try again' : 'Open new attempt';
+            button.disabled = !!item.recoveryPending && !item.attemptCard.replacementHandle;
+            if (item.attemptCard.canRetry) button.title = 'Starts a new attempt for the work still needed.';
+            button.addEventListener('click', () => {
+              if (item.attemptCard.canContinue || item.attemptCard.canRetry) {
+                if (button.disabled) return;
+                button.disabled = true;
+                vscode.postMessage({ command: 'recoverDelegationAttempt', handle: item.id, action: item.attemptCard.canContinue ? 'continue' : 'retry' });
+              } else {
+                const next = document.getElementById('delegation-attempt-' + item.attemptCard.replacementHandle);
+                if (next) {
+                  next.tabIndex = -1;
+                  next.focus();
+                  next.scrollIntoView({ block: 'nearest' });
+                } else button.textContent = 'New attempt is unavailable here.';
+              }
+            });
+            row.appendChild(button);
+          }
+        } else {
+          row.append(agent, status, task, copyButton(() => delegationRowMarkdown(item), 'Copy task row'));
+        }
+        if (item.recoveryNotice) {
+          const notice = document.createElement('div');
+          notice.setAttribute('role', 'status');
+          notice.textContent = item.recoveryNotice;
+          row.appendChild(notice);
+        }
         if (scopeText) {
           const scope = document.createElement('span');
           scope.className = 'delegation-scope';
           scope.textContent = scopeText;
           scope.title = scope.textContent;
           row.appendChild(scope);
+        }
+        if (item.documentReads?.inputs?.length) {
+          const sources = document.createElement('span');
+          sources.className = 'delegation-scope';
+          const inputDetails = item.evidenceHeadline || item.inputHeadline ? details : undefined;
+          const inputs = inputDetails ? [...item.documentReads.inputs].sort((left, right) =>
+            Number(left.status === 'Read' || left.status === 'Partly read') - Number(right.status === 'Read' || right.status === 'Partly read')) : item.documentReads.inputs;
+          sources.appendChild(document.createTextNode(inputs.filter(input => input.status === 'Read').length + ' of ' + inputs.length + ' files read'));
+          for (const input of inputs) {
+            const line = document.createElement('span');
+            line.textContent = ' · ' + input.label + ' · ' + input.status;
+            if (input.status === 'Read') line.title = ${JSON.stringify(TASK_DOCUMENT_READ_TITLE)};
+            sources.appendChild(line);
+          }
+          if (inputs.some(input => input.versions.some(version => version.coverageLimits?.length))) {
+            sources.appendChild(document.createTextNode(' · ' + ${JSON.stringify(TASK_DOCUMENT_COVERAGE)}));
+          }
+          for (const citation of item.documentReads.citations) {
+            const line = document.createElement('span');
+            line.textContent = ' · ' + citation.label + ' · lines ' + citation.first + '–' + citation.last;
+            line.title = 'Source version ' + citation.version;
+            sources.appendChild(line);
+          }
+          (inputDetails || row).appendChild(sources);
         }
         list.appendChild(row);
       }
@@ -11885,12 +12150,12 @@ ${WEBVIEW_TRANSCRIPT_RENDERER_SOURCE}
         const partialFacts = item.completionState === 'partial'
           ? [item.stopped ? 'Stopped' : 'Partial', item.evidenceOutcome ? delegationStatusLabel(item.evidenceOutcome) : '', item.coordinatorDisposition ? coordinatorDispositionLabel(item.coordinatorDisposition) : ''].filter(Boolean)
           : [];
-        let statusText = item.taskState?.kind === 'context-gap' ? 'Context gap · ' + item.taskState.reason
+        let statusText = item.evidenceHeadline?.text || (item.taskState?.kind === 'context-gap' ? 'Context gap · ' + item.taskState.reason
           : item.coordinatorDisposition === 'needs-rework' && item.reworkReplyAt ? 'Rework reply awaiting PM review'
           : partialFacts.length ? partialFacts.join(' · ')
           : item.status === 'working' ? delegationLiveStatus(item)
           : interruptionStatusLabel(item) || (item.coordinatorDisposition ? coordinatorDispositionLabel(item.coordinatorDisposition)
-          : delegationStatusLabel(item.status));
+          : delegationStatusLabel(item.status)));
         // An attempt the host retried is kept in the card and counted in no total; say which one it is.
         if (item.historical === 'retried') statusText += ' · retried by the host';
         const taskText = item.taskState?.kind === 'context-gap'
@@ -11909,7 +12174,10 @@ ${WEBVIEW_TRANSCRIPT_RENDERER_SOURCE}
           : item.scopeMode === 'fixed-session-permissions'
             ? 'Fixed session permissions used (not task-level isolation)'
             : '';
-        return { statusText, taskText, scopeText };
+        // Recovery may already have a more specific delivery or execution state for this attempt.
+        const evidenceBesideAttempt = !!(item.evidenceHeadline && item.attemptCard
+          && (item.attemptCard.hover || (item.attemptCard.files?.length && item.evidencePresentation?.output && !item.evidencePresentation.review)));
+        return { statusText, taskText, scopeText, evidenceBesideAttempt };
     }
 
     // Which outcome cards the person has opened. Kept by card id, so a card that is replaced because its facts
@@ -11917,7 +12185,7 @@ ${WEBVIEW_TRANSCRIPT_RENDERER_SOURCE}
     const expandedJobOutcomes = new Set();
 
     function jobOutcomeTone(tone) {
-      return tone === 'positive' || tone === 'caution' || tone === 'negative' ? tone : 'neutral';
+      return tone === 'positive' || tone === 'caution' || tone === 'negative' || tone === 'info' || tone === 'purple' ? tone : 'neutral';
     }
 
     // The card renders the host's view and nothing else: every word, state and action comes in that value.
@@ -12076,7 +12344,7 @@ ${WEBVIEW_TRANSCRIPT_RENDERER_SOURCE}
           if (localInstant) {
             value.dataset.localClock = '';
             value.title = String(row.value || '') + ' (UTC)';
-          }
+          } else if (row.title) value.title = row.title;
           rows.append(name, value);
         }
         block.appendChild(rows);
@@ -12303,7 +12571,87 @@ ${WEBVIEW_TRANSCRIPT_RENDERER_SOURCE}
       return node;
     }
 
+    function renderMarkdownDocumentTool(tool) {
+      const node = document.createElement('div');
+      const card = tool.documentCard;
+      node.className = 'tool-card edit expanded' + (tool.ok === false ? ' failed' : '');
+      const head = document.createElement('div');
+      head.className = 'tool-head';
+      const title = document.createElement('strong');
+      title.className = 'tool-title-text';
+      const body = document.createElement('div');
+      body.className = 'tool-body';
+      if (tool.documentUnavailable) {
+        title.textContent = 'File unavailable';
+        body.textContent = 'The saved file is no longer at that location.';
+      } else if (tool.documentFormatting) {
+        title.textContent = 'Creating document';
+        body.textContent = 'Formatting text for ' + (tool.documentFormatting === 'docx' ? 'Word.' : 'PDF.');
+      } else if (card.state === 'draft') {
+        title.textContent = 'Draft part saved';
+        body.textContent = 'The document will be created when the final part is ready.';
+      } else if (card.state === 'saved') {
+        const word = card.receipt.format === 'docx';
+        title.textContent = word ? 'Word document saved' : 'PDF saved';
+        const file = document.createElement('div');
+        file.textContent = tool.documentFilename;
+        body.append(file);
+        if (word) {
+          const detail = document.createElement('div');
+          detail.textContent = 'Open it in Word to check the page layout.';
+          body.append(detail);
+        }
+        if (tool.canOpenFile) {
+          const actions = document.createElement('div');
+          actions.className = 'tool-receipt-actions';
+          const open = document.createElement('button');
+          open.type = 'button';
+          open.className = 'tool-open-file';
+          open.textContent = 'Open file';
+          open.addEventListener('click', () => vscode.postMessage({ command: 'openToolFile', agentId: state.selectedAgentId, toolId: tool.id }));
+          actions.append(open);
+          body.append(actions);
+        }
+      } else {
+        title.textContent = 'Document not created';
+        if (card.state === 'invalid') {
+          body.textContent = "The agent's document used formatting that cannot be converted. It can fix it and try again.";
+          const summary = document.createElement('button');
+          summary.type = 'button';
+          summary.textContent = 'Show details';
+          summary.title = 'Show the lines that need to change.';
+          summary.setAttribute('aria-expanded', 'false');
+          const list = document.createElement('ul');
+          list.hidden = true;
+          summary.addEventListener('click', () => {
+            list.hidden = !list.hidden;
+            summary.setAttribute('aria-expanded', String(!list.hidden));
+            summary.textContent = list.hidden ? 'Show details' : 'Hide details';
+          });
+          for (const line of card.lines) {
+            const row = document.createElement('li');
+            row.textContent = line;
+            list.append(row);
+          }
+          body.append(summary, list);
+        } else if (card.state === 'body') {
+          body.textContent = 'Use Markdown for an ordinary report, or use structured blocks for this document.';
+        } else {
+          body.textContent = tool.detail || tool.summary;
+          if (card.draftKept) {
+            const kept = document.createElement('div');
+            kept.textContent = 'The original draft is available.';
+            body.append(kept);
+          }
+        }
+      }
+      head.append(title);
+      node.append(head, body);
+      return node;
+    }
+
     function renderTool(tool) {
+      if (tool.documentFormatting || tool.documentCard) return renderMarkdownDocumentTool(tool);
       const node = document.createElement('div');
       const failureKind = tool.ok === false ? (tool.failureKind || 'error') : undefined;
       const blocked = failureKind === 'blocked';
@@ -14421,7 +14769,9 @@ function approvalSummary(approval: ApprovalRequest): string {
 }
 
 /** Resolve only a path captured by the host in a read_file tool receipt. Webviews never provide paths. */
-export function readFilePathFromActivity(tool: Pick<ChatToolActivity, 'name' | 'input'>): string | undefined {
+export function readFilePathFromActivity(tool: Pick<ChatToolActivity, 'name' | 'input' | 'documentCard' | 'outcome'>): string | undefined {
+  if (isDocumentToolCardName(tool.name) && tool.outcome?.observedBy === 'host' && tool.outcome.status === 'success'
+    && tool.documentCard?.state === 'saved') return tool.documentCard.receipt.openPath;
   if (tool.name !== 'read_file' || typeof tool.input !== 'string') {
     return undefined;
   }
@@ -14450,6 +14800,8 @@ export function splitTruncatedDetail(detail: string | undefined): { preview: str
 function toolActivityFromEvent(event: ChatToolEvent, turnEpoch: number): ChatToolActivity {
   const input = event.phase === 'use' ? event.input : undefined;
   const base = summarizeToolUse(event.name, input);
+  const markdown = isDocumentToolCardName(event.name) && hasMarkdownDocumentBody(input);
+  const format = markdown ? (input as { format?: unknown }).format : undefined;
   const card: ChatToolActivity = {
     kind: 'tool',
     id: `tool-${Date.now()}-${Math.random().toString(36).slice(2)}`,
@@ -14460,7 +14812,7 @@ function toolActivityFromEvent(event: ChatToolEvent, turnEpoch: number): ChatToo
     title: base.title,
     summary: base.summary,
     category: base.category,
-    input: formatToolInput(input),
+    ...(markdown ? { documentFormatting: format === 'docx' || format === 'pdf' ? format : undefined } : { input: formatToolInput(input) }),
     callId: event.callId,
     turnEpoch,
   };
@@ -14469,6 +14821,8 @@ function toolActivityFromEvent(event: ChatToolEvent, turnEpoch: number): ChatToo
 
 /** A card's result: its typed outcome and its bounded payloads. */
 function withToolResult(card: ChatToolActivity, event: Extract<ChatToolEvent, { phase: 'result' }>): ChatToolActivity {
+  const documentCard = isDocumentToolCardName(event.name) && event.outcome.observedBy === 'host'
+    ? markdownDocumentCard(event.documentWrite) : undefined;
   return {
     ...card,
     phase: 'result',
@@ -14476,6 +14830,8 @@ function withToolResult(card: ChatToolActivity, event: Extract<ChatToolEvent, { 
     summary: event.summary ?? card.summary,
     outcome: event.outcome,
     detail: event.detail,
+    documentFormatting: undefined,
+    ...(documentCard ? { documentCard } : {}),
     ...(event.retainedOutput !== undefined ? { retainedOutput: event.retainedOutput } : {}),
     diff: event.diff,
     ...(humanWaitOf(event.humanWaitMs) ? { humanWaitMs: humanWaitOf(event.humanWaitMs) } : {}),
@@ -14868,6 +15224,8 @@ export function delegationRenderKey(summary: DelegationProgressSummary): string 
     item.id,
     item.status,
     item.completionState ?? '',
+    JSON.stringify(item.documentReads ?? null),
+    JSON.stringify([item.evidenceHeadline, item.inputHeadline, item.evidencePresentation]),
     item.activity ?? '',
     item.phase ?? '',
     item.scope ?? '',

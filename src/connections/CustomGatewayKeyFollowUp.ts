@@ -17,8 +17,10 @@ export interface CustomGatewayKeyFollowUpDeps {
   store: Pick<CustomGatewayProfileStore, 'withCurrentKeyGeneration'>;
   /** The coefficient question. Asked outside any lease: a person may take as long as they like. */
   ask(connectionId: string): Promise<{ ownerId: string; multiplier: number } | undefined>;
-  /** The settings write (the whole map read, change and awaited update). Runs under the lease. */
-  write(ownerId: string, multiplier: number): Promise<void>;
+  /** The settings write runs under the lease and reports whether the coefficient returned to list price. */
+  write(ownerId: string, multiplier: number): Promise<boolean>;
+  /** Report an applied reset after the lease is released. */
+  onPriceReset(): void;
   onCredentialChanged(secretName: string, connectionId: string): Promise<void>;
   /** Shown after the lease is released, never inside it. */
   notice(message: string): void;
@@ -40,10 +42,15 @@ export function customGatewayKeyFollowUpInput(
       try {
         const answer = await deps.ask(connectionId);
         if (!answer) return;
-        const outcome = await deps.store.withCurrentKeyGeneration(identity, () => deps.write(answer.ownerId, answer.multiplier));
+        let reset = false;
+        const outcome = await deps.store.withCurrentKeyGeneration(identity, async () => {
+          reset = await deps.write(answer.ownerId, answer.multiplier);
+        });
         if (outcome === 'superseded') {
           superseded = true;
           deps.notice(SUPERSEDED_COEFFICIENT_NOTICE);
+        } else if (reset) {
+          deps.onPriceReset();
         }
       } catch {
         // A lock timeout or lost ownership: the key is saved, the coefficient may not be.

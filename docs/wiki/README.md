@@ -1,6 +1,6 @@
 # UnodeAi Wiki · AI teams for office work and coding
 
-Version covered: UnodeAi 1.0.2
+Version covered: UnodeAi 1.0.3
 
 Use UnodeAi to analyze Excel and CSV files, draft and review Word documents, prepare PDF reports, and build PowerPoint decks with editable charts. Choose one agent for a small task or have a project manager coordinate a team for finance, marketing, sales, procurement, contracts and compliance, or business operations. For coding, agents can fix bugs, build features and run your project’s tests, with a second agent reviewing the diff.
 
@@ -1120,7 +1120,7 @@ were not fully observed stay explicitly unavailable.
 access, its activity reads **Waiting on your approval** rather than **Stalled**. This holds on Claude, Codex, and
 OpenAI-compatible routes. The waiting state closes when the approval surface resolves.
 
-**Cost estimates for your key.** New and replacement keys start at list price. To enter a discount, go to **Settings > Spend > Price coefficients** and choose **Edit…**. A coefficient of `0.33` means a third of list price. `1` means list price and `0` means free. If you leave the coefficient unset, UnodeAi can use the gateway’s rate for the key’s group. Use `unode.priceGroup` to name the group. If several groups are available and no group is set for the key, UnodeAi shows list price.
+**Cost estimates for your key.** New and replacement keys start at list price. A notice appears when saving a key resets a previously different coefficient. To enter a discount, go to **Settings > Spend > Price coefficients** and choose **Edit…**. A coefficient of `0.33` means a third of list price. `1` means list price and `0` means free. If you leave the coefficient unset, UnodeAi can use the gateway’s rate for the key’s group. Use `unode.priceGroup` to name the group. If several groups are available and no group is set for the key, UnodeAi shows list price.
 
 **Temporary task scope.** A coordinator can narrow a teammate's folder access for one assignment when the route supports it. Claude CLI and Codex CLI members use fixed-session permissions and cannot enforce a per-turn folder scope. The dispatch description and roster identify members by their current task-scope capability. Leave `contract.effects.write_scope` out only if a per-turn boundary is not required; otherwise select a member with task scope: per-turn (OpenAI-compatible). A scoped dispatch to an unsupported member is refused, not silently narrowed, substituted or stripped. Existing permissions and Folder Access still apply; mentioning paths in the objective grants nothing. The narrowed scope is intersected with the agent's configured Folder Access, so it can only be narrower, never wider. A read-only assignment also removes write and shell tools. The delegation card shows the temporary scope while it is active, and marks it as ended afterwards. This way, an agent that can normally write can be sent on a read-only audit without changing its saved configuration. A request inside the saved Folder Access but outside that assignment gets a bounded task-scope refusal. The agent may then continue with a granted action or report the gap. A request outside the saved Folder Access is still terminal. **The boundary has not relaxed:** no refused path is newly readable or writable. A real path escape still ends the turn. A command-line heuristic for out-of-root paths still blocks execution, but it lets the turn continue. An expired, unsupported, or unforwarded temporary asset stays unavailable, but useful work does not end.
 
@@ -1163,7 +1163,7 @@ Choose an audio model on a configured OpenAI-compatible connection in **Agent Bu
   `fetch_url` result gives the agent a temporary reference to use with `transcribe_audio`. From a video, only
   the audio track is sent. To share a video frame, attach a still image.
 
-## Known issues retained in 0.9.82 (scheduled for later releases)
+## Known issues recorded in 0.9.82
 
 Each one fails safe. Nothing runs, is sent, or is written unless you approved it.
 

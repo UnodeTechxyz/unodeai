@@ -41,6 +41,7 @@ import {
 } from './AgentBackend';
 import { WorkspaceTools, CommandApprover, CheckpointRecorder, WriteApprover, MemoryWriter, ToolSpec } from './WorkspaceTools';
 import { imageActivityInput } from '../image/ImageTools';
+import { workspaceToolWorkCategory, type HostWorkCategory } from './HostToolNames';
 import { publicSearchActivityInput, WEB_SEARCH_TOOL } from './PublicSearchTool';
 import type { CommandExecutionProvider } from './CommandExecution';
 import { ToolProtocol, type ParsedToolCall } from './toolProtocol/ToolProtocol';
@@ -61,6 +62,7 @@ import { looksMutatingShellCommand } from './shellCommandEffects';
 import { unverifiedChangesWarning } from './completionNudges';
 import { resolveExecutionHooks, type ExecutionHooksSource } from './ExecutionHooks';
 import type { VerificationPlan } from './VerificationPlan';
+import { READ_TASK_DOCUMENT } from './TaskDocumentRead';
 import { formatTaskAttemptCard } from './TaskContract';
 import { MCPHub, McpServerGrants, resolveMcpServerGrants } from '../mcp/MCPHub';
 import { estimateTokens, estimateTokensUpper, TokenCounter } from './TokenCounter';
@@ -382,6 +384,7 @@ interface RoutedToolResult {
   /** 0.8.50: the REAL tool name actually run after alias resolution (e.g. a model's `Bash` → `run_command`).
    *  The caller must use this — not the model's raw name — for verification bookkeeping. */
   effectiveName?: string;
+  hostWorkCategory?: HostWorkCategory;
   /** v0.9.89 F7-21: host-only background-command progress token. Never from, or shown to, the model. */
   progressToken?: string;
   /** v0.9.90: the exit code the host observed, for the compaction record. Never parsed from output. */
@@ -1740,7 +1743,7 @@ export class OpenAICompatBackend implements AgentBackend {
   private turnToolSpecs(): ReturnType<typeof stableToolSpecs> {
     const workspaceToolSpecs = this.tools.specs();
     return stableToolSpecs([
-      ...workspaceToolSpecs,
+      ...workspaceToolSpecs.filter(spec => !this.team || spec.function.name !== READ_TASK_DOCUMENT),
       ...(!this.team && workspaceToolSpecs.some((spec) => spec.function.name === 'read_file')
         ? [publishContentReceiptSpec()]
         : []),
@@ -1813,7 +1816,8 @@ export class OpenAICompatBackend implements AgentBackend {
     this.activeTurnEvidence = { hadToolActions: false, changedFiles: new Set<string>() };
     this.activeVerificationPlan = attachments?.verificationPlan;
     const localPdfReceipts = await this.tools.importUserAttachedPdfs(attachments?.userAttachments);
-    const receiptOnlyInstruction = localPdfReceipts ? `${instruction}\n\n${localPdfReceipts}` : instruction;
+    const documents = this.tools.describeTaskDocumentRoute(!this.team && this.tools.offersTaskDocumentRead() ? READ_TASK_DOCUMENT : undefined);
+    const receiptOnlyInstruction = [instruction, localPdfReceipts, documents].filter(Boolean).join('\n\n');
     const toolSpecs = this.turnToolSpecs();
     const attachedImages = splitUserAttachments(attachments?.userAttachments).images.length > 0;
     const responses = this.responsesTurnShape(model, toolSpecs.length > 0, attachedImages);
@@ -2477,6 +2481,7 @@ export class OpenAICompatBackend implements AgentBackend {
           callId,
           name: call.name,
           outcome: result.fact,
+          ...(result.hostWorkCategory ? { hostWorkCategory: result.hostWorkCategory } : {}),
           summary: result.summary,
           detail: result.detail,
           ...(result.retainedOutput !== undefined ? { retainedOutput: result.retainedOutput } : {}),
@@ -2717,7 +2722,7 @@ export class OpenAICompatBackend implements AgentBackend {
         attributedAttempts: this.turnAttributedResponses,
       },
       context,
-      delegationEvidence: this.finishTurnEvidence(),
+      delegationEvidence: this.finishTurnEvidence(finalText),
       workflowBranchLabel: this.tools.takeWorkflowBranchLabel(attachments?.workflowDispatch?.dispatchId),
       ...(publishedReply && finalText.startsWith(publishedReply.text) ? { verbatim: publishedReply.verbatim } : {}),
       unresolvedReason: timedOutBlockingDelegationThisTurn ? 'delegation-timeout' : undefined,
@@ -2902,6 +2907,7 @@ export class OpenAICompatBackend implements AgentBackend {
       return { ...summary, output, ok: false, effectiveName: name };
     }
     let outcome: ToolOutcome;
+    let hostWorkCategory: HostWorkCategory | undefined;
     /** Set only by a receipt read: the output without the lines the host added for the model. */
     let cardOutput: string | undefined;
     let diff: string | undefined;
@@ -2985,6 +2991,7 @@ export class OpenAICompatBackend implements AgentBackend {
     } else if (isReadImageAssetCall(name, args)) {
       // v0.9.111: read_image({asset_id}) and send_image_asset_to_model are one implementation and one delivery here.
       outcome = await this.routeImageAssetToModel(args.asset_id);
+      if (outcome.source === 'host' && outcome.status === 'success') hostWorkCategory = workspaceToolWorkCategory(name);
     } else if (this.mcp?.hub.hasTool(name)) {
       outcome = await this.mcp.hub.executeTool(
         name,
@@ -3016,7 +3023,7 @@ export class OpenAICompatBackend implements AgentBackend {
     } else if (this.tools.canRoute(name)) {
       // A read becomes a content receipt (v0.9.88 §5.5). The host is the transport here, so the receipt is
       // delivered when registered, provided the result fits the host's own bound on model input.
-      const receiptRead = name === 'read_file'
+      const receiptRead = name === 'read_file' && !this.tools.taskDocumentFallback(args)
         ? await runContentReceiptRead(this.tools, args, {
           unit: 'chars',
           limit: MODEL_TOOL_RESULT_MAX_CHARS,
@@ -3029,6 +3036,7 @@ export class OpenAICompatBackend implements AgentBackend {
       // v0.9.94: a stopped turn cancels a search that is still walking; the search then reports partial coverage.
       const execution = receiptRead?.result
         ?? await this.tools.run(name, args, { signal: this.managedToolAbortController?.signal, workflowBranchSelector });
+      if (execution.source === 'host' && execution.status === 'success') hostWorkCategory = workspaceToolWorkCategory(name);
       outcome = receiptRead ? { ...execution, output: receiptRead.text } : execution;
       cardOutput = receiptRead?.displayText;
       // v0.9.99: the provenance located in the output the model receives; a receipt read moved it past its line.
@@ -3112,6 +3120,7 @@ export class OpenAICompatBackend implements AgentBackend {
       writtenPath,
       ...(observedRead ? { read: observedRead } : {}),
       effectiveName: name,
+      ...(hostWorkCategory ? { hostWorkCategory } : {}),
       ...(outcome.source === 'host' && outcome.documentWrite ? { documentWrite: outcome.documentWrite } : {}),
       ...(outcome.source === 'host' && outcome.presentationWrite ? { presentationWrite: outcome.presentationWrite } : {}),
       ...(outcome.source === 'host' && outcome.status !== 'refused' && outcome.progressToken ? { progressToken: outcome.progressToken } : {}),
@@ -3179,12 +3188,12 @@ export class OpenAICompatBackend implements AgentBackend {
   }
 
   /** Freeze framework observations before SessionManager republishes a delegated result. */
-  private finishTurnEvidence(): DelegationTurnEvidence {
+  private finishTurnEvidence(reply = ''): DelegationTurnEvidence {
     const evidence = this.activeTurnEvidence ?? { hadToolActions: false, changedFiles: new Set<string>() };
     this.activeTurnEvidence = undefined;
     const plan = this.activeVerificationPlan;
     this.activeVerificationPlan = undefined;
-    const taskEvidence = this.tools.taskAttemptEvidence();
+    const taskEvidence = this.tools.taskAttemptEvidence(reply);
     this.team?.finishCoordinatorAttempt?.('settled');
     return {
       hadToolActions: evidence.hadToolActions,
@@ -4970,6 +4979,9 @@ export class OpenAICompatBackend implements AgentBackend {
    */
   private observeWorkbookRequest(wire: string, evidence: 'unknown' | 'payload-submitted'): void {
     for (const text of workbookRequestTexts(wire)) this.tools.observeWorkbookDelivery(text, 'http', evidence);
+    if (evidence === 'payload-submitted') {
+      for (const text of workbookRequestTexts(wire, true)) this.tools.observeTaskDocumentDelivery(text);
+    }
   }
 
   private async requestWithRetry(url: string, body: string, requestBody?: Record<string, unknown>,
