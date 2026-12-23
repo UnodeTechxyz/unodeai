@@ -48,6 +48,7 @@ export interface AttemptCard {
   hover?: string;
   canContinue?: true;
   canRetry?: true;
+  canAskPm?: true;
   replacementHandle?: string;
 }
 
@@ -91,6 +92,28 @@ export function attemptCard(fact: {
   const open = attempt?.state === 'active' || (!attempt && status === 'working');
   if (open && fact.execution === 'queued') return { title: 'Queued', lines: [`${role} will start when ready.`], evidence };
   if (open && status === 'working' && fact.execution !== 'stop-unconfirmed') return { title: 'In progress', lines: [`${role} is working.`], evidence };
+  if (fact.execution !== 'stop-unconfirmed' && (attempt?.interruption?.notStarted
+    || (status === 'cancelled' && attempt?.pmPending === 'queued') || status === 'not-started')) {
+    return { title: 'Did not start', lines: ['This task did not start.'], evidence };
+  }
+  const interrupted = attempt?.state === 'interrupted' ? attempt.interruption : undefined;
+  if (interrupted) {
+    const work = interrupted.work;
+    const changedFiles = work?.changedFiles ?? [];
+    const stoppedUnconfirmed = fact.execution === 'stop-unconfirmed' || (work?.execution === 'unconfirmed' && fact.execution !== 'stopped');
+    const observedEnd = work?.execution === 'observed-end' || fact.execution === 'stopped';
+    const title = stoppedUnconfirmed ? 'Stop not confirmed'
+      : observedEnd ? 'Task ended without a result.' : 'Task execution is unconfirmed.';
+    const lines = [changedFiles.length ? 'Check the recorded file changes before asking the PM to finish.'
+      : 'No changes were recorded. The task may still have changed files.'];
+    if (stoppedUnconfirmed) lines.unshift('The old process may still be running. Check its status before retrying.');
+    const files = changedFiles.map(path => {
+      const reference = fact.fileReference?.(path);
+      return { text: path, ...(reference ? { reference } : {}) };
+    });
+    return { title, lines, evidence, files, canAskPm: true,
+      hover: 'The host lists changes it observed during this task. Other changes may exist.' };
+  }
   const required = attemptOutputFiles(attempt);
   const delivered = required.filter(output => output.delivered);
   const files = required.map(output => {
@@ -107,9 +130,6 @@ export function attemptCard(fact: {
     lines = ['The old process may still be running. Check its status before retrying.'];
   } else if (status === 'cancelled' || attempt?.state === 'cancelled') {
     title = 'Task stopped';
-    lines = [];
-  } else if (status === 'not-started') {
-    title = 'Did not start';
     lines = [];
   } else if (delivered.length > 0 && delivered.length < required.length) {
     title = 'Partially delivered';

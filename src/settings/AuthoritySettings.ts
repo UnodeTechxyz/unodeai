@@ -16,6 +16,10 @@ import { parseMediaModel, restoreTranscriptionModel, transcriptionModelBinding, 
 
 export { AUTHORITY_SETTING_KEYS, type AuthoritySettingKey } from './AuthoritySettingKeys';
 import { AUTHORITY_SETTING_KEYS, type AuthoritySettingKey } from './AuthoritySettingKeys';
+/** The caller supplies host-owned project state, which repository settings cannot override. */
+export function codexReviewEnabled(value: unknown): boolean {
+  return value === undefined || value === true;
+}
 const AUTHORITY_SETTINGS = new Set<string>(AUTHORITY_SETTING_KEYS);
 
 export interface InspectedSetting<T> {

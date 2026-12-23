@@ -235,6 +235,7 @@ export function chatScreen(provider: { resolveWebviewView(view: unknown, ...rest
       const lines = page!.elements.get('pmLiveLines') as any;
       // Preserve the existing wording/action assertions while checking the display-only controls separately.
       return !node || node.hidden ? [] : (lines?.children ?? []).map((row: any) => {
+        if (row.dataset.kind === 'reminder-group') return text(row);
         expect(row.children.at(-1)?.textContent).toBe('⧉');
         expect(row.children.at(-2)?.textContent).toBe('Dismiss');
         return row.children.slice(0, -2).map(text).join(' ');

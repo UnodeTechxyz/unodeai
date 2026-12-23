@@ -33,6 +33,15 @@ export const HOST_TEAM_TOOL_NAMES = ['list_agents', 'dispatch_task', 'continue_t
   'assign_task_async', 'await_tasks', 'record_task_disposition', 'close_assignment', 'delegation_metrics',
   'broadcast', 'run_checks'] as const;
 
+/** Text reads with independently enforced access. A Claude launch must also register the actual guarded handler. */
+export const CLAUDE_HOSTED_FILE_READS: ReadonlySet<string> = new Set([
+  'read_file', 'list_dir', 'search_files', 'read_task_document', 'read_workbook', 'inspect_office',
+  'read_extracted_content', 'search_extracted_content', 'read_conversation_log', 'search_conversation_log',
+  'inspect_task_status',
+]);
+
+export const CLAUDE_HOSTED_TEAM_READS: ReadonlySet<string> = new Set(['list_agents', 'inspect_task_status']);
+
 /** Categories for the workspace router. Integrations and coordination tools have no category. */
 export type HostWorkCategory = 'read' | 'search' | 'write' | 'command';
 const HOST_WORK_CATEGORIES: Partial<Record<(typeof HOST_WORKSPACE_TOOL_NAMES)[number], HostWorkCategory>> = {

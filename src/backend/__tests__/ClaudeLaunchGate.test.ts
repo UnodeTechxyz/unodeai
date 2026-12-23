@@ -1,76 +1,226 @@
-import { spawn } from 'node:child_process';
+import { harness, stops, roots, fixtureSession, copiedError, fixtureId, fixtureTool, permission, fixtureMeta, fixtureUse, fixtureResult, fixtureLaunch, fixtureResponse, noStop, feed, type Harness } from './ClaudeLaunchGateFixture';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { afterEach, expect, it, vi } from 'vitest';
-import { ClaudeHeadlessBackend, claudeRejectedBeforeExecution, type ClaudeHeadlessBackendDeps } from '../ClaudeHeadlessBackend';
-import type { AgentConfig } from '../../types';
-import type { BackendEvent } from '../AgentBackend';
-import { createLocalMcpServer, type LocalJsonEndpoint, type LocalMcpServer } from '../../mcp/LocalMcpServer';
+import { expect, it, vi } from 'vitest';
+import { ClaudeHeadlessBackend, claudeRejectedBeforeExecution } from '../ClaudeHeadlessBackend';
+import { TeamMcpBridge } from '../../mcp/TeamMcpBridge';
+import { createLocalMcpServer } from '../../mcp/LocalMcpServer';
+import { TeamTools } from '../TeamTools';
+import { CommandPolicy } from '../CommandPolicy';
+import { MessageBus } from '../../bus/MessageBus';
 
-const roots: string[] = [];
-const stops: Array<() => Promise<unknown>> = [];
-afterEach(async () => {
-  for (const stop of stops.splice(0)) await stop();
-  // Windows can hold a stopped child's working folder for a moment. A child that still runs fails after the retries.
-  for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+it('projects the real wrapper outcomes from the offline native and MCP fixture', async () => {
+  const mcp = createLocalMcpServer();
+  const handler = vi.fn(async () => 'fixture success');
+  mcp.addLocalTool({ name: 'read_fixture', description: 'A synthetic local result', inputSchema: { type: 'object' }, handler });
+  await mcp.start();
+  stops.push(() => mcp.stop());
+  const cases: Array<{ id: string; name: string; input: Record<string, unknown>; mode: string; content?: string }> =
+    ['Read', 'mcp__fixture__read_fixture'].flatMap((name, group) =>
+    ['silent', 'ack', 'connection', 'deny', 'allow'].map(mode => ({
+      id: `toolu_${group}_${['silent', 'ack', 'connection'].includes(mode) ? 'failure_' : ''}${mode}`,
+      name: group === 0 && mode === 'deny' ? 'WebSearch' : name, input: { fixtureMode: mode }, mode,
+    })));
+  for (const mode of ['shell-ok', 'shell-error']) {
+    cases.push({ id: `toolu_${mode}`, name: 'Bash', input: { command: 'echo fixture' }, mode, content: copiedError });
+  }
+  let ackWritten: number | undefined;
+  const h = harness('contract', { commandPermission: { policy: new CommandPolicy('all') },
+    requestToolApproval: async request => ({
+      allow: request.input.fixtureMode === 'allow', note: 'Fixture approval declined.',
+    }),
+  }, { sessionId: fixtureSession, cases, mcp: { url: `http://127.0.0.1:${mcp.port}/mcp`, token: mcp.token } }, {
+    tools: ['read', 'write', 'execute'],
+    intercept: async (body, response) => {
+      const id = String(body.tool_use_id);
+      if (id.endsWith('connection')) response.destroy();
+      if (id.endsWith('ack')) {
+        const timer = setTimeout(() => {
+          ackWritten = Date.now();
+          response.writeHead(200);
+          response.write('{"type":"ack"}\n');
+        }, 1_500);
+        response.once('close', () => clearTimeout(timer));
+      }
+    },
+  });
+  await h.start();
+  h.backend.sendUserTurn('fixture');
+  await vi.waitFor(() => expect(h.events).toContainEqual(expect.objectContaining({ kind: 'assistant', text: 'The turn continued.' })), { timeout: 16_000 });
+  expect(ackWritten).toBeDefined();
+  const records = h.log().split(/\r?\n/).filter(line => line.startsWith('{')).map(line => JSON.parse(line));
+  const tools = h.events.filter(event => event.kind === 'tool_result');
+  expect(tools.map(event => event.name)).toEqual(cases.map(entry => entry.name));
+  for (const [index, entry] of cases.entries()) {
+    const record = records.find(item => item.id === entry.id);
+    const result = tools[index];
+    if (entry.id.includes('_failure_')) {
+      expect(record.exit).toBe(2);
+      expect(record.permission).toEqual({ decision: 'reject', source: 'hook', reason_type: 'hook',
+        hook_framing: { lead: `PreToolUse:${entry.name} hook error: ` } });
+      const stage = { silent: 'gate-silent', ack: 'heartbeat-lost', connection: 'connection-failed' }[entry.mode];
+      expect(record.stderr).toContain(stage);
+      if (entry.mode !== 'connection') {
+        const seconds = Number(/after (\d+\.\d) s/.exec(record.stderr)?.[1]);
+        expect(seconds).toBeGreaterThanOrEqual(entry.mode === 'ack' ? 11.4 : 9.9);
+        expect(result.detail).toContain(stage);
+      } else expect(result.detail).toContain('The call did not run. You can try it again if it is still needed and permitted.');
+      expect(result.outcome).toEqual({ status: 'refused', observedBy: 'host', reason: 'tool-check' });
+    } else if (entry.mode === 'deny') {
+      expect(record).toMatchObject({ exit: 0, permission: { decision: 'reject', source: 'hook', reason_type: 'hook' } });
+      expect(record.permission.hook_framing).toBeUndefined();
+      expect(result.outcome).toMatchObject({ status: 'refused', observedBy: 'host',
+        reason: entry.name === 'WebSearch' ? 'capability' : 'consent' });
+      expect(result.detail).toMatch(/host policy gate is not configured|Fixture approval declined/);
+    } else {
+      expect(record).toMatchObject({ exit: 0, permission: { decision: 'accept', source: 'hook', reason_type: 'hook' } });
+      expect(result.outcome.status).toBe(entry.mode === 'shell-error' ? 'failed' : 'success');
+      if (entry.name === 'Bash') expect(result.detail).toBe(copiedError);
+    }
+  }
+  expect(handler).toHaveBeenCalledOnce();
+  expect(h.log().split(/\r?\n/).filter(line => line.startsWith('native-handler:')).sort())
+    .toEqual(['native-handler:toolu_0_allow', 'native-handler:toolu_shell-error', 'native-handler:toolu_shell-ok']);
+  noStop(h);
+}, 22_000);
+
+it.each([
+  ['wrong tool-use id', fixtureMeta(permission(fixtureTool), 'toolu_sibling')],
+  ['wrong framing', fixtureMeta(permission('Read'))],
+  ['wrong source', fixtureMeta({ ...permission(fixtureTool), source: 'config' })],
+  ['ambiguous metadata', [...fixtureMeta(), ...fixtureMeta()]],
+])('stops on a purported rejection with %s', async (_name, meta) => {
+  const h = await fixtureLaunch();
+  fixtureUse(h);
+  fixtureResult(h, { meta, content: copiedError });
+  await vi.waitFor(() => expect(h.terminate).toHaveBeenCalledOnce());
+  expect(h.events).not.toContainEqual(expect.objectContaining({ outcome: { status: 'refused', observedBy: 'host', reason: 'tool-check' } }));
 });
-function harness(mode: string, overrides: Partial<ClaudeHeadlessBackendDeps> = {}, extra: Record<string, unknown> = {}) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'unode-launch-'));
-  roots.push(root);
-  const cwd = path.join(root, "space $ ` % '");
-  fs.mkdirSync(cwd);
-  const log = path.join(root, 'log.txt');
-  const control = path.join(root, 'control.json');
-  fs.writeFileSync(control, JSON.stringify({ mode, log, ...extra }));
-  const events: BackendEvent[] = [];
-  const terminate = vi.fn(async (proc: import('node:child_process').ChildProcess) => {
-    if (proc.exitCode !== null || proc.signalCode !== null) return { status: 'already-stopped' as const };
-    const done = new Promise<void>(resolve => proc.once('exit', () => resolve()));
-    proc.kill();
-    await done;
-    return { status: 'confirmed-stopped' as const };
-  });
-  const routes: LocalJsonEndpoint[] = [];
-  const servers: LocalMcpServer[] = [];
-  const spawnFake = vi.fn((_cmd: string, args: readonly string[], options: import('node:child_process').SpawnOptions) =>
-    spawn(process.execPath, [path.join(__dirname, 'fakeClaudeLaunch.cjs'), control, ...args], { ...options, shell: false }));
-  const config: AgentConfig = { id: 'claude', name: 'Claude', role: 'developer', skill: '',
-    provider: { providerId: 'anthropic', apiKeySecretName: 'K' }, model: 'claude-sonnet-4-5', systemPrompt: 'Fixture',
-    autoApprove: true, allowedTools: ['read'], backend: 'claude', workingDirectory: cwd };
-  const backend = new ClaudeHeadlessBackend(config, undefined, undefined, {
-    spawn: spawnFake as never, toolGateTempRoot: root, terminateProcessTree: terminate,
-    resolveClaudeLaunch: async () => ({ executable: process.execPath, shell: false }),
-    toolGateServerFactory: () => {
-      const server = createLocalMcpServer();
-      servers.push(server);
-      const add = server.addJsonEndpoint.bind(server);
-      server.addJsonEndpoint = endpoint => { routes.push(endpoint); add(endpoint); };
-      return server;
-    }, ...overrides,
-  });
-  backend.onEvent(e => events.push(e));
-  stops.push(() => backend.stop(100));
-  return { root, cwd, backend, events, terminate, spawnFake, routes, servers,
-    proc: () => spawnFake.mock.results.at(-1)!.value,
-    setMode: (mode: string) => fs.writeFileSync(control, JSON.stringify({ mode, log })),
-    log: () => fs.existsSync(log) ? fs.readFileSync(log, 'utf8') : '',
-    start: () => backend.start({}, { pin: 'take' }),
-  };
-}
 
-type Harness = ReturnType<typeof harness>;
-const noStop = (h: Harness) => {
-  expect(h.terminate).not.toHaveBeenCalled();
-  expect(h.events.some(e => e.kind === 'runtime_notice' || e.kind === 'tool_coverage_gap' || e.kind === 'exit')).toBe(false);
-};
+it.each([
+  ['replayed tool result', { replay: true }],
+  ['stale session', { session: 'stale' }],
+])('rejects exact-looking proof on a %s', async (_name, options) => {
+  const h = await fixtureLaunch();
+  fixtureUse(h);
+  fixtureResult(h, { ...options, meta: fixtureMeta() });
+  await vi.waitFor(() => expect(h.terminate).toHaveBeenCalledOnce());
+});
+
+it.each([false, true])('stops on unjoined success or errored accept (is_error=%s)', async error => {
+  const h = await fixtureLaunch();
+  fixtureUse(h, error ? 'Bash' : fixtureTool);
+  fixtureResult(h, { error, ...(error ? { meta: fixtureMeta(permission('Bash', 'accept')) } : {}) });
+  await vi.waitFor(() => expect(h.terminate).toHaveBeenCalledOnce());
+});
+
+it('stops when a positive bridge admission contradicts exact-looking rejection', async () => {
+  const h = await fixtureLaunch();
+  fixtureUse(h);
+  const launch = (h.backend as any).gateLaunch;
+  launch.admissions.set(fixtureId, new Set([fixtureTool]));
+  fixtureResult(h, { meta: fixtureMeta() });
+  await vi.waitFor(() => expect(h.terminate).toHaveBeenCalledOnce());
+});
+
+it('keeps independent PM delegations on an enforcement Stop with unknown attribution', async () => {
+  const bus = new MessageBus();
+  stops.push(async () => bus.dispose());
+  const team = new TeamTools('pm', { list: () => [], resolve: () => undefined }, bus);
+  const interrupt = vi.spyOn(team, 'interruptPending');
+  const h = await fixtureLaunch({ teamMcpBridge: new TeamMcpBridge(team) });
+  fixtureUse(h);
+  fixtureResult(h, { error: false });
+  await vi.waitFor(() => {
+    expect(h.terminate).toHaveBeenCalledOnce();
+    expect(interrupt).not.toHaveBeenCalled();
+    expect(h.events).toContainEqual(expect.objectContaining({ kind: 'runtime_notice',
+      text: 'The PM stopped. Teammates can finish work already assigned.\nSend the PM a message to review saved results.' }));
+  });
+});
+
+it('starts no policy or callback contact on a dead socket', async () => {
+  const h = await fixtureLaunch({}, ['read', 'write']);
+  const decide = vi.spyOn(h.backend as any, 'handlePreToolUse');
+  const response = fixtureResponse();
+  response.socket.destroyed = true;
+  await h.routes[0].streamHandler!({ session_id: fixtureSession, tool_use_id: fixtureId, tool_name: fixtureTool, tool_input: {} }, response as never);
+  expect(decide).not.toHaveBeenCalled();
+  expect(response.write).not.toHaveBeenCalled();
+  expect((h.backend as any).gateLaunch.callbacks.has(fixtureId)).toBe(false);
+});
+
+it.each(['close first', 'result first'])('ends only the pending check and ignores a late remembered approval (%s)', async order => {
+  const remember = vi.fn();
+  let approve!: (decision: { allow: boolean; remember: boolean }) => void;
+  const requestToolApproval = vi.fn(() => new Promise<{ allow: boolean; remember: boolean }>(resolve => { approve = resolve; }));
+  const h = await fixtureLaunch({ requestToolApproval, toolAlwaysAllow: { has: () => false, remember } }, ['read', 'write']);
+  const staged = vi.spyOn(h.backend as any, 'stageGatePermission');
+  fixtureUse(h);
+  const response = fixtureResponse();
+  const pending = h.routes[0].streamHandler!({ session_id: fixtureSession, tool_use_id: fixtureId, tool_name: fixtureTool, tool_input: {} }, response as never);
+  await vi.waitFor(() => expect(requestToolApproval).toHaveBeenCalledOnce());
+  const close = () => { response.socket.destroyed = true; response.emit('close'); };
+  // Let the approval promise resolve before its consumer resumes, so the final liveness check is exercised.
+  approve({ allow: true, remember: true });
+  if (order === 'close first') {
+    queueMicrotask(close);
+    await pending;
+    fixtureResult(h, { meta: fixtureMeta() });
+  } else {
+    queueMicrotask(() => fixtureResult(h, { meta: fixtureMeta() }));
+    await pending;
+    close();
+  }
+  await (h.backend as any).eventChain;
+  expect(remember).not.toHaveBeenCalled();
+  expect(staged).not.toHaveBeenCalled();
+  expect(response.write).not.toHaveBeenCalledWith(expect.stringContaining('"allow":true'));
+  expect(h.events).toContainEqual(expect.objectContaining({ outcome: { status: 'refused', observedBy: 'host', reason: 'tool-check' } }));
+  noStop(h);
+});
+
+it.each(['start first', 'result first', 'completion only'])('projects authorized native background launch (%s)', async order => {
+  const h = await fixtureLaunch({}, ['read', 'write', 'execute']);
+  const input = { run_in_background: true };
+  fixtureUse(h, 'Bash', fixtureId, input);
+  expect(await h.routes[0].handler({ session_id: fixtureSession, tool_use_id: fixtureId, tool_name: 'Bash', tool_input: input }))
+    .toMatchObject({ allow: true });
+  const background = () => feed(h, { type: 'system', subtype: order === 'completion only' ? 'task_notification' : 'task_started',
+    session_id: fixtureSession, task_type: 'local_bash', is_backgrounded: true, task_id: 'fixture', tool_use_id: fixtureId });
+  if (order === 'start first') background();
+  fixtureResult(h, { error: false, meta: fixtureMeta(permission('Bash', 'accept')) });
+  if (order !== 'start first') background();
+  feed(h, { type: 'result', subtype: 'success', result: 'done', session_id: fixtureSession });
+  await (h.backend as any).eventChain;
+  const result = h.events.find(event => event.kind === 'tool_result');
+  if (order === 'completion only') expect(result?.outcome).not.toHaveProperty('commandStartedInBackground');
+  else expect(result).toMatchObject({ outcome: { commandStartedInBackground: true },
+    detail: 'The command started in the background. Check its status for the result.' });
+  noStop(h);
+});
+it('shows later assistant text live when a background result has no task_started', async () => {
+  const h = await fixtureLaunch({}, ['read', 'write', 'execute']);
+  const input = { run_in_background: true };
+  fixtureUse(h, 'Bash', fixtureId, input);
+  expect(await h.routes[0].handler({ session_id: fixtureSession, tool_use_id: fixtureId, tool_name: 'Bash', tool_input: input }))
+    .toMatchObject({ allow: true });
+  fixtureResult(h, { error: false, meta: fixtureMeta(permission('Bash', 'accept')) });
+  feed(h, { type: 'assistant', session_id: fixtureSession, message: { content: [{ type: 'text', text: 'Still working.' }] } });
+  await (h.backend as any).eventChain;
+  expect(h.events).toContainEqual(expect.objectContaining({ kind: 'assistant', text: 'Still working.' }));
+  expect(h.events.find(event => event.kind === 'tool_result')?.outcome).toMatchObject({ status: 'success' });
+  expect(h.events.find(event => event.kind === 'tool_result')?.outcome).not.toHaveProperty('commandStartedInBackground');
+  noStop(h);
+});
+
 async function accepted(h: Harness, detail = 'fixture', name = 'Read') {
   await vi.waitFor(() => expect(h.events).toContainEqual(expect.objectContaining({
     kind: 'tool_result', name, detail, outcome: expect.objectContaining({ status: 'success' }),
   })), { timeout: 10_000 });
   noStop(h);
 }
-const feed = (h: Harness, event: unknown) => h.proc().stdout!.emit('data', JSON.stringify(event) + '\n');
 async function followingCall(h: Harness) {
   const id = 'toolu_following';
   const input = { file_path: 'fixture.txt' };
@@ -227,18 +377,14 @@ it('preserves the five measured classifier decisions from CLI 2.1.335', () => {
   expect(decisions).toEqual([['NotARealTool', true], ['Edit', false], ['Read', false], ['Read', true], ['Bash', true]]);
 });
 
-it('denies a callback for an already resolved call and stops the launch', async () => {
+it('denies a callback for an already resolved call and keeps the launch usable', async () => {
   const h = harness('normal');
   await h.start();
   h.backend.sendUserTurn('fixture');
   await accepted(h);
   expect(await h.routes[0].handler({ tool_use_id: 'toolu_fixture', tool_name: 'Read', tool_input: { file_path: 'fixture.txt' } }))
     .toMatchObject({ allow: false });
-  await vi.waitFor(() => expect(h.events).toContainEqual(expect.objectContaining({
-    kind: 'runtime_notice', text: expect.stringContaining('may or may not have taken effect'),
-  })));
-  expect(h.terminate).toHaveBeenCalledTimes(1);
-  expect(await h.routes[0].handler({ tool_use_id: 'toolu_following', tool_name: 'Read', tool_input: {} })).toMatchObject({ allow: false });
+  await followingCall(h);
 }, 20_000);
 
 it('stops a duplicate result even if the resolved id has a callback receipt', async () => {
@@ -334,6 +480,24 @@ it('lets a turn continue after calls the CLI rejected before its hooks, and stil
 const streamStart = (id: string, name: string, parent: unknown = null) =>
   ({ raw: { type: 'stream_event', parent_tool_use_id: parent, event: { type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id, name, input: {} } } } });
 
+// In these old validation fixtures the call still pairs with an error. Without the validation proof
+// R4 records an unknown result. The rest of the fixtures have conflicting identity, metadata or execution.
+const unknownValidationOutcomes = new Set([
+  'a listed tool reported as unknown', 'a name that differs from the call', 'a "missing" parameter the call has',
+  'a missing-parameter text for another tool', 'extra text after the tag', 'extra text before the tag',
+  'two text blocks', 'another error tag', 'an unknown-tool result without the CLI tool_use_result',
+  'an unknown-tool result whose tool_use_result names another tool', 'a missing-parameter result without input_invalid',
+  'a missing-parameter result without metadata', 'a missing-parameter result whose tool_use_result is not a validation error',
+  'an unknown-tool result before the CLI listed its tools',
+  'an init without a tool list', 'a name an earlier init listed', 'an MCP tool name',
+  'a CLI version whose metadata was not measured', 'a 2.1 version before the measured one', 'an init without a version',
+  'two init versions', 'an init list with a non-string member', 'a call without a direct caller', 'a call without a caller',
+  'two results in one event', 'an additional schema issue for a parameter the call has',
+  'malformed schema JSON', 'malformed schema issue shape', 'a schema issue of another kind',
+  'a schema issue for a nested parameter', 'schema issues that do not name the missing parameter',
+  'an unknown-tool result with a metadata entry',
+]);
+
 it.each<[string, Step[]]>([
   // The text and the call disagree.
   ['a listed tool reported as unknown', [INIT, unknownCall('toolu_x', 'Read')]],
@@ -383,8 +547,6 @@ it.each<[string, Step[]]>([
       { type: 'tool_result', tool_use_id: 'toolu_x', is_error: true, content: UNKNOWN_TOOL }, { type: 'tool_result', tool_use_id: 'toolu_y', is_error: true, content: UNKNOWN_TOOL }] } } }]],
   ['a result whose call never appeared', [INIT, { result: { type: 'tool_result', tool_use_id: 'toolu_x', is_error: true, content: UNKNOWN_TOOL },
     resultEvent: { tool_use_result: 'Error: No such tool available: NotARealTool' } }]],
-  ['a repeated result', [INIT, unknownCall('toolu_unknown'), { result: { type: 'tool_result', tool_use_id: 'toolu_unknown', is_error: true, content: UNKNOWN_TOOL },
-    resultEvent: { tool_use_result: 'Error: No such tool available: NotARealTool' } }]],
   ['a call that repeats a resolved id', [INIT, unknownCall('toolu_unknown'), unknownCall('toolu_unknown')]],
   ['an additional schema issue for a parameter the call has', [INIT, missingRead('toolu_x', { limit: 5 }, { tool_use_result: issues('file_path', 'offset', 'limit') })]],
   ['malformed schema JSON', [INIT, missingRead('toolu_x', { limit: 5 }, { tool_use_result: 'InputValidationError: [' })]],
@@ -405,23 +567,28 @@ it.each<[string, Step[]]>([
   ['schema issues that do not name the missing parameter', [INIT, missingRead('toolu_x', { limit: 5 }, { tool_use_result: ZOD('offset') })]],
   ['a metadata entry without an id', [INIT, missingRead('toolu_x', { limit: 5 }, { tool_result_meta: [{ id: 'toolu_x', input_invalid: true }, { input_invalid: true }] })]],
   ['an unknown-tool result with a metadata entry', [INIT, unknownCall('toolu_x', 'NotARealTool', { tool_result_meta: [{ id: 'toolu_x', remedy: { kind: 'advice_to_claude' } }] })]],
-])('stops the turn for %s, and admits no later action', async (_label, script) => {
+])('handles unproved CLI validation for %s', async (label, script) => {
   const h = harness('scripted', {}, { script });
   await h.start();
   h.backend.sendUserTurn('fixture');
+  if (unknownValidationOutcomes.has(label)) {
+    await accepted(h);
+    expect(h.events).toContainEqual(expect.objectContaining({ outcome: { status: 'failed', observedBy: 'host', failureKind: 'result_unknown' } }));
+    expect(h.log()).toContain('protected-action');
+    return;
+  }
   await vi.waitFor(() => expect(h.terminate).toHaveBeenCalled(), { timeout: 10_000 });
   expect(h.events).toContainEqual(expect.objectContaining({ kind: 'runtime_notice', text: expect.stringContaining('may or may not have taken effect') }));
   await new Promise(resolve => setTimeout(resolve, 1_000));
   expect(h.log()).not.toContain('protected-action');
 }, 20_000);
 
-it('stops the turn for a name listed only by an init before SessionStart', async () => {
+it('keeps the result unknown for a name listed only by an init before SessionStart', async () => {
   const h = harness('scripted', {}, { preInit: ['Read', 'NotARealTool'], script: [INIT, unknownCall('toolu_x')] });
   await h.start();
   h.backend.sendUserTurn('fixture');
-  await vi.waitFor(() => expect(h.terminate).toHaveBeenCalled(), { timeout: 10_000 });
-  await new Promise(resolve => setTimeout(resolve, 1_000));
-  expect(h.log()).not.toContain('protected-action');
+  await accepted(h);
+  expect(h.events).toContainEqual(expect.objectContaining({ outcome: { status: 'failed', observedBy: 'host', failureKind: 'result_unknown' } }));
 }, 20_000);
 
 it('lets a later measured-series CLI (2.1.337) continue after its own rejection', async () => {

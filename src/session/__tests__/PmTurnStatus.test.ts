@@ -149,11 +149,10 @@ describe('the PM live strip, one test per line', () => {
   });
 
   it('a task whose state is not known is named with what clears it, never shown as running or finished', () => {
-    expect(lines({ tasks: [UNCERTAIN] })).toEqual([{ kind: 'reminder',
-      text: 'Reminder: Dev\'s task: UnodeAi cannot confirm whether it is still running. To clear this, press Ask the PM, then Send: '
-        + 'the PM inspects it and stops it if it should not continue.',
-      prompt: 'Please look at Dev\'s task (handle unc): UnodeAi cannot confirm whether it is still running. Inspect it with '
-        + 'inspect_task_status; if it should not continue, stop it with cancel_task. Record a decision only after its end is observed.' }]);
+    expect(lines({ tasks: [UNCERTAIN] })).toEqual([expect.objectContaining({ kind: 'reminder-group', items: [
+      expect.objectContaining({ label: "Dev's task", detail: 'UnodeAi cannot confirm whether it is still running',
+        prompt: expect.stringContaining('stop it with cancel_task. Record a decision only after its end is observed.') }),
+    ] })]);
   });
 
   // Field, 2026-11-12: an older task had ended; only its saved result was unavailable. The strip said the teammate might
@@ -164,21 +163,20 @@ describe('the PM live strip, one test per line', () => {
     const local = (() => { const d = new Date(at); const two = (n: number) => String(n).padStart(2, '0');
       return `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())} ${two(d.getHours())}:${two(d.getMinutes())}`; })();
     const missing: CoordinatorTaskStatus = { ...finished('old', undefined, { recovery: 'body-unavailable', delivery: 'pending' }, 'unknown'), terminalAt: at };
-    expect(lines({ tasks: [missing] })).toEqual([{ kind: 'reminder',
-      text: `Reminder: Dev's task (finished ${local}): its saved result text is not available in this window, and it has not been `
-        + 'handed to the PM yet. To clear this, press Ask the PM, then Send: the PM inspects it and records what to do with it.',
-      prompt: `Please look at Dev's task (handle old, finished ${local}): its saved result text is not available in this window, `
-        + 'and it has not been handed to the PM yet. Inspect it with inspect_task_status. If the work is still needed, redo it '
-        + '(dispatch_task, then record_task_disposition superseded with the new handle, or needs-rework for the same teammate); '
-        + 'if it is not, record rejected or deferred with your reason.' }]);
+    expect(lines({ tasks: [missing] })).toEqual([expect.objectContaining({ kind: 'reminder-group', items: [
+      expect.objectContaining({ detail: `finished ${local}: its saved result text is not available in this window, and UnodeAi has no recorded handoff`,
+        prompt: expect.stringContaining('record rejected or deferred with your reason.') }),
+    ] })]);
     // Each fact in its own words; none says "still running", "never" or "can no longer".
     for (const [fields, words] of [
-      [{ recovery: 'delivery-unknown', delivery: 'pending' }, 'UnodeAi cannot tell whether the PM received it'],
+      [{ recovery: 'delivery-unknown', delivery: 'pending' }, 'The PM’s receipt is unconfirmed. Ask the PM to check it.'],
       [{ recovery: 'decision-scope-unknown', delivery: 'pending' }, 'UnodeAi cannot tell which decision applies to it'],
       [{ conflict: true, delivery: 'delivered' }, 'UnodeAi cannot tell which decision applies to it'],
     ] as const) {
-      const text = lines({ tasks: [finished('r', undefined, fields, 'unknown')] })!.map((line) => ('text' in line ? line.text : '')).join(' ');
-      expect(text).toBe(`Reminder: Dev's task: ${words}. To clear this, press Ask the PM, then Send: the PM inspects it and records what to do with it.`);
+      const group = lines({ tasks: [finished('r', undefined, fields, 'unknown')] })![0];
+      if (group.kind !== 'reminder-group') throw new Error('Missing group');
+      const text = group.items[0].detail;
+      expect(text).toBe(words);
       expect(text).not.toMatch(/running|never|can no longer/);
     }
   });
@@ -186,13 +184,14 @@ describe('the PM live strip, one test per line', () => {
   it('a result recovery while the execution is not known to have ended is still doubt about running, and other work stays', () => {
     for (const execution of ['unknown', 'stop-unconfirmed', 'running'] as const) {
       const doubt = finished('d', undefined, { recovery: 'body-unavailable', execution }, 'unknown');
-      expect(lines({ tasks: [doubt] })![0]).toMatchObject({ kind: 'reminder', text: expect.stringContaining('UnodeAi cannot confirm whether it is still running') });
+      expect(lines({ tasks: [doubt] })![0]).toMatchObject({ kind: 'reminder-group',
+        items: [expect.objectContaining({ detail: expect.stringContaining('UnodeAi cannot confirm whether it is still running') })] });
     }
     // An ended task's missing result does not hide another task of the same teammate that is running.
     const missing = finished('old', undefined, { recovery: 'body-unavailable' }, 'unknown');
     const shown = lines({ tasks: [missing, running('now', 'Dev')] })!;
     expect(shown[0]).toEqual({ kind: 'running', tasks: [{ agent: 'Dev', since: BEFORE }] });
-    expect(shown.filter((line) => line.kind === 'reminder')).toHaveLength(1);
+    expect(shown.filter((line) => line.kind === 'reminder-group')).toHaveLength(1);
     expect(shown.map((line) => ('text' in line ? line.text : '')).join(' ')).not.toContain('cannot confirm');
   });
 
@@ -208,7 +207,7 @@ describe('the PM live strip, one test per line', () => {
       tasks: [UNCERTAIN, REWORK, finished('f1', AFTER), { ...finished('f2', AFTER), requestedAgent: 'Writer' }, running('r1'), HUMAN],
       waitingForAccess: [{ label: 'A', path: 'D:\\A', access: 'read' }],
     })!;
-    expect(shown.map((line) => line.kind)).toEqual(['decision', 'access', 'running', 'promise', 'continue', 'continue', 'reminder']);
+    expect(shown.map((line) => line.kind)).toEqual(['decision', 'access', 'running', 'promise', 'continue', 'continue', 'reminder-group']);
     expect(shown[4]).toEqual({ kind: 'continue', text: 'Dev and Writer finished, but the PM has not reported on them.', prompt: CONTINUE_REPORT });
   });
 });

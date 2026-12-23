@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 vi.mock('vscode', () => ({ workspace: { workspaceFolders: [] } }));
 import { cleanupResultDeliveryCases, setup } from './resultDeliveryHostFixture';
-import { ResultDeliveryHost, resultDeliveryMarkerMatches } from '../ResultDeliveryHost';
+import { ResultDeliveryHost, resultDeliveryMarkerMatches, resultTextDigest } from '../ResultDeliveryHost';
 import { MessageBus } from '../../../bus/MessageBus';
 import { SessionManager } from '../../../session/SessionManager';
 import type { AgentBackend } from '../../../backend/AgentBackend';
@@ -11,12 +11,151 @@ import { DelegationResultBodyStore } from '../../../state/DelegationResultBodySt
 import { projectJobOutcome } from '../../../observability/JobOutcome';
 import { TaskInputResolver } from '../../../backend/TaskContract';
 import { ContentAssetStore } from '../../../content/ContentAssetStore';
-import { DelegationResultMailbox } from '../../../state/DelegationResultMailbox';
+import { DelegationResultMailbox, resultMailboxKey } from '../../../state/DelegationResultMailbox';
 import { workspaceRootIdentity } from '../../../state/WorkspaceRootIdentity';
 import { channel } from 'node:diagnostics_channel';
 import { TASK_TIMING_CHANNEL } from '../../../observability/TaskTiming';
+import * as fs from 'node:fs/promises';
+import * as path from 'node:path';
 
 afterEach(cleanupResultDeliveryCases);
+
+it('saves an enforcement-held result and only offers it after directed Send', async () => {
+  const h = await setup();
+  h.dispatch();
+  h.host().holdForEnforcement('pm');
+  await h.settle();
+  const result = { handle: 'h', ref: 'dev', text: 'worker answer', resultRevision: 1 };
+  const identity = h.ledger().resultIdentity('pm', 'h')!;
+  expect(h.persistence.loadResultMailboxIndex()).toContain(resultMailboxKey('pm', identity.ref));
+  expect(h.host().canDeliver('pm', 'h', 1)).toBe(false);
+  expect(await h.host().prepareWake('pm', result)).toBe(false);
+  h.host().delivered('pm', 'h', 'collect-ready', 1);
+  h.host().scope('pm', 'explicit-resume');
+  expect(h.host().recover('pm')).toEqual([]);
+  expect(h.recoveryReady).not.toHaveBeenCalled();
+  expect(h.recordDelivery).not.toHaveBeenCalled();
+
+  h.host().resumeDirected('pm');
+  h.host().resumeDirected('pm');
+  expect(h.recoveryReady).toHaveBeenCalledExactlyOnceWith('pm', [expect.objectContaining(result)]);
+  expect(await h.host().prepareWake('pm', result)).toBe(true);
+  h.host().delivered('pm', 'h', 'auto-wake', 2);
+  expect(h.host().canDeliver('pm', 'h', 1)).toBe(true);
+  h.host().delivered('pm', 'h', 'auto-wake', 1);
+  await h.host().drain();
+  expect(h.recordDelivery).toHaveBeenCalledOnce();
+  expect(h.host().recover('pm')).toEqual([]);
+});
+
+describe('B3.7 automatic wake recovery', () => {
+  const result = { handle: 'h', ref: 'dev', text: 'worker answer' };
+
+  it.each(['before marker', 'before admission', 'wrong acknowledgement', 'after acknowledgement'] as const)(
+    'reconciles a retained result %s', async cut => {
+      const h = await setup();
+      h.dispatch();
+      await h.settle();
+      const identity = h.ledger().resultIdentity('pm', 'h')!;
+      if (cut !== 'before marker') expect(await h.host().prepareWake('pm', result)).toBe(true);
+      if (cut === 'wrong acknowledgement') h.markers.set(identity.settledEventId, resultTextDigest('other result'));
+      if (cut === 'after acknowledgement') {
+        h.host().delivered('pm', 'h', 'auto-wake');
+        await h.host().drain();
+      }
+      await h.reload();
+      expect(h.host().recover('pm').map(row => row.text)).toEqual(cut === 'before marker' ? [result.text] : []);
+      const uncertain = cut === 'before admission' || cut === 'wrong acknowledgement';
+      expect(h.ledger().inspectTaskStatus('pm', ['h'])[0]?.result?.recovery).toBe(uncertain ? 'delivery-unknown' : undefined);
+      if (uncertain) expect(h.notice).toHaveBeenCalledWith('pm', 'handoff-unconfirmed');
+      else expect(h.notice).not.toHaveBeenCalled();
+    });
+
+  it('B3.4 recovers the matching acknowledgement when the ledger still says pending', async () => {
+    const h = await setup();
+    h.dispatch();
+    await h.settle();
+    const identity = h.ledger().resultIdentity('pm', 'h')!;
+    expect(await h.host().prepareWake('pm', result)).toBe(true);
+    h.markers.set(identity.settledEventId, resultTextDigest(result.text));
+    await h.reload();
+    expect(h.ledger().inspectTaskStatus('pm', ['h'])[0]).toMatchObject({
+      delivery: { state: 'delivered', via: 'auto-wake', observedAt: expect.any(String) },
+      result: { state: 'awaiting-decision', delivery: 'delivered' },
+    });
+    expect(h.host().recover('pm')).toEqual([]);
+  });
+
+  it.each(['different digest', 'different revision', 'corrupt exact marker'] as const)(
+    'checks marker identity on reload with a %s', async variant => {
+      const h = await setup();
+      h.dispatch();
+      await h.settle();
+      const identity = h.ledger().resultIdentity('pm', 'h')!;
+      const workspaceId = workspaceRootIdentity(h.dir);
+      const storage = await DelegationResultBodyStore.open({
+        workspaceId, storageUri: { scheme: 'file', fsPath: h.dir }, assertCurrent: () => {}, reservations: () => [],
+      });
+      await storage.writeHandoffStarted(variant === 'different revision'
+        ? { ...identity, ref: { ...identity.ref, revision: identity.ref.revision + 1 } } : identity,
+      resultTextDigest(variant === 'different digest' ? 'other result' : result.text));
+      const corrupt = variant === 'corrupt exact marker';
+      if (corrupt) {
+        const folder = path.join(h.dir, 'delegation-results-v1', workspaceId);
+        const marker = (await fs.readdir(folder)).find(name => name.endsWith('.handoff'))!;
+        await fs.writeFile(path.join(folder, marker), 'corrupt');
+      }
+      await h.reload();
+      expect(h.host().recover('pm').map(row => row.text)).toEqual(corrupt ? [] : [result.text]);
+      expect(h.ledger().inspectTaskStatus('pm', ['h'])[0]?.result?.recovery).toBe(corrupt ? 'delivery-unknown' : undefined);
+      if (corrupt) expect(h.notice).toHaveBeenCalledWith('pm', 'handoff-unconfirmed');
+    });
+
+  it.each(['Stop', 'owner change'] as const)('withdraws readiness if %s wins during the marker write', async cause => {
+    const h = await setup();
+    h.dispatch();
+    await h.settle();
+    const gate = Promise.withResolvers<void>();
+    const marker = vi.spyOn(DelegationResultBodyStore.prototype, 'writeHandoffStarted').mockReturnValue(gate.promise);
+    const preparing = h.host().prepareWake('pm', result);
+    await vi.waitFor(() => expect(marker).toHaveBeenCalledOnce());
+    if (cause === 'Stop') h.host().scope('pm', 'coordinator-stopped');
+    else h.loseOwner();
+    gate.resolve();
+    expect(await preparing).toBe(false);
+    expect(h.notice).not.toHaveBeenCalled();
+    await h.host().drain();
+  });
+
+  it('keeps the archive and the manual lane when the marker cannot be saved', async () => {
+    const h = await setup();
+    h.dispatch();
+    await h.settle();
+    const marker = vi.spyOn(DelegationResultBodyStore.prototype, 'writeHandoffStarted').mockRejectedValue(new Error('disk error'));
+    expect(await h.host().prepareWake('pm', result)).toBe(false);
+    expect(await h.host().prepareWake('pm', result)).toBe(false);
+    expect(marker).toHaveBeenCalledOnce();
+    expect(h.notice).toHaveBeenCalledExactlyOnceWith('pm', 'handoff-save-failed');
+    expect(h.archive).toHaveBeenCalledWith(expect.anything(), result.text);
+    expect(h.host().canDeliver('pm', 'h')).toBe(true);
+    expect(h.ledger().inspectTaskStatus('pm', ['h'])[0]?.delivery?.state).not.toBe('delivered');
+  });
+
+  it('reclaims the started marker after exact closure removes the pending row', async () => {
+    const h = await setup();
+    h.dispatch();
+    await h.settle();
+    expect(await h.host().prepareWake('pm', result)).toBe(true);
+    await h.reload();
+    const folder = path.join(h.dir, 'delegation-results-v1', workspaceRootIdentity(h.dir));
+    expect((await fs.readdir(folder)).filter(name => name.endsWith('.handoff'))).toHaveLength(1);
+    h.ledger().recordDisposition({ handle: 'h', disposition: 'abandoned', recordedAt: new Date().toISOString() });
+    h.host().archiveDecided('pm', 'h');
+    await h.host().drain();
+    expect(h.persistence.loadResultMailboxIndex()).toEqual([]);
+    expect((await fs.readdir(folder)).filter(name => name.endsWith('.handoff'))).toEqual([]);
+  });
+});
 
 describe('T2b actual host consumer with real body files and PersistenceManager', () => {
   // v0.9.103 (G5): only assign_task's wait times out. A dispatch_task arms no wait timer: its result, however late, is
@@ -163,7 +302,7 @@ describe('T2b actual host consumer with real body files and PersistenceManager',
       const h = await lost();
       h.ledger().resultRecovery('pm', 'h', 'recovery-data-not-saved');
       const owned = new ResultDeliveryHost({ persistence: h.persistence, ledger: h.ledger(), storageUri: { scheme: 'file', fsPath: h.dir },
-        workspaceId: workspaceRootIdentity(h.dir), assertCurrent: () => {}, owns: () => false, archive: h.archive, hasDelivery: () => false,
+        workspaceId: workspaceRootIdentity(h.dir), assertCurrent: () => {}, owns: () => false, archive: h.archive, deliveryReceipt: () => undefined,
         recordDelivery: async () => {}, saveArchive: async () => {}, saveLedger: async () => {}, notice: h.notice });
       await owned.open(); await owned.drain(); owned.close();
       expect(h.ledger().snapshot()[0].delegations[0].resultRecovery).toBe('recovery-data-not-saved');
@@ -314,11 +453,31 @@ describe('T2b actual host consumer with real body files and PersistenceManager',
       await h.host().prepare('pm', 'h', 1);
       h.host().delivered('pm', 'h', 'auto-wake', 1);
       h.ledger().recordDeliveryDelivered('h', 'auto-wake');
-      // The mark that the hand-over might have been cut short is cleared by queued work that has not run yet.
-      expect(h.ledger().snapshot()[0].delegations[0].resultRecovery).toBe('delivery-unknown');
+      // The confirmed hand-over clears uncertainty before the journal can run.
+      expect(h.ledger().snapshot()[0].delegations[0].resultRecovery).toBeUndefined();
       replyOf(h);
       expect(h.ledger().snapshot()[0]).toMatchObject({ status: 'closed', closeoutCompletionState: 'complete' });
       await h.host().drain();
+    });
+
+    it('a reply after reload is complete when the ledger confirms delivery and the conversation receipt is gone', async () => {
+      const h = await setup();
+      h.dispatch();
+      await h.settle();
+      await h.host().prepare('pm', 'h', 1);
+      h.host().delivered('pm', 'h', 'collect-ready', 1);
+      h.ledger().recordDeliveryDelivered('h', 'collect-ready');
+      await h.host().drain();
+      expect(h.markers.size).toBe(1);
+      // Conversation history is bounded and can age out before the ledger or mailbox metadata.
+      h.markers.clear();
+      await h.reload();
+      expect(h.ledger().inspectTaskStatus('pm', ['h'])[0].result).toMatchObject({
+        delivery: 'delivered', recovery: 'delivery-unknown',
+      });
+      expect(h.host().recover('pm')).toEqual([]);
+      replyOf(h);
+      expect(h.ledger().snapshot()[0]).toMatchObject({ status: 'closed', closeoutCompletionState: 'complete' });
     });
 
     it('a hand-over confirmed before the reload is complete, and is not repeated', async () => {
@@ -334,6 +493,142 @@ describe('T2b actual host consumer with real body files and PersistenceManager',
       expect(h.host().recover('pm')).toEqual([]);
       replyOf(h);
       expect(h.ledger().snapshot()[0]).toMatchObject({ status: 'closed', closeoutCompletionState: 'complete' });
+    });
+  });
+
+  describe('the acknowledged delivery journal', () => {
+    const acknowledge = (h: Awaited<ReturnType<typeof setup>>, handle = 'h') => {
+      h.host().delivered('pm', handle, 'auto-wake', 1);
+      h.ledger().recordDeliveryDelivered(handle, 'auto-wake');
+    };
+
+    it.each([
+      ['Stop', ['coordinator-stopped'], 'suspended'],
+      ['Send', ['coordinator-stopped', 'explicit-resume'], 'reopened'],
+      ['a second Stop', ['coordinator-stopped', 'explicit-resume', 'coordinator-stopped'], 'suspended'],
+    ] as const)('records the exact handoff across %s without offering it again', async (_event, causes, state) => {
+      const h = await setup();
+      h.dispatch();
+      await h.settle();
+      await h.host().prepare('pm', 'h', 1);
+      const identity = h.ledger().resultIdentity('pm', 'h')!;
+      const save = vi.spyOn(h.persistence, 'saveResultMailboxEntry');
+      acknowledge(h);
+      for (const cause of causes) h.host().scope('pm', cause);
+      expect(h.recordDelivery).not.toHaveBeenCalled();
+      expect(h.host().recover('pm')).toEqual([]);
+      await h.host().drain();
+      expect(h.recordDelivery).toHaveBeenCalledExactlyOnceWith(identity, resultTextDigest('worker answer'), 'auto-wake');
+      const persistedEntry = await save.mock.results[0].value;
+      expect(persistedEntry?.delivery).toBe(state === 'reopened' ? 'delivered' : undefined);
+      expect(h.host().isHeld('pm')).toBe(state === 'suspended');
+      expect(h.ledger().inspectTaskStatus('pm', ['h'])[0].result?.scope?.state).toBe(state);
+      h.recoveryReady.mockClear();
+      await h.reload();
+      expect(h.ledger().snapshot()[0].delegations[0].resultRecovery).toBeUndefined();
+      expect(h.host().recover('pm')).toEqual([]);
+      expect(h.recoveryReady).not.toHaveBeenCalled();
+    });
+
+    it.each(['before acknowledgement', 'during the marker save'])('preserves recovery-data-not-saved set %s', async (when) => {
+      const h = await setup();
+      h.dispatch();
+      await h.settle();
+      await h.host().prepare('pm', 'h', 1);
+      const markFailure = () => h.ledger().resultRecovery('pm', 'h', 'recovery-data-not-saved');
+      if (when === 'before acknowledgement') markFailure();
+      else h.recordDelivery.mockImplementationOnce(async () => {
+        await Promise.resolve();
+        markFailure();
+      });
+      acknowledge(h);
+      if (when === 'before acknowledgement') {
+        expect(h.ledger().snapshot()[0].delegations[0].resultRecovery).toBe('recovery-data-not-saved');
+      }
+      await h.host().drain();
+      expect(h.ledger().snapshot()[0].delegations[0].resultRecovery).toBe('recovery-data-not-saved');
+      expect(h.host().recover('pm')).toEqual([]);
+    });
+
+    it('keeps live delivery confirmed if the marker save fails', async () => {
+      const h = await setup();
+      h.dispatch();
+      await h.settle();
+      await h.host().prepare('pm', 'h', 1);
+      await h.host().drain();
+      h.recordDelivery.mockRejectedValueOnce(new Error('marker save failed'));
+      acknowledge(h);
+      h.host().scope('pm', 'coordinator-stopped');
+      await h.host().drain();
+      expect(h.logRecoveryWarning).toHaveBeenCalledWith('pm', 'storage-queue-error');
+      expect(h.ledger().snapshot()[0].delegations[0].resultRecovery).toBeUndefined();
+      expect(h.host().recover('pm')).toEqual([]);
+      await h.reload();
+      expect(h.ledger().snapshot()[0].delegations[0].resultRecovery).toBe('delivery-unknown');
+      expect(h.host().recover('pm')).toEqual([]);
+    });
+
+    it.each(['owner lost', 'workspace changed', 'host closed', 'scope closed', 'revision replaced'] as const)(
+      'skips queued metadata for a confirmed result when the %s', async (change) => {
+        const h = await setup();
+        h.dispatch();
+        await h.settle();
+        await h.host().prepare('pm', 'h', 1);
+        acknowledge(h);
+        switch (change) {
+          case 'owner lost': h.loseOwner(); break;
+          case 'workspace changed': h.stale(); break;
+          case 'host closed': h.host().close(); break;
+          case 'scope closed':
+            h.ledger().resultScope('pm', 'h', { state: 'closed', cause: 'coordinator-removed',
+              by: 'host-lifecycle', recordedAt: new Date().toISOString() });
+            break;
+          case 'revision replaced':
+            h.ledger().recordDisposition({ handle: 'h', disposition: 'needs-rework', recordedAt: new Date().toISOString() });
+            h.ledger().beginResultRework('pm', 'h');
+            expect(h.ledger().resultIdentity('pm', 'h')?.ref.revision).toBe(2);
+            break;
+        }
+        await h.host().drain();
+        expect(h.recordDelivery).not.toHaveBeenCalled();
+        expect(h.host().recover('pm')).toEqual([]);
+      },
+    );
+
+    it('rechecks ownership after the marker save before saving the entry or ledger', async () => {
+      const h = await setup();
+      h.dispatch();
+      await h.settle();
+      await h.host().prepare('pm', 'h', 1);
+      await h.host().drain();
+      const save = vi.spyOn(h.persistence, 'saveResultMailboxEntry');
+      h.saveLedger.mockClear();
+      h.recordDelivery.mockImplementationOnce(async () => { await Promise.resolve(); h.loseOwner(); });
+      acknowledge(h);
+      await h.host().drain();
+      expect(h.recordDelivery).toHaveBeenCalledOnce();
+      expect(save).not.toHaveBeenCalled();
+      expect(h.saveLedger).not.toHaveBeenCalled();
+    });
+
+    it('clears each prepared result only when that result is acknowledged in a batch', async () => {
+      const h = await setup();
+      for (const handle of ['h', 'second']) {
+        h.dispatch(handle);
+        await h.settle(handle, handle);
+        await h.host().prepare('pm', handle, 1);
+      }
+      acknowledge(h);
+      expect(h.ledger().inspectTaskStatus('pm', ['h', 'second']).map((task) => task.result?.recovery))
+        .toEqual([undefined, 'delivery-unknown']);
+      acknowledge(h, 'second');
+      expect(h.ledger().inspectTaskStatus('pm', ['h', 'second']).map((task) => task.result?.recovery))
+        .toEqual([undefined, undefined]);
+      h.host().scope('pm', 'coordinator-stopped');
+      await h.host().drain();
+      expect(h.recordDelivery.mock.calls.map(([identity, digest]) => [identity.ref.handle, digest]))
+        .toEqual([['h', resultTextDigest('h')], ['second', resultTextDigest('second')]]);
+      expect(h.host().recover('pm')).toEqual([]);
     });
   });
 
@@ -454,6 +749,8 @@ describe('T2b actual host consumer with real body files and PersistenceManager',
       bus.send('rev', 'pm', 'task.complete', { instruction: 'The second answer.' }, 'normal', second);
       await tick(); await h.host().drain();
       expect(ready).toContain(second);
+      const pending = h.host().recover('pm').find(result => result.handle === second)!;
+      expect(await h.host().prepareWake('pm', pending)).toBe(true);
       reply('Accepted the first. The other is still running.');
       expect(h.ledger().snapshot()[0]).toMatchObject({ status: 'open' });
       expect(h.ledger().snapshot()[0].closeoutCompletionState).toBeUndefined();

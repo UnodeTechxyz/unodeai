@@ -1,11 +1,24 @@
 import type { WorkbookDeliveryFragment } from './WorkbookDelivery';
 
 /** Actual CSV and typed JSON page vocabularies; metadata and computation coverage are separate. */
-export function workbookDeliveryFragments(page: { prepared_fragments: unknown[] }, office = false): { fragments: WorkbookDeliveryFragment[]; unknown: boolean } {
+export function workbookDeliveryFragments(page: { prepared_fragments: unknown[] }, office: boolean | 'word-text' = false): { fragments: WorkbookDeliveryFragment[]; unknown: boolean } {
   const fragments: WorkbookDeliveryFragment[] = []; let unknown = false;
   for (const item of page.prepared_fragments) {
     if (!item || typeof item !== 'object' || Array.isArray(item)) { unknown = true; continue; }
     const raw = item as Record<string, unknown>;
+    if (office === 'word-text') {
+      if (typeof raw.id !== 'string' || !/^(?:P[1-9]\d*-)?D[1-9]\d*$/.test(raw.id)) { unknown = true; continue; }
+      const paragraph = raw.record as { text?: unknown } | undefined;
+      if (raw.kind === 'paragraph' && typeof paragraph?.text === 'string') {
+        const length = Buffer.byteLength(paragraph.text, 'utf8');
+        fragments.push({ unit: `paragraph:${raw.id}`, start: 0, end: length, total: length });
+      } else if (raw.kind === 'paragraph-fragment' && raw.encoding === 'text-utf8' && typeof raw.text === 'string') {
+        const bounds = fragmentBounds(raw);
+        if (!bounds || bounds.end === bounds.start || Buffer.byteLength(raw.text, 'utf8') !== bounds.end - bounds.start) unknown = true;
+        else fragments.push({ unit: `paragraph:${raw.id}`, ...bounds });
+      } else unknown = true;
+      continue;
+    }
     if ((raw.kind === 'string' || raw.kind === 'absent') && typeof raw.cell === 'string') {
       const bounds = fragmentBounds(raw); const text = raw.kind === 'absent' ? '' : raw.text;
       if (!bounds || typeof text !== 'string' || Buffer.byteLength(text, 'utf8') !== bounds.end - bounds.start) { unknown = true; continue; }

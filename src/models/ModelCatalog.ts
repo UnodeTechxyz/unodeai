@@ -34,6 +34,8 @@ export interface ModelInfo {
   measuredContextWindow?: ContextWindowMeasurement;
   /** Present only when supplied by the selected connection's authenticated endpoint. */
   supportedEndpointTypes?: MediaCapability[];
+  /** Text output advertised by the authenticated model endpoint. */
+  writesText?: boolean;
   /** Roles this model is recommended for (from the curated catalog), if any. */
   recommendedFor?: string[];
   source: 'user' | 'catalog' | 'endpoint' | 'static' | 'account';
@@ -80,7 +82,7 @@ interface CatalogDoc {
  * not cite it as protection, and do not put it anywhere the key itself would be unacceptable.
  */
 export class ModelCatalog {
-  private cache = new Map<string, { models: ModelInfo[]; ts: number }>();
+  private cache = new Map<string, { models: ModelInfo[]; endpointModels?: ModelInfo[]; ts: number }>();
   private inFlight = new Map<string, Promise<ModelInfo[]>>();
   /** Caches the curated catalog doc across providers within a session. */
   private catalogDoc: { doc: CatalogDoc | undefined; ts: number } | undefined;
@@ -161,6 +163,13 @@ export class ModelCatalog {
     return Date.now() - cached.ts < boundedMetadataTtl(this.opts.ttlMs) ? 'fresh' : 'stale';
   }
 
+  /** Exact authenticated endpoint results from a previous refresh, without starting or joining discovery. */
+  cachedEndpointModels(providerKey: string, baseUrl: string, apiKey: string): readonly ModelInfo[] | undefined {
+    if (this.opts.canReadMetadata && !this.opts.canReadMetadata(baseUrl)) return undefined;
+    const cached = this.cache.get(`${providerKey}|${baseUrl}|${credentialFingerprint(apiKey)}`);
+    return cached && Date.now() - cached.ts < boundedMetadataTtl(this.opts.ttlMs) ? cached.endpointModels : undefined;
+  }
+
   private async load(
     providerKey: string,
     baseUrl: string | undefined,
@@ -200,18 +209,15 @@ export class ModelCatalog {
     for (const m of await this.fromCatalog(providerKey)) {
       add(m);
     }
-    if (baseUrl) {
-      for (const m of await this.fromEndpoint(baseUrl, apiKey, redirectConnectionId, onRedirect)) {
-        add(m);
-      }
-    }
+    const endpointModels = baseUrl ? await this.fromEndpoint(baseUrl, apiKey, redirectConnectionId, onRedirect) : undefined;
+    for (const m of endpointModels ?? []) add(m);
     for (const m of this.staticModels(providerKey)) {
       add(m);
     }
 
     const models = [...merged.values()];
     if (generation === this.cacheGeneration) {
-      this.cache.set(cacheKey, { models, ts: Date.now() });
+      this.cache.set(cacheKey, { models, endpointModels: apiKey ? endpointModels : undefined, ts: Date.now() });
     }
     return models;
   }
@@ -333,7 +339,7 @@ export class ModelCatalog {
     return doc;
   }
 
-  private async fromEndpoint(baseUrl: string, apiKey: string | undefined, connectionId: string, onRedirect?: MetadataRedirectReporter): Promise<ModelInfo[]> {
+  private async fromEndpoint(baseUrl: string, apiKey: string | undefined, connectionId: string, onRedirect?: MetadataRedirectReporter): Promise<ModelInfo[] | undefined> {
     try {
       const url = `${baseUrl.replace(/\/$/, '')}/models`;
       const headers: Record<string, string> = { 'Content-Type': 'application/json' };
@@ -344,12 +350,12 @@ export class ModelCatalog {
       if (apiKey) reportMetadataRedirect(url, res, connectionId, onRedirect);
       if (!res.ok) {
         if (this.opts.requireEndpoint) throw new ModelEndpointUnavailable(res.status);
-        return [];
+        return undefined;
       }
       const data = modelCatalogEntries(parseGatewayJson(await res.text(), baseUrl));
       if (!data) {
         if (this.opts.requireEndpoint) throw new ModelEndpointUnavailable();
-        return [];
+        return undefined;
       }
       return data
         .map((m: unknown): ModelInfo | undefined => {
@@ -358,11 +364,13 @@ export class ModelCatalog {
           const supportedEndpointTypes = apiKey && m && typeof m === 'object'
             ? readMediaEndpointTypes((m as { supported_endpoint_types?: unknown }).supported_endpoint_types)
             : undefined;
+          const writesText = apiKey ? advertisedTextOutput(m) : undefined;
           return {
             id,
             source: 'endpoint' as const,
             measuredContextWindow: typeof m === 'string' ? undefined : discoverContextWindow(id, m),
             ...(supportedEndpointTypes ? { supportedEndpointTypes } : {}),
+            ...(writesText === undefined ? {} : { writesText }),
           };
         })
         .filter((model): model is ModelInfo => model !== undefined);
@@ -373,7 +381,25 @@ export class ModelCatalog {
         throw error;
       }
       if (this.opts.requireEndpoint) throw new ModelEndpointUnavailable();
-      return [];
+      return undefined;
     }
   }
+}
+
+function advertisedTextOutput(value: unknown): boolean | undefined {
+  if (!value || typeof value !== 'object') return undefined;
+  const { architecture, output_modalities, supported_endpoint_types } = value as {
+    architecture?: { output_modalities?: unknown }; output_modalities?: unknown; supported_endpoint_types?: unknown;
+  };
+  const modalities = architecture?.output_modalities ?? output_modalities;
+  if (Array.isArray(modalities) && modalities.length && modalities.every(item => typeof item === 'string')) {
+    return modalities.includes('text');
+  }
+  if (!Array.isArray(supported_endpoint_types)) return undefined;
+  const textEndpoints = ['openai-response', 'anthropic', 'chat-completions'];
+  const nonTextEndpoints = ['image-generation', 'audio-transcription', 'audio-speech', 'embeddings', 'openai-video'];
+  if (supported_endpoint_types.some(type => textEndpoints.includes(type))) return true;
+  if (supported_endpoint_types.some(type => nonTextEndpoints.includes(type))) return false;
+  if (supported_endpoint_types.includes('openai')) return true;
+  return undefined;
 }

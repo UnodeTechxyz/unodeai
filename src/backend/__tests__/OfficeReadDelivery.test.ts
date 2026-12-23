@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -7,7 +7,7 @@ import * as assets from '../../content/ContentAssetStore';
 import { docxInputs, taskDocumentContract, writeTaskDocuments, writeTaskDocx } from '../../__tests__/support/taskDocumentFixture';
 import { WorkspaceTools } from '../WorkspaceTools';
 import { TaskInputResolver, compileTaskContract } from '../TaskContract';
-import { parseTaskDocumentEvidence, READ_TASK_DOCUMENT } from '../TaskDocumentRead';
+import { parseTaskDocumentEvidence, READ_TASK_DOCUMENT, taskDocumentTextKey } from '../TaskDocumentRead';
 import { ReviewReceiptRegistry, contentDigestOf } from '../ReviewEvidence';
 
 let root: string;
@@ -51,6 +51,93 @@ afterEach(async () => {
   await store?.dispose();
   await rm(root, { recursive: true, force: true });
   vi.restoreAllMocks();
+});
+
+it('credits only the exact derived Word view and digest after delivery', async () => {
+  const source = path.join(root, 'views.docx');
+  const longLine = Array.from({ length: 240 }, (_, index) => `Term ${index}. `).join('');
+  await writeTaskDocx(source, longLine, false, '<w:p><w:ins w:id="1" w:author="Rae"><w:r><w:t>New</w:t></w:r></w:ins></w:p>');
+  const attachment = await store.storeBinaryAttachment(await readFile(source), undefined, 'views.docx');
+  const contract = compileTaskContract({ ...taskDocumentContract(),
+    inputs: [{ input_id: 'word', kind: 'contentAsset', asset_id: attachment.assetId, purpose: 'Review the two views',
+      required: true, freshness: 'attempt-start', provenance: { kind: 'user-turn', source_refs: [] }, word_views: ['accepted', 'original'] }],
+  }, 'pm').contract!;
+  const started = await resolver.beginAttempt(contract, { agentId: 'worker', workspaceRoot: root,
+    capabilities: { read: true, write: false, shell: false }, taskScope: 'per-turn', readyArtifacts: [],
+    authorizedContentAssetIds: [attachment.assetId], liveContentAssetIds: [attachment.assetId],
+    attachmentWordViews: { [attachment.assetId]: ['accepted', 'original'] } }, 'pm');
+  expect(started.error).toBeUndefined();
+  const card = started.card!;
+  tools.setTaskAttempt(card);
+  const accepted = 'word#word-accepted';
+  const original = 'word#word-original';
+  const delivery = () => resolver.reviewDocumentDelivery(card.attemptId);
+  const first = await tools.run(READ_TASK_DOCUMENT, { input_id: accepted },
+    { receiptBudget: { unit: 'chars', limit: 900, reserved: 0 } });
+  expect(first.output).toContain('This document is available in pages.');
+  expect(delivery()?.delivered).toBe(0);
+  tools.observeTaskDocumentDelivery(first.output);
+  expect(delivery()?.delivered).toBe(0);
+  const entire = await tools.run(READ_TASK_DOCUMENT, { input_id: original });
+  expect(entire.output).not.toContain('This document is available in pages.');
+  tools.observeTaskDocumentDelivery(entire.output);
+  expect(delivery()).toEqual({ attemptId: card.attemptId, required: 2, delivered: 1 });
+  let page = first;
+  for (let count = 0; count < 12; count++) {
+    const next = /Continue using offset (\d+)(?: and char_offset (\d+))?/.exec(page.output);
+    if (!next) break;
+    page = await tools.run(READ_TASK_DOCUMENT, { input_id: accepted, offset: Number(next[1]), char_offset: Number(next[2] ?? 0) },
+      { receiptBudget: { unit: 'chars', limit: 900, reserved: 0 } });
+    expect(page.status).toBe('success');
+    tools.observeTaskDocumentDelivery(page.output);
+  }
+  expect(delivery()?.delivered).toBe(2);
+
+  // Even a confirmed whole range on this input cannot stand in for this rendering's digest.
+  const wrongVersion = resolver.taskDocumentSnapshot(card.attemptId, 'worker', original)!.version;
+  expect(wrongVersion).not.toBe(resolver.taskDocumentSnapshot(card.attemptId, 'worker', accepted)!.version);
+  const registry = new ReviewReceiptRegistry();
+  const receipt = registry.issueRead({ path: 'views.docx', pathAliases: [], startLine: 1, endLine: 2, contentDigest: wrongVersion, coverage: 'complete' }, true)!;
+  const isolated = await resolver.beginAttempt({ ...contract, contractId: contract.contractId + '-isolated' }, {
+    agentId: 'worker', workspaceRoot: root, capabilities: { read: true, write: false, shell: false },
+    taskScope: 'per-turn', readyArtifacts: [], authorizedContentAssetIds: [attachment.assetId], liveContentAssetIds: [attachment.assetId],
+    attachmentWordViews: { [attachment.assetId]: ['accepted', 'original'] },
+  }, 'pm');
+  const isolatedId = isolated.card!.attemptId;
+  const isolatedReads = resolver.taskDocumentReads(isolatedId, 'worker')!;
+  isolatedReads.encounter(accepted, wrongVersion);
+  isolatedReads.prepare('wrong rendering', { reference: isolatedReads.reference()!, inputId: accepted, version: wrongVersion, total: 2,
+    receipt, coverageLimits: [], current: () => true, checkReceipt: () => registry.confirmReadDelivery(receipt) });
+  isolatedReads.deliver('wrong rendering');
+  expect(resolver.taskDocumentEvidence(isolatedId, '')?.inputs.find(input => input.inputId === accepted)?.status).toBe('Read');
+  expect(resolver.reviewDocumentDelivery(isolatedId)?.delivered).toBe(0);
+
+  const pending = await tools.run(READ_TASK_DOCUMENT, { input_id: accepted });
+  expect(pending.status).toBe('success');
+  vi.spyOn(store, 'userAttachmentIdentity').mockReturnValue(undefined);
+  tools.observeTaskDocumentDelivery(pending.output);
+  expect(delivery()?.delivered).toBe(0);
+  expect((await tools.run(READ_TASK_DOCUMENT, { input_id: original })).status).toBe('failed');
+});
+
+it('keeps usable Word copy text when the selected view omits unsupported content', async () => {
+  const source = path.join(root, 'partial.docx');
+  await writeTaskDocx(source, 'Usable body text', false, '<w:altChunk/>');
+  const attachment = await store.storeBinaryAttachment(await readFile(source), undefined, 'partial.docx');
+  const contract = compileTaskContract({ ...taskDocumentContract(),
+    inputs: [{ input_id: 'partial', kind: 'contentAsset', asset_id: attachment.assetId, purpose: 'Read the available text',
+      required: true, freshness: 'attempt-start', provenance: { kind: 'user-turn', source_refs: [] }, word_views: ['accepted'] }],
+  }, 'pm').contract!;
+  const { card } = await resolver.beginAttempt(contract, { agentId: 'worker', workspaceRoot: root,
+    capabilities: { read: true, write: false, shell: false }, taskScope: 'per-turn', readyArtifacts: [],
+    authorizedContentAssetIds: [attachment.assetId], liveContentAssetIds: [attachment.assetId],
+    attachmentWordViews: { [attachment.assetId]: ['accepted'] } }, 'pm');
+  tools.setTaskAttempt(card);
+  const result = await tools.run(READ_TASK_DOCUMENT, { input_id: 'partial#word-accepted' });
+  expect(result.output).toContain('Usable body text');
+  expect(result.output).toContain('Some document content may be missing.');
+  tools.observeTaskDocumentDelivery(result.output);
+  expect(resolver.reviewDocumentDelivery(card!.attemptId)?.delivered).toBe(0);
 });
 
 describe('task document read delivery', () => {
@@ -204,6 +291,21 @@ describe('task document read delivery', () => {
     const input = resolver.taskDocumentEvidence(attemptId, '[[D1:1-1]]')!.inputs[2];
     expect(input.versions).toHaveLength(2);
     expect(input.versions.map(version => version.ranges)).toEqual([[{ first: 1, last: 1 }], [{ first: 1, last: 1 }]]);
+  });
+
+  it('counts only the delivered version of a required review input', async () => {
+    const unchanged = await read({ input_id: 'doc-0' });
+    tools.observeTaskDocumentDelivery(unchanged.output);
+    const first = await read({ limit: 1 });
+    tools.observeTaskDocumentDelivery(first.output);
+    expect(resolver.reviewDocumentDelivery(attemptId)).toEqual({ attemptId, required: 3, delivered: 1 });
+
+    await writeTaskDocx(path.join(root, docxInputs[2]), 'Complete but different version');
+    const replaced = await read();
+    expect(replaced.status).toBe('success');
+    tools.observeTaskDocumentDelivery(replaced.output);
+    expect(resolver.taskDocumentEvidence(attemptId, '')?.inputs[2].status).toBe('Read');
+    expect(resolver.reviewDocumentDelivery(attemptId)).toEqual({ attemptId, required: 3, delivered: 1 });
   });
 
   it('rejects an arbitrary path, invalid offset, empty body and corrupt package without delivered ranges', async () => {

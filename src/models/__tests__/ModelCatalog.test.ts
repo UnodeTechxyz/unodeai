@@ -19,6 +19,37 @@ function routeFetch(routes: Array<{ match: string; status?: number; body: unknow
   return { fetchFn, calls };
 }
 
+it('keeps exact authenticated endpoint availability and output evidence separate from catalog fallbacks', async () => {
+  const base = 'https://fixture.invalid/v1';
+  const request = vi.fn<CatalogFetch>(async (_url, init) => {
+    const token = init?.headers?.Authorization;
+    const payload = token === 'Bearer full' ? { data: [
+      { id: 'vision', architecture: { input_modalities: ['image', 'text'], output_modalities: ['text'] } },
+      { id: 'image-only', supported_endpoint_types: ['image-generation', 'openai'] },
+      { id: 'speech', output_modalities: ['audio'] },
+      { id: 'unknown' },
+    ] } : { data: [] };
+    return { ok: token !== 'Bearer failed', status: token === 'Bearer failed' ? 401 : 200,
+      text: async () => JSON.stringify(payload) };
+  });
+  let allowed = true;
+  const catalog = new ModelCatalog(() => [{ id: 'static', source: 'static' }], request, { canReadMetadata: () => allowed });
+  expect(catalog.cachedEndpointModels('unode', base, 'full')).toBeUndefined();
+  expect(request).not.toHaveBeenCalled();
+  await catalog.list('unode', base, 'full');
+  expect(catalog.cachedEndpointModels('unode', base, 'full')?.map(model => [model.id, model.writesText])).toEqual([
+    ['vision', true], ['image-only', false], ['speech', false], ['unknown', undefined],
+  ]);
+  expect(catalog.cachedEndpointModels('unode', base, 'empty')).toBeUndefined();
+  await catalog.list('unode', base, 'empty');
+  expect(catalog.cachedEndpointModels('unode', base, 'empty')).toEqual([]);
+  await catalog.list('unode', base, 'failed');
+  expect(catalog.cachedEndpointModels('unode', base, 'failed')).toBeUndefined();
+  allowed = false;
+  expect(catalog.cachedEndpointModels('unode', base, 'full')).toBeUndefined();
+  expect(request).toHaveBeenCalledTimes(3);
+});
+
 /**
  * A gateway answers /v1/models for the key that asked, and two keys on one account can differ.
  *

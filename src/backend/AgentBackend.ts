@@ -104,6 +104,7 @@ export type BackendEvent =
    */
   | { kind: 'tool_result'; callId: string; name: string; outcome: ToolResultFact; summary: string; detail?: string; diff?: string;
       claudeObservation?: ClaudeToolObservation | null;
+      toolCheck?: import('../observability/ClaudeToolCheck').ClaudeToolCheck;
       /** Assigned by the workspace router after a successful host execution. */
       hostWorkCategory?: import('./HostToolNames').HostWorkCategory;
       retainedOutput?: string;
@@ -183,7 +184,7 @@ export type BackendEvent =
    * had started end. Without it, an end no stop of the host caused is an unconfirmed stop: what the process started
    * may still be running, so the host starts nothing of this agent by itself.
    */
-  | { kind: 'exit'; code: number | null; treeSeenStopped?: true };
+  | { kind: 'exit'; code: number | null; treeSeenStopped?: true; stopReason?: 'pm-enforcement' };
 
 /** Host-only assignment origin, copied through the backend; never supplied by model output. */
 export interface WorkflowDispatchIdentity {

@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import type { CoordinatorTaskStatus } from '../backend/TeamTools';
-import type { DelegationResultProjection } from '../backend/DelegationResultProjection';
+import type { DelegationResultProjection, ResultRef } from '../backend/DelegationResultProjection';
 import type { PmStripTaskFacts } from '../observability/RunLedger';
 import { pmStatusRelevant } from './PmTurnStatus';
 import type { NativeSubagentSnapshot, TurnTimingPhase } from './TurnTiming';
@@ -37,6 +37,7 @@ export interface PmLiveFacts {
    * started in this window, owned by no other window, in an open request, with no label.
    */
   stripFacts?: ReadonlyMap<string, PmStripTaskFacts>;
+  savedReminderResult?: (ref: ResultRef) => boolean;
   /** When the PM last ended a turn with a final reply to the person; results placed into a turn after it are owed. */
   repliedAt: string;
   /** Results waiting in a queued wake that has not started a PM turn yet. */
@@ -131,6 +132,12 @@ export interface PmQuietCandidate {
  */
 export interface PmLiveTaskAction { ref: string; label: 'Cancel' | 'Close follow-up' }
 export interface PmLiveReminderItem { label: string; detail: string; prompt?: string; action?: PmLiveTaskAction }
+interface PmLiveGroupedReminder extends PmLiveReminderItem {
+  prompt: string;
+  dismissKey: string;
+  interrupted?: true;
+  savedResult?: ResultRef;
+}
 
 export type PmLiveLine = (
   | { kind: 'unavailable'; text: string }
@@ -152,6 +159,7 @@ export type PmLiveLine = (
   | { kind: 'elsewhere'; text: string }
   /** An open obligation of one task: Ask the PM fills the message box with `prompt`; the person presses Send. */
   | { kind: 'reminder'; text: string; prompt: string }
+  | { kind: 'reminder-group'; text: string; prompt: string; items: PmLiveGroupedReminder[] }
   | { kind: 'task'; text: string }
   /** v0.9.103 (slice 3 §3): an update that asks nothing of anyone: text only, no button. */
   | { kind: 'info'; text: string }
@@ -190,6 +198,13 @@ export function presentPmLiveStrip(strip: PmLiveStrip | undefined, dismissed: re
   const dismissKeys: string[] = [];
   strip.lines.forEach((line, i) => {
     const key = strip.dismissKeys![i];
+    if (line.kind === 'reminder-group') {
+      const items = line.items.filter(item => !hidden.has(item.dismissKey));
+      if (!items.length) return;
+      lines.push(items.length === line.items.length ? line : reminderGroup(items));
+      dismissKeys.push(key);
+      return;
+    }
     if (line.kind !== 'quiet' && hidden.has(key)) return;
     lines.push(line);
     dismissKeys.push(key);
@@ -204,7 +219,7 @@ export const CONTINUE_REPORT = 'Please review the finished results and report to
 export const CONTINUE_REWORK = 'Please start the rework you requested, or tell me why not.';
 
 const MAX_DECISIONS = 2;
-const MAX_REMINDERS = 2;
+const MAX_UPDATES = 2;
 const FINISHED_STATES: ReadonlySet<string> = new Set(['ready', 'awaiting-decision', 'failed', 'decided']);
 
 const time = (iso: string | undefined): number => (iso ? Date.parse(iso) : Number.NaN);
@@ -245,8 +260,12 @@ function historicalResultCanOweReport(result: NonNullable<CoordinatorTaskStatus[
 }
 
 /** Superseded or abandoned: the task ended for good. Any other decision (a rework asked before it) leaves it open. */
-const endedForGood = (task: CoordinatorTaskStatus): boolean =>
-  task.disposition?.value === 'superseded' || task.disposition?.value === 'abandoned';
+function endedForGood(task: CoordinatorTaskStatus): boolean {
+  const decision = task.disposition;
+  if (!decision || decision.resultRevision !== task.result?.ref?.revision
+    || task.result?.ref && task.result.ref.handle !== task.handle) return false;
+  return decision.value === 'abandoned' || decision.value === 'superseded' && decision.replacementAdmitted === true;
+}
 
 /**
  * The records the strip reads: anything running, uncertain or owing a decision, every interrupted task not yet
@@ -275,6 +294,7 @@ export function pmLiveRelevant(repliedAt: string): (task: CoordinatorTaskStatus)
     if (pmStatusRelevant(task)) return true;
     const result = task.result;
     if (!result) return false;
+    if (unconfirmedReceipt(task)) return true;
     if ((FINISHED_STATES.has(result.state) || historicalResultCanOweReport(result)) && result.recovery !== 'delivery-unknown'
       && deliveredSince(task, repliedAt)) return true;
     if (result.recovery) return false;
@@ -287,6 +307,7 @@ export function pmLiveRelevant(repliedAt: string): (task: CoordinatorTaskStatus)
 export type PmReminderCause =
   /** A settled result whose saved text or hand-over is not known: a settled-result decision closes it. */
   | 'result'
+  | 'receipt'
   /** A result whose copies conflict or whose decision scope is unknown: a real replacement or a rejection closes it. */
   | 'unresolved'
   /** Interrupted work: abandoned or a real replacement closes it. */
@@ -312,6 +333,9 @@ const live = (facts: PmStripTaskFacts): Item =>
 const doubt = (facts: PmStripTaskFacts): Item => (facts.liveElsewhere ? ELSEWHERE : reminder('doubt'));
 /** Execution states that say a task's work is over. Anything else (running, unknown, stop-unconfirmed) is not. */
 const EXECUTION_OVER: ReadonlySet<string> = new Set(['ended', 'stopped', 'not-running']);
+const unconfirmedReceipt = (task: CoordinatorTaskStatus): boolean => task.result?.recovery === 'delivery-unknown'
+  && !task.result.conflict && !task.result.decision && task.result.state !== 'decided'
+  && task.result.state !== 'awaiting-rework' && task.result.scope?.state !== 'closed';
 
 /**
  * Every projected result state, read in the order the design fixes: the recorded state first (the person's decision,
@@ -340,9 +364,10 @@ const BY_RESULT_STATE = {
 export function pmStripItem(task: CoordinatorTaskStatus, facts: PmStripTaskFacts = DEFAULT_FACTS): Item | undefined {
   if (task.pmClosure?.followUpClosed || task.pmClosure && task.pmClosure.state !== 'failed') return undefined;
   // Interrupted work takes only abandoned or a real replacement, whatever its last result said.
-  if (interruptedTask(task)) return endedForGood(task) || !facts.runOpen ? undefined : reminder('interrupted');
+  if (interruptedTask(task)) return endedForGood(task) ? undefined : reminder('interrupted');
   const result = task.result;
   if (result) {
+    if (unconfirmedReceipt(task) && EXECUTION_OVER.has(result.execution)) return reminder('receipt');
     // v0.9.102: Stop suspended it in the result mailbox; the person's next message offers it to the PM again. Its run may
     // have closed with the stopped turn, which projects it as historical: the suspension is what still holds, and after
     // the person's message the report is still owed until the PM's final reply (design §3 B, §9.3).
@@ -381,6 +406,9 @@ function whenOf(task: CoordinatorTaskStatus, cause: PmReminderCause): string {
  */
 function knownOf(task: CoordinatorTaskStatus, cause: PmReminderCause, facts: PmStripTaskFacts): string {
   if (cause === 'interrupted') {
+    if (task.interruption?.notStarted) return 'this task did not start';
+    if (task.interruption?.work?.execution === 'observed-end') return 'the task ended without a result';
+    if (task.interruption?.work?.execution === 'unconfirmed') return 'UnodeAi cannot confirm that the task stopped';
     return task.interruption?.reason === 'worker-lost' ? 'its teammate\'s session ended before it finished'
       : task.interruption?.reason === 'host-restarted' ? 'it was interrupted when its window closed or reloaded'
         : 'it was interrupted before it finished';
@@ -389,6 +417,7 @@ function knownOf(task: CoordinatorTaskStatus, cause: PmReminderCause, facts: PmS
     return facts.startedHere ? 'UnodeAi cannot confirm whether it is still running' : 'this window did not start it and cannot observe it';
   }
   if (cause === 'unresolved') return 'UnodeAi cannot tell which decision applies to it';
+  if (cause === 'receipt') return 'The PM’s receipt is unconfirmed.';
   if (cause === 'undecided') {
     const at = localTime(task.delivery?.state === 'delivered' ? task.delivery.observedAt : undefined);
     return `the PM received it${at ? ` ${at}` : ''} and has not recorded a decision on it`;
@@ -401,13 +430,15 @@ function knownOf(task: CoordinatorTaskStatus, cause: PmReminderCause, facts: PmS
   else if (result?.delivery === 'delivered') {
     const at = localTime(task.delivery?.state === 'delivered' ? task.delivery.observedAt : undefined);
     clauses.push(at ? `the PM received it ${at}` : 'the PM received it');
-  } else if (result?.delivery === 'pending') clauses.push('it has not been handed to the PM yet');
+  } else if (result?.delivery === 'pending') clauses.push('UnodeAi has no recorded handoff');
   return clauses.length ? clauses.join(', and ') : 'UnodeAi cannot use its result';
 }
 
 /** What the PM is asked to do, listing only what the host accepts for this record (design §4). */
-function askOf(handle: string, cause: PmReminderCause): string {
+function askOf(task: CoordinatorTaskStatus, cause: PmReminderCause): string {
   switch (cause) {
+    case 'receipt':
+      return 'Inspect the exact result with inspect_task_status and check whether you received it.';
     case 'result':
       return 'Inspect it with inspect_task_status. If the work is still needed, redo it (dispatch_task, then '
         + 'record_task_disposition superseded with the new handle, or needs-rework for the same teammate); if it is not, '
@@ -416,7 +447,8 @@ function askOf(handle: string, cause: PmReminderCause): string {
       return 'Inspect it with inspect_task_status. Redo it (dispatch_task, then record_task_disposition superseded with the '
         + 'new handle) or, if it is not needed, record rejected with your reason; either closes it.';
     case 'interrupted':
-      return `Inspect it with inspect_task_status. Redo it (dispatch_task with replaces_handle "${handle}") or record_task_disposition `
+      if (task.interruption?.work) return 'Inspect it with inspect_task_status. Verify existing work and the current task status before deciding what still needs to be done.';
+      return `Inspect it with inspect_task_status. Redo it (dispatch_task with replaces_handle "${task.handle}") or record_task_disposition `
         + 'abandoned with your reason.';
     case 'doubt':
       return 'Inspect it with inspect_task_status; if it should not continue, stop it with cancel_task. Record a decision '
@@ -492,37 +524,21 @@ const QUIET_PHASES: ReadonlySet<string> = new Set<PmQuietPhase>(['host', 'provid
 /** v0.9.103 (slice 3 §3): one item the strip names or Show all lists. One with `body` is actionable; one without is an update. */
 export interface PmLiveEntry { text: string; label: string; detail: string; body?: string; taskControl?: PmLiveReminderItem }
 
-/**
- * v0.9.103 (slice 3 §3): the named items and the overflow line. Actionable items come first, in the order given, then
- * updates. The first MAX_REMINDERS are named; the rest are counted by kind on the overflow line. Its Show all lists every
- * item; its Ask the PM about all names the actionable ones only, and is offered only when one of them is hidden.
- */
-export function pmLiveReminderLines(entries: readonly PmLiveEntry[]): PmLiveLine[] {
-  const actionable = entries.filter((entry) => entry.body !== undefined);
-  const ordered = [...actionable, ...entries.filter((entry) => entry.body === undefined)];
-  const promptOf = (entry: PmLiveEntry): string | undefined => (entry.body !== undefined ? `Please look at ${entry.body}` : undefined);
-  const lines: PmLiveLine[] = ordered.slice(0, MAX_REMINDERS).map((entry): PmLiveLine => {
-    const prompt = promptOf(entry);
-    const line: PmLiveLine = prompt ? { kind: 'reminder', text: entry.text, prompt }
-      : { kind: 'info', text: entry.text };
-    return entry.taskControl ? { ...line, taskControl: entry.taskControl } : line;
-  });
-  const hidden = ordered.slice(MAX_REMINDERS);
-  if (!hidden.length) return lines;
-  const hiddenReminders = hidden.filter((entry) => entry.body !== undefined).length;
-  const hiddenUpdates = hidden.length - hiddenReminders;
-  const counted = [hiddenReminders ? count(hiddenReminders, 'reminder') : '', hiddenUpdates ? count(hiddenUpdates, 'update') : '']
-    .filter(Boolean).join(' and ');
-  lines.push({
-    kind: 'more',
-    text: `${counted.replace(/^(\d+) /, '$1 more ')}.`,
-    items: ordered.map((entry) => {
-      const prompt = promptOf(entry);
-      return { label: entry.label, detail: entry.detail, ...(prompt ? { prompt } : {}), ...entry.taskControl };
-    }),
-    ...(hiddenReminders
-      ? { prompt: `Please look at these ${actionable.length} tasks and settle each one:\n${actionable.map((entry) => `- ${entry.body}`).join('\n')}` }
-      : {}),
+function reminderGroup(items: PmLiveGroupedReminder[]): Extract<PmLiveLine, { kind: 'reminder-group' }> {
+  const text = items.every(item => item.interrupted)
+    ? (items.length === 1 ? '1 task was interrupted.' : `${items.length} tasks were interrupted.`)
+    : (items.length === 1 ? '1 task needs the PM’s attention.' : `${items.length} tasks need the PM’s attention.`);
+  return { kind: 'reminder-group', text, items,
+    prompt: `Please check these task records:\n${items.map(item => `- ${item.prompt}`).join('\n')}` };
+}
+
+function pmLiveUpdateLines(updates: readonly PmLiveEntry[]): PmLiveLine[] {
+  const lines: PmLiveLine[] = updates.slice(0, MAX_UPDATES).map(entry => ({
+    kind: 'info', text: entry.text, ...(entry.taskControl ? { taskControl: entry.taskControl } : {}),
+  }));
+  if (updates.length > MAX_UPDATES) lines.push({
+    kind: 'more', text: `${count(updates.length - MAX_UPDATES, 'more update')}.`,
+    items: updates.map(entry => ({ label: entry.label, detail: entry.detail, ...entry.taskControl })),
   });
   return lines;
 }
@@ -658,18 +674,18 @@ export function pmLiveStrip(facts: PmLiveFacts): PmLiveStrip | undefined {
   const automatic: CoordinatorTaskStatus[] = [];
   const notYet: CoordinatorTaskStatus[] = [];
   const owed: CoordinatorTaskStatus[] = [];
-  /** Reported on, but its decision still owed (F1b): a reminder, unless the PM is in a turn that may record it now. */
+  /** Reported on, with a decision still owed (F1b). */
   const undecided: CoordinatorTaskStatus[] = [];
   for (const task of of('finished')) {
-    const delivered = task.delivery?.state === 'delivered';
-    const reported = delivered && !deliveredSince(task, facts.repliedAt);
+    const delivered = task.delivery?.state === 'delivered' && task.result?.recovery !== 'delivery-unknown';
+    const reported = delivered && time(task.delivery?.observedAt) < time(facts.repliedAt);
     const scheduled = task.result?.reviewContinuation === 'scheduled' && task.result.state !== 'decided';
     if (reported) {
       // The PM has replied since it received this result. An automatic review turn it is still owed is said. Without one,
       // a decision the PM has still not recorded is a reminder (v0.9.102, Codex's audit of 2ddf9c46, F1b): the reply
       // reported it, it did not decide it.
       if (scheduled && !facts.held) automatic.push(task);
-      else if (decisionOwed(task) && (facts.held || !inTurn)) undecided.push(task);
+      else if (decisionOwed(task)) undecided.push(task);
       continue;
     }
     if (!delivered && facts.queued.has(task.handle) && !facts.held) {
@@ -704,13 +720,18 @@ export function pmLiveStrip(facts: PmLiveFacts): PmLiveStrip | undefined {
       const when = whenOf(task, item.cause);
       const known = knownOf(task, item.cause, taskFacts);
       const subject = `${taskName(task)} (handle ${task.handle}${when ? `, ${when}` : ''})`;
+      const ref = task.result?.ref;
+      const savedResult = item.cause === 'receipt' && ref && facts.savedReminderResult?.(ref) ? ref : undefined;
+      const detail = item.cause === 'receipt'
+        ? known + (savedResult ? ' Open the saved result or ask the PM to check it.' : ' Ask the PM to check it.')
+        : `${when ? `${when}: ` : ''}${known}`;
       return {
         task,
+        cause: item.cause,
+        savedResult,
         at: time(item.cause === 'doubt' ? task.dispatchedAt : item.cause === 'interrupted' ? task.interruption?.detectedAt ?? task.terminalAt : task.terminalAt),
-        text: `Reminder: ${taskName(task)}${when ? ` (${when})` : ''}: ${known}. To clear this, press Ask the PM, then Send: `
-          + (item.cause === 'doubt' ? 'the PM inspects it and stops it if it should not continue.' : 'the PM inspects it and records what to do with it.'),
-        detail: `${when ? `${when}: ` : ''}${known}`,
-        body: `${subject}: ${known}. ${askOf(task.handle, item.cause)}`,
+        detail,
+        body: `${subject}: ${known.replace(/\.$/, '')}. ${askOf(task, item.cause)}`,
       };
     })
     // Newest first; a task with no known time last.
@@ -720,20 +741,31 @@ export function pmLiveStrip(facts: PmLiveFacts): PmLiveStrip | undefined {
     lines.push(withTasks(inTurn && !facts.held ? { kind: 'finished', text }
       : { kind: 'continue', text, prompt: CONTINUE_REWORK, button: 'Continue rework' }, rework));
   }
-  const entries = [...exchangeEntries, ...reminders.map((entry) => ({
-    text: entry.text, label: taskName(entry.task), detail: entry.detail, body: entry.body,
-    taskControl: takeTaskControl(entry.task, entry.detail, `Please look at ${entry.body}`),
-    identity: taskIdentity(entry.task),
-  }))];
-  const ordered = [...entries.filter(entry => entry.body !== undefined), ...entries.filter(entry => entry.body === undefined)];
-  pmLiveReminderLines(entries).forEach((line, i) => {
-    identities.set(line, line.kind === 'more' ? ordered.map(entry => entry.identity) : ordered[i].identity);
+  const grouped: PmLiveGroupedReminder[] = [
+    ...exchangeEntries.flatMap(entry => entry.body === undefined ? [] : [{
+      label: entry.label, detail: entry.detail, prompt: entry.body,
+      action: entry.taskControl?.action, dismissKey: stripNoticeKey(entry, entry.identity),
+    }]),
+    ...reminders.map(entry => {
+      const label = taskName(entry.task);
+      const action = takeTaskControl(entry.task, entry.detail)?.action;
+      const row = { label, detail: entry.detail, prompt: entry.body, ...(action ? { action } : {}),
+        ...(entry.savedResult ? { savedResult: entry.savedResult } : {}),
+        ...(entry.cause === 'interrupted' ? { interrupted: true as const } : {}) };
+      return { ...row, dismissKey: stripNoticeKey(row, taskIdentity(entry.task)) };
+    }),
+  ];
+  if (grouped.length) lines.push(reminderGroup(grouped));
+  const updates = exchangeEntries.filter(entry => entry.body === undefined);
+  pmLiveUpdateLines(updates).forEach((line, i) => {
+    identities.set(line, line.kind === 'more' ? updates.map(entry => entry.identity) : updates[i].identity);
     lines.push(line);
   });
 
   const withoutLine: PmLiveReminderItem[] = [];
   const withoutLineTasks: CoordinatorTaskStatus[] = [];
   for (const { task } of items) {
+    if (interruptedTask(task) && endedForGood(task)) continue;
     const action = unplacedActions.get(task.handle);
     const closure = task.pmClosure;
     const label = taskName(task);

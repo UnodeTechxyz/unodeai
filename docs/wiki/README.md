@@ -1,6 +1,6 @@
 # UnodeAi Wiki · AI teams for office work and coding
 
-Version covered: UnodeAi 1.0.3
+Version covered: UnodeAi 1.0.4
 
 Use UnodeAi to analyze Excel and CSV files, draft and review Word documents, prepare PDF reports, and build PowerPoint decks with editable charts. Choose one agent for a small task or have a project manager coordinate a team for finance, marketing, sales, procurement, contracts and compliance, or business operations. For coding, agents can fix bugs, build features and run your project’s tests, with a second agent reviewing the diff.
 
@@ -520,9 +520,9 @@ shows **Limited by:** and an info icon. Hover over the icon or focus the selecte
 Full access lets host file tools and Claude's mediated writes reach outside the project as the OS account permits.
 Its enable confirmation warns about personal/credential files and provider transmission. A default enable names
 current inheritors, includes ambiguous legacy Codex defaults and states future trusted-project inheritance.
-Enabling starts no work or program. Commands already lack an OS filesystem sandbox. Native Codex has its own
-sandbox/reviewer; native Ask is escalation review, and native Full access bypasses the host command/deletion/
-outward/checkpoint checks. A running native turn retains its started policy; the pending summary explains Stop and
+Enabling starts no work or program. Commands already lack an OS filesystem sandbox. Native Codex uses its own
+sandbox. Under **Ask for approval**, you review eligible requests to cross it. Full access bypasses host command,
+delete, outward and checkpoint checks. A running turn keeps its starting policy. The pending summary explains Stop and
 the next request. Outside-file restores use the recorded physical target and current authority, never an expired
 approval. File contents stay unchanged; diagnostic/notice/ledger redaction remains.
 
@@ -700,7 +700,7 @@ honestly show. The cost carries one of these labels:
 - billed
 - an account estimate for your key's stated coefficient or group
 - the gateway's published price (shown only)
-- a dated Unode or Roam reference (captured 2026-09-27, marked stale after 30 days, and updated from the provider
+- a dated Unode or Roam reference (captured 2026-12-22, marked stale after 30 days, and updated from the provider
   card without sending any key)
 
 You can set optional targets per request, per project day or month, and per agent (Settings → Spend, User Settings
@@ -873,14 +873,15 @@ names OpenAI and the model provider configured in Codex. UnodeAi does not contro
 In Act mode, each Codex agent offers **Approve for me** (default), **Ask for approval**, and
 **Full access**, which removes the sandbox. The **Security** panel calls this profile **Full access (unsafe)**.
 Choose **Enable full access** to confirm it. Ask uses workspace-write, on-request, user review, and network
-off. Routine commands and workspace edits then run without a card. Since v0.9.102 Codex's own reviewer
-(`auto_review`) decides nothing: a command Codex wants to run outside the sandbox reaches UnodeAi. Ask shows your card
-at once. Approve for me usually first asks Codex to try inside its sandbox, and shows your card when Codex
-asks again, a command already failed there, or the command is destructive, outward or needs network. The card shows the exact
-command and can offer one lasting choice it names: a folder's Read + Write to your team for this session, or network for this
-agent for this session (memory only, listed and removable in Security). Codex reads are not confined; network off is
-what keeps what it reads from being sent elsewhere by its commands. When Codex's own Computer Use is installed and on
-in your Codex settings, a Codex agent can operate apps on this computer itself; the first time it wants an app, you get
+off. Routine commands and workspace edits then run without a card. UnodeAi processes requests to run outside the
+sandbox. Under **Ask for approval**, requests that pass permission checks go straight to the card. Under **Approve
+for me**, UnodeAi can ask Codex to try inside its sandbox first. If the request still needs approval, UnodeAi may
+use a matching approval rule or automatic review for an eligible file command. Requests that still need your decision
+show the command on a card. The card can offer Read + Write to your team for one folder for this session, or network
+for this agent for this session. Session network access is kept in memory and can be removed in **Security**.
+Codex can read outside the workspace. Turning sandbox network off limits where a sandboxed command can send data.
+When Codex's own Computer Use is installed and on in your Codex settings, a Codex agent can operate apps on this
+computer. The first time it wants an app, you get
 a **Computer Use: `<app>`** card with Codex's own question and only the choices Codex offers (Allow once, Allow for this
 conversation, Always allow, Deny). Codex keeps a lasting answer in its own settings; UnodeAi stores none. Before it
 asks, Codex can already list the running apps and their window titles. Each allowed action shows as a Codex-native
@@ -894,6 +895,25 @@ sandbox only in a new process. Network off covers other machines, not this compu
 Windows, a sandboxed command can reach a service on `127.0.0.1`, and the internet through a local proxy. The chat input's
 **Autonomy** menu shows the saved native choice and explains what Codex runs with. Routine Codex edits are not UnodeAi checkpoints. Unknown
 requests, timeouts, a closed approval surface, insufficient Folder Access, or an untrusted workspace fail closed.
+
+**Codex command approvals (1.0.4).** The Codex approval card shows what the command does above the raw command,
+or says UnodeAi couldn't verify it. Under **Approve for me**, the card can offer **Allow for this conversation**
+and **Always allow commands like this** when UnodeAi verifies a supported command that reads file information,
+writes one file or deletes one file in the agent's approved folders. Other commands need a fresh decision if they
+reach a card. In **Security**, find **Codex command approvals** to remove saved rules. Matching commands may run
+outside the Codex sandbox.
+**Allow reading from this site for this conversation** declines the command and lets that Codex agent ask UnodeAi to
+fetch public HTTPS pages without a query or fragment on the approved hostname during this conversation. Web access
+settings, Workspace Trust and the agent's read permission still apply.
+
+Automatic review is on by default for eligible **Approve for me** requests. UnodeAi applies existing approvals and
+permission checks first. The reviewer can allow an eligible command outside the sandbox or leave the decision to you.
+If review cannot run, an eligible request goes to the ordinary card. The default uses Codex CLI if it already has
+permission to send data. Otherwise UnodeAi tries the first recommended model it finds on a connection with a saved
+key and uses it only if that connection is approved and a price estimate is available. In **Security**,
+**Choose reviewer** can also select Claude CLI. The first review notice names the CLI or gateway model used for
+review. Hover to see what is sent, where it goes, and the plan quota or estimated price. Use **Turn off automatic
+review** in the same Security section.
 
 Install Codex and log in yourself first. Then choose the native executable under
 **Settings > Providers > Codex CLI > Choose program…**. It lists the installed programs without starting

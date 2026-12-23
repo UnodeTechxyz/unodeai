@@ -1,6 +1,8 @@
 import { ROAM_DISPLAY_NAME, referenceProviderDisplayName } from '../routes/connectionNames';
+import { LONG_CONTEXT_CACHE_NOTE } from '../models/spend/PriceCatalog';
 import { formatLocalInstant } from './localInstant';
 import { UNODE_BUILD_ORIGIN } from '../routes/BuiltinUnodeEndpoint';
+import { TEXT_MODEL_PROMPT } from '../suggestions/CuratedTextModels';
 /*---------------------------------------------------------------------------------------------
  *  UnodeAi - SettingsPanel (P1#4b)
  *  A single webview panel that surfaces what VS Code's native Settings can't: API-key VISIBILITY
@@ -72,7 +74,8 @@ export interface SpendSettingsView {
   };
   diagnostics: string[];
   referenceMode: 'unselected' | 'unode' | 'roam' | 'token-only';
-  catalogs: Array<{ provider: 'unode' | 'roam'; capturedAt: string; stale: boolean; models: number }>;
+  catalogs: Array<{ provider: 'unode' | 'roam'; capturedAt: string; stale: boolean; models: number;
+    estimatedLongContextCache?: boolean }>;
   repository: { state: 'none' | 'invalid' | 'proposed' | 'accepted' | 'ignored'; detail?: string };
   suggestedTimeZone: string;
   agents: Array<{ id: string; name: string }>;
@@ -320,7 +323,7 @@ const DEFAULT_ROW_HELP: Partial<Record<NewWorkDefaultId, string>> = {
   agents: 'Service new agents start with.',
   image: 'Model for making images.',
   transcription: 'Turns audio files into text.',
-  replies: 'Suggests your next message.',
+  replies: TEXT_MODEL_PROMPT,
 };
 
 export interface SettingsModelOption {
@@ -635,6 +638,9 @@ export class SettingsPanel {
               if (result) void this.panel.webview.postMessage(result);
             }
           }
+          return;
+        case 'refreshReplySuggestionChoices':
+          if (this.activeTab === 'providers') await this.render(true);
           return;
         case 'credentialDisplayReady':
           if (this.activeTab === 'providers') void this.refreshCredentialDisplays();
@@ -1157,7 +1163,7 @@ export class SettingsPanel {
           <select id="${id}" form="new-work-defaults" data-command="saveNewWorkDefault" data-provider-action data-saved-value="${escAttr(row.selected)}"
             data-default-help="${escAttr(help)}"${row.hint ? ` data-default-problem="${escAttr(row.hint)}"` : ''}
             title="${escAttr(hint)}" aria-describedby="${id}-hint${row.note ? ' ' + id + '-note' : ''}">
-            ${row.options.map(option => `<option value="${escAttr(option.value)}"${option.value === row.selected ? ' selected' : ''}${option.disabled ? ' disabled' : ''}${option.revision === undefined ? '' : ` data-choice-revision="${option.revision}"`}${option.help ? ` data-help="${escAttr(option.help)}"` : ''}>${esc(option.label)}</option>`).join('')}
+            ${row.options.map(option => `<option value="${escAttr(option.value)}"${option.value === row.selected ? ' selected' : ''}${option.disabled ? ' disabled' : ''}${option.revision === undefined ? '' : ` data-choice-revision="${option.revision}"`}${option.help ? ` data-help="${escAttr(option.help)}"` : ''}${row.id === 'replies' && option.value !== 'off' && option.help ? ` title="${escAttr(option.help)}"` : ''}>${esc(option.label)}</option>`).join('')}
           </select>
           <p class="meta" id="${id}-hint" data-default-hint${hint ? '' : ' hidden'}>${esc(hint)}</p>
           ${row.note ? `<p class="meta" id="${id}-note">${esc(row.note)}</p>` : ''}
@@ -1195,8 +1201,9 @@ export class SettingsPanel {
       }).join('');
     const mode = (value: SpendSettingsView['referenceMode'], label: string, detail: string) =>
       `<label class="spend-mode"><input type="radio" name="spend-mode" value="${value}"${view.referenceMode === value ? ' checked' : ''}> <strong>${esc(label)}</strong> — <span class="meta">${esc(detail)}</span></label>`;
+    const estimatedCache = view.catalogs.some(catalog => catalog.provider === 'unode' && catalog.estimatedLongContextCache);
     const catalogs = view.catalogs.map((catalog) =>
-      `<li>${referenceProviderDisplayName(catalog.provider)} reference: ${catalog.models} models, captured ${esc(catalog.capturedAt.slice(0, 10))}${catalog.stale ? ' — <strong>stale</strong>' : ''}</li>`).join('');
+      `<li>${referenceProviderDisplayName(catalog.provider)} reference: ${catalog.models} models, captured ${esc(catalog.capturedAt.slice(0, 10))}${catalog.provider === 'unode' && estimatedCache ? '*' : ''}${catalog.stale ? ' — <strong>stale</strong>' : ''}</li>`).join('');
     const repo = view.repository;
     const repoLine = repo.state === 'none' ? 'This project has no <code>.unode/budget.json</code> proposal.'
       : repo.state === 'invalid' ? `This project's <code>.unode/budget.json</code> was not used: ${esc(repo.detail ?? 'invalid')}.`
@@ -1230,6 +1237,7 @@ export class SettingsPanel {
       ${mode('roam', `${ROAM_DISPLAY_NAME} estimate`, `dollar reminders may use the dated ${ROAM_DISPLAY_NAME} reference`)}
       ${mode('token-only', 'Token reminders only', 'reference dollars are shown, never used for a reminder')}
       <ul class="meta">${catalogs}</ul>
+      ${estimatedCache ? `<p class="meta">${LONG_CONTEXT_CACHE_NOTE}</p>` : ''}
       <div class="actions"><button class="btn" data-spend-action="updateUnode">Update Unode reference prices</button>
         <button class="btn" data-spend-action="updateRoam">Update ${ROAM_DISPLAY_NAME} reference prices</button></div>
       ${view.priceSources.length ? `<ul class="meta">${view.priceSources.map((line) => `<li>${esc(line)}</li>`).join('')}</ul>` : ''}
@@ -1678,7 +1686,10 @@ export class SettingsPanel {
       if (settingsTab === 'providers') changed.forEach(requestBalances);
     }
     window.addEventListener('scroll', persistSettingsView);
-    document.addEventListener('focusin', persistSettingsView);
+    document.addEventListener('focusin', (event) => {
+      persistSettingsView();
+      if (event.target?.id === 'new-work-replies') vscode.postMessage({ command: 'refreshReplySuggestionChoices' });
+    });
     document.addEventListener('toggle', event => {
       if (event.target.closest(sectionSelector)) persistSettingsView();
     }, true);

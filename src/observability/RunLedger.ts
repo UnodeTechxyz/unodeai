@@ -1,5 +1,6 @@
-import { legacyTaskDocumentEvidence, parseTaskDocumentEvidence } from '../backend/TaskDocumentRead';
+import { legacyTaskDocumentEvidence, parseReviewDocumentDelivery, parseTaskDocumentEvidence } from '../backend/TaskDocumentRead';
 import { executionFact, parseOutcomePresentation, type OutcomePresentationV1 } from './AttemptOutcomePresentation';
+import { parseInterruptedWork, type InterruptedWork } from '../backend/InterruptedWork';
 import { taskTiming } from './TaskTiming';
 import { projectStandingWork } from './StandingWork';
 import * as path from 'node:path';
@@ -205,6 +206,7 @@ export interface RunDelegation {
   contract?: EffectiveTaskContract;
   /** Concrete execution identity; grants are bound here rather than to the agent or a TTL. */
   attemptId?: string;
+  toolChecks?: ClaudeToolCheck[];
   /**
    * v0.9.101 (G3, audit R5): the absolute folders this task's relative paths are in, as the host knew them at dispatch:
    * its contract's outputs (`contract`) and the files its teammate reports changed (`changes`). Internal.
@@ -1306,6 +1308,7 @@ export class RunLedger {
     agentId: string;
     requestedAgent: string;
     reason: DelegationInterruptionReason;
+    work?: InterruptedWork;
   }> {
     const out: ReturnType<RunLedger['unresolvedInterruptions']> = [];
     for (const run of this.records) {
@@ -1318,6 +1321,7 @@ export class RunLedger {
           agentId: delegation.agentId,
           requestedAgent: delegation.requestedAgent,
           reason: delegation.interruption.reason,
+          ...(delegation.interruption.work ? { work: structuredClone(delegation.interruption.work) } : {}),
         });
       }
     }
@@ -1802,6 +1806,7 @@ export class RunLedger {
           replacementHandle: delegation.handle,
           recordedAt: dispatchedAt,
           outcome: settledReplacement ? original.evidence?.outcome ?? 'no-evidence' : 'no-evidence',
+          ...(original.currentResultRevision !== undefined ? { resultRevision: original.currentResultRevision } : {}),
         });
         if (settledReplacement) {
           // The settled result's decision is the replacement, as a recorded superseded decision makes it.
@@ -1959,14 +1964,24 @@ export class RunLedger {
 
   /** Mark a settled async result as still owned by the delivery mailbox. */
   resultIdentity(coordinatorId: string, handle: string): ResultCompletionIdentity | undefined {
+    return this.readResultIdentity(coordinatorId, handle, false);
+  }
+
+  /** A stopped turn may close the run while its confirmed delivery is still being journaled. */
+  resultIdentityForDeliveryRecord(coordinatorId: string, handle: string): ResultCompletionIdentity | undefined {
+    return this.readResultIdentity(coordinatorId, handle, true);
+  }
+
+  private readResultIdentity(coordinatorId: string, handle: string, recordingDelivery: boolean): ResultCompletionIdentity | undefined {
     const located = this.findCoordinatorDelegation(coordinatorId, handle);
     if (!located || !['active', 'settled'].includes(located.delegation.state)) return undefined;
-    // A closed run has no result identity, except for a rework the coordinator asked for after it closed, until that
-    // revision has been delivered (v0.9.106): its reply has to reach the coordinator.
-    if (located.run.status !== 'open' && !reworkOwedAfterClose(located.delegation)) return undefined;
-    const value = located?.delegation.resultReservation;
-    if (!value || value.coordinatorId !== coordinatorId || located?.delegation.resultRecovery === 'decision-scope-unknown') return undefined;
-    const result = located?.delegation.resultHistory?.find(row => row.ref.revision === value.ref.revision);
+    const value = located.delegation.resultReservation;
+    if (!value || value.coordinatorId !== coordinatorId || located.delegation.resultRecovery === 'decision-scope-unknown') return undefined;
+    const result = located.delegation.resultHistory?.find(row => row.ref.revision === value.ref.revision);
+    // A closed run can offer only rework still owed. Its exact delivered revision is also available to the journal.
+    if (located.run.status !== 'open' && !reworkOwedAfterClose(located.delegation)
+      && !(recordingDelivery && result?.delivery === 'delivered'
+        && result.attemptId === value.attemptId && result.settledEventId === value.settledEventId)) return undefined;
     return !result?.conflict && result?.decisionScopes?.at(-1)?.state !== 'closed' ? structuredClone(value) : undefined;
   }
 
@@ -2109,16 +2124,17 @@ export class RunLedger {
     handle: string,
     via: 'auto-wake' | 'collect-ready' | 'blocking-tool',
     observedAt = new Date().toISOString(),
+    identity?: ResultCompletionIdentity,
   ): void {
-    const located = this.findDelegation(handle);
+    const located = identity ? this.findCoordinatorDelegation(identity.coordinatorId, handle) : this.findDelegation(handle);
     if (!located || located.delegation.state !== 'settled') {
       return;
     }
-    if (located.delegation.delivery?.state === 'delivered') {
-      return;
-    }
-    located.delegation.delivery = { state: 'delivered', observedAt, via };
     const result = located.delegation.resultHistory?.find(row => row.ref.revision === located.delegation.currentResultRevision);
+    if (identity && (result?.ref.handle !== identity.ref.handle || result.ref.revision !== identity.ref.revision
+      || result.attemptId !== identity.attemptId || result.settledEventId !== identity.settledEventId || result.conflict)) return;
+    if (located.delegation.delivery?.state === 'delivered') return;
+    located.delegation.delivery = { state: 'delivered', observedAt, via };
     if (result) { result.delivery = 'delivered'; result.deliveredVia = via; }
     this.emit();
   }
@@ -2182,6 +2198,22 @@ export class RunLedger {
    * Phase A receipt. This is intentionally orthogonal to the existing evidence verdict: it measures
    * progress timing without asking a model (or a human) to grade the worker's prose.
    */
+  recordToolCheck(agentId: string, handle: string, attemptId: string, timing: ClaudeToolCheck): void {
+    const delegation = this.findDelegation(handle)?.delegation;
+    if (!delegation || delegation.state !== 'active' || delegation.agentId !== agentId || delegation.attemptId !== attemptId) return;
+    const check = parseClaudeToolCheck(timing);
+    if (!check || delegation.toolChecks?.some(prior => prior.correlation === check.correlation)) return;
+    (delegation.toolChecks ??= []).push(check);
+    this.emit();
+  }
+
+  inspectAssignedToolChecks(agentId: string, handles?: readonly string[]): Pick<CoordinatorTaskStatus, 'handle' | 'toolChecks'>[] {
+    const wanted = handles?.length ? new Set(handles.slice(0, 100)) : undefined;
+    return this.records.flatMap(run => run.delegations
+      .filter(row => row.agentId === agentId && row.toolChecks?.length && (!wanted || wanted.has(row.handle)))
+      .map(row => ({ handle: row.handle, toolChecks: row.toolChecks?.map(check => ({ ...check })) })));
+  }
+
   recordDelegationProgress(event: { handle: string; agentId: string; progress: WorkerTaskProgressRecord }): void {
     const located = this.findDelegation(event.handle);
     if (!located) {
@@ -2207,6 +2239,7 @@ export class RunLedger {
     if (!located || located.run.coordinatorId !== event.coordinatorId || located.delegation.state !== 'active'
       || pmFollowUpBlocked(located.delegation)) return false;
     const { delegation } = located;
+    if (event.work && (!event.attemptId || event.attemptId !== delegation.attemptId || delegation.pmPending)) return false;
     if (delegation.agentId !== event.agentId) {
       // The queue holds the requested reference. The inbox receipt can name the resolved teammate instead.
       if (delegation.pmPending !== 'queued' || event.notStarted?.requestedAgent !== delegation.requestedAgent) return false;
@@ -2511,6 +2544,7 @@ export class RunLedger {
       lastObservedAt: event.lastObservedAt,
       detectedAt: event.detectedAt,
       ...(event.notStarted || delegation.pmPending ? { notStarted: true } : {}),
+      ...(event.work ? { work: structuredClone(event.work) } : {}),
     };
   }
 
@@ -2762,7 +2796,7 @@ export class RunLedger {
 
   /**
    * Read-only, coordinator-scoped projection over durable facts. The projection intentionally excludes
-   * instructions, output, paths, commands, route internals and every other unbounded source value.
+   * instructions, output bodies, commands and route internals. Interrupted worker paths come only from joined host observations.
    */
   inspectTaskStatus(
     coordinatorId: string,
@@ -2852,6 +2886,11 @@ export class RunLedger {
       if (run.coordinatorId !== coordinatorId) continue;
       for (const delegation of run.delegations.slice().reverse()) {
         const row = projectCoordinatorTaskStatus(run, delegation);
+        const decision = row.disposition;
+        if (decision?.value === 'superseded' && decision.replacementHandle && decision.replacementHandle !== row.handle) {
+          const replacement = this.findCoordinatorDelegation(coordinatorId, decision.replacementHandle)?.delegation;
+          if (replacement?.resultReservation && !replacement.pmPending) decision.replacementAdmitted = true;
+        }
         if (keep(row)) rows.push(row);
       }
     }
@@ -3336,6 +3375,7 @@ function normalizeDelegation(value: RunDelegation): RunDelegation | undefined {
     contract: untrustedContract,
     requestedScopeNotEnforced: untrustedRequestedScopeNotEnforced,
     attemptId: untrustedAttemptId,
+    toolChecks: untrustedToolChecks,
     started: untrustedStarted,
     delivery: untrustedDelivery,
     interruption: untrustedInterruption,
@@ -3387,6 +3427,9 @@ function normalizeDelegation(value: RunDelegation): RunDelegation | undefined {
     ...(typeof untrustedAttemptId === 'string' && /^attempt-[a-z0-9-]{1,100}$/i.test(untrustedAttemptId)
       ? { attemptId: untrustedAttemptId }
       : {}),
+    ...(Array.isArray(untrustedToolChecks) ? {
+      toolChecks: untrustedToolChecks.map(parseClaudeToolCheck).filter((check): check is ClaudeToolCheck => !!check),
+    } : {}),
     ...(value.scopeMode === 'per-turn-requested' || value.scopeMode === 'per-turn-enforced' || value.scopeMode === 'fixed-session-permissions'
       ? { scopeMode: value.scopeMode }
       : {}),
@@ -3935,16 +3978,18 @@ function mergeAppendOnly<T>(local: readonly T[], external: readonly T[], key: (e
 function sanitizeInterruption(value: RunDelegation['interruption'] | unknown): RunDelegation['interruption'] | undefined {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
   const candidate = value as Record<string, unknown>;
-  if ((candidate.reason !== 'host-restarted' && candidate.reason !== 'worker-lost' && candidate.reason !== 'host-stopped') ||
+  if ((candidate.reason !== 'host-restarted' && candidate.reason !== 'worker-lost' && candidate.reason !== 'host-stopped' && candidate.reason !== 'worker-ended') ||
       typeof candidate.lastObservedAt !== 'string' || !Number.isFinite(Date.parse(candidate.lastObservedAt)) ||
       typeof candidate.detectedAt !== 'string' || !Number.isFinite(Date.parse(candidate.detectedAt))) {
     return undefined;
   }
+  const work = candidate.notStarted === true ? undefined : parseInterruptedWork(candidate.work);
   return {
     reason: candidate.reason,
     lastObservedAt: candidate.lastObservedAt,
     detectedAt: candidate.detectedAt,
     ...(candidate.notStarted === true ? { notStarted: true } : {}),
+    ...(work ? { work } : {}),
   };
 }
 
@@ -4141,6 +4186,7 @@ function delegationOutcome(delegation: RunDelegation): OutcomePresentationV1 | u
 
 function projectCoordinatorTaskStatus(run: RunRecord, delegation: RunDelegation): CoordinatorTaskStatus {
   const evidenceOutcome = delegation.evidence?.outcome;
+  const documentCoverage = presentDelegationEvidence(delegation).documentCoverage;
   const timedOut = evidenceOutcome === 'timed-out';
   // Terminal coordinator decisions are immutable. Prefer the first one so a legacy ledger that already
   // contains the F7-16 contradiction still reports the original truth instead of the later invalid append.
@@ -4155,6 +4201,7 @@ function projectCoordinatorTaskStatus(run: RunRecord, delegation: RunDelegation)
     : undefined;
   return {
     handle: delegation.handle,
+    ...(delegation.toolChecks?.length ? { toolChecks: delegation.toolChecks.map(check => ({ ...check })) } : {}),
     ...(delegationOutcome(delegation) ? { executionOutcome: delegationOutcome(delegation)!.execution } : {}),
     ...(pmClosureOf(delegation) ? { pmClosure: structuredClone(pmClosureOf(delegation)!) } : {}),
     ...(delegation.pmPending ? { pmPending: delegation.pmPending } : {}),
@@ -4173,7 +4220,7 @@ function projectCoordinatorTaskStatus(run: RunRecord, delegation: RunDelegation)
     ...(delegation.state === 'cancelled' ? { cancellationReason: delegation.cancellationReason,
       ...(delegation.cancellationProvenance ? { cancellationProvenance: { ...delegation.cancellationProvenance } } : {}) } : {}),
     ...(delegation.state === 'interrupted' && delegation.interruption
-      ? { interruption: { ...delegation.interruption } }
+      ? { interruption: structuredClone(delegation.interruption) }
       : {}),
     ...(delegation.state === 'settled'
       ? { delivery: delegation.delivery ? { ...delegation.delivery } : { state: 'not-observed' as const } }
@@ -4182,6 +4229,7 @@ function projectCoordinatorTaskStatus(run: RunRecord, delegation: RunDelegation)
     ...(evidenceOutcome ? { evidenceOutcome } : {}),
     ...(delegation.evidence ? { completionState: delegation.evidence.completionState } : {}),
     ...(delegation.evidence?.documentReads ? { documentReads: delegation.evidence.documentReads } : {}),
+    ...(documentCoverage ? { reviewDocumentCoverage: documentCoverage.summary } : {}),
     ...(typeof delegation.evidence?.requiredInputCount === 'number'
       && typeof delegation.evidence?.requiredInputReadNotObservedCount === 'number'
       ? {
@@ -4203,6 +4251,7 @@ function projectCoordinatorTaskStatus(run: RunRecord, delegation: RunDelegation)
     ...(latestDisposition ? { disposition: {
       value: latestDisposition.disposition,
       ...(latestDisposition.replacementHandle ? { replacementHandle: latestDisposition.replacementHandle } : {}),
+      ...(latestDisposition.resultRevision !== undefined ? { resultRevision: latestDisposition.resultRevision } : {}),
     } } : {}),
   };
 }
@@ -4283,6 +4332,7 @@ function sanitizeEvidence(evidence: DelegationEvidenceRecord, historicalObserved
   // restore. A value that reader does not accept is left out: a reload then shows no record, never a repaired one.
   const reviewEvidence = parseReviewEvidenceState(evidence.reviewEvidence);
   const documentReads = parseTaskDocumentEvidence(evidence.documentReads ?? legacyTaskDocumentEvidence(inputGrants), redactEvidenceText);
+  const reviewDocumentDelivery = parseReviewDocumentDelivery(evidence.reviewDocumentDelivery);
   const outputsObservedOnDisk = sanitizeOutputsObservedOnDisk(evidence.outputsObservedOnDisk);
   if (!receiptSnapshots.terminal && requiredInputCount !== undefined
       && requiredInputReadNotObservedCount !== undefined && historicalObservedAt) {
@@ -4346,6 +4396,7 @@ function sanitizeEvidence(evidence: DelegationEvidenceRecord, historicalObserved
       },
     } : {}),
     ...(documentReads ? { documentReads } : {}),
+    ...(reviewDocumentDelivery ? { reviewDocumentDelivery } : {}),
     // v0.9.103 (field smoke of d71485c5): kept, so a replacement's finished work counts an output a command made.
     ...(outputsObservedOnDisk.length ? { outputsObservedOnDisk } : {}),
   };
@@ -4422,7 +4473,7 @@ function sanitizeStoredTaskContract(value: unknown): EffectiveTaskContract | und
       required: input?.required,
       provenance: { kind: input?.provenance?.kind, source_refs: input?.provenance?.sourceRefs },
       freshness: input?.freshness,
-      ...(input?.kind === 'contentAsset' ? { asset_id: input.assetId } : {}),
+      ...(input?.kind === 'contentAsset' ? { asset_id: input.assetId, ...(input.wordViews ? { word_views: input.wordViews } : {}) } : {}),
       ...(input?.kind === 'workspacePath' ? { path: input.path } : {}),
       ...(input?.kind === 'upstreamArtifact' ? { artifact_id: input.artifactId } : {}),
     })),
@@ -4931,3 +4982,4 @@ function mergeTurnOutcomes(
     return leftId < rightId ? -1 : leftId > rightId ? 1 : 0;
   });
 }
+import { parseClaudeToolCheck, type ClaudeToolCheck } from './ClaudeToolCheck';

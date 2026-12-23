@@ -202,6 +202,14 @@ describe('claudeToolGate failure diagnostics', () => {
     expectStage(await runHook(9, {}, true, JSON.stringify([SECRET])), 'input-invalid');
   });
 
+  it('keeps production PreToolUse stdin at 3.25 seconds when transport waits ten', async () => {
+    const hook = await runHook(9, { UNODE_CLAUDE_TOOL_GATE_EVENT: 'PreToolUse', UNODE_CLAUDE_TOOL_GATE_LIVENESS_MS: '10000' }, false);
+    expectStage(hook, 'stdin-late');
+    const seconds = Number(/after (\d+\.\d) s/.exec(hook.stderr)?.[1]);
+    expect(seconds).toBeGreaterThanOrEqual(3.2);
+    expect(seconds).toBeLessThan(4.0);
+  }, 6_000);
+
   it('names missing or invalid connection details without printing them', async () => {
     expectStage(await runHook(9, { UNODE_CLAUDE_TOOL_GATE_TOKEN: '' }), 'credentials-missing');
     expectStage(await runHook(9, { UNODE_CLAUDE_TOOL_GATE_URL: `http://example.com:9/${SECRET}` }), 'endpoint-invalid');

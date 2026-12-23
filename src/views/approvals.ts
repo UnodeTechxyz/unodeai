@@ -48,6 +48,8 @@ export interface ApprovalRequest {
   template?: string;
   /** The bounded label of the shell that will interpret the command; never a path or arguments. */
   shellLabel?: string;
+  /** Live Codex command card text. The approval decision and its record do not use these descriptions. */
+  codexCommand?: { summary: string; crossing: string; help: string; workingDirectory?: string };
   /** write kind */
   path?: string;
   verb?: 'create' | 'overwrite' | 'delete';
@@ -72,6 +74,8 @@ export interface ApprovalRequest {
    */
   codexGrantFolder?: string;
   codexAllowNetwork?: boolean;
+  codexCommandRules?: { conversation: string; project?: string };
+  codexSiteRead?: string;
   /**
    * v0.9.105 (D5-1): Codex's own per-app Computer Use card. Besides Allow once and Deny, the card offers only the
    * lasting choices Codex offered: this conversation (`session`) and `always`, both kept by Codex, never by UnodeAi.
@@ -109,6 +113,12 @@ export interface ResolvedApprovalDecision extends ApprovalDecision {
   /** A timeout is distinct from a human denial even though the caller must fail closed as `deny`. */
   expired?: true;
   approverId?: string;
+}
+
+/** A dock group is purely a view of individually brokered Codex commands. */
+export function codexApprovalGroup(requests: readonly ApprovalRequest[]): string[] {
+  const members = requests.filter((request) => request.kind === 'command' && request.codexCommand !== undefined);
+  return members.length > 1 ? members.map((member) => member.id) : [];
 }
 
 /** A renderer-neutral description of what is awaiting a human decision. */
@@ -252,7 +262,7 @@ export class ApprovalDecisionBroker {
    */
   open(
     req: Omit<ApprovalRequest, 'id'>,
-    options: { timeoutMs?: number; surface?: 'card' | 'modal' } = {},
+    options: { timeoutMs?: number; surface?: 'card' | 'modal'; signal?: AbortSignal } = {},
   ): { approvalId: string; outcome: Promise<ParticipantOutcome> } {
     const id = `appr-${++this.seq}-${Date.now()}`;
     const request = { ...req, id } as ApprovalRequest;
@@ -260,7 +270,7 @@ export class ApprovalDecisionBroker {
     const bounded = typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs > 0;
     const prompt: BrokeredApproval = { request, surface: options.surface ?? 'card', participants: new Map() };
     this.prompts.set(id, prompt);
-    const outcome = this.addParticipant(prompt, approvalSessionId(request));
+    const outcome = this.addParticipant(prompt, approvalSessionId(request), options.signal);
     if (bounded) {
       prompt.timer = setTimeout(() => {
         this.settle(id, { action: 'deny', note: APPROVAL_EXPIRED_NOTE }, 'expired');
@@ -295,8 +305,9 @@ export class ApprovalDecisionBroker {
     timeoutMs: number,
     show: () => Promise<ApprovalDecision>,
     approverId: string,
+    signal?: AbortSignal,
   ): { approvalId: string; outcome: Promise<ParticipantOutcome> } {
-    const opened = this.open(req, { timeoutMs, surface: 'modal' });
+    const opened = this.open(req, { timeoutMs, surface: 'modal', signal });
     void Promise.resolve()
       .then(show)
       .then(
@@ -307,9 +318,9 @@ export class ApprovalDecisionBroker {
   }
 
   /** Wait on an open prompt from another session. Undefined when the prompt already settled. */
-  join(approvalId: string, sessionId: string): Promise<ParticipantOutcome> | undefined {
+  join(approvalId: string, sessionId: string, signal?: AbortSignal): Promise<ParticipantOutcome> | undefined {
     const prompt = this.prompts.get(approvalId);
-    return prompt ? this.addParticipant(prompt, sessionId) : undefined;
+    return prompt ? this.addParticipant(prompt, sessionId, signal) : undefined;
   }
 
   isOpen(approvalId: string): boolean {
@@ -453,10 +464,26 @@ export class ApprovalDecisionBroker {
     return this.prompts.size;
   }
 
-  private addParticipant(prompt: BrokeredApproval, sessionId: string): Promise<ParticipantOutcome> {
+  private addParticipant(prompt: BrokeredApproval, sessionId: string, signal?: AbortSignal): Promise<ParticipantOutcome> {
     return new Promise<ParticipantOutcome>((resolve) => {
-      const participant = { id: `part-${++this.participantSeq}`, sessionId, resolve };
+      const approvalId = prompt.request.id;
+      const abort = () => {
+        if (!prompt.participants.has(participant.id)) return;
+        if (prompt.participants.size === 1) {
+          this.withdraw(approvalId);
+          return;
+        }
+        prompt.participants.delete(participant.id);
+        this.endParticipant(participant, { action: 'deny', approvalId, withdrawn: true, settledBy: 'withdrawn' });
+        this.changed();
+      };
+      const participant = { id: `part-${++this.participantSeq}`, sessionId, resolve: (outcome: ParticipantOutcome) => {
+        signal?.removeEventListener('abort', abort);
+        resolve(outcome);
+      } };
       prompt.participants.set(participant.id, participant);
+      if (signal?.aborted) queueMicrotask(abort);
+      else signal?.addEventListener('abort', abort, { once: true });
       const count = (this.waiting.get(sessionId) ?? 0) + 1;
       this.waiting.set(sessionId, count);
       if (count === 1) {
@@ -524,8 +551,8 @@ export class ApprovalQueue {
   }
 
   /** Open a card and also return its id, for a caller that lets other sessions join it. */
-  open(req: Omit<ApprovalRequest, 'id'>, timeoutMs?: number): { approvalId: string; outcome: Promise<ParticipantOutcome> } {
-    return this.broker.open(req, { timeoutMs, surface: 'card' });
+  open(req: Omit<ApprovalRequest, 'id'>, timeoutMs?: number, signal?: AbortSignal): { approvalId: string; outcome: Promise<ParticipantOutcome> } {
+    return this.broker.open(req, { timeoutMs, surface: 'card', signal });
   }
 
   /** Forward a click. Returns false when the card already settled; the click is then ignored. */

@@ -21,7 +21,7 @@ import { liveSettlement, unodeTranscriptionCost } from '../media/UnodeTranscript
 import type { TurnUsage } from '../backend/AgentBackend';
 import { turnUsageBasis } from '../backend/AgentBackend';
 import { billedUsdToNano, costNano, formatUsd, NANO_PER_USD, parseNanoUsd, type TokenCounts } from '../models/spend/Money';
-import { catalogIsStale, type PriceCatalogV1, type ReferenceProvider } from '../models/spend/PriceCatalog';
+import { catalogIsStale, hasEstimatedLongContextCache, type PriceCatalogV1, type ReferenceProvider } from '../models/spend/PriceCatalog';
 import {
   costBasisLabel,
   displayReferenceProvider,
@@ -154,7 +154,7 @@ interface UnitState {
   modelId: string;
   runId?: string;
   /** v0.9.110: a reply suggestion's unit; carried onto its receipt. */
-  purpose?: 'reply-suggestion';
+  purpose?: 'reply-suggestion' | 'automatic-review';
   route?: SpendRoute;
   pin: PinnedPrice;
   accountPriceGeneration?: number;
@@ -205,7 +205,8 @@ export interface SpendViewModel {
   remindersPaused: boolean;
   diagnostics: string[];
   referenceMode: StoredReferencePriceMode;
-  catalogs: Array<{ provider: ReferenceProvider; catalogId: string; capturedAt: string; stale: boolean; models: number }>;
+  catalogs: Array<{ provider: ReferenceProvider; catalogId: string; capturedAt: string; stale: boolean; models: number;
+    estimatedLongContextCache?: boolean }>;
   requests: CounterView[];
   project?: CounterView;
   agents: CounterView[];
@@ -521,7 +522,7 @@ export class SpendCoordinator {
     usageUnitId: string; requestId: string; agentId: string; modelId: string; runId?: string;
     /** v0.9.110: the connection this unit is priced on, when it is not the agent's own (a reply suggestion). */
     route?: SpendRoute;
-    purpose?: 'reply-suggestion';
+    purpose?: 'reply-suggestion' | 'automatic-review';
   }): void {
     const route = unit.route ?? this.safe(() => this.deps.resolveRoute(unit.agentId, unit.modelId), undefined);
     this.units.set(unit.usageUnitId, {
@@ -537,6 +538,13 @@ export class SpendCoordinator {
       progress: new Map(),
       closed: false,
     });
+  }
+
+  estimateAuxiliaryUsd(route: SpendRoute, modelId: string, input: number, output: number): number | undefined {
+    const priced = priceUsage(this.pinFor(route, modelId), { input, output, basis: 'reported', len: input });
+    if (priced.displayCost.basis === 'unavailable') return undefined;
+    const nano = parseNanoUsd(priced.displayCost.nanoUsd);
+    return nano === undefined ? undefined : Number(nano) / Number(NANO_PER_USD);
   }
 
   private pinFor(route: SpendRoute | undefined, modelId: string): PinnedPrice {
@@ -1262,7 +1270,7 @@ export class SpendCoordinator {
     const cacheKey = [this.version, control.revision, snapshot.controlState, snapshot.liveHosts.size, revision, this.writeQueue.length,
       Math.floor(now / 60_000), user.diagnostics.length, catalogs.unode?.catalogId, catalogs.roam?.catalogId].join('|');
     if (this.viewCache?.key === cacheKey) return this.viewCache.view;
-    const view = this.buildViewModel(snapshot, aggregate, control, targets, revision, user, now);
+    const view = this.buildViewModel(snapshot, aggregate, control, targets, revision, user, now, catalogs);
     this.viewCache = { key: cacheKey, view };
     return view;
   }
@@ -1275,13 +1283,14 @@ export class SpendCoordinator {
     revision: string,
     user: UserTargets,
     now: number,
+    catalogs: ReferenceCatalogs,
   ): SpendViewModel {
-    const catalogs = this.safe(() => this.deps.catalogs(), {} as ReferenceCatalogs);
     const referenceMode = this.safe(() => this.deps.referenceMode(), 'unselected' as StoredReferencePriceMode);
     const catalogViews = (['unode', 'roam'] as const)
       .map((provider) => catalogs[provider])
       .filter((catalog): catalog is PriceCatalogV1 => !!catalog)
-      .map((catalog) => ({ provider: catalog.provider, catalogId: catalog.catalogId, capturedAt: catalog.capturedAt, stale: catalogIsStale(catalog, now), models: catalog.models.length }));
+      .map((catalog) => ({ provider: catalog.provider, catalogId: catalog.catalogId, capturedAt: catalog.capturedAt,
+        stale: catalogIsStale(catalog, now), models: catalog.models.length, estimatedLongContextCache: hasEstimatedLongContextCache(catalog) }));
 
     // Requests, most recent first.
     const requestTimes = new Map<string, string>();

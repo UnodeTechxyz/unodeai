@@ -215,6 +215,9 @@ export class ReviewReceiptRegistry {
   private readonly reads = new Map<string, ReviewReadReceipt>();
   private readonly undeliveredReads = new WeakSet<ReviewReadReceipt>();
   private readonly searches = new Map<string, ReviewSearchReceipt>();
+  private readonly undeliveredSearches = new WeakSet<ReviewSearchReceipt>();
+  private readSequence = 0;
+  private searchSequence = 0;
   private readonly binarySources = new Map<string, ReviewBinarySource>();
   private readonly visuals = new Map<string, { lookup(): OfficeVisualReceipt | undefined; source?: ReviewBinarySource }>();
 
@@ -239,6 +242,8 @@ export class ReviewReceiptRegistry {
     this.workbooks.release(this);
     this.reads.clear();
     this.searches.clear();
+    this.readSequence = 0;
+    this.searchSequence = 0;
     this.binarySources.clear(); this.visuals.clear();
   }
 
@@ -254,7 +259,7 @@ export class ReviewReceiptRegistry {
       return undefined;
     }
     const receipt: ReviewReadReceipt = Object.freeze({
-      id: `R${this.reads.size + 1}`,
+      id: `R${++this.readSequence}`,
       path,
       pathAliases: Object.freeze([...new Set([exactPath, ...view.pathAliases.map(normalizeReviewPath)]
         .filter((alias) => alias && alias !== path))]),
@@ -276,6 +281,7 @@ export class ReviewReceiptRegistry {
   issueSearch(
     scan: Pick<SearchScan, 'filesScanned' | 'resultCap' | 'stopReason'>,
     question: ReviewSearchQuestion,
+    pendingDelivery = false,
   ): ReviewSearchReceipt | undefined {
     if (this.searches.size >= MAX_ATTEMPT_RECEIPTS) return undefined;
     if (!isCount(scan.filesScanned) || !isCount(scan.resultCap) || !SEARCH_STOP_REASONS.includes(scan.stopReason)
@@ -284,7 +290,7 @@ export class ReviewReceiptRegistry {
       return undefined;
     }
     const receipt: ReviewSearchReceipt = Object.freeze({
-      id: `S${this.searches.size + 1}`,
+      id: `S${++this.searchSequence}`,
       filesScanned: scan.filesScanned,
       resultCap: scan.resultCap,
       stopReason: scan.stopReason,
@@ -293,11 +299,24 @@ export class ReviewReceiptRegistry {
       searchDigest: searchDigestOf(question, scan.resultCap),
     });
     this.searches.set(receipt.id, receipt);
+    if (pendingDelivery) this.undeliveredSearches.add(receipt);
     return receipt;
   }
 
   confirmReadDelivery(receipt: ReviewReadReceipt): boolean {
     return this.reads.get(receipt.id) === receipt && this.undeliveredReads.delete(receipt);
+  }
+
+  discardRead(receipt: ReviewReadReceipt): void {
+    if (this.reads.get(receipt.id) === receipt && this.undeliveredReads.delete(receipt)) this.reads.delete(receipt.id);
+  }
+
+  confirmSearchDelivery(receipt: ReviewSearchReceipt): boolean {
+    return this.searches.get(receipt.id) === receipt && this.undeliveredSearches.delete(receipt);
+  }
+
+  discardSearch(receipt: ReviewSearchReceipt): void {
+    if (this.searches.get(receipt.id) === receipt && this.undeliveredSearches.delete(receipt)) this.searches.delete(receipt.id);
   }
 
   read(id: string): ReviewReadReceipt | undefined {
@@ -306,7 +325,8 @@ export class ReviewReceiptRegistry {
   }
 
   search(id: string): ReviewSearchReceipt | undefined {
-    return this.searches.get(id);
+    const receipt = this.searches.get(id);
+    return receipt && !this.undeliveredSearches.has(receipt) ? receipt : undefined;
   }
 
   readReceipts(): ReviewReadReceipt[] {
@@ -314,7 +334,7 @@ export class ReviewReceiptRegistry {
   }
 
   searchReceipts(): ReviewSearchReceipt[] {
-    return [...this.searches.values()];
+    return [...this.searches.values()].filter(receipt => !this.undeliveredSearches.has(receipt));
   }
 }
 

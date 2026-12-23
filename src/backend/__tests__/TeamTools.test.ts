@@ -618,6 +618,34 @@ describe('TeamTools (PM coordinator)', () => {
     })).resolves.toMatchObject({ status: 'refused', reason: 'consent' });
   });
 
+  it('uses one destination decision for selected Word text and a coordinator brief', async () => {
+    const store = new ContentAssetStore();
+    const approveCoordinatorBriefEgress = vi.fn(async () => ({ allowed: false, reason: 'The Word text was not sent.' }));
+    const consentTeam = new TeamTools('pm', view, bus, {
+      taskInputResolver: new TaskInputResolver(store, process.cwd()), approveCoordinatorBriefEgress,
+    });
+    const assignments: Message[] = [];
+    bus.onType('task.assign', message => assignments.push(message));
+    try {
+      const { assetId } = await store.storeBinaryAttachment(Buffer.from('fixture'), undefined, 'review.docx');
+      consentTeam.setDelegationContentSources([{ assetId, kind: 'user-attachment', label: 'review.docx',
+        location: 'user binary attachment', mediaKind: 'binary', wordReviewViews: ['accepted'] }]);
+      await expect(consentTeam.runOutcome('dispatch_task', {
+        agent: 'dev', instruction: 'Review the Word attachment.',
+        contract: taskContract({
+          coordinator_brief: { text: 'Compare the opening clause.' },
+          inputs: [{ kind: 'contentAsset', input_id: 'word', asset_id: assetId, purpose: 'Review the Word text',
+            required: true, provenance: { kind: 'user-turn', source_refs: [] }, freshness: 'attempt-start', word_views: ['accepted'] }],
+          required_capabilities: { version: 1, capabilities: ['read'] },
+        }),
+      })).resolves.toMatchObject({ status: 'refused', reason: 'consent' });
+      expect(approveCoordinatorBriefEgress).toHaveBeenCalledExactlyOnceWith('pm', 'dev', true);
+      expect(assignments).toEqual([]);
+    } finally {
+      await store.dispose();
+    }
+  });
+
   it('fails closed when a coordinator brief has no destination-consent surface', async () => {
     const assignments: Message[] = [];
     bus.onType('task.assign', (message) => assignments.push(message));

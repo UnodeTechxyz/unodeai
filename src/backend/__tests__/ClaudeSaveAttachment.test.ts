@@ -10,6 +10,7 @@ import * as fs from 'fs/promises';
 import * as path from 'path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { TranscriptClaudeBackend as ClaudeHeadlessBackend } from './TranscriptClaudeBackend';
+import type { BackendEvent } from '../AgentBackend';
 import { SAVE_ATTACHMENT_DESCRIPTION, WorkspaceTools } from '../WorkspaceTools';
 import { CommandPolicy } from '../CommandPolicy';
 import type { AgentConfig } from '../../types';
@@ -185,33 +186,49 @@ describe('D3 actual Claude files bridge to real document worker', () => {
     const fake = fakeSpawn(); const receipts: any[] = [];
     const backend = new ClaudeHeadlessBackend(config(h.root, { allowedTools: ['read'] }), undefined, undefined,
       { spawn: fake.fn as any, writeRoots: [h.root], delegationContentAssets: h.assets, onContentReceipt: receipt => receipts.push(receipt) });
+    const toolResults: Extract<BackendEvent, { kind: 'tool_result' }>[] = [];
+    backend.onEvent(event => { if (event.kind === 'tool_result') toolResults.push(event); });
     await backend.start({ MAX_MCP_OUTPUT_TOKENS: '3000' }, { pin: 'take' });
     try {
       backend.sendUserTurn('Read the complete CSV.'); await vi.waitFor(() => expect((backend as any).filesBridgeTools).toBeDefined());
       const tools = (backend as any).filesBridgeTools; tools.setWorkbookReader(reader); const spec = await filesBridge(h.root);
       const name = `mcp__${(backend as any).bridgeIds.files}__read_workbook`;
-      const event = async (value: unknown) => { fake.process.stdout.emit('data', JSON.stringify(value) + '\n'); await (backend as any).eventChain; };
+      const sessionId = '12345678-1234-1234-1234-123456789abc';
+      const event = async (value: object) => {
+        fake.process.stdout.emit('data', JSON.stringify({ session_id: sessionId, parent_tool_use_id: null, ...value }) + '\n');
+        await (backend as any).eventChain;
+      };
+      await event({ type: 'system', subtype: 'init' });
+      const factFor = (ref: string) => tools.workbookDeliveryFacts().find((fact: any) => fact.id === ref);
       let count = 0;
       const call = async (cursor?: string, partial = false) => {
         const id = `delivery-${++count}`; const args = { path: 'delivery.csv', operation: 'range', ...(cursor ? { cursor } : {}) };
-        await event({ type: 'assistant', message: { content: [{ type: 'tool_use', id, name, input: args }] } });
+        await event({ type: 'assistant', message: { content: [{ type: 'tool_use', id, name, input: args, caller: { type: 'direct' } }] } });
         const response = await rpc(spec, { jsonrpc: '2.0', id: count, method: 'tools/call', params: { name: 'read_workbook', arguments: args, _meta: { 'claudecode/toolUseId': id } } });
         expect(response.result.isError, JSON.stringify(response)).toBeFalsy(); const output = response.result.content[0].text; const page = JSON.parse(output);
-        const fact = tools.workbookDeliveryFacts().find((fact: any) => fact.id === page.delivery_ref); expect(fact).toBeDefined(); expect(fact.state).toBe('prepared');
+        expect(factFor(page.delivery_ref)).toMatchObject({ state: 'prepared', observed_units: [], submitted_units: [] });
+        const priorResults = toolResults.length;
         await event({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: id, content: [{ type: 'text', text: partial ? output.slice(0, -20) : output }] }] } });
+        expect(toolResults).toHaveLength(priorResults + 1);
+        expect(toolResults.at(-1)).toMatchObject({ name, outcome: partial
+          ? { status: 'failed', observedBy: 'host', failureKind: 'read_unavailable' }
+          : { status: 'success', observedBy: 'host' } });
+        if (partial) expect(factFor(page.delivery_ref)).toBeUndefined();
         return page;
       };
       let page = await call(); expect(page.next_cursor).toBeTruthy(); const gapCursor = page.next_cursor;
-      expect(tools.workbookDeliveryFacts()[0]).toMatchObject({ state: 'observed', observed_units: [], submitted_units: [] });
+      expect(factFor(page.delivery_ref)).toMatchObject({ state: 'observed', observed_units: [], submitted_units: [] });
+      const oldVersion = factFor(page.delivery_ref).scope.sourceVersion;
       page = await call(gapCursor, true); expect(page.next_cursor).toBeTruthy();
-      expect(tools.workbookDeliveryFacts()[1]).toMatchObject({ state: 'unknown', observed_units: [], submitted_units: [] });
       while (page.next_cursor) { expect(count).toBeLessThan(20); page = await call(page.next_cursor); }
       expect(tools.workbookDeliveryFacts().flatMap((fact: any) => fact.observed_units)).toEqual(['cell:B1']);
       await call(gapCursor);
       expect(new Set(tools.workbookDeliveryFacts().flatMap((fact: any) => fact.observed_units))).toEqual(new Set(['cell:A1', 'cell:B1']));
-      const oldVersion = tools.workbookDeliveryFacts()[0].scope.sourceVersion;
       await fs.writeFile(path.join(h.root, 'delivery.csv'), '"' + text.replaceAll('😀', '😁').replaceAll('"', '""') + '",0');
-      page = await call(undefined, true); const freshVersion = tools.workbookDeliveryFacts().find((fact: any) => fact.id === page.delivery_ref).scope.sourceVersion;
+      page = await call(undefined, true);
+      expect(page.next_cursor).toBeTruthy();
+      page = await call(page.next_cursor);
+      const freshVersion = factFor(page.delivery_ref).scope.sourceVersion;
       expect(freshVersion).not.toBe(oldVersion);
       while (page.next_cursor) { expect(count).toBeLessThan(40); page = await call(page.next_cursor); }
       expect(tools.workbookDeliveryFacts().filter((fact: any) => fact.scope.sourceVersion === freshVersion).flatMap((fact: any) => fact.observed_units)).toEqual(['cell:B1']);

@@ -1,4 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { readFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { setImmediate } from 'node:timers/promises';
+import { writeTaskDocx } from '../../__tests__/support/taskDocumentFixture';
 import {
   TeamTools,
   type DelegationExecutionObservation,
@@ -7,11 +11,15 @@ import {
   type TeamView,
 } from '../TeamTools';
 import { MessageBus } from '../../bus/MessageBus';
+import { TeamMcpBridge } from '../../mcp/TeamMcpBridge';
+import { TaskClaimRegistry } from '../TaskClaimRegistry';
 import type { Message } from '../../types';
 import { ContentAssetStore } from '../../content/ContentAssetStore';
 import { TaskInputResolver } from '../TaskContract';
 import { RunLedger } from '../../observability/RunLedger';
+import { attemptCard } from '../../observability/AttemptOutcomePresentation';
 import { hostAuthoredCloseout } from '../OpenAICompatBackend';
+import { removeTemporaryFolders, temporaryFolder } from './pathSafetyFixtures';
 
 /*
  * v0.9.97 L0: a long task's wait, its execution and its delivery are three facts, each bound to the task's own
@@ -144,11 +152,197 @@ function recorded(h: Harness, handle: string) {
   return h.ledger.snapshot().flatMap((run) => run.delegations).find((delegation) => delegation.handle === handle)!;
 }
 
+describe('queued Word review', () => {
+  const store = new ContentAssetStore();
+  afterEach(async () => {
+    await store.dispose();
+    await removeTemporaryFolders();
+  });
+
+  async function queueReview(firstApproval = Promise.resolve({ allowed: true })) {
+    const h = harness();
+    h.roster[1].capabilities = { read: true, write: true, shell: false, toolFamilies: ['read', 'write'], taskScope: 'per-turn' };
+    const claims = new TaskClaimRegistry();
+    const approve = vi.fn(async () => ({ allowed: true })).mockImplementationOnce(() => firstApproval);
+    const team = h.tools({ claims, taskInputResolver: new TaskInputResolver(store, process.cwd()), approveCoordinatorBriefEgress: approve });
+    const bridge = new TeamMcpBridge(team);
+    const assignments: Message[] = [];
+    h.bus.onType('task.assign', message => assignments.push(message));
+    const source = join(await temporaryFolder('unode-queued-word-'), 'review.docx');
+    await writeTaskDocx(source, 'Review this clause.');
+    const { assetId } = await store.storeBinaryAttachment(await readFile(source), undefined, 'review.docx');
+    team.setDelegationContentSources([{ assetId, kind: 'user-attachment', label: 'review.docx',
+      location: 'user binary attachment', mediaKind: 'binary', wordReviewViews: ['accepted'] }]);
+    const folder = 'src';
+    expect(claims.claim('overlapping', 'writer', [folder], 'Holds test claim').ok).toBe(true);
+    const queued = await bridge.callToolOutcome('dispatch_task', {
+      agent: 'writer', instruction: 'Review the Word attachment and save notes.',
+      contract: {
+        ...taskContract(),
+        inputs: [{ kind: 'contentAsset', input_id: 'word', asset_id: assetId, purpose: 'Review the Word text',
+          required: true, provenance: { kind: 'user-turn', source_refs: [] }, freshness: 'attempt-start', word_views: ['accepted'] }],
+        effects: { read_files: [], expected_file_effect: 'modify',
+          write_scope: { folder_access: [{ path: folder, permission: 'readwrite' }] } },
+        required_capabilities: { version: 1, capabilities: ['read', 'write'] },
+      },
+    });
+    expect(queued.output).toMatch(/^Queued contract/);
+    const handle = queued.output.match(/Handle: ([0-9a-f-]+)/i)![1];
+    expect(approve).not.toHaveBeenCalled();
+    return { team, bridge, assignments, assetId, approve, handle, release: () => claims.release('overlapping') };
+  }
+
+  it.each(['live', 'discarded'] as const)('uses the accepted source snapshot when the attachment is %s after the next turn', async availability => {
+    const { team, assignments, assetId, approve, handle, release } = await queueReview();
+    try {
+      team.setDelegationContentSources([]);
+      if (availability === 'discarded') await store.discard(assetId);
+      release();
+      if (availability === 'discarded') {
+        await setImmediate();
+        expect(await team.run('collect_ready_tasks', { handles: [handle] })).toContain('required input "word" is expired or unavailable');
+        expect(approve).not.toHaveBeenCalled();
+        expect(assignments).toEqual([]);
+        return;
+      }
+      await setImmediate();
+      expect(await team.run('collect_ready_tasks', { handles: [handle] })).toContain('Still pending:');
+      await vi.waitFor(() => expect(assignments).toHaveLength(1));
+      expect(approve).toHaveBeenCalledExactlyOnceWith('pm', 'writer', true);
+      expect(assignments[0].correlationId).toBe(handle);
+      expect(assignments[0].payload.taskAttempt?.grants.map(grant => grant.inputId)).toEqual(['word', 'word#word-accepted']);
+      expect(assignments[0].payload.delegationContentSources).toEqual([
+        { assetId, kind: 'user-attachment', label: 'review.docx', location: 'user binary attachment', mediaKind: 'binary' },
+      ]);
+    } finally {
+      team.interruptPending();
+    }
+  });
+
+  it.each(['claim release', 'open consent'] as const)('parks Word-only consent across enforcement Stop at %s', async timing => {
+    const firstApproval = Promise.withResolvers<{ allowed: boolean }>();
+    const { team, bridge, assignments, approve, handle, release } = await queueReview(firstApproval.promise);
+    try {
+      if (timing === 'open consent') {
+        release();
+        await vi.waitFor(() => expect(approve).toHaveBeenCalledExactlyOnceWith('pm', 'writer', true));
+      }
+      bridge.prepareClose({ kind: 'pm-enforcement' });
+      await bridge.close();
+      if (timing === 'claim release') release();
+      firstApproval.resolve({ allowed: true });
+      await setImmediate();
+      expect(await team.run('inspect_task_status', { handles: [handle] })).toContain('state: queued (contract');
+      expect(await team.run('collect_ready_tasks', { handles: [handle] })).toContain('Still pending:');
+      expect(approve).toHaveBeenCalledTimes(timing === 'open consent' ? 1 : 0);
+      expect(assignments).toEqual([]);
+
+      team.setDelegationContentSources([]);
+      team.resumeAfterEnforcement();
+      await vi.waitFor(() => expect(assignments).toHaveLength(1));
+      expect(approve).toHaveBeenCalledTimes(timing === 'open consent' ? 2 : 1);
+      expect(assignments[0].correlationId).toBe(handle);
+    } finally {
+      firstApproval.resolve({ allowed: false });
+      team.interruptPending();
+    }
+  });
+});
+
 describe('a long task attempt: wait, execution and delivery stay separate and bound to its handle (L0)', () => {
   beforeEach(() => { vi.useFakeTimers(); });
   afterEach(() => { vi.useRealTimers(); });
 
   // §6: "等待超时不是执行已终止，也不是完成" - a wait timeout is neither the end of execution nor completion.
+  it.each(['continue', 'revoked', 'user Stop', 'shutdown'] as const)(
+    'keeps the admitted and accepted queue identities through enforcement, then %s', async afterHold => {
+      const h = harness();
+      const claims = new TaskClaimRegistry();
+      h.roster[1].capabilities = { read: true, write: true, shell: false, toolFamilies: ['read', 'write'], taskScope: 'per-turn' };
+      const assignments: Message[] = [];
+      const team = h.tools({
+        claims,
+        waitForTaskAdmission: true,
+        onDelegationDispatched: event => h.ledger.recordDelegationDispatched({ ...event, originCorrelationId: 'root-turn' }),
+      });
+      const original = new TeamMcpBridge(team);
+      h.bus.onType('task.assign', message => {
+        assignments.push(message);
+        if (message.payload.instruction === 'not yet admitted') return;
+        h.bus.send(message.to, 'pm', 'task.admitted', {}, 'normal', message.correlationId);
+      });
+      const invoke = async (instruction: string, id: string, contract = taskContract()) => {
+        const outcome = await original.callToolOutcome('dispatch_task', { agent: 'writer', instruction, contract }, undefined, id);
+        expect(outcome.status, outcome.output).toBe('success');
+        return outcome.output.match(/Handle: ([0-9a-f-]+)/i)![1];
+      };
+      const running = await invoke('independent', 'toolu_independent');
+      const offending = await invoke('offending', 'toolu_offending');
+      const pending = await team.run('dispatch_task', { agent: 'writer', instruction: 'not yet admitted', contract: taskContract() });
+      const unresolved = pending.match(/Handle: ([0-9a-f-]+)/i)![1];
+      const file = 'src';
+      expect(claims.claim('external', 'writer', [file], 'Holds test claim').ok).toBe(true);
+      const queued = await invoke('queued', 'toolu_queued', {
+        ...taskContract(),
+        effects: { read_files: [], expected_file_effect: 'modify', write_scope: { folder_access: [{ path: file, permission: 'readwrite' }] } },
+        required_capabilities: { version: 1, capabilities: ['write'] },
+      });
+      expect(assignments.map(m => m.correlationId)).toEqual([running, offending, unresolved]);
+
+      original.prepareClose({ kind: 'pm-enforcement', offendingToolUseId: 'toolu_offending' });
+      await original.close();
+      expect(h.cancelled.map(event => event.handle)).toEqual([offending, unresolved]);
+      expect(recorded(h, offending).state).toBe('interrupted');
+      expect((await original.callToolOutcome('dispatch_task', { agent: 'writer', instruction: 'old RPC', contract: taskContract() })).status).toBe('failed');
+
+      if (afterHold === 'user Stop') team.cancelPending();
+      if (afterHold === 'shutdown') team.interruptPending();
+      if (afterHold === 'revoked') {
+        h.roster[1].capabilities!.write = false;
+      }
+      claims.release('external');
+      await vi.advanceTimersByTimeAsync(0);
+      if (afterHold === 'continue') {
+        expect(assignments.map(m => m.correlationId)).toEqual([running, offending, unresolved, queued]);
+        h.bus.send('writer', 'pm', 'task.complete', { instruction: 'Independent result.' }, 'normal', running);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(h.woke).not.toHaveBeenCalled();
+        team.resumeAfterEnforcement();
+        const replacement = new TeamMcpBridge(team);
+        expect((await replacement.callToolOutcome('collect_ready_tasks', { handles: [running] })).output).toContain('Independent result.');
+        expect(assignments).toHaveLength(4);
+      } else {
+        expect(assignments).toHaveLength(3);
+        if (afterHold === 'revoked') expect(h.cancelled.map(event => event.handle)).not.toContain(running);
+        else expect(h.cancelled.map(event => event.handle)).toContain(running);
+      }
+      team.interruptPending();
+      h.bus.dispose();
+    });
+
+  it('ignores a dispatch decision that arrives from an old bridge after rebind', async () => {
+    const h = harness();
+    const entered = Promise.withResolvers<void>();
+    const answer = Promise.withResolvers<'proceed'>();
+    const team = h.tools({ requestBoundary: async () => { entered.resolve(); return answer.promise; } });
+    const assignments: Message[] = [];
+    h.bus.onType('task.assign', message => assignments.push(message));
+    const original = new TeamMcpBridge(team);
+    const waiting = original.callToolOutcome('dispatch_task', {
+      agent: 'writer', instruction: 'An old launch awaits a decision.', contract: taskContract(),
+    });
+    await entered.promise;
+    original.prepareClose({ kind: 'pm-enforcement' });
+    await original.close();
+    team.resumeAfterEnforcement();
+    const replacement = new TeamMcpBridge(team);
+    answer.resolve('proceed');
+    expect((await waiting).status).toBe('failed');
+    expect(assignments).toEqual([]);
+    expect((await replacement.callToolOutcome('list_agents', {})).status).toBe('success');
+    h.bus.dispose();
+  });
+
   it.each(['handle', 'all', 'agent'] as const)('attributes only the cancel_task %s action in the current thread', async scope => {
     const h = harness();
     let thread = 'root-turn';
@@ -563,6 +757,69 @@ describe('a long task attempt: wait, execution and delivery stay separate and bo
     await vi.advanceTimersByTimeAsync(0);
     expect(recorded(h, handle).state).toBe('interrupted');
     expect(await team.run('cancel_task', { handle })).toMatch(/already terminal/);
+  });
+
+  it('joins interrupted work to the admitted worker turn and leaves the other attempt alone', async () => {
+    const h = harness();
+    h.roster.push({ id: 'editor', role: 'custom', name: 'Editor', status: 'idle' });
+    const assignments = new Map<string, Message>();
+    const off = h.bus.onType('task.assign', assignment => {
+      assignments.set(assignment.to, assignment);
+      h.bus.send(assignment.to, 'pm', 'task.admitted', {
+        metadata: { turnId: assignment.id, delegationAttemptId: assignment.payload.taskAttempt?.attemptId },
+      }, 'normal', assignment.correlationId);
+    });
+    const team = h.tools({ waitForTaskAdmission: true });
+    const { handle, assignment } = await dispatch(h, team);
+    const second = await team.run('dispatch_task', { agent: 'editor', instruction: 'Edit the draft.', contract: taskContract() });
+    const other = second.match(/Handle: ([0-9a-f-]+)/i)![1];
+    off();
+    const end = (turnId: string, from = 'writer', forHandle = handle, forAttempt = assignment, file = 'only-writer.md') => h.bus.send(from, 'pm', 'system.error', {
+      instruction: 'Worker ended.',
+      metadata: { interrupted: true, interruptionReason: 'worker-lost', turnId,
+        delegationAttemptId: forAttempt.payload.taskAttempt?.attemptId,
+        interruptedWork: { execution: 'observed-end', changedFiles: [file] } },
+    }, 'normal', forHandle);
+    end('wrong-turn');
+    expect(recorded(h, handle).state).toBe('active');
+    end(assignment.id, 'editor');
+    expect(recorded(h, handle).state).toBe('active');
+    const editor = assignments.get('editor')!;
+    end(assignment.id, 'writer', handle, editor);
+    expect(recorded(h, handle).state).toBe('active');
+    end(assignment.id);
+    expect(recorded(h, handle)).toMatchObject({ state: 'interrupted', interruption: {
+      work: { execution: 'observed-end', changedFiles: ['only-writer.md'] },
+    } });
+    h.bus.send('writer', 'pm', 'task.complete', { instruction: 'Late reply' }, 'normal', handle);
+    expect(recorded(h, handle).state).toBe('interrupted');
+    expect(recorded(h, other).state).toBe('active');
+    end(editor.id, 'editor', other, editor, 'only-editor.md');
+    const writerStatus = await team.run('inspect_task_status', { handles: [handle] });
+    const editorStatus = await team.run('inspect_task_status', { handles: [other] });
+    expect(writerStatus).toContain('only-writer.md');
+    expect(writerStatus).not.toContain('only-editor.md');
+    expect(editorStatus).toContain('only-editor.md');
+    expect(editorStatus).not.toContain('only-writer.md');
+    expect(h.woke).not.toHaveBeenCalled();
+  });
+
+  it('keeps an unconfirmed end distinct from an observed end without a result', () => {
+    const h = harness();
+    const event = { coordinatorId: 'pm', agentId: 'writer', requestedAgent: 'writer', instruction: 'Draft',
+      dispatchedAt: new Date().toISOString() };
+    for (const execution of ['unconfirmed', 'observed-end'] as const) {
+      h.ledger.recordDelegationDispatched({ ...event, handle: execution, attemptId: execution });
+      h.ledger.recordDelegationInterrupted({ ...event, handle: execution, attemptId: execution,
+        reason: 'worker-lost', lastObservedAt: event.dispatchedAt, detectedAt: event.dispatchedAt,
+        work: { execution, changedFiles: [] } });
+      const restored = new RunLedger(h.ledger.snapshot());
+      const card = attemptCard({ attempt: restored.delegationAttempt('pm', execution), role: 'Writer', status: 'interrupted' });
+      expect(card.title, 'terminal copy must distinguish observed and unconfirmed execution')
+        .toBe(execution === 'unconfirmed' ? 'Stop not confirmed' : 'Task ended without a result.');
+      expect(card.lines.join(' ')).toContain('No changes were recorded. The task may still have changed files.');
+      expect(card.canRetry).toBeUndefined();
+    }
   });
 });
 

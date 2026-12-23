@@ -137,10 +137,11 @@ describe('a finished result whose saved text is not available here: the reminder
     ledger.resultRecovery('pm', 'older-review', 'body-unavailable');
     const [reminder, ...rest] = strip(ledger);
     expect(rest).toEqual([]);
-    expect(reminder).toMatchObject({ kind: 'reminder', prompt: expect.stringContaining('handle older-review') });
-    expect((reminder as { text: string }).text).toMatch(new RegExp('^Reminder: Contract Analyst\'s task "Review the MetaBlox B300 v2\\.2 contract and '
-      + 'list every risk\\." \\(finished \\d{4}-\\d\\d-\\d\\d \\d\\d:\\d\\d\\): its saved result text is not available in this window, and it has not '
-      + 'been handed to the PM yet\\. To clear this, press Ask the PM, then Send: the PM inspects it and records what to do with it\\.$'));
+    expect(reminder).toMatchObject({ kind: 'reminder-group', prompt: expect.stringContaining('handle older-review') });
+    expect(reminder).toMatchObject({ items: [expect.objectContaining({
+      label: 'Contract Analyst\'s task "Review the MetaBlox B300 v2.2 contract and list every risk."',
+      detail: expect.stringMatching(/^finished .*: its saved result text is not available in this window, and UnodeAi has no recorded handoff$/),
+    })] });
     // The PM's own hint names the decisions a settled result takes, never abandoned.
     const { team } = pmTools(ledger);
     const inspected = await team.run('inspect_task_status', { handles: ['older-review'] });
@@ -187,8 +188,8 @@ describe('a result whose copies conflict or whose decision scope is unknown (des
     it(`${name}: other decisions are refused with the two that work, and change nothing`, async () => {
       const ledger = await reload(make(earlierWindowResult('older-review')));
       expect(row(ledger, 'older-review').result).toMatchObject({ state: 'unknown', blocksComplete: true });
-      expect(strip(ledger)).toEqual([expect.objectContaining({ kind: 'reminder',
-        text: expect.stringContaining('UnodeAi cannot tell which decision applies to it'),
+      expect(strip(ledger)).toEqual([expect.objectContaining({ kind: 'reminder-group',
+        items: [expect.objectContaining({ detail: expect.stringContaining('UnodeAi cannot tell which decision applies to it') })],
         prompt: expect.stringContaining('record rejected with your reason; either closes it') })]);
       const { team } = pmTools(ledger);
       expect(await team.run('inspect_task_status', { handles: ['older-review'] })).toContain('It cannot be accepted, deferred or sent for rework.');
@@ -287,8 +288,8 @@ describe('the decision owed and the report owed are separate: neither closes the
     // The PM replies after it received the result, and records no decision.
     const replied = '2026-11-13T08:01:00.000Z';
     for (const read of [ledger, await reload(ledger, { hostInstanceId: 'window-a', epoch: 'epoch-3' })]) {
-      expect(strip(read, replied)).toEqual([expect.objectContaining({ kind: 'reminder',
-        text: expect.stringMatching(/^Reminder: Contract Analyst's task "Review the MetaBlox B300 v2\.2 contract and list every risk\." \(finished [^)]+\): the PM received it [^ ]+ [^ ]+ and has not recorded a decision on it\./),
+      expect(strip(read, replied)).toEqual([expect.objectContaining({ kind: 'reminder-group',
+        items: [expect.objectContaining({ detail: expect.stringMatching(/^finished .*: the PM received it .* and has not recorded a decision on it$/) })],
         prompt: expect.stringContaining('handle older-review') })]);
     }
     const { team } = pmTools(ledger);
@@ -300,6 +301,25 @@ describe('the decision owed and the report owed are separate: neither closes the
 });
 
 describe('interrupted work: abandoned or a real replacement closes it', () => {
+  it('B3.4 joins a superseded interruption only to an admitted replacement of this PM', async () => {
+    const first = new RunLedger([], { host: WINDOW });
+    const { team } = pmTools(first);
+    const handle = await redo(team);
+    const ledger = await reload(first);
+    const event = { coordinatorId: 'pm', handle: 'retry', agentId: 'analyst', requestedAgent: 'Contract Analyst',
+      instruction: 'Redo the contract review.', attemptId: 'retry-attempt', originCorrelationId: 'retry-request' };
+    ledger.recordDelegationDispatched({ ...event, coordinatorId: 'other' });
+    ledger.recordDelegationDispatched({ ...event, handle: 'same-title' });
+    ledger.recordPmPendingTask({ ...event, stage: 'queued', contract: {} as never });
+    ledger.recordDisposition({ handle, agentId: 'analyst', disposition: 'superseded', replacementHandle: 'retry',
+      recordedAt: new Date().toISOString(), outcome: 'no-evidence' });
+    const originalStillShown = () => strip(ledger).some(line => line.kind === 'reminder-group' && line.prompt.includes(handle));
+    expect(originalStillShown()).toBe(true);
+    ledger.recordDelegationDispatched(event);
+    expect(originalStillShown()).toBe(false);
+    expect(ledger.inspectTaskStatusWhere('pm', row => row.handle === handle)[0]?.disposition?.replacementAdmitted).toBe(true);
+  });
+
   it('a task running when its window reloaded is an interrupted reminder, never "Running"; abandoned closes it for good', async () => {
     const first = new RunLedger([], { host: WINDOW });
     const { team } = pmTools(first);
@@ -307,8 +327,8 @@ describe('interrupted work: abandoned or a real replacement closes it', () => {
     expect(texts(strip(first))).toEqual(['Running: Contract Analyst', 'The PM reports here when results come back.']);
     const ledger = await reload(first);
     const lines = strip(ledger);
-    expect(lines).toEqual([expect.objectContaining({ kind: 'reminder',
-      text: expect.stringMatching(/^Reminder: Contract Analyst's task "Redo the contract review\." \(interrupted \d{4}-\d\d-\d\d \d\d:\d\d\): it was interrupted when its window closed or reloaded\./),
+    expect(lines).toEqual([expect.objectContaining({ kind: 'reminder-group',
+      items: [expect.objectContaining({ detail: expect.stringMatching(/^interrupted .*: it was interrupted when its window closed or reloaded$/) })],
       prompt: expect.stringContaining(`dispatch_task with replaces_handle "${handle}") or record_task_disposition abandoned with your reason`) })]);
     const { team: reloaded } = pmTools(ledger);
     expect(await reloaded.run('record_task_disposition', { handle, disposition: 'rejected', reason: 'No.' }))
@@ -328,7 +348,7 @@ describe('interrupted work: abandoned or a real replacement closes it', () => {
     const ledger = await reload(earlier);
     expect(row(ledger, 'older-review').recordedState).toBe('interrupted');
     expect(row(ledger, 'older-review').result?.state).not.toBe('running');
-    expect(strip(ledger)).toEqual([expect.objectContaining({ kind: 'reminder', text: expect.stringContaining('it was interrupted when its window closed or reloaded') })]);
+    expect(strip(ledger)).toEqual([expect.objectContaining({ kind: 'reminder-group', items: [expect.objectContaining({ detail: expect.stringContaining('it was interrupted when its window closed or reloaded') })] })]);
     const { team } = pmTools(ledger);
     expect(await team.run('record_task_disposition', { handle: 'older-review', disposition: 'abandoned', reason: 'Not needed.' }))
       .toContain('as abandoned');

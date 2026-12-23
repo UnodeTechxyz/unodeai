@@ -25,6 +25,14 @@ function snapshot(extra: Partial<Parameters<typeof gatewaySnapshotFromPricing>[1
   return gatewaySnapshotFromPricing(body, { sourceId: 'snap-1', connectionId: 'unode', capturedAt: '2026-09-28T00:00:00.000Z', authenticated: true, ...extra });
 }
 
+it('keeps legacy long-context ratios out of the account and gateway snapshot', () => {
+  const body = { data: [{ model_name: 'm1', model_ratio: 1,
+    long_context_ratio: { enabled: true, threshold: 100, input_multiplier: 2, output_multiplier: 3 } }] };
+  const account = snapshot({}, body);
+  const published = gatewayCandidates(account, 'm1', { coefficient: 1 }).find(candidate => candidate.basis === 'gateway-published');
+  expect(published?.rates).toEqual({ input: 2_000_000_000n, output: 2_000_000_000n });
+});
+
 describe('source order and reminder eligibility', () => {
   it('uses a user exact-model override before any account or reference price', () => {
     const override = userOverrideCandidate({ M1: { input: 0.5, output: 1 } }, 'm1')!;

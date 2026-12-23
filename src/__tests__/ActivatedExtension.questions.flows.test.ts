@@ -140,7 +140,7 @@ describe('v0.9.103 the extension through activate(): a teammate\'s question and 
       return { text: 'Saved dates.txt.' };
     });
     const cards = () => chatProvider.requestSummaryCards('pm') as Array<{ recordId: string; state: string }>;
-    const asked = 'Dev asked the PM a question on Dev\'s task "Write dates.txt". To answer, press Ask the PM, then Send.';
+    const asked = 'Dev asked the PM a question';
     const waitFor = async (done: () => boolean, what: string) => {
       await pumpWhile(() => !done(), screen.pump, { detail: () => `${what}: ${JSON.stringify({ strip: screen.strip(), cards: cards().slice(-2), pm: replies('pm').slice(-2), dev: replies('dev').slice(-2) })}` });
       expect(done(), `${what}: ${JSON.stringify({ strip: screen.strip(), cards: cards().slice(-2), pm: replies('pm').slice(-2), dev: replies('dev').slice(-2) })}`).toBe(true);
@@ -155,14 +155,18 @@ describe('v0.9.103 the extension through activate(): a teammate\'s question and 
     await screen.send('Please write dates.txt.');
     await waitFor(() => replies('dev').includes('Waiting for the PM on the date format.'), 'Dev waiting');
     await waitFor(() => id !== '' && replies('pm').at(-1) === '' && thisRequest().length === 2, 'the PM\'s turn on the question');
-    await waitFor(() => screen.strip().includes(`${asked} Ask the PM Cancel`), 'the question on the strip');
+    await waitFor(() => screen.strip().some(line => line.startsWith('1 task needs the PM’s attention.')), 'the reminder group');
+    await screen.pressOnStrip('Show details');
+    await waitFor(() => screen.strip().some(line => line.includes(asked)), 'the question in the group details');
     // Together: the run counts Dev's task as active; the summary of the turn that ended with no reply reads In progress;
     // the strip shows the question, and Dev, waiting, is not on the Running line.
     expect((await storedDelegationIn(handle, 'active'))?.state).toBe('active');
     expect(thisRequest().map((card) => card.state)).toEqual(['in-progress', 'in-progress']);
     // The PM's turn on the question ended with no reply to the person.
     expect(replies('pm').at(-1)).toBe('');
-    expect(screen.strip()).toEqual(['The PM reports here when results come back.', `${asked} Ask the PM Cancel`]);
+    expect(screen.strip()).toEqual(['The PM reports here when results come back.',
+      expect.stringMatching(/Write dates\.txt.*Dev asked the PM a question.*Ask the PM Cancel Dismiss/),
+    ]);
 
     // The person answers through the PM; the same attempt finishes, and the result is reported.
     await screen.send('Tell Dev to use ISO dates.');
@@ -794,8 +798,10 @@ describe('v0.9.103 the extension through activate(): a teammate\'s question and 
       const closed = exchangeRecords(send, 'closed').map(({ message }) => message.payload.metadata!.taskExchange as { exchangeId: string; reason: string });
       expect(closed).toHaveLength(1);
       expect(refused).toMatch(new RegExp(`^Error: task ${handle} already ended \\(the task ended in an error before the answer reached it\\), so exchange ${closed[0].exchangeId} cannot be answered\\. A change to finished work is a rework, not an answer: record needs-rework on its result with record_task_disposition\\.`));
-      // The PM was told on the handle, in the result it was woken with.
-      expect(wakes.join('\n')).toContain(`[exchanges] Question ${closed[0].exchangeId} closed without its answer reaching the teammate: the task ended in an error before the answer reached it. It cannot be answered any more.`);
+      // The teammate's message can wake the PM while the result is still being saved.
+      const closingNotice = `[exchanges] Question ${closed[0].exchangeId} closed without its answer reaching the teammate: the task ended in an error before the answer reached it. It cannot be answered any more.`;
+      await pumpWhile(() => !wakes.some(wake => wake.includes(closingNotice)), screen.pump,
+        { detail: () => JSON.stringify({ wakes, recent: replies('pm').slice(-6) }) });
       // No silent rework: Dev was not started again.
       expect(devRequests.filter((request) => !lastToolResult(request))).toHaveLength(1);
       expect(exchangeRecords(send, 'answer-queued')).toEqual([]);

@@ -17,6 +17,7 @@ import { McpClient, McpToolDef } from './MCPHub';
 import { ToolSpec } from '../backend/WorkspaceTools';
 import { CoordinatorCloseoutState } from '../backend/TeamTools';
 import type {
+  TeamMcpCallScope,
   PublishedTurnDelivery,
   TurnContentReceipt,
   TurnContentReceiptDelivery,
@@ -25,6 +26,7 @@ import type {
 import type { TaskAttemptCard } from '../backend/TaskContract';
 import type { DelegationContentSource } from '../session/TurnContextManifest';
 import { externalToolOutcome, hostToolFailed, type HostToolOutcome, type ToolOutcome } from '../backend/toolSummary';
+import { CLAUDE_HOSTED_TEAM_READS } from '../backend/HostToolNames';
 
 /** The slice of TeamTools the bridge needs (TeamTools satisfies this structurally). */
 export interface TeamToolset {
@@ -32,13 +34,14 @@ export interface TeamToolset {
   has(name: string): boolean;
   run(name: string, args: Record<string, unknown>): Promise<string>;
   /** The host's typed decision for the call. Toolsets without it are treated as external text. */
-  runOutcome?(name: string, args: Record<string, unknown>): Promise<HostToolOutcome>;
+  runOutcome?(name: string, args: Record<string, unknown>, scope?: TeamMcpCallScope): Promise<HostToolOutcome>;
   /** Host-visible receipt for a legacy MCP call that was translated to the current async contract. */
   noteCompatibilityAlias?(from: string, to: string): void;
   cancelPending?(reason?: string): number;
   closePmTask?(target: PmTaskTarget, kind: PmTaskClosure['kind']): Promise<PmTaskClosure | undefined>;
   /** v0.9.103 (F1): the host stopped the coordinator's session; its delegations end interrupted, not cancelled. */
   interruptPending?(): number;
+  holdForEnforcement?(offendingHandle: string | undefined): void;
   hasPendingDelegationWork?(): boolean;
   coordinatorCloseoutState?(): CoordinatorCloseoutState;
   /** Framework-observed passing coordinator verification, including a native verification-like shell run. */
@@ -52,6 +55,7 @@ export interface TeamToolset {
   registerTurnContentReceipt?(content: string, delivery?: TurnContentReceiptDelivery): TurnContentReceipt | undefined;
   /** Claude: the host observed that receipt's exact result reach the model (v0.9.88 §5.5). */
   markTurnContentReceiptDelivered?(receiptId: string): boolean;
+  discardPendingTurnContentReceipt?(receiptId: string): void;
   /** Consumes a terminal delivery that the backend must publish as the real assistant reply. */
   takePublishedTurnDelivery?(): PublishedTurnDelivery | undefined;
   /** True while a host-published receipt is waiting to replace raw terminal streaming text. */
@@ -80,8 +84,31 @@ const DELEGATION_RESULT_CONTINUATION_NOTE =
  * Exposes a TeamToolset as an MCP client. listTools() maps the OpenAI-style tool specs to MCP tool
  * defs; callTool() routes back through TeamTools (which delegates over the MessageBus and awaits).
  */
+export type TeamBridgeStop = { kind: 'pm-enforcement'; offendingToolUseId?: string };
+
 export class TeamMcpBridge implements McpClient {
-  constructor(private team: TeamToolset) {}
+  private closed = false;
+  private stopReason?: TeamBridgeStop;
+  private epoch = 0;
+  private dispatchCalls = new Map<string, Set<string> | undefined>();
+
+  constructor(private team: TeamToolset, private readonly lifecycle?: {
+    hold(): void;
+    closed(): void;
+    current(): boolean;
+  }) {}
+
+  private current(): boolean {
+    return !this.closed && (this.lifecycle?.current() ?? true);
+  }
+
+  prepareClose(reason: TeamBridgeStop): void {
+    if (!this.current() || this.stopReason) return;
+    this.stopReason = reason;
+    const handles = reason.offendingToolUseId ? this.dispatchCalls.get(reason.offendingToolUseId) : undefined;
+    this.lifecycle?.hold();
+    this.team.holdForEnforcement?.(handles?.size === 1 ? handles.values().next().value : undefined);
+  }
 
   async listTools(): Promise<McpToolDef[]> {
     return this.team.specs().map((s: ToolSpec) => ({
@@ -91,15 +118,29 @@ export class TeamMcpBridge implements McpClient {
     }));
   }
 
+  async readOnlyToolNames(): Promise<readonly string[]> {
+    if (!this.team.runOutcome) return [];
+    return (await this.listTools()).map(tool => tool.name)
+      .filter(name => CLAUDE_HOSTED_TEAM_READS.has(name) && this.team.has(name));
+  }
+
+  discardPendingTurnContentReceipt(receiptId: string): void {
+    this.team.discardPendingTurnContentReceipt?.(receiptId);
+  }
+
   async callTool(name: string, args: Record<string, unknown>, _signal?: AbortSignal): Promise<string> {
-    return (await this.callToolOutcome(name, args)).output;
+    return (await this.callToolOutcome(name, args, _signal)).output;
   }
 
   /**
    * v0.9.91: the team tool's host decision, kept typed. Flattening it into text let Claude report a refused
    * delegation as a successful call and made Codex guess from the wording.
    */
-  async callToolOutcome(name: string, args: Record<string, unknown>): Promise<ToolOutcome> {
+  async callToolOutcome(name: string, args: Record<string, unknown>, signal?: AbortSignal, toolUseId?: string): Promise<ToolOutcome> {
+    const epoch = this.epoch;
+    const current = () => this.current() && !this.stopReason && this.epoch === epoch && !signal?.aborted;
+    const ended = () => hostToolFailed('This team call ended when its PM turn stopped.');
+    if (!current()) return ended();
     if (name === PM_TASK_CLOSURE_TOOL) return hostToolFailed('Error: unknown team tool.');
     const translated = translateLegacyTeamTool(name);
     if (translated !== name) {
@@ -108,9 +149,16 @@ export class TeamMcpBridge implements McpClient {
     if (!this.team.has(translated)) {
       return hostToolFailed(`Error: unknown team tool "${name}".`);
     }
+    let handles: Set<string> | undefined;
+    if (toolUseId) {
+      // A repeated transport ID is ambiguous, even when both calls have the same name.
+      handles = this.dispatchCalls.has(toolUseId) ? undefined : new Set();
+      this.dispatchCalls.set(toolUseId, handles);
+    }
     const outcome: ToolOutcome = typeof this.team.runOutcome === 'function'
-      ? await this.team.runOutcome(translated, args)
+      ? await this.team.runOutcome(translated, args, { current, signal, dispatched: handle => handles?.add(handle) })
       : externalToolOutcome(await this.team.run(translated, args));
+    if (!current()) return ended();
     return shouldAppendDelegationContinuation(translated, outcome.output)
       ? { ...outcome, output: `${outcome.output}\n\n${DELEGATION_RESULT_CONTINUATION_NOTE}` }
       : outcome;
@@ -122,7 +170,13 @@ export class TeamMcpBridge implements McpClient {
    * replaced. The person's Stop has already cancelled them through `cancelDelegations`; this then finds nothing.
    */
   async close(): Promise<void> {
-    this.team.interruptPending?.();
+    if (this.closed) return;
+    this.closed = true;
+    this.dispatchCalls.clear();
+    if (this.stopReason?.kind !== 'pm-enforcement') {
+      this.team.interruptPending?.();
+      this.lifecycle?.closed();
+    }
   }
 
   /** v0.9.103 (F1): the person's Stop: every delegation of this coordinator is cancelled, as Stop always did. */
@@ -145,16 +199,19 @@ export class TeamMcpBridge implements McpClient {
 
   /** Let the native Claude shell path discharge only acceptances that pre-date its observed passing check. */
   noteCoordinatorVerificationPassed(observedAt?: number): void {
-    this.team.noteCoordinatorVerificationPassed?.(observedAt);
+    if (this.current() && !this.stopReason) this.team.noteCoordinatorVerificationPassed?.(observedAt);
   }
 
   /** Keep Claude-backed coordinators on the same bounded source-handoff contract as in-process ones. */
   setDelegationContentSources(sources: readonly DelegationContentSource[] | undefined): void {
-    this.team.setDelegationContentSources?.(sources);
+    if (this.current() && !this.stopReason) this.team.setDelegationContentSources?.(sources);
   }
 
   /** Keep receipt ids turn-local for Claude-backed coordinators just as for in-process ones. */
   beginTurnContentReceipts(): void {
+    if (!this.current() || this.stopReason) return;
+    this.epoch++;
+    this.dispatchCalls.clear();
     this.team.beginTurnContentReceipts?.();
   }
 
@@ -164,16 +221,16 @@ export class TeamMcpBridge implements McpClient {
 
   /** Register files-bridge result bytes without exposing the bytes in the model-facing bridge contract. */
   registerTurnContentReceipt(content: string, delivery?: TurnContentReceiptDelivery): TurnContentReceipt | undefined {
-    return this.team.registerTurnContentReceipt?.(content, delivery);
+    return this.current() && !this.stopReason ? this.team.registerTurnContentReceipt?.(content, delivery) : undefined;
   }
 
   markTurnContentReceiptDelivered(receiptId: string): boolean {
-    return this.team.markTurnContentReceiptDelivered?.(receiptId) === true;
+    return this.current() && !this.stopReason && this.team.markTurnContentReceiptDelivered?.(receiptId) === true;
   }
 
   /** The accepted terminal protocol payload replaces the CLI's unconstrained result text. */
   takePublishedTurnDelivery(): PublishedTurnDelivery | undefined {
-    return this.team.takePublishedTurnDelivery?.();
+    return this.current() && !this.stopReason ? this.team.takePublishedTurnDelivery?.() : undefined;
   }
 
   hasPendingTurnDelivery(): boolean {
@@ -187,7 +244,7 @@ export class TeamMcpBridge implements McpClient {
 
   /** v0.9.103: the Claude backend registers whether a message of the person is written and not yet read. */
   setPendingSteerPredicate(predicate: (() => boolean) | undefined): void {
-    this.team.setPendingSteerPredicate?.(predicate);
+    if (!this.closed && !this.stopReason) this.team.setPendingSteerPredicate?.(predicate);
   }
 
   hasTeammates(): boolean {
@@ -203,7 +260,7 @@ export class TeamMcpBridge implements McpClient {
   }
 
   finishCoordinatorAttempt(state: 'cancelled' | 'settled' = 'settled'): void {
-    this.team.finishCoordinatorAttempt?.(state);
+    if (this.current() && !this.stopReason) this.team.finishCoordinatorAttempt?.(state);
   }
 }
 

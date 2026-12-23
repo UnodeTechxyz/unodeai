@@ -4477,6 +4477,31 @@ describe('v0.9.91 tool cards paired by call id', () => {
   const cards = (provider: ChatViewProvider) =>
     ((provider as any).transcriptItems(agent.id) as Card[]).filter((item) => item.kind === 'tool');
 
+  it('projects blocked, unknown and background-started from live and restored typed results', () => {
+    const deps = depsFor();
+    const provider = providerWith(deps);
+    const results = [
+      { outcome: { status: 'refused', observedBy: 'host', reason: 'tool-check' },
+        detail: 'The call did not run. You can try it again if it is still needed and permitted.\ngate-ended, after 10.1 s' },
+      { outcome: { status: 'failed', observedBy: 'host', failureKind: 'result_unknown' },
+        detail: 'The call may have taken effect. Check the result before repeating it.' },
+      { outcome: { status: 'success', observedBy: 'provider-protocol', commandStartedInBackground: true },
+        detail: 'The command started in the background. Check its status for the result.' },
+    ] as const;
+    for (const [index, result] of results.entries()) {
+      const callId = `call-${index + 1}`;
+      provider.appendToolActivity(agent.id, { phase: 'use', callId, name: 'Bash', input: {}, epoch: 1 });
+      provider.appendToolActivity(agent.id, { phase: 'result', callId, name: 'Bash', epoch: 1, ...result });
+    }
+    const expected = [
+      expect.objectContaining({ ok: false, failureKind: 'blocked', detail: results[0].detail }),
+      expect.objectContaining({ ok: false, failureKind: 'result_unknown', detail: results[1].detail }),
+      expect.objectContaining({ ok: true, commandStartedInBackground: true, detail: results[2].detail }),
+    ];
+    expect(cards(provider)).toEqual(expected);
+    expect(cards(providerWith(deps))).toEqual(expected);
+  });
+
   it('finishes each same-name card by its call id, whatever order the results return in', () => {
     const provider = providerWith();
     provider.appendToolActivity(agent.id, { phase: 'use', callId: 'call-1', name: 'read_file', input: { path: 'a.ts' }, epoch: 1 });
@@ -4593,4 +4618,33 @@ it('renders the persistent managed status and clears it when the host reports ve
   expect(status.textContent).not.toContain('could not be verified');
   render([]);
   expect(status).toEqual({ textContent: '', hidden: true });
+});
+
+it('projects simultaneous Codex commands as one group with independent member decisions', async () => {
+  vi.useFakeTimers();
+  try {
+    const provider = providerWith();
+    const sidebar = webviewViewForTest();
+    const workbench = webviewPanelForTest();
+    provider.resolveWebviewView(sidebar.view as never);
+    provider.restoreWorkbench(workbench.panel as never);
+    const codexCommand = { summary: 'Reads a file.', crossing: 'Codex asked to run outside its sandbox.', help: 'Example.' };
+    const first = provider.requestApproval({ kind: 'command', command: 'first', codexCommand, agentName: 'Codex A', agentId: 'codex-a' }, 50);
+    const second = provider.requestApproval({ kind: 'command', command: 'second', codexCommand, agentName: 'Codex B', agentId: 'codex-b' }, 200);
+    const other = provider.requestApproval({ kind: 'tool', agentName: 'Dev', toolName: 'Read' }, 200);
+    const [a, b, c] = provider.projectionForTests().dock.pendingApprovals;
+    expect(provider.projectionForTests().dock.codexApprovalGroup).toEqual([a.id, b.id]);
+    const workbenchPage = (provider as any).projectionPages.get('workbench').page;
+    sidebar.fireMessage({ command: 'approvalDecision', id: b.id, action: 'once', page: workbenchPage });
+    expect(provider.projectionForTests().dock.codexApprovalGroup).toEqual([a.id, b.id]);
+    workbench.fireMessage({ command: 'approvalDecision', id: b.id, action: 'once', page: workbenchPage });
+    workbench.fireMessage({ command: 'approvalDecision', id: b.id, action: 'deny', page: workbenchPage });
+    await expect(second).resolves.toMatchObject({ action: 'once' });
+    expect(provider.projectionForTests().dock.codexApprovalGroup).toEqual([]);
+    expect(provider.projectionForTests().dock.pendingApprovals.map((request) => request.id)).toEqual([a.id, c.id]);
+    await vi.advanceTimersByTimeAsync(50);
+    await expect(first).resolves.toMatchObject({ expired: true });
+    sidebar.fireMessage({ command: 'approvalDecision', id: c.id, action: 'deny' });
+    await expect(other).resolves.toMatchObject({ action: 'deny' });
+  } finally { vi.useRealTimers(); }
 });

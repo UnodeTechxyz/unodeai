@@ -743,6 +743,8 @@ export interface UserAttachment {
    * the turn names this id for the paged read of the rest. Never taken from the chat view.
    */
   contentAssetId?: string;
+  /** Host-admitted choice from this person's staged Word attachment. */
+  wordReviewViews?: readonly import('./office/word/WordReviewViews').WordReviewView[];
   /** v0.9.111: the result reference that writes this file exactly as attached. Host-set, never from the chat view. */
   originalRef?: { ref: string; bytes: number; sha256: string };
   /** v0.9.111: the result reference that writes this text file's text as decoded (UTF-8). Host-set. */

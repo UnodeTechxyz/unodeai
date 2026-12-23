@@ -425,6 +425,25 @@ describe('RunLedger', () => {
     });
   });
 
+  it('keeps tool-check timings on the exact task attempt for its coordinator and worker', () => {
+    const ledger = new RunLedger();
+    ledger.recordDelegationDispatched({
+      coordinatorId: 'pm', handle: 'h-check', requestedAgent: 'developer', agentId: 'dev',
+      instruction: 'Inspect progress.', originCorrelationId: 'root-check', attemptId: 'attempt-fixture',
+    });
+    const check = { correlation: 'a7e0098423ab', toolClass: 'hosted', ingressMs: 0, bodyReadyMs: 200, ackMs: 300,
+      terminal: 'closed-awaiting-reply', heartbeatSlipMs: 800, hookStage: 'heartbeat-lost' } as const;
+    ledger.recordToolCheck('dev', 'h-check', 'attempt-other', check);
+    expect(ledger.inspectTaskStatus('pm', ['h-check'])[0].toolChecks).toBeUndefined();
+    ledger.recordToolCheck('dev', 'h-check', 'attempt-fixture', { ...check, command: 'private' } as typeof check);
+    ledger.recordToolCheck('dev', 'h-check', 'attempt-fixture', check);
+    expect(ledger.snapshot()[0].delegations[0].toolChecks).toMatchObject([check]);
+    expect(ledger.inspectTaskStatus('pm', ['h-check'])[0].toolChecks).toMatchObject([check]);
+    expect(ledger.inspectAssignedToolChecks('dev', ['h-check'])).toMatchObject([{ handle: 'h-check', toolChecks: [check] }]);
+    expect(ledger.inspectAssignedToolChecks('other', ['h-check'])).toEqual([]);
+    expect(JSON.stringify(ledger.snapshot()[0].delegations[0].toolChecks)).not.toContain('private');
+  });
+
   it('attaches a Phase A progress receipt that arrived before synchronous dispatch bookkeeping and exports its distribution', () => {
     const ledger = new RunLedger();
     ledger.recordDelegationProgress({ handle: 'h-progress', agentId: 'dev', progress: phaseAProgress });

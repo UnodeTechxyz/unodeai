@@ -8,6 +8,7 @@ import { modelFacingToolOutput, toolFactSucceeded, toolOutcomeFact, type ToolOut
 /** An in-process tool the local server hosts directly (not via the team bridge), e.g. the claude
  *  permission-prompt tool. handler returns the tool-result text. */
 export interface LocalMcpTool {
+  readOnly?: true;
   name: string;
   description: string;
   inputSchema: Record<string, unknown>;
@@ -17,6 +18,7 @@ export interface LocalMcpTool {
   ) => Promise<string | {
     text: string; isError?: boolean; outcome?: ToolOutcome; read?: { path?: string };
     observeText?: (text: string) => void;
+    finishReadEvidence?: (accepted: boolean) => void;
     /** v0.9.105 (D5-2): images for the model, sent as MCP image blocks after the text; never passed to a listener. */
     images?: readonly McpImageForModel[];
     /** Host-only late projection and socket receipt; never serialized or passed to listeners. */
@@ -31,6 +33,8 @@ export interface LocalMcpTool {
  * id for the call (Claude sends it as `_meta["claudecode/toolUseId"]`); absent when the client did not send one.
  */
 export interface LocalToolOutcomeObservation {
+  textDigest?: string;
+  finishReadEvidence?: (accepted: boolean) => void;
   /** Live card text when the model receives extra context that the card does not show. */
   cleanDisplay?: string;
   retainedOutput?: string;
@@ -48,6 +52,11 @@ export interface LocalToolOutcomeObservation {
 /** A small authenticated JSON endpoint hosted beside the local MCP endpoint.  It is used by the
  * Claude PreToolUse hook: the hook is a separate node process, so it needs a loopback callback that
  * shares the same random bearer token and lifecycle as the agent's local MCP bridge. */
+export interface LocalJsonTiming {
+  ingress: number;
+  bodyReady: number;
+}
+
 export interface LocalJsonEndpoint {
   /** Exact loopback path, for example `/gate`. `/mcp` is reserved for MCP transport. */
   path: string;
@@ -57,7 +66,7 @@ export interface LocalJsonEndpoint {
    * Optional streaming form for a long-lived, authenticated loopback decision. The handler owns the
    * successful response (including headers and end); throwing before headers produces HTTP 500.
    */
-  streamHandler?: (body: Record<string, unknown>, response: http.ServerResponse) => Promise<void>;
+  streamHandler?: (body: Record<string, unknown>, response: http.ServerResponse, timing?: LocalJsonTiming) => Promise<void>;
 }
 
 export interface LocalMcpServer {
@@ -76,6 +85,7 @@ export interface LocalMcpServer {
   observeToolAdmissions?(listener: (name: string, toolUseId: string | undefined) => void): void;
   /** Names of this endpoint's actual exported tools, for the launch diagnostic inventory. */
   exportedToolNames?(): Promise<readonly string[]>;
+  exportedReadOnlyToolNames?(): Promise<readonly string[]>;
 }
 
 interface JsonRpcRequest {
@@ -100,6 +110,7 @@ class HttpLocalMcpServer implements LocalMcpServer {
   private imageDeliveries = new WeakMap<object, NonNullable<Exclude<Awaited<ReturnType<LocalMcpTool['handler']>>, string>['imageDelivery']>>();
   private outcomeListener: ((observation: LocalToolOutcomeObservation) => void) | undefined;
   private admissionListener?: (name: string, toolUseId: string | undefined) => void;
+  private bridgedReadOnlyNames = new Set<string>();
   private _port = 0;
   readonly token = crypto.randomBytes(16).toString('hex');
 
@@ -122,6 +133,12 @@ class HttpLocalMcpServer implements LocalMcpServer {
   async exportedToolNames(): Promise<readonly string[]> {
     const exported = [...(this.bridge ? await this.bridge.listTools() : []), ...this.localTools.values()];
     return [...new Set(exported.map(tool => tool.name))];
+  }
+
+  async exportedReadOnlyToolNames(): Promise<readonly string[]> {
+    this.bridgedReadOnlyNames = new Set(await this.bridge?.readOnlyToolNames?.() ?? []);
+    return [...[...this.bridgedReadOnlyNames].filter(name => !this.localTools.has(name)),
+      ...[...this.localTools.values()].filter(tool => tool.readOnly).map(tool => tool.name)];
   }
 
   addJsonEndpoint(endpoint: LocalJsonEndpoint): void {
@@ -188,13 +205,14 @@ class HttpLocalMcpServer implements LocalMcpServer {
   }
 
   private async handle(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+    const ingress = performance.now();
     if (req.headers.authorization !== `Bearer ${this.token}`) {
       send(res, 401, { error: 'unauthorized' });
       return;
     }
     const endpoint = this.jsonEndpoints.get(req.url ?? '');
     if (endpoint) {
-      await this.handleJsonEndpoint(req, res, endpoint);
+      await this.handleJsonEndpoint(req, res, endpoint, ingress);
       return;
     }
     if (req.url !== '/mcp') {
@@ -286,7 +304,8 @@ class HttpLocalMcpServer implements LocalMcpServer {
   private async handleJsonEndpoint(
     req: http.IncomingMessage,
     res: http.ServerResponse,
-    endpoint: LocalJsonEndpoint
+    endpoint: LocalJsonEndpoint,
+    ingress: number,
   ): Promise<void> {
     if (req.method !== 'POST') {
       send(res, 405, { error: 'method not allowed' });
@@ -303,10 +322,11 @@ class HttpLocalMcpServer implements LocalMcpServer {
       send(res, 400, { error: 'request body must be a JSON object' });
       return;
     }
+    const bodyReady = performance.now();
     try {
       if (endpoint.streamHandler) {
-        await endpoint.streamHandler(body as Record<string, unknown>, res);
-      } else {
+        await endpoint.streamHandler(body as Record<string, unknown>, res, { ingress, bodyReady });
+      } else if (!res.destroyed && !req.socket.destroyed) {
         send(res, 200, await endpoint.handler(body as Record<string, unknown>));
       }
     } catch (err) {
@@ -354,13 +374,15 @@ class HttpLocalMcpServer implements LocalMcpServer {
         const args = asRecord(request.params?.arguments);
         const toolUseId = clientToolUseId(request.params);
         const local = this.localTools.get(name);
-        this.admissionListener?.(name, toolUseId);
         if (local) {
+          this.admissionListener?.(name, toolUseId);
           const handled = await local.handler(args, { signal });
           const result = typeof handled === 'string' ? { text: handled } : handled;
           // A typed outcome decides isError, so a refusal can never reach the client as a successful result.
           const fact = result.outcome ? toolOutcomeFact(result.outcome) : undefined;
           if (fact) this.outcomeListener?.({ ...(toolUseId ? { toolUseId } : {}), name, fact,
+            ...(local.readOnly ? { textDigest: readResultDigest(result.text), finishReadEvidence: result.finishReadEvidence,
+              ...(fact.status === 'refused' ? { cleanDisplay: result.outcome?.output } : {}) } : {}),
             ...(result.observeText ? { observeText: result.observeText } : {}),
             ...(result.imageDelivery?.observeClaudeResult ? { observeImages: content => result.imageDelivery!.observeClaudeResult!(content) } : {}),
             ...(result.outcome?.source === 'host' && (result.outcome.retainedOutput !== undefined
@@ -370,18 +392,23 @@ class HttpLocalMcpServer implements LocalMcpServer {
             ...(result.outcome?.source === 'host' && result.outcome.documentWrite ? { documentWrite: result.outcome.documentWrite } : {}),
             ...(result.outcome?.source === 'host' && result.outcome.presentationWrite ? { presentationWrite: result.outcome.presentationWrite } : {}),
             ...(name === 'read_file' && fact.status === 'success' && fact.observedBy === 'host' && result.read ? { read: result.read } : {}) });
+          if (!fact || !this.outcomeListener) result.finishReadEvidence?.(false);
           const isError = fact ? !toolFactSucceeded(fact) : result.isError === true;
           const images = (result.images ?? []).map((image) => ({ type: 'image', data: image.base64, mimeType: image.mimeType }));
           const response = { content: [{ type: 'text', text: result.text }, ...images], ...(isError ? { isError: true } : {}) };
           if (result.imageDelivery) this.imageDeliveries.set(response, result.imageDelivery);
           return response;
         }
-        if (!this.bridge) {
+        const bridge = this.bridge;
+        if (!bridge) {
           throw new Error(`Unknown tool "${name}".`);
         }
-        const outcome = await this.bridge.callToolOutcome(name, args);
+        this.admissionListener?.(name, toolUseId);
+        const outcome = await bridge.callToolOutcome(name, args, signal, toolUseId);
         const fact = toolOutcomeFact(outcome);
         this.outcomeListener?.({ ...(toolUseId ? { toolUseId } : {}), name, fact,
+          ...(this.bridgedReadOnlyNames.has(name) ? { textDigest: readResultDigest(modelFacingToolOutput(outcome)),
+            ...(fact.status === 'refused' ? { cleanDisplay: outcome.output } : {}) } : {}),
           ...(outcome.source === 'host' && (outcome.retainedOutput !== undefined || outcome.status === 'refused' && outcome.userNote)
             ? { cleanDisplay: outcome.output, ...(outcome.retainedOutput !== undefined ? { retainedOutput: outcome.retainedOutput } : {}) } : {}) });
         return { content: [{ type: 'text', text: modelFacingToolOutput(outcome) }], ...(toolFactSucceeded(fact) ? {} : { isError: true }) };
@@ -394,6 +421,10 @@ class HttpLocalMcpServer implements LocalMcpServer {
 
 export function createLocalMcpServer(): LocalMcpServer {
   return new HttpLocalMcpServer();
+}
+
+export function readResultDigest(text: string): string {
+  return crypto.createHash('sha256').update(text).digest('hex');
 }
 
 function listen(server: http.Server): Promise<void> {

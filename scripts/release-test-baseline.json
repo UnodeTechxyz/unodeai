@@ -232,6 +232,9 @@
   },
   "environmentDependentSkips": {
     "win32": [
+      "captures the exact claude-cli model request in an offline disposable profile",
+      "captures the exact codex-cli model request in an offline disposable profile",
+      "refuses the Codex exec call without writing files and returns the final suggestion",
       "voice composer paints the generated composer in Chromium and preserves native undo on cancel",
       "inline webview boot harness holds the real transcript viewport through phase ticks and focused card changes in Chromium",
       "bounded regular manifest and existing manager detection over real files rejects a manifest file link without following its target",
@@ -258,6 +261,9 @@
       "A6 final runner link is refused before spawning"
     ],
     "linux": [
+      "captures the exact claude-cli model request in an offline disposable profile",
+      "captures the exact codex-cli model request in an offline disposable profile",
+      "refuses the Codex exec call without writing files and returns the final suggestion",
       "voice composer paints the generated composer in Chromium and preserves native undo on cancel",
       "inline webview boot harness holds the real transcript viewport through phase ticks and focused card changes in Chromium",
       "A6 installed root through a linked parent loads, reads and runs through the fixed runner",
@@ -265,6 +271,9 @@
       "A6 final runner link is refused before spawning"
     ],
     "darwin": [
+      "captures the exact claude-cli model request in an offline disposable profile",
+      "captures the exact codex-cli model request in an offline disposable profile",
+      "refuses the Codex exec call without writing files and returns the final suggestion",
       "voice composer paints the generated composer in Chromium and preserves native undo on cancel",
       "inline webview boot harness holds the real transcript viewport through phase ticks and focused card changes in Chromium",
       "A6 installed root through a linked parent loads, reads and runs through the fixed runner",

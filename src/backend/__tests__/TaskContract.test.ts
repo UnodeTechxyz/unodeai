@@ -29,7 +29,7 @@ afterEach(async () => {
 });
 
 /** The parser's one answer for a review relation it does not accept: it says what it does accept. */
-const REVIEW_INPUT_REFUSAL = 'contract.review.input_id must name one required upstreamArtifact or current workspacePath input in this contract.';
+const REVIEW_INPUT_REFUSAL = 'contract.review.input_id must name a required upstream artifact, current workspace path or Word attachment with selected views.';
 
 describe('v0.9.70 structured artifact review provenance', () => {
   it('accepts a required upstreamArtifact review input and stores no duplicate identity or prose', () => {

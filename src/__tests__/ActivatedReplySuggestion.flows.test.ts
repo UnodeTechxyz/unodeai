@@ -1,5 +1,7 @@
 import { publishedProjectionFields, isProjectionState } from '../views/__tests__/support/transcriptFixture';
 import { describe, expect, it, vi } from 'vitest';
+import { writeFileSync, unlinkSync, existsSync } from 'node:fs';
+import path from 'node:path';
 
 const host = await vi.hoisted(async () => (await import('./support/activatedVscode')).createActivatedHost());
 vi.mock('vscode', async () => (await import('./support/activatedVscode')).activatedVscodeModule(host));
@@ -10,7 +12,7 @@ vi.mock('../host/postWriteDiagnosticsSettle', () => ({ POST_WRITE_DIAGNOSTICS_SE
 import { recordPanels } from './support/setupGuidePage';
 import { secretStorageKey } from '../secrets/secretStorageKey';
 import { SettingsPanel } from '../views/SettingsPanel';
-import { context, fakeFetch, installActivatedExtension, pumpWhile, replies, requests, scripts } from './support/activatedHarness';
+import { base, context, fakeFetch, installActivatedExtension, pumpWhile, replies, requests, scripts } from './support/activatedHarness';
 
 /*
  * v0.9.110 S2 (Codex audit F1): the reply suggestion through the real window. activate(), the registered sidebar, the
@@ -71,6 +73,114 @@ it('Environment-only key explains saved-key requirement in the image picker', as
 });
 
 describe('reply suggestion in the activated window', () => {
+  it('lists each installed CLI with quota help, saves it, and preserves a removed selection', async () => {
+    const config = host.overrides['vscode.workspace.getConfiguration']('unode');
+    const executable = (name: string) => path.join(base, process.platform === 'win32' ? `${name}.exe` : name);
+    const claude = executable('claude');
+    const codex = executable('codex');
+    const programs = [[claude, 'claudeCliPath'], [codex, 'codexCliPath']] as const;
+    const cardId = 'default:replies';
+    const pick = (connectionId: string, modelId: string) => JSON.stringify([connectionId, modelId, '']);
+    const httpBefore = requests.length;
+    await host.commands.get('unode.openSettings')!('providers');
+    const panel = panels.filter(p => p.viewType === 'unodeSettings').at(-1)!;
+    const row = () => (panel.posted as any[]).findLast(message => message.command === 'providerSections')
+      ?.sections.find((section: any) => section.key === cardId);
+    const refresh = async () => panel.receive?.({ command: 'refreshReplySuggestionChoices' });
+    const save = async (value: string, clickId: string) => panel.receive?.({
+      command: 'providerAction', action: 'saveNewWorkDefault', cardId, value, revision: row().version, clickId,
+    });
+    try {
+      await vi.waitFor(() => expect(panel.webview.html).toContain('new-work-replies'));
+      await panel.receive?.({ command: 'providersReady' });
+      expect(row().html).not.toContain('>Claude CLI</option>');
+      expect(row().html).not.toContain('>Codex CLI</option>');
+      writeFileSync(claude, 'synthetic CLI identity', { mode: 0o700 });
+      await config.update('claudeCliPath', claude);
+      await refresh();
+      expect(row().html).toMatch(/<option [^>]*title="Uses your Claude plan quota\. Each suggestion is one CLI request\."[^>]*>Claude CLI<\/option>/);
+      expect(row().html).not.toContain('>Codex CLI</option>');
+      await save(pick('claude-cli', 'haiku'), 'choose-claude-cli');
+      expect(panel.posted.findLast((message: any) => message.clickId === 'choose-claude-cli')).toMatchObject({ kind: 'ok' });
+      expect(config.inspect('replySuggestions.model').globalValue).toEqual({ connectionId: 'claude-cli', modelId: 'haiku' });
+      writeFileSync(codex, 'synthetic CLI identity', { mode: 0o700 });
+      await config.update('codexCliPath', codex);
+      await refresh();
+      expect(row().html).toContain('>Claude CLI</option>');
+      expect(row().html).toMatch(/<option [^>]*title="Uses your ChatGPT plan quota\. Each suggestion is one CLI request that includes Codex's own instructions and your personal Codex instructions\."[^>]*>Codex CLI<\/option>/);
+      unlinkSync(claude);
+      await refresh();
+      expect(row().html).not.toContain('>Claude CLI</option>');
+      expect(row().html).toContain('>Codex CLI</option>');
+      expect(row().html).toContain('Try again or pick another model.');
+      await save(pick('codex-cli', 'codex-cli-default'), 'choose-codex-cli');
+      expect(panel.posted.findLast((message: any) => message.clickId === 'choose-codex-cli')).toMatchObject({ kind: 'ok' });
+      expect(config.inspect('replySuggestions.model').globalValue).toEqual({ connectionId: 'codex-cli', modelId: 'codex-cli-default' });
+      unlinkSync(codex);
+      await save(pick('codex-cli', 'codex-cli-default'), 'stale-codex-cli');
+      expect(panel.posted.findLast((message: any) => message.clickId === 'stale-codex-cli')).toMatchObject({ kind: 'stale' });
+      expect(row().html).not.toContain('>Codex CLI</option>');
+      expect(row().html).toContain('get suggestions from Codex CLI. Try again or pick another model.');
+      expect(config.inspect('replySuggestions.model').globalValue).toEqual({ connectionId: 'codex-cli', modelId: 'codex-cli-default' });
+      writeFileSync(codex, 'synthetic CLI identity', { mode: 0o700 });
+      await refresh();
+      expect(row().html).toMatch(/<option [^>]*selected[^>]*>Codex CLI<\/option>/);
+      expect(requests).toHaveLength(httpBefore);
+    } finally {
+      SettingsPanel.current?.dispose();
+      for (const [program, key] of programs) {
+        await config.update(key, undefined);
+        if (existsSync(program)) unlinkSync(program);
+      }
+      await config.update('replySuggestions.model', undefined);
+    }
+  });
+
+  it('offers Terra and recommends Luna while leaving Sol out of the curated choices', async () => {
+    await host.commands.get('unode.openSettings')!('providers');
+    try {
+      const panel = panels.filter(p => p.viewType === 'unodeSettings').at(-1)!;
+      await vi.waitFor(() => {
+        const picker = panel.webview.html.match(/<select id="new-work-replies"[\s\S]*?<\/select>/)?.[0];
+        expect(picker).toContain('gpt-5.6-terra');
+        expect(picker).toMatch(/gpt-5\.6-luna[^<]*Recommended/);
+        expect(picker).not.toContain('gpt-5.6-sol');
+      });
+    } finally {
+      SettingsPanel.current?.dispose();
+    }
+  });
+
+  it('keeps a valid saved manual model selectable and declines a new non-text ID', async () => {
+    const config = host.overrides['vscode.workspace.getConfiguration']('unode');
+    const savedModel = { connectionId: 'unode', modelId: 'fixture-manual-text' };
+    const inputBox = host.overrides['vscode.window.showInputBox'];
+    const cardId = 'default:replies';
+    try {
+      await config.update('replySuggestions.model', savedModel);
+      await host.commands.get('unode.openSettings')!('providers');
+      const panel = panels.filter(p => p.viewType === 'unodeSettings').at(-1)!;
+      await vi.waitFor(() => {
+        const picker = panel.webview.html.match(/<select id="new-work-replies"[\s\S]*?<\/select>/)?.[0];
+        expect(picker).toMatch(/<option [^>]*selected>Unode · fixture-manual-text<\/option>/);
+      });
+      await panel.receive?.({ command: 'providersReady' });
+      const row = (panel.posted as any[]).findLast(message => message.command === 'providerSections')
+        ?.sections.find((section: any) => section.key === cardId);
+      host.overrides['vscode.window.showInputBox'] = vi.fn(async () => 'gpt-live-transcribe');
+      await panel.receive?.({ command: 'providerAction', action: 'saveNewWorkDefault', cardId,
+        clickId: 'reject-transcription', value: 'pick:unode', revision: row.version });
+      expect(panel.posted.findLast((message: any) => message.clickId === 'reject-transcription'))
+        .toMatchObject({ kind: 'denied', text: 'Choose a model that writes chat replies.' });
+      expect(config.inspect('replySuggestions.model').globalValue).toEqual(savedModel);
+    } finally {
+      if (inputBox === undefined) delete host.overrides['vscode.window.showInputBox'];
+      else host.overrides['vscode.window.showInputBox'] = inputBox;
+      await config.update('replySuggestions.model', undefined);
+      SettingsPanel.current?.dispose();
+    }
+  });
+
   it('Environment-only key explains saved-key requirement for reply suggestions', async () => {
     const config = host.overrides['vscode.workspace.getConfiguration']('unode');
     const originalGet = context.secrets.get;

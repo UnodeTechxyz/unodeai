@@ -310,7 +310,7 @@ import { UNODE_SEARCH_CALLS_PER_TURN, UNODE_SEARCH_MODEL, UNODE_SEARCH_USES_PER_
 import { requireHttpsCustomEndpoint, resolveOpenAICompatBaseUrl, OPENAI_COMPAT_DEFAULT_BASE_URL, ROAM_DEFAULT_BASE_URL, UNODE_DEFAULT_BASE_URL } from './backend/openAICompatBaseUrl';
 import { webFetch } from './backend/webFetch';
 import { AgentBackend, EgressConsentPending, type TurnUsage } from './backend/AgentBackend';
-import { ReworkContinueOutcome, TaskScopeCapability, TeamRosterEntry, taskScopeForBackend, type TeamTools } from './backend/TeamTools';
+import { formatAssignedToolChecks, ReworkContinueOutcome, TaskScopeCapability, TeamRosterEntry, taskScopeForBackend, type TeamTools } from './backend/TeamTools';
 import { offerContinueRework } from './host/orchestration/continueRework';
 import { fetchMentionWithReminders } from './session/mentionFetch';
 import { prepareAndSubmit, stopPreparing, UserRequestPreparations } from './host/userRequestPreparations';
@@ -596,7 +596,7 @@ import type { RequestBoundary } from './backend/requestBoundary';
 import type { SpendCoordinator, SpendRoute } from './host/SpendCoordinator';
 import { displayReferenceProvider, isStoredReferencePriceMode } from './models/spend/PriceResolver';
 import { currentTimeZone, parseUserTargets, userTargetsToSettings } from './models/spend/SpendTargets';
-import { catalogIsStale } from './models/spend/PriceCatalog';
+import { catalogIsStale, hasEstimatedLongContextCache } from './models/spend/PriceCatalog';
 import { EgressNotConsentedError, LivePriceService, consentedSources, describeGroupRatio, readPriceGroupSetting, readPriceMultiplierSetting, scopedSources } from './models/LivePriceService';
 import {
   AutomaticRefreshCoordinator,
@@ -644,7 +644,16 @@ import {
 import { managedPolicyPresentation, managedPolicyLines, managedPolicyNotice, autonomyChoiceManagedRefusal, MANAGED_LABEL, SAVED_CHOICE } from './settings/ManagedPolicyPresentation';
 import { AdminPolicyLoader, createAdminPolicyAdapter } from './settings/AdminPolicyLoader';
 import { ReplySuggestionService, type SuggestionConnection } from './suggestions/ReplySuggestionService';
+import { CLI_TEXT_MODELS, cliTextProvider, curatedTextModels, TEXT_MODEL_REQUIRED, TEXT_MODEL_UNAVAILABLE,
+  textModelProblem, type TextModelCatalog } from './suggestions/CuratedTextModels';
+import { runReplySuggestionCli } from './suggestions/ReplySuggestionCli';
+import { codexReviewDetails, defaultCodexReviewer, reviewCodexCommand,
+  type CodexReviewer } from './security/CodexAutomaticReview';
+import type { CodexReviewRequest } from './backend/CodexReview';
+import { codexReviewEnabled } from './settings/AuthoritySettings';
 import { ProjectCommandApprovals } from './settings/ProjectCommandApprovals';
+import { CodexCommandApprovals } from './settings/CodexCommandApprovals';
+import { codexCommandRuleHelp } from './backend/codexCommandRules';
 import { createVSCodeCustomGatewayProfileStore } from './connections/CustomGatewayProfileStoreVscode';
 import { CustomGatewayProfileStore, CustomGatewayRevisionError, type CommittedCustomGatewayKey } from './connections/CustomGatewayProfileStore';
 import { customGatewayKeyFollowUpInput } from './connections/CustomGatewayKeyFollowUp';
@@ -756,7 +765,7 @@ import {
   parseChatImportPayload,
   parseMessagesImportPayload,
 } from './views/transcriptPort';
-import { ResultDeliveryHost, resultDeliveryMarkerMatches } from './host/orchestration/ResultDeliveryHost';
+import { ResultDeliveryHost, recoveredResultDelivery } from './host/orchestration/ResultDeliveryHost';
 import { DocumentRenderer } from './content/document/DocumentRenderer';
 import { PresentationRenderer } from './office/PresentationRenderer';
 import {
@@ -1546,6 +1555,7 @@ let sharedMemory: SharedMemory | undefined;
 let memoryAttestationStore: MemoryAttestationStore | undefined;
 let projectConventions: ProjectConventions | undefined;
 let projectCommandApprovals: ProjectCommandApprovals;
+let codexCommandApprovals: CodexCommandApprovals;
 let integrationEvidenceStore: IntegrationEvidenceStore | undefined;
 let workspaceBinding: FirstWorkspaceBinding;
 let boundWorkspaceIdentity: WorkspaceRootBinding | undefined;
@@ -2594,6 +2604,7 @@ function revokeEgressConsent(
     void codexEgressConsent.revoke(host).catch((error) => {
       outputChannel.warn(`Failed to revoke Codex CLI consent cleanly: ${String(error)}`);
     });
+    if (replySuggestions?.invalidateConnection('codex-cli')) chatViewProvider?.dismissReplySuggestions();
     return;
   }
   if (kind === 'media' && !mediaKind) {
@@ -2616,6 +2627,9 @@ function revokeEgressConsent(
   // v0.9.110: a withdrawn model grant ends a reply suggestion of that connection now, also one still waiting for its
   // consent; what it already used stays recorded. A later suggestion asks the existing consent question again.
   if (kind === 'model' && replySuggestions?.invalidateConnection(modelScope?.profileId)) chatViewProvider?.dismissReplySuggestions();
+  if (kind === 'model' && modelScope?.profileId === 'direct'
+    && modelScope.destination === canonicalDestination(CLAUDE_SUGGESTION_DESTINATION)?.destination
+    && replySuggestions?.invalidateConnection('claude-cli')) chatViewProvider?.dismissReplySuggestions();
 }
 
 function consentKey(kind: ConsentGrantKind): string {
@@ -2940,6 +2954,8 @@ async function activateWithAdminPolicy(
     );
   }
   projectCommandApprovals = new ProjectCommandApprovals(rootWorkspaceState, firstWorkspaceRoot, boundWorkspaceIdentity);
+  codexCommandApprovals = new CodexCommandApprovals(rootWorkspaceState, firstWorkspaceRoot, boundWorkspaceIdentity);
+  context.subscriptions.push({ dispose: codexCommandApprovals.onChange(() => SecurityPanel.refreshIfOpen()) });
   await noticeIgnoredWorkspaceAuthoritySettings();
   integrationEvidenceStore = firstWorkspaceRoot()
     ? new IntegrationEvidenceStore(rootWorkspaceState, firstWorkspaceRoot()!)
@@ -3137,7 +3153,7 @@ async function activateWithAdminPolicy(
         metadata: { resultArchive: identity } }, 'normal', identity.ref.handle);
       return { conversationId: identity.coordinatorId, messageId: message.id };
     },
-    hasDelivery: (identity, digest) => recoveredResultMessages.some(message => resultDeliveryMarkerMatches(message, identity, digest)),
+    deliveryReceipt: (identity, digest) => recoveredResultDelivery(recoveredResultMessages, identity, digest),
     recordDelivery: async (identity, digest, via) => {
       messageBus.send('unode', identity.coordinatorId, 'system.heartbeat', { metadata: {
         resultDelivery: identity, sourceDigest: digest, via } }, 'normal', identity.ref.handle);
@@ -3148,9 +3164,11 @@ async function activateWithAdminPolicy(
     recoveryReady: (id, results) => { if (sessionManager?.get(id)) orchestrationHost?.offerRecoveredResults(id, results); },
     saveStateChanged: () => chatViewProvider?.refresh(),
     notice: (id, result) => {
+      // The PM strip owns the actionable reminder for an unconfirmed receipt.
+      if (result === 'handoff-unconfirmed') return true;
       if (!chatViewProvider) return false;
-      const text = result === 'unavailable'
-        ? 'The saved result is unavailable. Check the files already delivered.'
+      const text = result === 'handoff-save-failed' ? 'The result could not be saved for automatic handoff. Check the task record.'
+        : result === 'unavailable' ? 'The saved result is unavailable. Check the files already delivered.'
         : 'The result could not be saved for recovery.';
       if (!chatViewProvider.postRuntimeNotice(id, text)) void showResultNotice('warning', text);
       return true;
@@ -3163,7 +3181,9 @@ async function activateWithAdminPolicy(
   presentationRenderer = new PresentationRenderer(path.join(context.extensionUri.fsPath, 'out', 'office', 'PresentationWorker.js'));
   // A user's directed request is an explicit continuation. An automatic backend start is not.
   messageBus.onType('ask.question', message => {
-    if (message.from === 'user' && message.to !== '*') resultDeliveryHost.scope(message.to, 'explicit-resume');
+    if (message.from !== 'user' || message.to === '*') return;
+    orchestrationHost?.resumeHeldCoordinator(message.to);
+    resultDeliveryHost.resumeDirected(message.to);
   });
   // One process-lifetime gate is shared by every backend and bridge. It deliberately does not use the
   // persistent egress-grant registry: approvals are session-only and declines are request-recoverable.
@@ -3284,6 +3304,13 @@ async function activateWithAdminPolicy(
   orchestrationHost = new OrchestrationHostAdapter(
     {
       coordinatorId: () => sessionManager.coordinatorId(),
+      bindQueuedDelegationRequest: (id, handle) => sessionManager.bindQueuedDelegationRequest(id, handle),
+      isCurrentCoordinatorLaunch: (id, launchId) => sessionManager.coordinatorId() === id
+        && sessionManager.isCurrentBackendLaunch(id, launchId),
+      holdCoordinatorResults: id => {
+        resultDeliveryHost.holdForEnforcement(id);
+        approvalBroker.leave(id);
+      },
       workspace: () => ({
         root: workspaceRoot,
         roots: () => (vscode.workspace.workspaceFolders ?? []).map((folder) => folder.uri.fsPath),
@@ -3333,6 +3360,7 @@ async function activateWithAdminPolicy(
       },
       liveAttemptActivity: (handle, agentId) => sessionManager.liveAttemptActivity(handle, agentId),
       delegationExecution: (agentId, handle) => sessionManager.delegationExecution(agentId, handle),
+      interruptedWork: (agentId, handle, attemptId, turnId) => sessionManager.interruptedWorkAtStop(agentId, handle, attemptId, turnId),
       delegationWorkProgress: (agentId, handle) => sessionManager.checkpointProgressFor(agentId, handle),
       replyToTask: (coordinatorId, handle, exchangeId, text) => sessionManager.replyToTask(coordinatorId, handle, exchangeId, text),
       stopTeammate: (coordinatorId, agentId, reason, provenance) => {
@@ -3359,7 +3387,7 @@ async function activateWithAdminPolicy(
           { ...result, runId: runLedger.runIdForDelegation(result.handle) },
           isReady,
           consume,
-          () => resultDeliveryHost.prepare(coordinatorId, result.handle, result.resultRevision),
+          () => resultDeliveryHost.prepareWake(coordinatorId, result),
         );
       },
       recoveredAsyncResults: (coordinatorId) => resultDeliveryHost.recover(coordinatorId),
@@ -3515,7 +3543,7 @@ async function activateWithAdminPolicy(
       },
       recordInterrupted: (event) => {
         if (runLedger.pmTaskFollowUpBlocked(event.coordinatorId, event.handle)) return;
-        runLedger.recordDelegationInterrupted(event);
+        if (!runLedger.recordDelegationInterrupted(event) && event.work) return;
         if (!orchestrationProgress.recordInterruption(event.handle, event)) return;
         const summaries = orchestrationProgress.snapshot();
         chatViewProvider?.setDelegationProgress(summaries);
@@ -3525,6 +3553,7 @@ async function activateWithAdminPolicy(
       recordDeliveryPending: (handle) => runLedger.recordDeliveryPending(handle),
       recordDeliveryDelivered: (handle, via) => runLedger.recordDeliveryDelivered(handle, via),
       inspectTaskStatus: (coordinatorId, handles, correlationId) => runLedger.inspectTaskStatus(coordinatorId, handles, undefined, correlationId),
+      inspectAssignedToolChecks: (agentId, handles) => runLedger.inspectAssignedToolChecks(agentId, handles),
       recordEmptyOutcome: (event) => chatViewProvider?.recordDelegationEmptyOutcome(event),
       runIdForDelegation: (handle) => runLedger.runIdForDelegation(handle),
       // v0.9.100 (field, 4c06a304 T2 and S7a): a modal here opened in the middle of the request, over the choice of a file
@@ -3695,11 +3724,40 @@ async function activateWithAdminPolicy(
   context.subscriptions.push({ dispose: () => ceiling.dispose() });
   // v0.9.110 S1: one suggestion request after an answer, on the model chosen in User Settings, accounted under the
   // answer's request: its own Spend unit and the root request's remaining limit tranche. None sends nothing.
+  const runTextCli = (request: {
+    provider: CliRuntimeProvider; transcript: string; systemPrompt?: string; signal: AbortSignal;
+    admit(): boolean; onSpawn(): void; onUsage?(usage: import('./backend/AgentBackend').TurnUsage): void;
+  }) => {
+      const { provider, signal } = request;
+      const identity = suggestionCliProgram(provider);
+      return runReplySuggestionCli({
+        ...request,
+        admit: executable => {
+          const current = suggestionCliProgram(provider);
+          return !!identity && !!current && sameHostPath(identity.executable, executable)
+            && sameHostPath(current.executable, executable) && identity.stamp === current.stamp
+            && suggestionCliEgressGranted(provider, executable) && request.admit();
+        },
+      }, {
+        env: process.env,
+        neutralParent: cliCheckFolder,
+        start: spawn => cliRuntimeHost().resolver.startTransient({
+          provider, diagnose: false, external: () => requireSuggestionCliProgram(provider),
+          beforeStart: async executable => {
+            signal.throwIfAborted();
+            if (!identity || !sameHostPath(identity.executable, executable) || identity.stamp !== cliProgramStamp(executable)
+              || !suggestionCliEgressGranted(provider, executable)) throw new Error('CLI suggestion egress is not authorized');
+          },
+        }, spawn),
+      });
+  };
   replySuggestions = new ReplySuggestionService({
     readModel: () => readReplySuggestionModel(vscode.workspace.getConfiguration('unode')),
     settingsRevision: () => replySuggestionSettingsRevision,
     connection: (connectionId) => suggestionConnection(connectionId),
     apiKey: (secretName) => secrets.get(secretName),
+    catalog: suggestionCatalog,
+    runCli: runTextCli,
     // The existing model-egress decision for that connection and revision; it never borrows another connection's grant.
     // A suggestion is not the person's request: under a standing decline it asks at most once for each setting, then
     // refuses without a dialog until the setting changes (Providers says so).
@@ -3723,6 +3781,9 @@ async function activateWithAdminPolicy(
     statusChanged: () => SettingsPanel.refreshCurrent(),
   });
   context.subscriptions.push({ dispose: () => replySuggestions?.cancelAll() }, vscode.workspace.onDidChangeConfiguration((event) => {
+    for (const [provider, key] of [['claude-cli', 'unode.claudeCliPath'], ['codex-cli', 'unode.codexCliPath']] as const) {
+      if (event.affectsConfiguration(key) && replySuggestions?.invalidateConnection(provider)) chatViewProvider?.dismissReplySuggestions();
+    }
     if (!event.affectsConfiguration('unode.replySuggestions.model')) return;
     // Off, or another connection or model: what is in flight ends now and is never shown.
     replySuggestionSettingsRevision += 1;
@@ -3731,6 +3792,160 @@ async function activateWithAdminPolicy(
     chatViewProvider?.dismissReplySuggestions();
     SettingsPanel.refreshCurrent();
   }));
+  const reviewPreferenceKey = 'unode.codexReview.preference';
+  const reviewNoticeKey = 'unode.codexReview.noticeShown';
+  type ReviewPreference = { enabled?: boolean; model?: MediaModel; binding?: string };
+  let reviewPreference = rootWorkspaceState.get<ReviewPreference>(reviewPreferenceKey) ?? {};
+  let reviewNoticeShown = rootWorkspaceState.get<boolean>(reviewNoticeKey) === true;
+  let reviewCredentialEpoch = 0;
+  const reviewOperations = new Set<AbortController>();
+  const reviewWorkspaceCurrent = () => !!firstWorkspaceRoot() && !workspaceBinding.isStale()
+    && vscode.workspace.isTrusted && !hostShutdown.started;
+  const reviewEnabled = () => codexReviewEnabled(reviewPreference.enabled);
+  const saveReviewPreference = async (next: ReviewPreference) => {
+    if (!reviewWorkspaceCurrent()) return;
+    reviewPreference = next;
+    for (const operation of reviewOperations) operation.abort();
+    chatViewProvider?.refresh();
+    SecurityPanel.refreshIfOpen();
+    try { await rootWorkspaceState.update(reviewPreferenceKey, next); }
+    catch { outputChannel.warn('The automatic review change could only be saved for this window.'); }
+  };
+  const cliReviewer = (provider: CliRuntimeProvider) => {
+    const program = suggestionCliProgram(provider);
+    if (!program) return undefined;
+    const destination = provider === 'codex-cli' ? 'https://api.openai.com' : CLAUDE_SUGGESTION_DESTINATION;
+    const current = () => {
+      const live = suggestionCliProgram(provider);
+      return !!live && sameHostPath(live.executable, program.executable) && live.stamp === program.stamp
+        && suggestionCliEgressGranted(provider, program.executable);
+    };
+    return { model: { connectionId: provider, modelId: CLI_TEXT_MODELS[provider].modelId },
+      label: CLI_TEXT_MODELS[provider].label, destination, current, route: { kind: 'cli' as const, provider },
+      binding: JSON.stringify([provider, program.executable, program.stamp]) };
+  };
+  const httpReviewers = async (connectionId: string) => {
+    const epoch = reviewCredentialEpoch;
+    const connection = suggestionConnection(connectionId);
+    if (!connection?.textApi || !connection.endpointBase || !connection.apiKeySecretName) return [];
+    const key = await secrets.get(connection.apiKeySecretName);
+    if (!key) return [];
+    const target = canonicalDestination(connection.endpointBase);
+    if (!target) return [];
+    const current = () => {
+      const live = suggestionConnection(connectionId);
+      return epoch === reviewCredentialEpoch && live?.endpointBase === connection.endpointBase && live?.revision === connection.revision
+        && live?.apiKeySecretName === connection.apiKeySecretName
+        && consentGrants.hasModel(connectionId, target.destination, connection.revision);
+    };
+    return curatedTextModels(connectionId, suggestionCatalog(connection, key)).map(model => ({
+      model, label: model.modelId, destination: target.destination, current,
+      route: { kind: 'http' as const, url: connection.endpointBase + '/chat/completions', revision: connection.revision, key },
+      binding: JSON.stringify([connectionId, connection.endpointBase, connection.revision, model.modelId]),
+    }));
+  };
+  const chooseDefaultReviewRoute = () => defaultCodexReviewer<CodexReviewer & { binding: string }>(() => {
+    const cli = cliReviewer('codex-cli');
+    return cli?.current() ? cli : undefined;
+  }, async () => {
+    for (const { id } of effectiveConnectionRegistry.profiles) {
+      const [first] = await httpReviewers(id);
+      if (first) return first;
+    }
+    return undefined;
+  });
+  const reviewRoute = async () => {
+    const selected = reviewPreference.model;
+    if (!selected) return chooseDefaultReviewRoute();
+    const cli = cliTextProvider(selected.connectionId);
+    const result = cli ? cliReviewer(cli) : (await httpReviewers(selected.connectionId)).find(row => row.model.modelId === selected.modelId);
+    return result?.binding === reviewPreference.binding && result?.model.modelId === selected.modelId ? result : undefined;
+  };
+  const reviewSpendRoute = (reviewer: CodexReviewer) => ({
+    connectionId: reviewer.model.connectionId,
+    connectionName: displayNameForProviderId(reviewer.model.connectionId, effectiveConnectionRegistry),
+    route: reviewer.route.kind === 'cli' ? 'subscription' as const : 'gateway' as const,
+  });
+  const reviewEstimate = (reviewer: CodexReviewer, input: number, output: number) => {
+    if (reviewer.route.kind === 'cli') return reviewer.route.provider === 'codex-cli'
+      ? 'Uses one short request from your ChatGPT plan quota' : 'Uses one short request from your Claude plan quota';
+    // The curated picker can show custom gateways. The host cannot assume that a custom endpoint
+    // binds this output field to all billed output.
+    const profile = BUILTIN_CONNECTION_REGISTRY.connectionProfile(reviewer.model.connectionId);
+    if (!profile || reviewer.route.url !== profile.presentation.endpointDefault + '/chat/completions') return undefined;
+    const usd = spendHost?.coordinator.estimateAuxiliaryUsd(reviewSpendRoute(reviewer), reviewer.model.modelId, input, output);
+    return usd === undefined ? undefined : 'Estimated $' + usd.toFixed(8) + ' per review';
+  };
+  const automaticReview = async (agentId: string, request: CodexReviewRequest) => {
+    const requestId = sessionManager.currentRequestId(agentId);
+    const chat = chatViewProvider;
+    if (!requestId || !chat || !reviewEnabled() || !reviewWorkspaceCurrent()) return undefined;
+    const preference = reviewPreference;
+    const controller = new AbortController();
+    controller.signal.addEventListener('abort', request.chooseManually, { once: true });
+    reviewOperations.add(controller);
+    const signal = AbortSignal.any([request.signal, controller.signal]);
+    const pin = ceiling.pinAuxiliaryParent(requestId);
+    let closeChoice: (() => void) | undefined;
+    try {
+      return await reviewCodexCommand({ ...request, signal }, {
+        reviewer: reviewRoute,
+        current: () => preference === reviewPreference && reviewEnabled() && reviewWorkspaceCurrent()
+          && sessionManager.currentRequestId(agentId) === requestId,
+        estimate: reviewEstimate,
+        fetch: oneTextRequestFetch,
+        runCli: runTextCli,
+        started: (reviewer, cost) => {
+          if (!reviewNoticeShown && chat.postRuntimeNoticeOnce(agentId, 'codex-review:intro',
+            `Commands are checked by ${reviewer.label} before they run.`, {
+              codexReview: { kind: 'notice', help: codexReviewDetails({ destination: reviewer.destination, cost }) },
+            })) {
+            reviewNoticeShown = true;
+            void Promise.resolve(rootWorkspaceState.update(reviewNoticeKey, true)).catch(() => undefined);
+          }
+          closeChoice = chat.offerCodexReviewChoice(agentId, request.chooseManually);
+        },
+        account: (reviewer, tokens) => {
+          const id = 'codex-review-' + randomUUID();
+          let reservation: import('./host/RequestCeiling').AuxiliaryReservation | undefined;
+          return {
+            id,
+            admit: () => {
+              const reserved = ceiling.tryReserveAuxiliary(pin, id, tokens);
+              if (!reserved.ok) return false;
+              reservation = reserved.reservation;
+              limitMeter.beginUsageUnit({ usageUnitId: id, requestId, agentId: reservation.meterAgentId }, 'request');
+              spendSafely(() => spendHost?.coordinator.beginUsageUnit({
+                usageUnitId: id, requestId, agentId, modelId: reviewer.model.modelId,
+                route: reviewSpendRoute(reviewer), purpose: 'automatic-review',
+              }));
+              return reservation.confirmBeforeSend();
+            },
+            sent: () => {
+              limitMeter.noteModelRequest(id);
+              spendSafely(() => spendHost?.coordinator.noteModelRequest(id));
+            },
+            finish: usage => {
+              if (!reservation) return undefined;
+              try {
+                if (usage) limitMeter.settleUsageUnit(id, usage);
+                else limitMeter.closeUsageUnit(id);
+                const actual = spendSafely(() => spendHost?.coordinator.settleUsageUnit(id, usage));
+                return actual?.costUsd === undefined || actual.costBasis === 'api-equivalent' ? undefined
+                  : (actual.costBasis === 'billed' ? 'Billed $' : 'Estimated from reported usage $') + actual.costUsd.toFixed(8);
+              } finally { reservation.end(); }
+            },
+          };
+        },
+      });
+    } finally {
+      closeChoice?.();
+      controller.signal.removeEventListener('abort', request.chooseManually);
+      reviewOperations.delete(controller);
+      pin.release();
+    }
+  };
+  context.subscriptions.push({ dispose: () => { for (const operation of reviewOperations) operation.abort(); } });
   // v0.9.90: one compaction coordinator for every agent: its pre-dispatch gate and manual Compact.
   const mapReduceSummarizer = new MapReduceSummarizer();
   const compactionCoordinator = new ContextCompactionCoordinator({
@@ -4146,8 +4361,7 @@ async function activateWithAdminPolicy(
     const approvalOrigin = { agentId: scopedConfig.id, sessionId: scopedConfig.id };
     const requestBoundary = requestBoundaryFor(scopedConfig.id);
     // A CLI route reaches the team tools through a bridge, so the tools themselves ask as well.
-    const bridgedTeamTools = () => {
-      const tools = orchestrationHost.createCoordinatorTeamTools(scopedConfig, { launchId }, agentCommandPolicy);
+    const bindBridgeTools = (tools: TeamTools) => {
       tools.setRequestBoundary(requestBoundary);
       coordinatorRecoveryTools.set(scopedConfig.id, () => sessionManager.isCurrentBackendLaunch(scopedConfig.id, launchId) ? tools : undefined);
       return tools;
@@ -4453,7 +4667,11 @@ async function activateWithAdminPolicy(
       return new OpenAICompatBackend(scopedConfig, undefined, team, coordinator, agentCommandPolicy, net, mcp, undefined, approveForAgent, messageBus, commandNormalizer, commandExecution, recordCheckpoint, writeApprovalAsk, approveWriteForAgent, memoryWriter, engine, agentSkillRegistry, executableSkills);
     }
     if (kind === 'codex') {
-      const hostSearchTools = new WorkspaceTools(agentCwd, new Set(), scopedConfig.id);
+      const hostSearchTools = new WorkspaceTools(agentCwd, new Set(['read']), scopedConfig.id);
+      const siteReadEnabled = () => webAccess.policy() !== 'off' && !memberSearchOff(scopedConfig.id)
+        && vscode.workspace.isTrusted && codexReadCapable(
+          (sessionManager.get(scopedConfig.id)?.config ?? scopedConfig).allowedTools,
+          (sessionManager.get(scopedConfig.id)?.config ?? scopedConfig).toolCeiling);
       hostSearchTools.setRequestBoundary(requestBoundary);
       hostSearchTools.setWebSearch({ ...agentSearch,
         nativeOff: () => {
@@ -4467,6 +4685,7 @@ async function activateWithAdminPolicy(
       });
       return new CodexBackend(scopedConfig, resolveRouteModelParams(scopedConfig), {
         hostSearchTools,
+        siteRead: { enabled: siteReadEnabled, fetch: (url, signal, lease) => hostSearchTools.fetchUrl(url, signal, lease) },
         transcription,
         disableNativeSearch: () => publicWebPolicy() !== 'allow' || memberSearchOff(scopedConfig.id),
         integrationGrantRevision: persistence.codexIntegrationRevision(scopedConfig.id),
@@ -4495,7 +4714,7 @@ async function activateWithAdminPolicy(
         onStartUnanswered: (seconds) => notifyCodexStartUnanswered(scopedConfig.name, seconds),
         skillRegistry: agentSkillRegistry,
         executableSkills,
-        teamMcpBridge: canDelegate(scopedConfig) ? new TeamMcpBridge(bridgedTeamTools()) : undefined,
+        teamMcpBridge: canDelegate(scopedConfig) ? new TeamMcpBridge(bindBridgeTools(orchestrationHost.createCoordinatorTeamTools(scopedConfig, { launchId }, agentCommandPolicy))) : undefined,
         taskInputResolver,
         // v0.9.103 (CLI teammate messages, C2a): send_message to the task's coordinator, as on the other routes.
         messageBus,
@@ -4582,6 +4801,15 @@ async function activateWithAdminPolicy(
         },
         // The list belongs to the program that returned it (v0.9.96).
         onModels: (models, cliVersion, program) => (cliVersion ? rememberCodexAccountModels(models, program.executable, cliVersion) : undefined),
+        commandApprovals: codexCommandApprovals,
+        automaticReviewAllowed: (command, shell) => {
+          if (agentCommandPolicy.approvalMode === 'ask' || agentCommandPolicy.approvalMode === 'none') return false;
+          const verdict = agentCommandPolicy.check(command, { shell });
+          return verdict.allowed && !verdict.ask && !verdict.dangerous && !verdict.organizationDenied;
+        },
+        automaticReview: request => automaticReview(scopedConfig.id, request),
+        recordAutomaticReview: (receipt, activity) =>
+          chatViewProvider?.postCodexReviewReceipt(scopedConfig.id, receipt, activity),
         requestApproval: (request) => requestCodexApproval(scopedConfig.name, request, approvalOrigin, {
           // v0.9.102 (R2): "Grant <folder> Read + Write for this session, then run once". The exact folder the card
           // showed, through the same grant owner as Grant access, and only where Grant access itself could be offered.
@@ -4705,9 +4933,12 @@ async function activateWithAdminPolicy(
       taskInputResolver,
     };
     if (canDelegate(scopedConfig)) {
-      // PM also gets the team bridge so a Claude PM can delegate (list_agents/assign_task/…). Its server is the
-      // launch's own (the backend's default), so a restarted PM never reaches the team tools of the launch before.
-      claudeDeps.teamMcpBridge = new TeamMcpBridge(bridgedTeamTools());
+      // The endpoint belongs to this launch. Only enforcement-held work can rebind to its replacement.
+      const { tools, bridge } = orchestrationHost.bindClaudeCoordinator(scopedConfig, launchId, agentCommandPolicy);
+      bindBridgeTools(tools);
+      claudeDeps.teamMcpBridge = bridge;
+    } else {
+      claudeDeps.inspectAssignedToolChecks = handles => formatAssignedToolChecks(runLedger.inspectAssignedToolChecks(scopedConfig.id, handles));
     }
     claudeDeps.requestBoundary = requestBoundary;
     claudeDeps.delegationContentAssets = delegationContentAssets;
@@ -4780,6 +5011,7 @@ async function activateWithAdminPolicy(
   });
   context.subscriptions.push(spendHost, ...spendHost.registerCommands());
   spendHost.start();
+  context.subscriptions.push(context.secrets.onDidChange(() => { reviewCredentialEpoch++; }));
   // A key stored, replaced or cleared in any window invalidates that connection's account prices here too.
   context.subscriptions.push(context.secrets.onDidChange((event) => {
     const owners = effectiveConnectionRegistry.profiles
@@ -4821,6 +5053,7 @@ async function activateWithAdminPolicy(
       recoveryNotices: recoveryNoticePort(() => taskHistory, (agentId, physical) => recoveryNoticeReadable(agentId, physical),
         async () => { await (await taskRecovery())?.settle(); }),
       leaveApprovals: (sessionId) => { approvalBroker.leave(sessionId); },
+      endDetachedCoordinator: (id, cause, reason) => orchestrationHost.endDetachedCoordinator(id, cause, reason),
       logRequestComposition: (line) => outputChannel.info(line),
       // Every restart and removal, from any surface, resets the agent's command lane after its session stopped.
       resetCommandLane: (sessionId) => terminalManager.dispose(sessionId),
@@ -4883,7 +5116,8 @@ async function activateWithAdminPolicy(
       // The work still owed is selected across every retained record first; only the rendered block is bounded.
       coordinatorTaskStatus: (coordinatorId, keep) => runLedger.inspectTaskStatusWhere(coordinatorId, keep),
       coordinatorStripFacts: (coordinatorId, handles) => runLedger.pmStripFactsOf(coordinatorId, handles),
-      closeOfflinePmTask: (target, kind) => runLedger.closeOfflinePmTask(target, kind, persistRunLedger),
+      closeOfflinePmTask: (target, kind) => orchestrationHost.closeDetachedTask(target, kind)
+        ?? runLedger.closeOfflinePmTask(target, kind, persistRunLedger),
       pmTaskClosure: (coordinatorId, handle) => runLedger.pmTaskClosure(coordinatorId, handle),
       // v0.9.103 (slice 3 §4.1): the PM strip's silent-teammate line shows nothing while the person is asked for access the
       // teammate's attempt needs, or for access of that teammate that cannot be matched to an attempt.
@@ -5303,7 +5537,10 @@ async function activateWithAdminPolicy(
       chatViewProvider?.postRuntimeNoticeOnce(
         interruption.coordinatorId,
         `interruption:${interruption.handle}`,
-        `UnodeAi: ${name}'s task was interrupted: ${reason}. To go on, ask the PM in this chat to run the task again, or to record it as abandoned.`,
+        interruption.work ? (interruption.work.execution === 'observed-end'
+          ? `${name}'s task ended without a result.`
+          : `${name}'s task stopped without confirmation.`)
+          : `UnodeAi: ${name}'s task was interrupted: ${reason}. To go on, ask the PM in this chat to run the task again, or to record it as abandoned.`,
       );
     }
   };
@@ -5312,6 +5549,7 @@ async function activateWithAdminPolicy(
   // read again when a task record, a session, Stop, the access table or a receipt changes; it starts, schedules and
   // records nothing.
   pmLive = connectPmLive({ sessionManager, accessTable, runLedger, taskLedger: runLedger,
+    savedReminderResult: (id, ref) => resultDeliveryHost.hasSavedReminderResult(id, ref),
     publish: (strips) => chatViewProvider?.setPmLive(strips) });
   context.subscriptions.push({ dispose: () => pmLive?.dispose() });
   setTimeout(postInterruptionNotices, 0);
@@ -5507,6 +5745,9 @@ async function activateWithAdminPolicy(
   let cardLedgerRevision = runLedger.delegationPresentationRevision;
   let cardPolicyState = adminPolicyStatus();
   chatViewProvider = new ChatViewProvider(context.extensionUri, {
+    readPmReminderResult: (id, ref) => resultDeliveryHost.readSavedReminderResult(id, ref),
+    codexReviewEnabled: reviewEnabled,
+    turnOffCodexReview: () => saveReviewPreference({ ...reviewPreference, enabled: false }),
     delegationAttemptCard: (item, viewer) => {
       const policyState = adminPolicyStatus();
       if (cardLedgerRevision !== runLedger.delegationPresentationRevision || cardPolicyState !== policyState) {
@@ -5537,13 +5778,16 @@ async function activateWithAdminPolicy(
         card.evidence.push('Task details are unavailable for retry.');
       if (item.coordinatorId !== viewer && item.agentId !== viewer && card.files)
         card.files = card.files.map(file => ({ text: file.text }));
+      if (item.coordinatorId !== viewer || item.replacementHandle) delete card.canAskPm;
       attemptCards.set(key, { attempt, state, card });
       if (attemptCards.size > 512) attemptCards.delete(attemptCards.keys().next().value!);
       return card;
     },
     openDelegationFile: async (coordinatorId, handle, reference) => {
       const attempt = runLedger.delegationAttempt(coordinatorId, handle);
-      if (attempt) for (const { recordedPath } of attemptOutputFiles(attempt)) {
+      const recordedPaths = attempt?.state === 'interrupted' ? attempt.interruption?.work?.changedFiles ?? []
+        : attemptOutputFiles(attempt).map(file => file.recordedPath);
+      if (attempt) for (const recordedPath of recordedPaths) {
         const current = recordedPath && attemptResultFile(attempt, recordedPath);
         if (current && current.reference === reference) {
           await orchestrationHost.openRecordedWorkspaceFile(attempt.agentId, current.path, undefined, 'open', unavailableAttemptFile);
@@ -6146,7 +6390,36 @@ async function activateWithAdminPolicy(
   }
   // Message history was imported before the result consumer reconciled legacy archive locations.
 
-  registerCommands(context, reportProblem);
+  const reviewSecurity = {
+    actions: {
+      setCodexReviewEnabled: (enabled: boolean) => saveReviewPreference({ ...reviewPreference, enabled }),
+      pickCodexReviewer: async () => {
+        const rows = [
+          ...(['codex-cli', 'claude-cli'] as const).flatMap(provider => cliReviewer(provider) ?? []),
+          ...(await Promise.all(effectiveConnectionRegistry.profiles.map(({ id }) => httpReviewers(id)))).flat(),
+        ];
+        const picked = await vscode.window.showQuickPick([
+          { label: 'Default', index: undefined },
+          ...rows.map((reviewer, index) => ({ label: reviewer.label, description: reviewer.destination,
+            detail: reviewEstimate(reviewer, 600, 64) ?? 'Uses the approval card when cost cannot be estimated', index })),
+        ], { placeHolder: 'Choose a reviewer for Codex commands' });
+        if (!picked) return;
+        const reviewer = picked.index === undefined ? undefined : rows[picked.index];
+        await saveReviewPreference({ enabled: reviewPreference.enabled,
+          ...(reviewer ? { model: reviewer.model, binding: reviewer.binding } : {}) });
+      },
+    },
+    state: async () => {
+      if (!reviewWorkspaceCurrent()) return undefined;
+      const reviewer = await reviewRoute();
+      return {
+        enabled: reviewEnabled(), label: reviewer?.label ?? 'No reviewer available',
+        help: reviewer ? codexReviewDetails({ destination: reviewer.destination,
+          cost: reviewEstimate(reviewer, 600, 64) ?? 'Cost could not be estimated' }) : 'Commands use the approval card',
+      };
+    },
+  };
+  registerCommands(context, reportProblem, reviewSecurity);
   void vscode.commands.executeCommand('setContext', 'unode.teamCompact', false);
   syncConcurrencyContext(); // pick the right concurrency icon for the Team title bar
   await migrateToProviderSplit(context); // 0.9.0: Roam→weroam default; existing roam agents+key kept on Unode
@@ -6179,6 +6452,7 @@ async function activateWithAdminPolicy(
     else chatViewProvider.rosterNotLoaded();
     teamViewProvider.rosterSettled();
   }
+  resultDeliveryHost.flushWakeNotices();
   // Reconcile a manually entered User default only after its current inheriting agents can be named.
   reconcileAutonomyDefaultInBackground();
   // Delegation cards were restored before the roster existed; give them their names now (F7-20).
@@ -7003,6 +7277,7 @@ function openRulesEditor(presetBody?: string): void {
     rulesFilePath: currentRulesFile.path,
     defaultTemplate: defaultTeamRules(currentTeamKind()),
     initialContent: presetBody,
+    hasCoordinator: !!sessionManager.coordinatorId(),
     onSaved: () => { void syncTeamRulesOnRosterChange(); },
     currentPolicy: () => teamPolicyStore.current(),
     setReviewPolicyFromHumanPanel: async (mode) => { const changed = await teamPolicyStore.setModeFromHumanPanel(mode); SecurityPanel.refreshIfOpen(); SetupGuidePanel.refreshCurrent(); chatViewProvider?.refresh(); return changed; },
@@ -7487,7 +7762,7 @@ async function nativeWriteApprovalChoice(
 
 /** V2: preview a pending file write (diff) and let the user approve once / approve all / deny. */
 async function requestWriteApproval(
-  req: { path: string; before: string | null; after: string; preview?: string; signal?: AbortSignal },
+  req: Parameters<WriteApprover>[0],
   agentName: string,
   origin: { agentId?: string; sessionId?: string },
 ): Promise<OverwriteDecision | 'always'> {
@@ -7507,11 +7782,13 @@ async function requestWriteApproval(
   ));
   recordBrokeredApproval(origin, approvalStartedAt, outcome, 'write-approval');
   // "Approve all writes" is a session grant: only a contemporaneous human decision may set it.
-  if (outcome.settledBy !== 'human') {
+  if (outcome.settledBy !== 'human' || req.signal?.aborted) {
     return 'deny';
   }
   if (outcome.action === 'always') {
-    writeApprovedAll = true;
+    const apply = () => { writeApprovedAll = true; };
+    if (req.stageApproval) req.stageApproval(apply);
+    else apply();
     return 'always';
   }
   const userNote = outcome.action === 'deny' && !req.signal?.aborted ? outcome.note?.trim() : undefined;
@@ -8131,6 +8408,7 @@ function coordinatorBriefDestination(config: AgentConfig): { key: string; host: 
 async function approveCoordinatorBriefEgress(
   coordinator: AgentConfig,
   target: AgentConfig,
+  includesWordText?: boolean,
 ): Promise<{ allowed: boolean; reason?: string }> {
   const source = coordinatorBriefDestination(coordinator);
   const destination = coordinatorBriefDestination(target);
@@ -8146,26 +8424,30 @@ async function approveCoordinatorBriefEgress(
   if (decision.kind === 'refuse') return { allowed: false, reason: decision.reason };
   if (decision.kind === 'allow') {
     if (decision.basis === 'user-setting') {
-      // Nobody clicked anything for this send, so leave a record of why it went and where.
+      // The Word views are available to the reviewer after dispatch. Only the read receipt establishes delivery.
+      const action = includesWordText ? '[Word review] approved sending selected text to' : '[coordinator brief] sent to';
       outputChannel.info(
-        `[coordinator brief] sent to ${target.name}'s model destination (${destination?.host ?? 'unknown host'}) `
+        `${action} ${target.name}'s model destination (${destination?.host ?? 'unknown host'}) `
         + `without a per-dispatch dialog: unode.${ALLOW_CROSS_PROVIDER_DISPATCH_SETTING} is on.`
       );
     }
     return { allowed: true };
   }
   const SEND = 'Send brief';
+  const SEND_WORD = 'Send Word text';
   const DONT_SEND = 'Do not send';
   const choice = await blockingPrompt(attentionAppearance('coordinator-brief'), () => vscode.window.showWarningMessage(
-    `Send ${coordinator.name}’s brief to ${target.name}’s provider at ${destination?.host ?? 'unknown host'} this once?\nIt may include information from your messages and files.`,
+    includesWordText
+      ? `Send the selected Word text and any task brief to ${target.name}’s provider at ${destination?.host ?? 'unknown host'} for this task?`
+      : `Send ${coordinator.name}’s brief to ${target.name}’s provider at ${destination?.host ?? 'unknown host'} this once?\nIt may include information from your messages and files.`,
     { modal: true },
     DONT_SEND,
-    SEND,
+    includesWordText ? SEND_WORD : SEND,
     // Raised inside the coordinator's dispatch_task call: the wait is the person's, not that tool's.
   ), pausingTurnClock({ agentId: coordinator.id, sessionId: coordinator.id }));
-  return choice === SEND
+  return choice === SEND || choice === SEND_WORD
     ? { allowed: true }
-    : { allowed: false, reason: 'The user declined to send the coordinator-authored brief to this destination.' };
+    : { allowed: false, reason: includesWordText ? 'The Word text was not sent.' : 'The user declined to send the coordinator-authored brief to this destination.' };
 }
 
 
@@ -8176,19 +8458,23 @@ async function requestClaudeToolApproval(
   request: ClaudeToolApprovalRequest,
   origin: { agentId?: string; sessionId?: string } = {},
 ): Promise<ClaudeToolApprovalDecision> {
-  const { startedAtMs: approvalStartedAt, outcome } = await timedApproval(origin, () => brokeredApproval(
+  if (request.signal?.aborted) return { allow: false };
+  const { startedAtMs: approvalStartedAt, outcome } = await timedApproval(origin, () => openBrokeredApproval(
     { kind: 'tool', agentName, toolName: request.toolName, toolDetail: request.detail, ...origin },
     request.timeoutMs ?? HUMAN_APPROVAL_WINDOW_MS,
     () => nativeClaudeToolApprovalChoice(agentName, request),
-  ));
+    request.signal,
+  ).outcome);
   // v0.9.101: the tool's name, and nothing of its arguments or content, says afterwards which card this was.
   recordBrokeredApproval(origin, approvalStartedAt, outcome, 'tool-approval', toolApprovalLabel(request.toolName));
   // "Always allow this tool" is remembered by the backend: only a contemporaneous human decision may say it.
-  const human = outcome.settledBy === 'human';
+  const human = outcome.settledBy === 'human' && !request.signal?.aborted;
   return {
     allow: human && (outcome.action === 'once' || outcome.action === 'always'),
     remember: human && outcome.action === 'always',
-    note: !human || outcome.action === 'deny' ? outcome.note?.trim() || undefined : undefined,
+    note: human && outcome.action === 'deny' ? 'The user did not approve this tool call.'
+      : !human ? outcome.note?.trim() || undefined : undefined,
+    ...(human && outcome.action === 'deny' ? { userNote: outcome.note?.trim() || undefined } : {}),
   };
 }
 
@@ -8223,6 +8509,11 @@ async function requestCodexApproval(
     return revision === undefined
       ? { allow: false, note: 'Network for this agent changed while the card was open, so nothing was changed or run.', noteOrigin: 'host', lastingFailed: true }
       : { allow: true, noteOrigin, granted: { kind: 'network', revision } };
+  }
+  if (human && request.siteReadHost && resolution.action === 'codex-site-read') return { allow: false, noteOrigin, readSite: true };
+  if (human && request.commandRules) {
+    if (resolution.action === 'codex-command-conversation') return { allow: false, noteOrigin, rememberCommand: 'conversation' };
+    if (resolution.action === 'codex-command-project' && request.commandRules.project) return { allow: false, noteOrigin, rememberCommand: 'project' };
   }
   // v0.9.105 (D5-1): a lasting Computer Use choice counts only when the card offered it; Codex keeps it, not UnodeAi.
   if (human && request.kind === 'computer-use' && request.computerUse) {
@@ -8287,6 +8578,7 @@ async function requestExecutableSkillApproval(
  * crew-wide: WebSearch/WebFetch/fetch_url may all perform egress, including through a URL itself.
  */
 async function requestWebAccessApproval(request: WebAccessApprovalRequest): Promise<WebAccessDecision> {
+  if (request.signal?.aborted) return { allow: false };
   const paid = request.paidSearch;
   const discount = paid ? unodeSearchDiscountNote() : undefined;
   const destination = request.url ? `Requested URL: ${request.url}`
@@ -8311,7 +8603,7 @@ async function requestWebAccessApproval(request: WebAccessApprovalRequest): Prom
       ...(paid ? { paidSessionWebSearch: true } : { crewSessionWebAccess: true }),
       agentId: request.agentId,
       sessionId: request.sessionId,
-    }, WEB_ACCESS_HUMAN_WINDOW_MS, () => nativeWebAccessApprovalChoice(request.agentName, detail, !!paid));
+    }, WEB_ACCESS_HUMAN_WINDOW_MS, () => nativeWebAccessApprovalChoice(request.agentName, detail, !!paid), request.signal);
     if (!paid) openWebApprovalId = opened.approvalId;
     return opened.outcome;
   });
@@ -8323,7 +8615,7 @@ function joinWebAccessApproval(request: WebAccessApprovalRequest): Promise<WebAc
   if (!openWebApprovalId || !approvalBroker.isOpen(openWebApprovalId)) {
     return undefined;
   }
-  const joined = approvalBroker.join(openWebApprovalId, request.sessionId ?? request.agentId ?? request.agentName);
+  const joined = approvalBroker.join(openWebApprovalId, request.sessionId ?? request.agentId ?? request.agentName, request.signal);
   if (!joined) return undefined;
   return timedApproval(request, () => joined)
     .then(({ startedAtMs, outcome }) => webAccessDecisionOf(request, startedAtMs, outcome));
@@ -8336,7 +8628,7 @@ function webAccessDecisionOf(
 ): WebAccessDecision {
   recordBrokeredApproval({ agentId: request.agentId, sessionId: request.sessionId }, approvalStartedAt, outcome, 'web-access-approval');
   // The crew-wide session grant is only ever a contemporaneous human decision.
-  const human = outcome.settledBy === 'human';
+  const human = outcome.settledBy === 'human' && !request.signal?.aborted;
   const allow = human && (outcome.action === 'once' || outcome.action === 'always');
   return {
     allow,
@@ -8353,10 +8645,11 @@ function openBrokeredApproval(
   request: Omit<ApprovalRequest, 'id'>,
   timeoutMs: number,
   showModal: () => Promise<{ action: string; note?: string }>,
+  signal?: AbortSignal,
 ): { approvalId: string; outcome: Promise<ParticipantOutcome> } {
   return chatViewProvider?.canPromptApproval() === true
-    ? chatViewProvider.openApproval(request, timeoutMs)
-    : approvalBroker.openModal(request, timeoutMs, showModal, localApproverIdentity());
+    ? chatViewProvider.openApproval(request, timeoutMs, signal)
+    : approvalBroker.openModal(request, timeoutMs, showModal, localApproverIdentity(), signal);
 }
 
 function brokeredApproval(
@@ -12960,6 +13253,7 @@ function wireEvents(): void {
   });
   sessionManager.on('session.started', event => {
     SettingsPanel.refreshProvidersCurrent();
+    orchestrationHost.coordinatorReady(event.sessionId);
     orchestrationHost.offerRecoveredResults(event.sessionId);
     refreshTeam();
   });
@@ -13083,6 +13377,9 @@ function wireEvents(): void {
   });
   sessionManager.on('session.tool', (e) => {
     if (e.sessionId && e.data) {
+      if (e.data.phase === 'result' && e.data.correlationId && e.data.toolCheck) {
+        runLedger.recordToolCheck(e.sessionId, e.data.correlationId, e.data.toolCheck.attemptId, e.data.toolCheck.timing);
+      }
       const serverId = mcpGrantExercisedByTool(e.data.name, e.sessionId);
       if (serverId) {
         const config = mcpRegistry.get(serverId);
@@ -13287,7 +13584,9 @@ function wireEvents(): void {
     const closedInterruption = message.type === 'system.error' && message.payload.metadata?.interrupted === true
       && message.correlationId && runLedger.pmTaskFollowUpBlocked(message.to, message.correlationId);
     if (!closedInterruption) runLedger.observeMessage(message);
-    if (!closedInterruption && orchestrationProgress.recordMessage(message)) {
+    // The admitted attempt's listener decides whether this worker-turn receipt belongs to the task.
+    const joinedInterruption = message.type === 'system.error' && message.payload.metadata?.interruptedWork !== undefined;
+    if (!closedInterruption && !joinedInterruption && orchestrationProgress.recordMessage(message)) {
       const summaries = orchestrationProgress.snapshot();
       chatViewProvider?.setDelegationProgress(summaries);
       messageLogProvider?.setDelegationProgress(summaries);
@@ -13967,7 +14266,10 @@ function notifyUnverifiedWorktreeMerge(message: string, openWorktrees?: boolean)
   void vscode.window.showInformationMessage(message);
 }
 
-function registerCommands(context: vscode.ExtensionContext, reportProblem: ReportProblemPanel) {
+function registerCommands(context: vscode.ExtensionContext, reportProblem: ReportProblemPanel, reviewSecurity: {
+  actions: Pick<import('./views/SecurityPanel').SecurityPanelDeps, 'setCodexReviewEnabled' | 'pickCodexReviewer'>;
+  state(): Promise<import('./views/SecurityPanel').SecuritySnapshot['codexReview']>;
+}) {
   const regPassive = (cmd: string, handler: (...args: any[]) => any) =>
     registerCommand(context.subscriptions, cmd, handler);
   const regImmediate = (cmd: string, handler: (...args: any[]) => any) =>
@@ -15539,10 +15841,12 @@ function registerCommands(context: vscode.ExtensionContext, reportProblem: Repor
 
   reg('unode.showSecurity', () =>
     SecurityPanel.createOrShow({
+      ...reviewSecurity.actions,
       displayNameForProviderId: (providerId) => displayNameForProviderId(providerId, effectiveConnectionRegistry),
       getState: async () => {
         const folders = vscode.workspace.workspaceFolders ?? [];
         return {
+          codexReview: await reviewSecurity.state(),
           workspaceTrusted: vscode.workspace.isTrusted,
           virtualWorkspace: folders.length > 0 && folders.every((f) => f.uri.scheme !== 'file'),
           managedPolicy: managedPermissions(),
@@ -15565,6 +15869,17 @@ function registerCommands(context: vscode.ExtensionContext, reportProblem: Repor
           mediaGrants: consentGrants.list('media'),
           localReadScopes: localReadScopeConsent.list(),
           pathAccessGrants: localReadScopeConsent.listPathAccess(),
+          codexCommandApprovals: [
+            ...codexCommandApprovals.list().map(({ id, agent, lifetime, rule }) => ({
+              id, agentName: sessionManager.get(agent)?.config.name ?? agent, lifetime, effect: rule.effect,
+              directory: rule.cwd, root: rule.root, match: rule.tokens.join(' '), help: codexCommandRuleHelp(rule),
+            })),
+            ...codexCommandApprovals.listSites().map(({ id, agent, origin }) => ({
+              id, agentName: sessionManager.get(agent)?.config.name ?? agent,
+              lifetime: 'conversation' as const, effect: 'Read' as const, match: origin,
+              help: 'Read public HTTPS pages from this site through UnodeAi.',
+            })),
+          ],
           codexSessionNetwork: codexSessionNetwork.allowedAgents().map((agentId) => ({
             agentId, agentName: sessionManager.get(agentId)?.config.name ?? agentId,
           })),
@@ -15586,6 +15901,11 @@ function registerCommands(context: vscode.ExtensionContext, reportProblem: Repor
       revokeEgressHost: (host, kind, mediaKind, modelScope) => revokeEgressConsent(host, kind, mediaKind, modelScope),
       revokeAlwaysAllowedTool: (agentId, toolName) => agentToolAlwaysAllow?.forget(agentId, toolName),
       revokePathAccess: (id) => { localReadScopeConsent.revokePathAccess(id); },
+      removeCodexCommandApproval: async (id) => {
+        if (!await codexCommandApprovals.remove(id)) {
+          showResultNotice('warning', 'The approval could not be removed from workspace storage.');
+        }
+      },
       // v0.9.102 (R2): the next turn starts without network; a running turn keeps the sandbox it started with.
       removeCodexSessionNetwork: (agentId) => {
         if (!codexSessionNetwork.remove(agentId)) return;
@@ -17678,6 +17998,44 @@ async function handlePromptTemplateAction(
  * v0.9.110: what the reply suggestion service may know of a connection: whether it has a text API one plain request can
  * be sent to, its endpoint as the registry pins it, its revision and its key's name. Never a key value.
  */
+function suggestionExternalCli(provider: CliRuntimeProvider) {
+  const configured = configuredSetting<string>(provider === 'claude-cli' ? 'claudeCliPath' : 'codexCliPath', '').trim();
+  if (configured && provider === 'claude-cli') return currentClaudeLaunch();
+  const executable = configured ? configuredCodexCliPath()
+    : cliRuntimePort(provider).candidates().find(candidate => candidate.route === 'native')?.path;
+  if (executable) return { executable: resolveHostProgram(executable), shell: false };
+  return provider === 'claude-cli' ? currentClaudeLaunch() : undefined;
+}
+
+function suggestionCliProgram(provider: CliRuntimeProvider) {
+  try {
+    const runtime = provider === 'codex-cli' ? cliRuntimeHost() : undefined;
+    const managed = runtime?.managed && managedSelectionForSettings(runtime.managed, runtime.managed.store.status(), runtime.host);
+    const selected = managed ? { executable: managed.program, shell: false } : suggestionExternalCli(provider);
+    if (!selected?.executable) return undefined;
+    const executable = realpathSync.native(selected.executable);
+    const stamp = cliProgramStamp(executable);
+    return stamp ? { executable, stamp } : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function requireSuggestionCliProgram(provider: CliRuntimeProvider) {
+  const program = suggestionExternalCli(provider);
+  if (!program?.executable) throw new Error('CLI program is unavailable');
+  return program;
+}
+
+const CLAUDE_SUGGESTION_DESTINATION = 'https://api.anthropic.com';
+
+function suggestionCliEgressGranted(provider: CliRuntimeProvider, executable: string): boolean {
+  if (hostShutdown.started || workspaceBinding.isStale() || !vscode.workspace.isTrusted) return false;
+  if (provider === 'codex-cli') return codexEgressConsent.has('api.openai.com', canonicalCodexExecutablePath(executable));
+  const target = canonicalDestination(CLAUDE_SUGGESTION_DESTINATION);
+  return !!target && consentGrants.hasModel('direct', target.destination, 1);
+}
+
 function suggestionConnection(connectionId: string): SuggestionConnection | undefined {
   const profile = connectionProfile(connectionId, effectiveConnectionRegistry);
   if (!profile) return undefined;
@@ -17691,14 +18049,26 @@ function suggestionConnection(connectionId: string): SuggestionConnection | unde
       endpointBase = undefined;
     }
   }
+  const cli = cliTextProvider(profile.id);
   return {
     connectionId: profile.id,
     revision: profile.revision,
     displayName: profile.presentation.displayName,
     textApi,
+    ...(cli ? { cliInstalled: !!suggestionCliProgram(cli) } : {}),
     ...(endpointBase ? { endpointBase } : {}),
     ...(profile.apiKeySecretName ? { apiKeySecretName: profile.apiKeySecretName } : {}),
   };
+}
+
+function suggestionCatalog(connection: SuggestionConnection, apiKey?: string): TextModelCatalog {
+  const id = connection.connectionId;
+  const base = resolveModelCatalogBaseUrl(id, effectiveConnectionRegistry);
+  const availableModels = apiKey && base && base === connection.endpointBase
+    ? getModelCatalog().cachedEndpointModels(id, base, apiKey) : undefined;
+  const knownNonText = new Set((mediaCapabilities?.list(id) ?? [])
+    .map(entry => entry.modelId));
+  return { staticModels: base === connection.endpointBase ? staticCatalogModels(id) : [], availableModels, knownNonText };
 }
 
 /**
@@ -17729,14 +18099,34 @@ function defaultModelValue(model: MediaModel): string {
   return JSON.stringify([model.connectionId, model.modelId, model.method ?? '']);
 }
 
-function defaultModelChoices(field: 'image' | 'transcription' | 'replies', provider: ProviderStatus) {
+function defaultModelChoices(field: 'image' | 'transcription' | 'replies', provider: ProviderStatus,
+  catalog?: TextModelCatalog, selected?: MediaModel) {
   const id = provider.connectionId ?? provider.providerId;
-  const connection = field === 'replies' ? suggestionConnection(id) : undefined;
-  if (field === 'replies' ? !connection?.textApi || !connection.endpointBase : !provider.hasApiKey || !mediaConnectionProfile(id)) return [];
+  if (field === 'replies') {
+    const cli = cliTextProvider(id);
+    if (cli) {
+      if (!suggestionCliProgram(cli)) return [];
+      const { label, help, modelId } = CLI_TEXT_MODELS[cli];
+      const model = { connectionId: id, modelId };
+      return [{ value: defaultModelValue(model), label, help, model }];
+    }
+    const connection = suggestionConnection(id);
+    if (!connection?.textApi || !connection.endpointBase) return [];
+    const evidence = catalog ?? suggestionCatalog(connection);
+    const curated = curatedTextModels(id, evidence);
+    const options = curated.map((model, index) => ({ value: defaultModelValue(model),
+      label: `${provider.name} · ${model.modelId}${index === 0 ? ' · Recommended' : ''}`,
+      help: undefined as string | undefined, model: model as MediaModel | undefined }));
+    if (selected?.connectionId === id && !textModelProblem(selected, evidence)
+      && !curated.some(model => model.modelId === selected.modelId)) {
+      options.push({ value: defaultModelValue(selected), label: `${provider.name} · ${selected.modelId}`, help: undefined, model: selected });
+    }
+    options.push({ value: 'pick:' + id, label: `Enter a model ID on ${provider.name}…`, help: undefined, model: undefined });
+    return options;
+  }
+  if (!provider.hasApiKey || !mediaConnectionProfile(id)) return [];
   const title = provider.name;
-  const known: MediaModel[] = field === 'replies'
-    ? (connectionProfile(id, effectiveConnectionRegistry)?.catalogModels ?? []).map(model => ({ connectionId: id, modelId: model.id }))
-    : [...knownMediaModels(id, DEFAULT_MEDIA_FIELDS[field]).keys()].map(modelId => ({ connectionId: id, modelId }));
+  const known: MediaModel[] = [...knownMediaModels(id, DEFAULT_MEDIA_FIELDS[field]).keys()].map(modelId => ({ connectionId: id, modelId }));
   if (field === 'image') {
     const preset = imageConnections?.modelForConnection(id);
     if (preset && !known.some(model => model.modelId === preset)) known.unshift({ connectionId: id, modelId: preset });
@@ -17750,7 +18140,7 @@ function defaultModelChoices(field: 'image' | 'transcription' | 'replies', provi
       help: model.method === 'chat-audio' ? 'Chat model that listens to audio.'
         : field === 'transcription' ? 'Speech-to-text service.' : undefined,
       model })),
-    { value: 'pick:' + id, label: field === 'replies' ? `Enter a model ID on ${title}…` : `Choose another model on ${title}…`, model: undefined },
+    { value: 'pick:' + id, label: `Choose another model on ${title}…`, model: undefined },
   ];
 }
 
@@ -17764,6 +18154,13 @@ async function newWorkDefaultsView(providers: readonly ProviderStatus[]): Promis
   const imageModel = readImageGenerationModel(settings);
   const selectedImage = imageConnection ? { connectionId: imageConnection, modelId: imageModel ?? '' } : undefined;
   const replyModel = readReplySuggestionModel(settings);
+  const catalogs = new Map<string, TextModelCatalog>();
+  await Promise.all(providers.filter(provider => provider.authKind === 'api-key').map(async provider => {
+    const connection = suggestionConnection(provider.connectionId ?? provider.providerId);
+    if (!connection?.textApi) return;
+    const key = connection.apiKeySecretName ? await secrets.get(connection.apiKeySecretName).catch(() => undefined) : undefined;
+    catalogs.set(connection.connectionId, suggestionCatalog(connection, key));
+  }));
   const media = readAuthorityDefaultSnapshot(settings, defaultKeys);
   const rows: NewWorkDefaultRow[] = [];
   for (const [id, label, selected, off, offHelp, configured] of [
@@ -17773,25 +18170,29 @@ async function newWorkDefaultsView(providers: readonly ProviderStatus[]): Promis
   ] as const) {
     const options: NewWorkDefaultRow['options'][number][] = [{ value: 'off', label: off, help: offHelp }];
     if (!configured && !selected) options.unshift({ value: '', label: 'Not chosen', disabled: true });
-    options.push(...providers.filter(p => p.authKind === 'api-key' && p.availability === 'available')
-      .flatMap(p => defaultModelChoices(id, p)));
+    options.push(...providers.filter(p => p.availability === 'available' && (id === 'replies' || p.authKind === 'api-key'))
+      .flatMap(p => defaultModelChoices(id, p, catalogs.get(p.connectionId ?? p.providerId), selected)));
     const value = selected ? defaultModelValue(selected) : configured ? 'off' : '';
     const provider = providers.find(p => (p.connectionId ?? p.providerId) === selected?.connectionId);
+    const cli = id === 'replies' && selected ? cliTextProvider(selected.connectionId) : undefined;
     if (selected && !options.some(option => option.value === value)) {
-      options.unshift({ value, label: `${provider?.name ?? 'Unavailable service'} · ${selected.modelId || 'Choose a model'}`, disabled: true });
+      options.unshift({ value, label: cli ? 'Saved model unavailable'
+        : `${provider?.name ?? 'Unavailable service'} · ${selected.modelId || 'Choose a model'}`, disabled: true });
     }
-    const replyStatus = id === 'replies' ? replySuggestions?.settingView() : undefined;
+    const replyStatus = id === 'replies' ? replySuggestions?.settingView(selected && catalogs.get(selected.connectionId)) : undefined;
     const environmentOnly = provider && !provider.hasApiKey && provider.apiKeySecretName
       && featureEnvironmentKeyAvailable(provider.apiKeySecretName);
     let hint: string | undefined;
-    if (environmentOnly) hint = id === 'replies' ? 'Reply suggestions need an API key saved in UnodeAi.'
+    if (cli) hint = replyStatus?.problem;
+    else if (id === 'replies' && replyStatus?.problem && !replyStatus.keyAction && replyStatus.problem !== 'API key required') hint = replyStatus.problem;
+    else if (environmentOnly) hint = id === 'replies' ? 'Reply suggestions need an API key saved in UnodeAi.'
       : id === 'image' ? 'This image model needs an API key saved in UnodeAi.' : 'Voice needs an API key saved in UnodeAi.';
     else if (selected && !provider) hint = 'This service is unavailable.';
     else if (id === 'replies' && provider && (!provider.hasApiKey || replyStatus?.keyAction)) {
       hint = `Key problem on ${provider.name} - fix it above.`;
     } else if (replyStatus?.problem) hint = replyStatus.problem;
     else if (provider && !provider.hasApiKey) hint = `No key on ${provider.name} - add one above.`;
-    const note = id === 'replies' && selected && !hint
+    const note = id === 'replies' && selected
       ? 'Suggestions send visible chat and quoted files to the selected model and may be billed.' : undefined;
     rows.push({ id, label, selected: value, options, hint, note, keySettingsProvider: environmentOnly ? provider.providerId : undefined });
   }
@@ -17825,14 +18226,14 @@ async function saveNewWorkDefault(field: NewWorkDefaultId, value: string): Promi
     return saved;
   }
   if (field === 'agents') return STALE_PROVIDER_ACTION;
+  if (field === 'replies') return saveReplySuggestionModel(value);
   const config = () => vscode.workspace.getConfiguration('unode');
-  const keys = field === 'replies' ? ['replySuggestions.model'] as const : DEFAULT_ROWS[field];
+  const keys = DEFAULT_ROWS[field];
   const snapshot = readAuthorityDefaultSnapshot(config(), keys);
   const windowCurrent = () => !hostShutdown.started && !workspaceBinding.isStale();
   const unchanged = () => isDeepStrictEqual(snapshot, readAuthorityDefaultSnapshot(config(), keys));
   let current = windowCurrent;
   let model: MediaModel | undefined;
-  let replyKeyProblem: string | undefined;
   if (value !== 'off') {
     const profiles = (await settingsBridge.getSnapshot()).providers.filter(p => p.authKind === 'api-key' && p.availability === 'available');
     const provider = profiles.find(p => defaultModelChoices(field, p).some(option => option.value === value));
@@ -17848,30 +18249,24 @@ async function saveNewWorkDefault(field: NewWorkDefaultId, value: string): Promi
     const gatewayCurrent = () => !profile.id.startsWith('custom:') || !ref
       ? Promise.resolve(true) : currentGatewayKeyGeneration(profile.id, ref, profile.revision);
     if (!await gatewayCurrent() || !current() || !unchanged()) return STALE_PROVIDER_ACTION;
-    if (field !== 'replies' && !key) return { kind: 'denied', text: `No key on ${provider.name} - add one above.`, refresh: true };
+    if (!key) return { kind: 'denied', text: `No key on ${provider.name} - add one above.`, refresh: true };
     const option = defaultModelChoices(field, provider).find(entry => entry.value === value);
     if (!option) return STALE_PROVIDER_ACTION;
     model = option.model;
-    if (!model && field === 'replies') {
-      const modelId = (await vscode.window.showInputBox({ title: 'Reply suggestions',
-        prompt: `Enter the exact model ID on ${provider.name}`, validateInput: input => input.trim() ? undefined : 'Enter a model ID.' }))?.trim();
-      if (modelId) model = { connectionId: profile.id, modelId };
-    } else if (!model && field !== 'replies') {
+    if (!model) {
       model = await pickMemberMediaModel(DEFAULT_MEDIA_FIELDS[field], () => current() && unchanged(), profile.id);
     }
     if (await readKey() !== key || !await gatewayCurrent() || !current() || !unchanged()) return STALE_PROVIDER_ACTION;
     if (!model) return CANCELLED_PROVIDER_ACTION;
-    if (field === 'replies' && !key) replyKeyProblem = ref && featureEnvironmentKeyAvailable(ref)
-      ? 'Reply suggestions need an API key saved in UnodeAi.' : `Key problem on ${provider.name} - fix it above.`;
   }
   if (!current() || !unchanged()) return STALE_PROVIDER_ACTION;
   const guard: DefaultWriteGuard = (staged = []) => current() && (staged.length > 0 || unchanged());
   try {
     if (field === 'image') await saveImageDefault(model, guard);
-    else if (field === 'transcription') {
+    else {
       await saveTranscriptionDefault(model, guard);
       teamViewProvider?.refresh();
-    } else await writeGuardedDefaults(config, updateUserAuthoritySetting, [['replySuggestions.model', model ?? '']], guard);
+    }
   } catch (error) {
     if (error instanceof DefaultWriteError) {
       if (error.message === 'changed; kept current choice') return STALE_PROVIDER_ACTION;
@@ -17880,7 +18275,89 @@ async function saveNewWorkDefault(field: NewWorkDefaultId, value: string): Promi
     }
     throw error;
   }
-  return replyKeyProblem ? { ...saved, text: replyKeyProblem } : saved;
+  return saved;
+}
+
+async function saveReplySuggestionModel(value: string): Promise<ProviderActionOutcome> {
+  const config = () => vscode.workspace.getConfiguration('unode');
+  const keys = ['replySuggestions.model'] as const;
+  const snapshot = readAuthorityDefaultSnapshot(config(), keys);
+  const selected = readReplySuggestionModel(config());
+  const unchanged = () => isDeepStrictEqual(snapshot, readAuthorityDefaultSnapshot(config(), keys));
+  const windowCurrent = () => !hostShutdown.started && !workspaceBinding.isStale();
+  let current = windowCurrent;
+  let model: MediaModel | undefined;
+  let message = 'Saved.';
+  if (value !== 'off') {
+    const { providers } = await settingsBridge.getSnapshot();
+    for (const provider of providers) {
+      const id = provider.connectionId ?? provider.providerId;
+      const cli = cliTextProvider(id);
+      if (cli) {
+        const option = defaultModelChoices('replies', provider).find(entry => entry.value === value);
+        if (!option?.model) continue;
+        const program = suggestionCliProgram(cli);
+        if (!program) return STALE_PROVIDER_ACTION;
+        const sameProgram = () => windowCurrent() && suggestionCliProgram(cli)?.stamp === program.stamp;
+        if (!sameProgram() || !unchanged()) return STALE_PROVIDER_ACTION;
+        try {
+          if (cli === 'codex-cli') await codexEgressGate(undefined, 'Reply suggestions', program.executable);
+          else await egressGate(CLAUDE_SUGGESTION_DESTINATION, undefined, 'Reply suggestions', undefined, { purpose: 'reply-suggestion' });
+        } catch (error) {
+          if (!(error instanceof EgressConsentDeclinedError)) throw error;
+          return { kind: 'denied', text: `Allow ${CLI_TEXT_MODELS[cli].label} to use it for reply suggestions.`, refresh: true };
+        }
+        current = () => sameProgram() && suggestionCliEgressGranted(cli, program.executable);
+        model = option.model;
+        break;
+      }
+      if (!value.startsWith('pick:') && !value.startsWith(JSON.stringify([id]).slice(0, -1) + ',')) continue;
+      const profile = currentProviderCardProfile(provider);
+      const connection = profile && suggestionConnection(id);
+      if (!connection?.endpointBase || !connection.textApi) continue;
+      const ref = connection.apiKeySecretName;
+      const readKey = () => ref ? secrets.get(ref).catch(() => undefined) : Promise.resolve(undefined);
+      const key = await readKey();
+      const gatewayCurrent = () => !id.startsWith('custom:') || !ref
+        ? Promise.resolve(true) : currentGatewayKeyGeneration(id, ref, connection.revision);
+      const choices = () => defaultModelChoices('replies', provider, suggestionCatalog(connection, key), selected);
+      current = () => windowCurrent() && !!currentProviderCardProfile(provider)
+        && suggestionConnection(id)?.endpointBase === connection.endpointBase
+        && choices().some(entry => entry.value === value)
+        && (!model || !textModelProblem(model, suggestionCatalog(connection, key)));
+      const option = choices().find(entry => entry.value === value);
+      if (!option) continue;
+      if (!await gatewayCurrent() || !current() || !unchanged()) return STALE_PROVIDER_ACTION;
+      const manuallyEntered = option.model === undefined;
+      model = option.model;
+      if (manuallyEntered) {
+        const modelId = (await vscode.window.showInputBox({ title: 'Reply suggestions',
+          prompt: `Enter the exact model ID on ${provider.name}`, validateInput: input => input.trim() ? undefined : 'Enter a model ID.' }))?.trim();
+        if (!modelId) return CANCELLED_PROVIDER_ACTION;
+        if (await readKey() !== key || !await gatewayCurrent() || !current() || !unchanged()) return STALE_PROVIDER_ACTION;
+        const candidate = { connectionId: id, modelId };
+        const problem = textModelProblem(candidate, suggestionCatalog(connection, key));
+        if (problem) return { kind: 'denied', text: problem === 'non-text' ? TEXT_MODEL_REQUIRED : TEXT_MODEL_UNAVAILABLE };
+        model = candidate;
+      }
+      if (await readKey() !== key || !await gatewayCurrent() || !current() || !unchanged()) return STALE_PROVIDER_ACTION;
+      if (!key) message = ref && featureEnvironmentKeyAvailable(ref)
+        ? 'Reply suggestions need an API key saved in UnodeAi.' : `Key problem on ${provider.name} - fix it above.`;
+      break;
+    }
+    if (!model) return STALE_PROVIDER_ACTION;
+  }
+  if (!current() || !unchanged()) return STALE_PROVIDER_ACTION;
+  try {
+    await writeGuardedDefaults(config, updateUserAuthoritySetting, [[keys[0], model ?? '']],
+      (staged = []) => current() && (staged.length > 0 || unchanged()));
+  } catch (error) {
+    if (!(error instanceof DefaultWriteError)) throw error;
+    if (error.message === 'changed; kept current choice') return STALE_PROVIDER_ACTION;
+    outputChannel.warn(`Could not save reply suggestions: ${error.message}`);
+    return { kind: 'error', text: 'The setting changed while saving. Check the current choice.', refresh: true };
+  }
+  return { kind: 'ok', text: message, refresh: true };
 }
 
 function mediaConnectionProfile(id: string) {
@@ -18134,7 +18611,8 @@ function spendSettingsView() {
     catalogs: (['unode', 'roam'] as const)
       .map((provider) => catalogs[provider])
       .filter((catalog): catalog is NonNullable<typeof catalog> => !!catalog)
-      .map((catalog) => ({ provider: catalog.provider, capturedAt: catalog.capturedAt, stale: catalogIsStale(catalog, Date.now()), models: catalog.models.length })),
+      .map((catalog) => ({ provider: catalog.provider, capturedAt: catalog.capturedAt, stale: catalogIsStale(catalog, Date.now()),
+        models: catalog.models.length, estimatedLongContextCache: hasEstimatedLongContextCache(catalog) })),
     repository,
     suggestedTimeZone: currentTimeZone(),
     agents: sessionManager.getAll().map((session) => ({ id: session.config.id, name: session.config.name })),

@@ -149,6 +149,12 @@ describe('the PM strip buttons the host answers', () => {
           expect(sidebar.button('Close follow-up', 'Selected task')).toBeUndefined();
           expect(workbench.button('Close follow-up', 'Selected task')).toBeUndefined();
         });
+        for (const view of [sidebar, workbench]) {
+          const group = view.rows().find(row => row.dataset?.kind === 'reminder-group');
+          const details = (group?.children as WebviewElement[] | undefined)?.find(child => child.textContent === 'Show details');
+          expect(details).toBeDefined();
+          view.click(details!);
+        }
         expect(sidebar.button('Cancel', 'Other task')).toBeDefined();
         expect(workbench.button('Cancel', 'Other task')).toBeDefined();
         expect(sidebar.draft().value).toBe('Sidebar draft');

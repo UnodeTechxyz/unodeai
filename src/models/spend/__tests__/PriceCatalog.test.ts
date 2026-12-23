@@ -16,6 +16,31 @@ import {
   REFERENCE_STALE_AFTER_MS,
   validatePriceCatalog,
 } from '../PriceCatalog';
+import { costNano } from '../Money';
+
+const publicUnode = { provider: 'unode' as const, capturedAt: '2026-12-22T00:00:00Z',
+  sourceUrl: 'https://www.unodetech.xyz/api/pricing' };
+const longRow = { model_name: 'long', model_ratio: '0.0000000009', completion_ratio: 3, cache_ratio: 0.5,
+  long_context_ratio: { enabled: true, threshold: 100, input_multiplier: 3, output_multiplier: 4 } };
+
+it('settles the inclusive long-context tier with the unfloored input and the usual cache ratio', () => {
+  const capture = catalogFromNewApiPricing([longRow], publicUnode);
+  expect(capture.models[0].higherTiers).toEqual([{ minLen: 100, inputNanoUsdPerMillion: '5',
+    outputNanoUsdPerMillion: '21', cachedInputNanoUsdPerMillion: '2' }]);
+  const rates = lookupCatalogModel(capture, 'long')!.rates;
+  const tokens = { input: 1_000_000, cachedInput: 1_000_000, output: 1_000_000 };
+  expect(costNano({ ...tokens, len: 99 }, rates)).toBe(5n);
+  expect(costNano({ ...tokens, len: 100 }, rates)).toBe(23n);
+  expect(costNano(tokens, rates)).toBe(5n);
+});
+
+it('keeps an explicit zero tier cache rate and omits missing or invalid cache ratios', () => {
+  for (const cache_ratio of [0, undefined, -1, 'bad']) {
+    const capture = catalogFromNewApiPricing([{ ...longRow, cache_ratio }], publicUnode);
+    expect(capture.models[0].higherTiers?.[0]?.cachedInputNanoUsdPerMillion).toBe(cache_ratio === 0 ? '0' : undefined);
+    expect(capture.models[0].higherTiers).toHaveLength(1);
+  }
+});
 
 const body = {
   success: true,

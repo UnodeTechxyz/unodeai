@@ -106,7 +106,13 @@ function sections(input: CoordinatorTurnSnapshotInput): Section[] {
       rows: waiting.map((task) => {
         const revision = task.result?.ref ? ` · result revision ${task.result.ref.revision}` : '';
         const outcome = task.evidenceOutcome ? ` · ${task.evidenceOutcome}` : '';
-        const why = task.lifecycle === 'interrupted' ? ' · interrupted: record superseded or abandoned' : '';
+        const work = task.interruption?.work;
+        const why = work
+          ? ` · ${work.execution === 'observed-end' ? 'ended without a result' : 'execution unconfirmed'}`
+            + ` · ${work.changedFiles.length} recorded file change${work.changedFiles.length === 1 ? '' : 's'} (coverage may be incomplete)`
+            + ' · inspect_task_status and verify existing work before deciding what remains'
+          : task.interruption?.notStarted ? ' · task did not start'
+            : task.lifecycle === 'interrupted' ? ' · interrupted: record superseded or abandoned' : '';
         const arrived = task.terminalAt ? ` · returned ${task.terminalAt}` : '';
         return `- ${task.handle} · ${agentOf(task)}${revision}${outcome}${why}${arrived}`;
       }),

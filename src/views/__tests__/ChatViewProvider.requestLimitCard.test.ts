@@ -27,6 +27,36 @@ const pm: ChatAgent = { id: 'pm', name: 'PM', role: 'Project Manager', backend: 
 const dev: ChatAgent = { id: 'dev', name: 'Senior Developer', role: 'Developer', backend: 'openai' };
 
 describe('Codex approval presentation on the actual chat card', () => {
+  it('puts the fallback explanation above the exact command and shows only proven sandbox context', () => {
+    const { provider, broker } = chat();
+    const command = "node -e '<img src=x onerror=alert(1)>'";
+    const workingDirectory = 'fixture/<b>path</b>/token=secret-fixture';
+    const opened = provider.openApproval(codexApprovalPresentation('PM', {
+      kind: 'command', title: 'Codex command', command, workingDirectory,
+      detail: 'The sandbox reported a file access error. This reads local metadata.', timeoutMs: 60_000,
+      sandboxDiagnostic: { origin: 'unknown', cwd: 'unresolved', target: 'unresolved', profile: 'ask-for-approval',
+        network: 'off', networkRequested: true, localMetadataRead: false },
+    }, { agentId: 'pm', sessionId: 'pm' }), 60_000);
+    try {
+      for (const container of ['sidebar', 'workbench'] as const) {
+        const view = rendered(provider, container);
+        const [shown] = view.cards;
+        expect(shown.lines).toContain('appr-sandbox|Codex asked to run outside its sandbox.\nSandbox network is off.');
+        const summary = shown.lines.findIndex((line) => line.startsWith('appr-summary|UnodeAi couldn’t verify'));
+        const raw = shown.lines.findIndex((line) => line.startsWith(`appr-cmd|${command}`));
+        expect(summary).toBeGreaterThanOrEqual(0);
+        expect(raw).toBeGreaterThan(summary);
+        expect(shown.lines).toContain('appr-cwd|Working directory: fixture/<b>path</b>/token=[redacted]');
+        expect(shown.lines.join('\n')).not.toContain('file access error');
+        expect(view.decisions()).toEqual([
+          expect.objectContaining({ action: 'once' }), expect.objectContaining({ action: 'deny' }),
+        ]);
+      }
+    } finally {
+      broker.withdraw(opened.approvalId);
+    }
+  });
+
   it('renders missing shell metadata as unverified, never as the shell named in model detail', () => {
     const { provider, broker } = chat();
     const command = "Write-Output 'fallback-check'";

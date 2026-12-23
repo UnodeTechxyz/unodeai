@@ -20,7 +20,7 @@ afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); });
 
 for (const container of ['sidebar', 'workbench'] as const) {
   describe('Report copy ' + container, () => {
-    function setup(rows: Record<string, unknown>[], shell = {}) {
+    function setup(rows: Record<string, unknown>[] | undefined, shell = {}, receiveReply?: (provider: ChatViewProvider) => void) {
       vi.useFakeTimers();
       vi.setSystemTime(new Date('2026-11-12T10:12:00.000Z'));
       const write = vi.mocked(vscode.env.clipboard.writeText);
@@ -35,6 +35,7 @@ for (const container of ['sidebar', 'workbench'] as const) {
         getApprovals: () => ({ command: 'ask', write: 'none' }), setApproval: vi.fn(),
       } as never);
       provider.selectAgent('pm');
+      receiveReply?.(provider);
       const html: string = (provider as any).getHtml({ cspSource: 'test:' }, container);
       const page = bootWebviewScript(html, { mutations: true, focusModel: {} });
       const surface = { visible: true, webview: { postMessage: vi.fn((data: unknown) => {
@@ -42,10 +43,10 @@ for (const container of ['sidebar', 'workbench'] as const) {
         return Promise.resolve(true);
       }) } };
       (provider as any)[container === 'sidebar' ? 'sidebarView' : 'workbenchPanel'] = surface;
-      page.listeners.message[0]({ data: projectionFixture(page, { ...(provider as any).currentState(), ...shell }, rows.map((row, index) => ({ seq: index + 1, ts, ...row }))) });
+      if (rows) page.listeners.message[0]({ data: projectionFixture(page, { ...(provider as any).currentState(), ...shell }, rows.map((row, index) => ({ seq: index + 1, ts, ...row }))) });
       const root = page.elements.get('transcript')!;
       const buttons = (label: string, area = root) => nodes(area).filter(node => attr(node, 'aria-label') === label);
-      const click = (button: WebviewElement, keyboard = false) => {
+      const postCopy = (button: WebviewElement, keyboard = false) => {
         expect(button.type).toBe('button');
         const stopPropagation = vi.fn();
         const preventDefault = vi.fn();
@@ -64,14 +65,72 @@ for (const container of ['sidebar', 'workbench'] as const) {
         expect(page.postedMessages).toHaveLength(posts + 1);
         const request = page.postedMessages[posts];
         expect(request).toMatchObject({ command: 'copyChatText', page: expect.any(String), id: expect.any(Number), text: expect.any(String) });
-        (provider as any).onMessage(request, container);
         expect(embeddedClipboard).not.toHaveBeenCalled();
         expect(page.savedStates).toHaveLength(saved);
+        return request;
+      };
+      const click = (button: WebviewElement, keyboard = false) => {
+        (provider as any).onMessage(postCopy(button, keyboard), container);
         return write.mock.lastCall![0];
       };
       const copy = (label: string, index = 0, area = root) => click(buttons(label, area)[index]);
-      return { html, page, root, buttons, write, click, copy, provider, surface };
+      return { html, page, root, buttons, write, postCopy, click, copy, provider, surface };
     }
+
+    function finishedPmReply() {
+      const paragraphs = ['审查已经完成。', '我会暂缓处理这项结果。', "UnodeAi: The PM deferred Reviewer's result; nothing is running."];
+      const text = paragraphs.join('\n\n');
+      const h = setup(undefined, {}, provider => {
+        provider.appendDelta('pm', paragraphs.slice(0, 2).join('\n\n'), 1);
+        (provider as any).onReply({
+          from: 'pm', fromName: 'PM', text, isError: false, epoch: 1, turnId: 'turn-1',
+          delegationReceipt: { accepted: 0, refused: 0, pending: 0 },
+          timing: { startedAt: ts, settledAt: '2026-11-12T10:00:02.000Z', durationMs: 2000, approvalWaitMs: 0,
+            phases: { queuedMs: 0, hostMs: 0, reasoningMs: 0, respondingMs: 500, toolMs: 0,
+              providerWaitMs: 1500, providerWaitCount: 1, longestProviderWaitMs: 1500 } },
+        });
+      });
+      const bubble = nodes(h.root).find(node => attr(node, 'aria-label') === 'Conclusion')!;
+      const body = nodes(bubble).find(node => node.className === 'md')!;
+      expect(nodes(body).filter(node => node.nodeType === 3).map(node => node.textContent)).toEqual(paragraphs);
+      const footer = nodes(bubble).find(node => node.className === 'turn-footer')!;
+      expect(nodes(footer).slice(1).map(node => node.textContent)).toEqual([
+        expect.stringContaining('Delegations this turn: 0 accepted'),
+        expect.stringContaining('Turn time:'),
+        expect.stringContaining('Observed:'),
+      ]);
+      return { ...h, text, button: nodes(bubble).find(node => node.title === 'Copy reply')! };
+    }
+
+    it.each([true, false])('copies the complete finished PM reply when the surface is visible at delivery: %s', async visible => {
+      const h = finishedPmReply();
+      const request = h.postCopy(h.button);
+      expect(request).toMatchObject({ text: h.text });
+      h.surface.visible = visible;
+      (h.provider as any).onMessage(request, container);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(h.write).toHaveBeenCalledExactlyOnceWith(h.text);
+      expect(h.button.textContent).toBe('✓');
+    });
+
+    it('reports a stale page copy promptly without writing to the clipboard', async () => {
+      const h = finishedPmReply();
+      const request = h.postCopy(h.button);
+      (h.provider as any).getHtml({ cspSource: 'test:' }, container);
+      (h.provider as any).onMessage(request, container);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(h.write).not.toHaveBeenCalled();
+      expect(h.button.textContent).toBe('Copy failed');
+    });
+
+    it('shows Copy failed promptly when the client clipboard rejects the full reply', async () => {
+      const h = finishedPmReply();
+      h.write.mockRejectedValueOnce(new Error('clipboard unavailable'));
+      h.click(h.button);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(h.write).toHaveBeenCalledExactlyOnceWith(h.text);
+      expect(h.button.textContent).toBe('Copy failed');
+    });
 
     it('copies full tool fields and known caps, even closed, with fenced literal whitespace', () => {
       const input = '  redacted: [REDACTED]\n    indented\n';
@@ -190,7 +249,7 @@ for (const container of ['sidebar', 'workbench'] as const) {
       expect(button.textContent).toBe('Copy failed');
     });
 
-    it('confirms only the host clipboard result for the originating visible page', async () => {
+    it('confirms only the host clipboard result for the originating page and request', async () => {
       const h = setup([tool('one', { detail: 'fixture detail' })]);
       const button = h.buttons('Copy tool card')[0];
       let resolve!: () => void;
@@ -206,9 +265,6 @@ for (const container of ['sidebar', 'workbench'] as const) {
       expect(button.textContent).toBe('⧉');
       (h.provider as any).onMessage({ ...request, page: 'old-page' }, container);
       (h.provider as any).onMessage(request, container === 'sidebar' ? 'workbench' : 'sidebar');
-      h.surface.visible = false;
-      (h.provider as any).onMessage(request, container);
-      h.surface.visible = true;
       expect(h.write).toHaveBeenCalledTimes(1);
       resolve();
       await Promise.resolve();
@@ -231,7 +287,7 @@ for (const container of ['sidebar', 'workbench'] as const) {
       h.click(button);
       await Promise.resolve();
       expect(button.textContent).toBe('⧉');
-      await vi.advanceTimersByTimeAsync(15000);
+      await vi.advanceTimersByTimeAsync(3000);
       expect(button.textContent).toBe('Copy failed');
       expect(h.write).toHaveBeenCalledTimes(1);
       const request = h.page.postedMessages.find((m: any) => m.command === 'copyChatText') as { page: string; id: number };

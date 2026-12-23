@@ -5,16 +5,17 @@ network. Use the source at the public release tag to review its security
 controls. The release record links the source commit to the SHA-256 of the
 extension package.
 
-**Latest completed release review (1.0.3, 2026-12-21).** See the [audit log](#audit-log).
+**Latest completed release review (1.0.4, 2026-12-22).** See the [audit log](#audit-log).
 
 ## Supported versions
 
 | Version | Security support |
 | --- | --- |
-| 1.0.3 | Current release |
-| 1.0.2 | Update to 1.0.3 |
-| 1.0.1 | Update to 1.0.3 |
-| 1.0.0 | Update to 1.0.3 |
+| 1.0.4 | Current release |
+| 1.0.3 | Update to 1.0.4 |
+| 1.0.2 | Update to 1.0.4 |
+| 1.0.1 | Update to 1.0.4 |
+| 1.0.0 | Update to 1.0.4 |
 
 **Command permission fix in 1.0.0.** From 0.9.97 through 0.9.116, foreground commands from OpenAI-compatible
 agents missed a final check before they started. The initial policy and consent checks still ran. If the working
@@ -393,13 +394,30 @@ the request ended, the CLI's own turn still cannot run commands or change files;
 ordinary message through the chat's own entry, under the usual approvals, Autonomy and limits, and is checked against
 the agent's current launch when clicked. Details: the 2026-11-15 audit log entry.
 
-**Codex sandbox crossings come to the person (v0.9.102).** No Codex profile uses Codex's own reviewer any more. Under
-Approve for me, Codex's first request in a turn to run a command outside its sandbox is sent back to try inside it,
-unless a command already failed in the sandbox in that turn, the command is a recognised destructive or outward one,
-or the request carries a network context or a field this version has not measured; every other request is a
-single-use card with the exact command. Under Ask for approval it is the card at once. Host refusals come first. The card may grant one folder
-Read + Write to the crew for this session, or network for that agent for this session; Codex network is off by
-default, kept only in memory, and listed and removable in Security. Details and limits: §3, OpenAI Codex CLI.
+**Codex sandbox crossings (v0.9.102, updated in 1.0.4).** Under **Approve for me**, UnodeAi can first ask Codex
+to retry inside its sandbox. If the request still needs approval, UnodeAi may use a matching approval rule or
+automatic review for an eligible file command. Requests that still need your decision show the command on a card.
+Under **Ask for approval**, requests that pass the permission checks go straight to the card. The card may offer
+Read + Write for one folder for the team, or network access for that agent for this session. Codex's sandbox
+network is off by default. Session network access is kept in memory and can be removed in **Security**.
+
+**Codex command approvals and automatic review (1.0.4).** Under **Approve for me**, the card can offer **Allow
+for this conversation** and **Always allow commands like this** when UnodeAi verifies a supported command that
+reads file information, writes one file or deletes one file in the agent's approved folders. Other commands need
+a fresh decision if they reach an approval card. In **Security**, find **Codex command approvals** and use
+**Remove** to delete a rule. Matching commands may run outside the Codex sandbox. **Allow reading from this site
+for this conversation** declines the command and lets that Codex agent ask UnodeAi to fetch public HTTPS pages
+without a query or fragment on the approved hostname during this conversation. Web access settings, Workspace Trust
+and the agent's read permission still apply.
+
+Automatic review is on by default for eligible **Approve for me** requests. UnodeAi applies existing approvals and
+permission checks first. The reviewer can allow an eligible command outside the sandbox or leave the decision to you.
+If review cannot run, an eligible request goes to the ordinary approval card. The default uses Codex CLI if it
+already has permission to send data. Otherwise UnodeAi tries the first recommended model it finds on a connection
+with a saved key and uses it only if that connection is approved and a price estimate is available.
+**Choose reviewer** can also select Claude CLI. The first review notice names the CLI or gateway model used for
+review. Hover to see the command, folder and reason it sends, the destination, and the plan quota or estimated
+price. Use **Turn off** on the notice or receipt, or **Turn off automatic review** in **Security**.
 
 **A delegated task keeps its grants until it ends (v0.9.102, the Owner's decision of 2026-11-12).** Before, a task's
 grants ended ten minutes after its coordinator's wait for it ended, although the task could still be running, and a
@@ -803,9 +821,9 @@ the Owner's direction ("remind, do not block"), and adds a document writer. What
   Don't run as the default, and is refused under Disabled; a folder delete that holds files UnodeAi did not make
   asks once, with Don't delete as the default; closing either dialog, Stop, or no approval UI means not run. Ask
   each, Allowlist and Disabled remain one menu away (the Commands menu at the bottom of the chat panel).
-- **Codex defaults to Approve for me** (workspace-write), not Ask for approval. Since v0.9.102 no profile uses
-  Codex's own `auto_review`: Approve for me sends an escape back to the sandbox first and then shows a card.
-  Plan, Workspace Trust, writable-folder and tool-ceiling limits still resolve downward to Read only.
+- **Codex defaults to Approve for me** in Act mode. UnodeAi can ask Codex to retry inside its sandbox. Matching rules
+  and automatic review can answer eligible file commands. Requests that still need your decision show a card.
+  Plan, Workspace Trust, writable-folder and tool limits still apply.
 - **Fewer decisions on file changes.** A file that may hold work that is not the agent's no longer asks separately;
   restore points and post-write read-back stay, and one transcript line reports an observed change. A
   user-selected write Ask still asks.
@@ -849,9 +867,9 @@ corrects path-safety, restore and Stop defects of 0.9.96, and adds one optional 
   the old tree was seen to stop.
 - **Every CLI start hashes the program's files**, and a program this release did not test asks once before
   anything of it runs. The bundled list qualifies Codex CLI 0.163.0 (OpenAI's Windows x64 package) and Claude CLI
-  2.1.306 (Windows x64), each after real-run release canaries. A Codex escalation reaches the person's card, a recognised dangerous delete apart,
-  when no host command policy is injected (a regression of this release's own command guard, found by the
-  canaries and never released).
+  2.1.306 (Windows x64), each after real-run release canaries. In those checks, with no host command policy, Codex
+  escalation requests went to a card apart from recognized dangerous deletes. The canaries caught that release's
+  command guard regression before it shipped.
 - **Managed Codex (Windows x64), off until the person sets it up.** It adds network destinations (the hosts of a
   bundled policy entry, only after the person approves them), a store under `%LOCALAPPDATA%\UnodeAi\cli-store\`,
   and processes: Windows PowerShell's `Get-AuthenticodeSignature`, and one check run of a downloaded version with
@@ -1560,20 +1578,19 @@ before Codex App Server starts or a model request is made, it asks for a separat
 bound to the canonical executable path; changing to another binary asks again. Legacy host-only grants remain
 revocable but authorize no executable. Closing or declining the dialog starts no App Server or model request,
 and revocation stops the running process tree. Each Codex
-agent defaults to **Approve for me** in Act mode (workspace-write, on-request, sandbox network off; since v0.9.102 an
-escape is first declined with a note asking Codex to try inside its sandbox, and is a card when asked again, after a
-sandbox failure, or at once for a recognised destructive or outward command, a network context or an unmeasured
-request field). It may instead use **Ask for approval** (workspace-write, on-request, user-reviewed, sandbox network
-off, every escape a card) or explicitly confirmed **Full access (unsafe)** (`danger-full-access`, network on, no approval prompts). Full access removes the sandbox and UnodeAi records no checkpoints. Plan mode, untrusted
-workspaces, read-only Folder Access, and write-disabled roles resolve to read-only; an agent with explicit Folder
-Access grants cannot use Full access, which resolves to Ask for approval. Routine Codex edits are not UnodeAi
-checkpoints. A card appears when Codex requests an escalation, which is Codex's decision: a blocked action it does
-not retry simply fails. Measured on the Windows 0.155.1 binary through the production backend: under Ask for
-approval, a blocked out-of-workspace write produced an escalation request and declining it left no effect. Until
-v0.9.101, under Approve for me the same kind of request went to Codex's reviewer, which in the v0.9.102 smoke approved
-a write into a folder the person had not granted. Since v0.9.102 that reviewer is no longer selected (below).
-Permission escalations and the MCP calls Codex routes for approval use single-use cards; unknown, malformed,
-timed-out or closed requests are denied. Codex does not route every tool call that way: on 0.155.1, an MCP tool
+agent defaults to **Approve for me** in Act mode (workspace-write, on-request, sandbox network off). UnodeAi can
+first ask Codex to retry inside the sandbox. If the request still needs approval, UnodeAi may use a matching approval
+rule or automatic review for an eligible file command. Requests that still need your decision show the command on a
+card. Under **Ask for approval**, requests to run outside the sandbox go to a card after permission checks. The
+sandbox still uses workspace-write and keeps network off by default. **Full access (unsafe)** needs confirmation,
+removes the sandbox, enables network and has no prompts or UnodeAi checkpoints. Plan mode, untrusted workspaces,
+read-only Folder Access and write-disabled roles resolve to read-only. An agent with explicit Folder Access grants
+cannot use Full access and falls back to Ask for approval. Routine Codex edits are not UnodeAi checkpoints. Codex
+decides whether to request approval for a blocked action. On Windows, Codex 0.155.1 requested approval for a blocked
+out-of-workspace write under Ask for approval. Declining it left no effect. Until v0.9.101, Codex's own reviewer could
+answer under Approve for me. The v0.9.102 smoke showed it could allow a write into a folder the user had not granted.
+Since v0.9.102 no profile selects that reviewer. Permission and MCP requests routed by Codex use a single-use card
+when they need your decision. Unknown, malformed, timed-out or closed requests are denied. On Codex 0.155.1, an MCP tool
 (the bundled `node_repl` plugin) called from inside Codex's own `exec` code tool ran with no approval request, so
 no card could be shown. That is Codex's behaviour under the user's own plugin configuration, and the official
 Codex extension shares it; UnodeAi makes no sandbox or approval claim for such nested tool calls. Codex uses the user's installed binary, login and native user
@@ -2869,7 +2886,8 @@ UnodeAi can make outbound requests to these categories of host:
 | **Live dictation through Unode** (the same configured Unode connection, `wss://www.unodetech.xyz/v1/realtime?intent=transcription&model=gpt-live-transcribe`) | Host-only Bearer authorization header, no WebSocket subprotocol, model `gpt-live-transcribe`, mono PCM16 resampled to 24 kHz (up to 2,880,000 PCM bytes / 60 s, base64 in protocol messages) | Only after Start, current user selection, visible disclosure, independent model and audio-transcription grants, the effect gate and one paid-request ceiling reservation. Direct connection only; no redirects, automatic retries or batch substitution. Stop releases the microphone before commit/final wait; Cancel cannot undo bytes already sent. Only a matching completed result enters the draft; nothing goes to chat until Send. |
 | **Audio transcription (since v0.9.109)** (the configured Unode connection, `https://www.unodetech.xyz/v1/audio/transcriptions`) | The bytes of one WAV or MP3 recording the member may read or that is attached to the task, as one request, or as sequential parts of at most 240 s each, with the model name and the Unode connection's API key | Only when a member with Read calls `transcribe_audio` outside Plan mode, a transcription model is configured (machine-level default or the member's choice), the model-egress grant and the audio-transcription egress decision hold, and the local byte and duration limits pass. A Codex member also needs a trusted workspace. Redirects are not followed; each part reserves a request-limit slot; a failed part stops the sequence; nothing is retried automatically. The transcript is saved by the tool through the ordinary write path (see the summary above). Since v0.9.112 every recording the local reader can identify is sent: WAV, MP3, AAC in M4A/MP4, Opus in WebM or Ogg, Vorbis in Ogg and FLAC. There is no verified-format check before upload. An explicit format refusal is reported per file and remembered in memory for that route, so the same format is not uploaded again in the session. A provider's error reason is shown quoted and bounded, as the v0.9.112 summary at the top describes. |
 | **Transcription through a chat model (since v0.9.112)** (the member's chosen API connection: for a `gemini-` model, `{origin}/v1beta/models/{model}:generateContent`; otherwise `{endpoint}/chat/completions`) | The recording bytes (base64, unchanged, or the same-codec parts described above, each at most 14,000,000 bytes per request, a local bound), a fixed transcription instruction, the model ID and that connection's API key. For the Gemini native endpoint the key goes, as Unode documents it, in the `key` query parameter of the request URL: UnodeAi appends it to the URL it sends and to nothing else (not to the egress check, activity, receipts, logs, errors or quoted reasons), sends no `Authorization` header, and does not follow redirects. Other chat endpoints use the `Authorization` header | As for the Audio transcription row: Read, outside Plan, the model-egress grant and the audio-transcription egress decision, and the local limits, re-checked before each send, including that the chosen method has not changed. Only a reply in the requested transcript form is saved as a transcript (on OpenAI-style chat, one that starts `TRANSCRIPT:`); any other reply is reported as quoted, bounded text and nothing is written. An explicit shape refusal tries the other request shape once. |
-| **Reply suggestions (since v0.9.110)** (the API connection chosen in Settings > Providers > Defaults > Reply suggestions, `{its endpoint}/chat/completions`) | The visible text of the conversation shown, redacted first: at most the last 8 user and agent messages and 12,000 characters (the last user message at most 4,000, the last answer at most 6,000). Code or file content that the person or a member quoted is part of it. A fixed instruction, the exact model ID and that connection's API key are also sent. No attachments, tool output, host notices or compaction summaries | Only when the person chose a reply suggestion model in User Settings (`unode.replySuggestions.model`; workspace values are ignored; default None sends nothing), after a final answer of the member shown, while the message box is empty. The connection's model-egress decision must hold (§2), and the request must fit in what is left of the answered request's limit, without a Continue decision. It is one request: no tools, no retry, and no other connection or model. It can be a different connection from the member's own, including for a Claude CLI or Codex member. The result is one line of at most 300 characters that Tab puts in the message box; nothing is sent until Send. It is billed to that connection, and Spend shows it as Reply suggestion. Stop, typing, a switch, or a change of the setting, the connection, its key or its consent ends it. Since v0.9.112 a model that requires the Responses API is asked at `{its endpoint}/responses`; if the provider explicitly refuses that endpoint, the next suggestion uses `chat/completions` on the same connection. |
+| **API reply suggestions (since v0.9.110)** (the API connection chosen in Settings > Providers > Defaults > Reply suggestions, `{its endpoint}/chat/completions`) | The visible text of the conversation shown, redacted first: at most the last 8 user and agent messages and 12,000 characters (the last user message at most 4,000, the last answer at most 6,000). Code or file content that the person or a member quoted is part of it. A fixed instruction, the exact model ID and that connection's API key are also sent. No attachments, tool output, host notices or compaction summaries | Only when the person chose a reply suggestion model in User Settings (`unode.replySuggestions.model`; workspace values are ignored; default None sends nothing), after a final answer of the member shown, while the message box is empty. The connection's model-egress decision must hold (§2), and the request must fit in what is left of the answered request's limit, without a Continue decision. It is one request: no tools, no retry, and no other connection or model. It can be a different connection from the member's own, including for a Claude CLI or Codex member. The result is one line of at most 300 characters that Tab puts in the message box; the suggested reply is sent as a chat message only when you press Send. It is billed to that connection, and Spend shows it as Reply suggestion. Stop, typing, a switch, or a change of the setting, the connection, its key or its consent ends it. Since v0.9.112 a model that requires the Responses API is asked at `{its endpoint}/responses`; if the provider explicitly refuses that endpoint, the next suggestion uses `chat/completions` on the same connection. |
+| **CLI reply suggestions (since 1.0.4)** (Claude CLI or Codex CLI) | The same redacted, limited transcript and fixed suggestion instruction as the API route. UnodeAi supplies no API key. Each CLI uses its own sign-in and plan quota. Codex CLI also includes Codex’s own instructions and your personal Codex instructions when present. | Off by default. Runs after a final answer in the displayed conversation with an empty message box when the selected CLI is installed, its destination permission holds and the remaining request limit permits it. |
 | **Web reads by Excel or LibreOffice while `recalculate_workbook` runs (since v0.9.108)** (the hosts the workbook's formulas or refresh-on-open web connections name, or an address a formula builds) | Whatever the spreadsheet application sends for `WEBSERVICE`, `IMAGE`, `STOCKHISTORY` (`RTD` is local code and is not run; see the v0.9.108 audit log entry) or a web connection: UnodeAi does not see or limit it | Only when a scan of the workbook before the engine starts finds such a formula or connection, and `unode.webAccess` allows it: `allow` (the default) runs, `ask` shows the existing web-access card naming the hosts it found or saying that a formula builds the address, `off` does not run the recalculation. The setting is read again after each wait and right before the engine starts. On a Codex member whose session network is Off the recalculation is not run at all. UnodeAi itself sends nothing; the application's own requests are outside UnodeAi's network control, as for `render_office`. Formulas that run local code (`CALL`, `REGISTER.ID`, DDE) and refresh-on-open local-file or database connections are not run in this version. |
 | **Provider billing and model metadata** (live prices, balance, the service's `/models` endpoint, and an optional curated catalog) | A GET. Authenticated requests use the service's key in the Authorization header. The curated catalog receives no key. No prompts, code or workspace content are sent. | Each destination host needs model or metadata consent. A user action can show **Allow model metadata requests?** for planned hosts that need consent. Only the hosts you tick are allowed. A host you decline is skipped and not asked about again in that session by a model picker, which then shows the built-in models and prices. Background refresh uses existing consent. The shared fetch follows up to four redirects to hosts with existing consent. It sends the headers supplied by UnodeAi, including the key, only to the original origin. |
 | **Unode or Roam public price list, for a dated reference** (the provider's profile-pinned `https://…/api/pricing`) | Nothing but a GET with `Accept: application/json` — **no API key**, no prompts, no code | Only when you run **Update Unode/Roam reference prices** (a command, or the button on that provider card) and approve the host under the metadata consent above. Redirects are refused, the body is bounded to 2 MiB and fully validated, and the previous capture stays in use on any failure. Nothing refreshes it on activation or in the background. |
@@ -3003,7 +3021,7 @@ command/write approval, MCP, and which providers have a key.
 | **MCP servers** (local `stdio` subprocess / remote) | **Default-deny** | Any subprocess/remote/env server requires explicit one-time approval before mounting ([`shouldRequireApproval`](src/mcp/McpApproval.ts)); an agent sees only servers it was granted. Since v0.9.99, adding a server yourself in the Marketplace or with **Add MCP Server** records that approval, for this workspace and the server's exact launch spec (command, arguments, URL, environment placeholders, timeout), so its mount asks nothing more; a server from any other source, such as a file, or a later change to one of those fields, still asks. MCP tool calls have no implicit deadline; a server's configured `timeoutMs` still applies, and Stop ends a call. |
 | **Agent Skills** | **Extension-owned instructions; actions ask once** | Bundled skills may contain source resources; loading does not execute them. A bundled action manifest may select only a handler compiled into the fixed VSIX runner; remote catalogs cannot register code. Every action requires Workspace Trust and a fresh digest-bound approval. |
 | **Plan mode** | Backend-specific | OpenAI-compatible planning turns receive no write/run/delegate/MCP tools. Claude Headless's tool hook refuses effect tools in Plan (reads and searches stay); read-only Folder Access adds CLI-level native write/shell/worktree/external-effect denies as defense in depth. |
-| **OpenAI Codex CLI** | **Native permission profiles** | A separate pre-spawn consent gates the App Server (since v0.9.99 recorded at the first start of a Codex program the user chose, with a notice; a modal only after a revoke or decline; §2). Act offers Ask for approval, Approve for me (the default since v0.9.98; since v0.9.102 an escape is sent back to the sandbox first, then it is the person's card; no profile uses Codex's `auto_review`), and separately confirmed Full access (unsafe). Full access has no sandbox, enables network, has no approval prompts, and records no UnodeAi checkpoints. Plan, Workspace Trust and write-incapable ceilings resolve to Read only; a Folder Access or task ceiling resolves to a `workspace-write` profile limited to its write roots. The Workbench shows the effective profile instead of Commands/Writes; UnodeAi's own `build_office` and `render_office` tools, and since v0.9.108 `recalculate_workbook`, `export_pdf`, `convert_pdf_to_docx` and `view_pdf_pages`, still follow Commands (see "Managed Office JavaScript and native Office rendering" below). Codex owns its network and read behaviour; no destination-enforcement or workspace-read-confinement claim is made. With network access off, Codex 0.163.0's Windows sandbox refused connections to other machines but not to this computer (`127.0.0.1`), so a local service, or the internet through a local proxy, stays reachable from a sandboxed command. |
+| **OpenAI Codex CLI** | **Native permission profiles** | A separate pre-spawn consent gates the App Server (since v0.9.99 recorded at the first start of a Codex program the user chose, with a notice; a modal only after a revoke or decline; §2). Act offers **Ask for approval** and **Approve for me** (the default). UnodeAi handles these approval requests. Under **Approve for me**, UnodeAi can ask Codex to retry inside its sandbox, use a matching approval rule or review an eligible file command. Requests that still need your decision show a card. Act also offers separately confirmed **Full access (unsafe)**. Full access has no sandbox, enables network, has no approval prompts, and records no UnodeAi checkpoints. Plan, Workspace Trust and write-incapable ceilings resolve to Read only; a Folder Access or task ceiling resolves to a `workspace-write` profile limited to its write roots. The Workbench shows the effective profile instead of Commands/Writes; UnodeAi's own `build_office` and `render_office` tools, and since v0.9.108 `recalculate_workbook`, `export_pdf`, `convert_pdf_to_docx` and `view_pdf_pages`, still follow Commands (see "Managed Office JavaScript and native Office rendering" below). Codex owns its network and read behaviour; no destination-enforcement or workspace-read-confinement claim is made. With network access off, Codex 0.163.0's Windows sandbox refused connections to other machines but not to this computer (`127.0.0.1`), so a local service, or the internet through a local proxy, stays reachable from a sandboxed command. |
 
 **Processes UnodeAi may launch after the relevant user action:** the selected Claude CLI; the selected Codex
 App Server (plus bounded version/login/model-list probes); the fixed Claude tool-gate wrapper running the packaged
@@ -3221,13 +3239,12 @@ these effect approvals and remain part of the read limitation below.
 **Sandbox crossings since v0.9.102 (the Owner's decision of 2026-11-12).** No profile selects Codex's reviewer
 (`auto_review` or `guardian_subagent`); a reviewer notification that still arrives is shown and never becomes an
 "approve anyway" card.
-- **One path for every command escape** (modern and legacy). Host refusals come first. Under Approve for me the first
-  escape of a turn is declined with a note, sent on that turn, asking Codex to try inside its sandbox; the person sees
-  one line. It is a single-use card when Codex asks again, when a command has already failed inside the sandbox in
-  that turn, for a recognised destructive or outward command, for a network context, or for a request field the
-  0.165.0 schema does not define. Under Ask every escape is the card. No policy result accepts an escape by itself.
-  A decline runs nothing, so none of this relies on proving what a command does.
-- **The card** shows the exact transported command and says it runs once outside the sandbox, with all its effects.
+- **Permission checks for every command escape.** Host permission checks come first for all Codex command
+  requests. Under **Approve for me**, UnodeAi can ask Codex to retry inside its sandbox and show a line in Chat.
+  If the request still needs approval, UnodeAi may use a matching approval rule or automatic review for an
+  eligible file command. Requests that still need your decision show the command on a card. Under **Ask for
+  approval**, eligible requests go straight to the card.
+- **The card** shows the exact command and says it runs once outside the sandbox, with all its effects.
   It may offer one lasting choice it names: Read + Write to the crew for exactly one physical folder for this session (the
   same crew-wide grant Grant access makes; only when Grant access could be offered now, and only when
   the command's arguments together with what the person's request named resolve to one folder; never the program's
@@ -3780,6 +3797,13 @@ packaged recorder for your platform. See the [payload inventory](#payload-invent
 
 ## 8. Dependency audit
 
+**1.0.4 (2026-12-22).** The `hono` override moves from exactly 4.13.16 to exactly 4.13.27. On 2026-12-22, before this
+update, `npm audit` and `npm audit --omit=dev` each reported three low-severity entries from one advisory,
+GHSA-fchq-xxfc-3c5m: `hono` before 4.13.26, which `@modelcontextprotocol/sdk` and `@hono/node-server` depend on. The
+advisory concerns Hono's AWS Lambda adapters. UnodeAi does not use them, and the extension package contains no `hono`
+code. Other dependencies keep the versions and integrity hashes of 1.0.3. On 2026-12-22, after this update, `npm audit`
+and `npm audit --omit=dev` both reported zero vulnerabilities.
+
 **1.0.3 (2026-12-21).** The installed extension adds one runtime dependency, `markdown-it` 15.1.1, pinned to that exact
 version. UnodeAi uses it to read the Markdown of a report before laying it out as a Word or PDF file. The bundle
 also includes `linkify-it` 6.1.2, `mdurl` 2.1.0, `punycode.js` 2.3.1 and `uc.micro` 3.0.0 (MIT) and `entities` 8.1.0
@@ -4085,6 +4109,7 @@ otherwise the owner uploads the same file by hand.
 
 | Version | Source tag and commit | Canonical VSIX |
 | --- | --- | --- |
+| 1.0.4 | Tag `v1.0.4` | SHA-256 checked by the release workflow |
 | 1.0.3 | Tag `v1.0.3` | SHA-256 checked by the release workflow |
 | 1.0.2 | Tag `v1.0.2` | SHA-256 checked by the release workflow |
 | 1.0.1 | Tag `v1.0.1` | SHA-256 checked by the release workflow |
@@ -4114,6 +4139,20 @@ in a security advisory.
 ---
 
 ## Audit log
+
+- **2026-12-22. 1.0.4 release security review (offline).** Reviewed product changes since 1.0.3: Codex command
+  rules, site reads, grouped approvals, automatic review, Word text and tracked changes, rule packs, interrupted
+  tasks, saved handoffs, Claude tool checks, CLI reply suggestions, and reference prices. A saved rule covers
+  only an eligible command verified to read file information, write one file or delete one file in the agent's
+  approved folders. UnodeAi checks permissions and existing approvals before automatic review. The reviewer can
+  allow an eligible command or leave the decision to the user. By default the selected Word text can go to the
+  reviewer's provider without a separate prompt. If settings require approval for that dispatch, UnodeAi asks
+  once and offers **Send Word text** or **Do not send**.
+
+  Installed Windows checks verified candidate identity, reference prices, rule packs, the Word attachment picker
+  and reply suggestions on both CLIs. A local stand-in exercised Codex approvals and automatic review. The
+  three-agent Claude and Codex job verified result delivery and counted all three participants after the fix. Word
+  review delivery, the cross-provider Word prompt and the site-read approval were outside passing installed coverage.
 
 - **2026-12-21. 1.0.3 release security review (offline).** Reviewed product changes since 1.0.2: reading Word task
   inputs, Word and PDF reports from Markdown, opening delivered files, Try again, CSV line breaks, large-image notices,
@@ -5640,10 +5679,9 @@ in a security advisory.
     refused, in `ask` it is a single-use prompt bound to that exact command (no session or project grant), and in
     `all` (unsafe) it runs, labelled not analysed. A missing mode or an uninjected policy is not `all`: an opaque
     command is refused there. The historical N1/N2/N3 counterexamples are now opaque, not decoded. Native Claude
-    and Codex command approvals apply the same classification and single-use mapping. A Codex agent, which the
-    extension starts without a host command policy, asks the person on a single-use card for every escalation
-    Codex requests, whatever its classification, and refuses only a recognised dangerous delete; no escalation is
-    accepted silently. (Corrected after the O4 release canaries: between S0 and this correction, a command the guard
+    and Codex command approvals apply the same classification and single-use mapping. In that release, with no host
+    command policy, UnodeAi refused recognized dangerous deletes and sent other Codex escalation requests to a
+    single-use card. (Corrected after the O4 release canaries: between S0 and this correction, a command the guard
     could read in Codex's measured PowerShell wrapper was accepted outside the sandbox without a card. It was never
     released.) The on-disk physical check of
     a delete target runs only where UnodeAi executes the command itself, not on the native self-executed routes
@@ -6417,9 +6455,9 @@ recorded in the release summaries at the top of this file, and the log resumes w
     prereleases below the 0.155.0 floor.
   - **Execution and writes.** Codex runs under its own permission profiles; routine commands and workspace edits
     are not mediated by UnodeAi, which the documentation states. Full access is unsandboxed, confirmed each time
-    it is enabled, and unavailable to agents with explicit Folder Access grants. Escalations reach a UnodeAi card
-    (Ask for approval) or Codex's reviewer (Approve for me); an MCP tool called from inside Codex's own `exec`
-    code tool is not routed for approval and no claim is made for it.
+    it is enabled, and unavailable to agents with explicit Folder Access grants. In that release, escalations went
+    to an UnodeAi card under Ask for approval or to Codex's reviewer under Approve for me. An MCP tool called from
+    inside Codex's own `exec` code tool is not routed for approval.
   - **Boundary checks, measured on Codex 0.155.1.** UnodeAi pins the profile at process, thread and turn and
     refuses a thread whose sandbox, network, writable roots or temp exclusions differ from its grant. Only write
     roots are offered as workspace roots, because a resumed thread makes every one writable; `environments` is

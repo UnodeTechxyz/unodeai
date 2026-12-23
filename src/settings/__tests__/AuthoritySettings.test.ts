@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs';
 import * as path from 'node:path';
 import { contributedSettingProperties } from '../contributedSettings';
 import {
+  codexReviewEnabled,
   AUTHORITY_SETTING_KEYS,
   createTranscriptionDefaultWriter,
   readAuthorityDefaultSnapshot,
@@ -18,6 +19,13 @@ import {
   readUnodeSetting,
   readUserAuthoritySetting,
 } from '../AuthoritySettings';
+
+it('defaults automatic review on in fresh host state and preserves a project opt-out', () => {
+  expect(codexReviewEnabled(undefined)).toBe(true);
+  expect(codexReviewEnabled(true)).toBe(true);
+  expect(codexReviewEnabled(false)).toBe(false);
+  expect(codexReviewEnabled('true')).toBe(false);
+});
 
 type SettingValues = {
   normal?: unknown;

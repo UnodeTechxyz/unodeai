@@ -1,5 +1,7 @@
 import { isReviewSetV1, sameFindingRef, type ReviewSetV1 } from '../backend/ReviewFindings';
 import type { RunDelegation } from './RunLedger';
+import type { ReviewCoverage } from '../backend/ReviewEvidence';
+import { isTaskDocumentName, type ReviewDocumentDelivery } from '../backend/TaskDocumentRead';
 
 export interface EvidenceLine {
   text: string;
@@ -48,7 +50,42 @@ export interface DelegationEvidencePresentation {
   output?: EvidenceLine;
   counts?: RequiredInputCounts;
   inputs?: EvidenceLine;
+  documentCoverage?: EvidenceLine & { summary: string };
   details: string[];
+}
+
+export function reviewDocumentCoverageLine(
+  claim: ReviewCoverage | undefined, delivery: ReviewDocumentDelivery | undefined, requiredDocuments = !!delivery,
+): DelegationEvidencePresentation['documentCoverage'] {
+  if (!requiredDocuments || claim !== 'complete'
+    || (delivery && delivery.delivered === delivery.required)) return undefined;
+  const count = delivery?.delivered === undefined ? undefined : `${delivery.delivered} of ${delivery.required}`;
+  const summary = 'Reviewer reported complete coverage. ' + (count
+    ? `UnodeAi recorded ${count} ${delivery?.required === 1 ? 'document' : 'documents'} as fully delivered.`
+    : 'Evidence unavailable.');
+  return {
+    text: `Reviewer: complete \u00b7 ${count ? `Delivered: ${count}` : 'Evidence unavailable'}`,
+    summary,
+    hover: `${summary} Delivery records show the document text the host handed over. They cannot verify what the reviewer read.`,
+    tone: 'caution',
+  };
+}
+
+function documentCoverageOf(delegation: RunDelegation, set: ReviewSetV1 | undefined): DelegationEvidencePresentation['documentCoverage'] {
+  if (delegation.state !== 'settled') return undefined;
+  const identity = delegation.resultReservation;
+  const result = delegation.resultHistory?.find(row => row.ref.revision === delegation.currentResultRevision);
+  const matched = identity && result && !result.conflict && result.state === 'ready'
+    && result.ref.handle === delegation.handle && identity.ref.handle === result.ref.handle && identity.ref.revision === result.ref.revision
+    && identity.attemptId === result.attemptId && identity.settledEventId === result.settledEventId;
+  const evidence = delegation.evidence;
+  const delivery = matched && evidence?.reviewDocumentDelivery?.attemptId === result.attemptId ? evidence.reviewDocumentDelivery : undefined;
+  const claim = matched && (!evidence?.reviewDocumentDelivery || delivery) && evidence?.reviewEvidence?.state === 'citations-checked'
+    ? evidence.reviewEvidence.receipt.reportedCoverage : set?.coverage;
+  const requiredDocuments = !!delivery || delegation.contract?.inputs.some(input => input.required
+    && ((input.kind === 'workspacePath' && isTaskDocumentName(input.path))
+      || evidence?.documentReads?.inputs.some(document => document.inputId === input.inputId)));
+  return reviewDocumentCoverageLine(claim, delivery, requiredDocuments);
 }
 
 function retainedReview(delegation: RunDelegation): ReviewSetV1 | undefined {
@@ -152,6 +189,7 @@ export function presentDelegationEvidence(delegation: RunDelegation): Delegation
   const output = evidence?.requiredOutputGap?.missing.length ? REQUIRED_OUTPUT_MISSING : undefined;
   const counts = inputCounts(delegation);
   const inputs = requiredInputsLine(counts);
+  const documentCoverage = documentCoverageOf(delegation, set);
   const details: string[] = [];
   if (counts?.timeoutAt && inputs) details.push(`Input counts at ${counts.timeoutAt}`);
   if (check) {
@@ -182,5 +220,5 @@ export function presentDelegationEvidence(delegation: RunDelegation): Delegation
       ?? (evidence?.verificationPlanStatus === 'not-run' || evidence?.outcome === 'verified' && check?.tone === 'positive'
         || check === NO_AUTOMATIC_CHECK && evidence?.outcome === 'no-applicable-sensor' ? check : undefined);
   }
-  return { headline, review, reviewRecorded: recorded, check, output, counts, inputs, details };
+  return { headline, review, reviewRecorded: recorded, check, output, counts, inputs, documentCoverage, details };
 }

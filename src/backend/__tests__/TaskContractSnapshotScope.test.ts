@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import * as fs from 'fs/promises';
 import * as path from 'path';
+import { writeTaskDocx } from '../../__tests__/support/taskDocumentFixture';
 import { MessageBus } from '../../bus/MessageBus';
 import { ContentAssetStore } from '../../content/ContentAssetStore';
 import type { Message } from '../../types';
@@ -439,4 +440,42 @@ describe('A3 through the real delegation entry (TeamTools dispatch_task, fake de
       await run.store.dispose();
     }
   });
+});
+
+it('requires the staged attachment choice and materializes only the selected Word views', async () => {
+  const root = await temporaryFolder('unode-word-review-');
+  const source = path.join(root, 'review.docx');
+  await writeTaskDocx(source, 'Shared terms', true, '<w:p>'
+    + '<w:del w:id="1" w:author="Sam"><w:r><w:delText>Former terms</w:delText></w:r></w:del>'
+    + '<w:ins w:id="2" w:author="Rae"><w:r><w:t>New terms</w:t></w:r></w:ins></w:p>');
+  const store = new ContentAssetStore();
+  try {
+    const attachment = await store.storeBinaryAttachment(await fs.readFile(source), undefined, 'review.docx');
+    const input = { input_id: 'word', kind: 'contentAsset', asset_id: attachment.assetId, purpose: 'Review terms',
+      required: true, freshness: 'attempt-start', provenance: { kind: 'user-turn', source_refs: [] } };
+    const candidate = worker({ authorizedContentAssetIds: [attachment.assetId], liveContentAssetIds: [attachment.assetId] });
+    const resolver = new TaskInputResolver(store, root);
+    const ordinary = await resolver.beginAttempt(snapshotContract([], [input]), candidate, 'pm');
+    expect(ordinary.card?.grants.map(grant => grant.inputId)).toEqual(['word']);
+    const selected = snapshotContract([], [{ ...input, word_views: ['accepted', 'original', 'markup'] }]);
+    expect((await resolver.beginAttempt(selected, candidate, 'pm')).error).toContain('person did not select');
+    const approved = { ...candidate, attachmentWordViews: { [attachment.assetId]: ['accepted', 'original', 'markup'] as const } };
+    const { card } = await resolver.beginAttempt(selected, approved, 'pm');
+    expect(card?.grants.map(grant => grant.inputId)).toEqual(['word', 'word#word-accepted', 'word#word-original', 'word#word-markup']);
+    const snapshots = card!.grants.slice(1).map(grant => resolver.taskDocumentSnapshot(card!.attemptId, 'worker', grant.inputId)!);
+    expect(new Set(snapshots.map(snapshot => snapshot.wordView?.sourceVersion))).toEqual(new Set([store.userAttachmentIdentity(attachment.assetId)?.sha256]));
+    expect(new Set(snapshots.map(snapshot => snapshot.version)).size).toBe(3);
+    const copies = await Promise.all(snapshots.map(snapshot => store.readWholeText(snapshot.assetId)));
+    expect(copies[0]).toEqual({ text: expect.stringContaining('New terms') });
+    expect(copies[0]).not.toEqual({ text: expect.stringContaining('Former terms') });
+    expect(copies[1]).toEqual({ text: expect.stringContaining('Former terms') });
+    expect(copies[2]).toEqual({ text: expect.stringContaining('Sam') });
+    expect(copies[2]).toEqual({ text: expect.stringContaining('Rae') });
+    expect(copies[0]).toEqual({ text: expect.stringContaining('Unrepresented header') });
+    expect(resolver.taskDocumentSnapshot(ordinary.card!.attemptId, 'worker', 'word#word-accepted')).toBeUndefined();
+    vi.spyOn(store, 'userAttachmentIdentity').mockReturnValue(undefined);
+    expect(resolver.taskDocumentSnapshot(card!.attemptId, 'worker', 'word#word-accepted')).toBeUndefined();
+  } finally {
+    await store.dispose();
+  }
 });

@@ -2593,7 +2593,7 @@ describe('ClaudeHeadlessBackend fail-closed PreToolUse gate', () => {
       expect(wrapper).toMatch(/UNODE_CLAUDE_TOOL_GATE_TOKEN=['"]?test-token['"]?/);
       // A user may send a task and work elsewhere; this human window is deliberately generous.
       expect(wrapper).toMatch(/UNODE_CLAUDE_TOOL_GATE_TIMEOUT_MS=['"]?900000['"]?/);
-      expect(wrapper).toMatch(/UNODE_CLAUDE_TOOL_GATE_LIVENESS_MS=['"]?3000['"]?/);
+      expect(wrapper).toMatch(/UNODE_CLAUDE_TOOL_GATE_LIVENESS_MS=['"]?10000['"]?/);
       expect(wrapper).toContain(process.platform === 'win32' ? 'if errorlevel 1 exit /b 2' : 'exit 2');
       expect(gate.jsonEndpoints.map((endpoint) => endpoint.path)).toEqual(['/gate']);
     } finally {
@@ -3386,7 +3386,7 @@ describe('ClaudeHeadlessBackend fail-closed PreToolUse gate', () => {
         .resolves.toMatchObject({ allow: true });
       await expect(route.handler({ tool_name: 'Bash', tool_input: { command: 'echo approved' } }))
         .resolves.toMatchObject({ allow: true });
-      expect(writePreviews).toEqual([{ path: 'note.txt', before: null, after: 'approved' }]);
+      expect(writePreviews).toEqual([expect.objectContaining({ path: 'note.txt', before: null, after: 'approved', signal: expect.any(AbortSignal) })]);
       expect(commandApprovals).toEqual(['echo approved']);
     } finally {
       await backend.stop(50);
@@ -3646,12 +3646,12 @@ describe('ClaudeHeadlessBackend read-only files bridge', () => {
       expect(sent).toMatch(/load it with ToolSearch \(\\"select:mcp__[A-Za-z0-9_]+__close_assignment\\"\)/);
       expect(sent).toContain('Do this even if the task asks you to put your conclusion in your reply.');
       write.mockRestore();
-      const read = await call(2, 'read_file', { path: 'src/a.ts', line_numbers: true });
+      const read = await verifiedReviewRead(backend, spec, 2, 'read_file', { path: 'src/a.ts', line_numbers: true });
       expect(read.content[0].text).toBe(
         '[read receipt R1: src/a.ts lines 1-2 of 2, the whole file. To cite these lines, use readReceiptId "R1" '
         + 'with this path and line numbers inside this range.]\n1\texport const a = 1;\n2\texport const unused = 2;',
       );
-      const search = await call(3, 'search_files', { query: 'unused', path: 'src' });
+      const search = await verifiedReviewRead(backend, spec, 3, 'search_files', { query: 'unused', path: 'src' });
       expect(search.content[0].text).toMatch(/^\[search receipt S1: complete coverage of scope "src", the whole scope was scanned; 1 files scanned; result cap 100\./);
 
       const wrong = await call(4, 'close_assignment', { review_evidence: { ...evidence, searches: [{ searchReceiptId: 'S2', coverage: 'complete' }] } });
@@ -3731,7 +3731,7 @@ describe('ClaudeHeadlessBackend read-only files bridge', () => {
       await backend.start({} as NodeJS.ProcessEnv, { pin: 'take' });
       spec = await filesBridgeSpec(dir);
       backend.sendUserTurn('Review src/a.ts.', { taskAttempt: review });
-      const read = await call(1, 'read_file', { path: 'src/a.ts', line_numbers: true });
+      const read = await verifiedReviewRead(backend, spec, 1, 'read_file', { path: 'src/a.ts', line_numbers: true });
       expect(read.content[0].text).toMatch(/^\[read receipt R1: src\/a\.ts lines 1-2 of 2, the whole file\./);
 
       // Edited by something that is not this bridge, after the numbered read.
@@ -4021,6 +4021,25 @@ async function filesBridgeSpec(dir: string): Promise<any> {
   return written.mcpServers[serverId!];
 }
 
+async function verifiedReviewRead(backend: ClaudeHeadlessBackend, spec: any, id: number, name: string,
+  toolArguments: Record<string, unknown>) {
+  const internal = backend as any;
+  const toolUseId = `toolu_review_bridge_${id}`;
+  const qualifiedName = `mcp__${internal.bridgeIds.files}__${name}`;
+  const packet = (message: unknown) => internal.proc.stdout.emit('data', JSON.stringify(message) + '\n');
+  packet({ type: 'assistant', parent_tool_use_id: null, message: { content: [
+    { type: 'tool_use', id: toolUseId, name: qualifiedName, input: toolArguments, caller: { type: 'direct' } },
+  ] } });
+  const { body } = await rpcSpec(spec, { jsonrpc: '2.0', id, method: 'tools/call', params: {
+    name, arguments: toolArguments, _meta: { 'claudecode/toolUseId': toolUseId },
+  } });
+  packet({ type: 'user', parent_tool_use_id: null, message: { content: [
+    { type: 'tool_result', tool_use_id: toolUseId, content: body.result.content, is_error: body.result.isError === true },
+  ] } });
+  await internal.eventChain;
+  return body.result;
+}
+
 function rpcSpec(spec: any, body: unknown): Promise<{ status: number; body: any }> {
   const url = new URL(spec.url);
   const auth = String(spec.headers?.Authorization ?? '');
@@ -4273,8 +4292,10 @@ describe('v0.9.103 Claude mid-turn messages (design §3, acceptance §4)', () =>
       init: () => feed({ type: 'system', subtype: 'init', model: 'claude-sonnet-4-5', session_id: 's' }),
       say: (text: string) => feed({ type: 'stream_event', event: { type: 'content_block_delta', delta: { type: 'text_delta', text } } },
         { type: 'assistant', message: { id: `m-${text.length}`, content: [{ type: 'text', text }] } }),
-      tool: (id: string, name: string, input: Record<string, unknown>) => feed({ type: 'assistant', message: { content: [{ type: 'tool_use', id, name, input }] } }),
-      toolResult: (id: string, content = 'ok') => feed({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: id, content }] } }),
+      tool: (id: string, name: string, input: Record<string, unknown>) => feed({ type: 'assistant', session_id: 's',
+        message: { content: [{ type: 'tool_use', id, name, input }] } }),
+      toolResult: (id: string, content = 'ok') => feed({ type: 'user', session_id: 's',
+        message: { content: [{ type: 'tool_result', tool_use_id: id, content }] } }),
       completions: () => events.filter((event): event is Extract<BackendEvent, { kind: 'turn_complete' }> => event.kind === 'turn_complete'),
       requests: () => events.filter((event) => event.kind === 'model_request').length,
     };

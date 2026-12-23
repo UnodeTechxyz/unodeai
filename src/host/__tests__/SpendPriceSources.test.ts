@@ -48,16 +48,44 @@ describe('reference catalogs', () => {
   const dirs: string[] = [];
   afterEach(async () => { for (const dir of dirs.splice(0)) await fsp.rm(dir, { recursive: true, force: true }); });
 
+  it('updates the valid neighbor and leaves an odd long-context model unpriced', async () => {
+    const store = new ReferenceCatalogStore(undefined);
+    const url = 'https://www.unodetech.xyz/api/pricing';
+    const odd = { model_name: 'gpt-5.6-sol', model_ratio: 1, long_context_ratio: {
+      enabled: true, threshold: 0, input_multiplier: 2, output_multiplier: 2,
+    } };
+    const duplicate = { model_name: 'duplicate', model_ratio: 1 };
+    const body = { data: [odd, duplicate, { ...odd, ...duplicate }, ...pricing.data] };
+    const fetch: PriceFetch = async () => ({ ok: true, status: 200, text: async () => JSON.stringify(body) });
+    const later = Date.parse('2027-01-01T00:00:00Z');
+    await store.refresh('unode', url, fetch, () => later);
+    const winner = store.catalogs().unode!;
+    expect(winner.capturedAt).toBe(new Date(later).toISOString());
+    expect(lookupCatalogModel(winner, 'm1')?.rates.input).toBe(2_000_000_000n);
+    expect(lookupCatalogModel(winner, odd.model_name)).toBeUndefined();
+    expect(lookupCatalogModel(winner, duplicate.model_name)).toBeUndefined();
+  });
+
   it('ships two separate, valid, dated captures', () => {
     const unode = bundledReferenceCatalog('unode');
     const roam = bundledReferenceCatalog('roam');
-    expect(unode?.provider).toBe('unode');
-    expect(roam?.provider).toBe('roam');
-    expect(unode?.capturedAt.startsWith('2026-09-27')).toBe(true);
-    expect(roam?.capturedAt.startsWith('2026-09-27')).toBe(true);
-    for (const id of ['claude-opus-5', 'deepseek-v4-pro', 'deepseek-v4-flash', 'gpt-5.6-sol', 'gpt-5.6-terra', 'gpt-5.6-luna']) {
-      expect(unode?.models.some((row) => row.modelId === id), `unode ${id}`).toBe(true);
-      expect(roam?.models.some((row) => row.modelId === id), `roam ${id}`).toBe(true);
+    expect(unode).toMatchObject({
+      provider: 'unode',
+      capturedAt: '2026-12-22T12:40:46.174Z',
+      catalogId: 'unode-2026-12-22-421606deb875',
+      contentDigest: '7f06b53b3187b0e7781cee2444e691bbca5d755684020ea40a4ed1ecc88af9eb',
+    });
+    expect(roam).toMatchObject({
+      provider: 'roam',
+      capturedAt: '2026-12-22T12:40:45.724Z',
+      catalogId: 'roam-2026-12-22-dd1fba373bad',
+      contentDigest: '9c81bbe452cd0b6c080d7a55f8625b0f827e7450b9f6b37741125ed9525f8546',
+    });
+    for (const id of ['claude-opus-5-5', 'deepseek-v4-pro', 'deepseek-v4-flash']) {
+      expect(unode?.models.some(row => row.modelId === id), id).toBe(true);
+    }
+    for (const id of ['claude-opus-5-5', 'deepseek-v4-pro', 'claude-haiku-5-5']) {
+      expect(roam?.models.some(row => row.modelId === id), id).toBe(true);
     }
   });
 
@@ -65,10 +93,10 @@ describe('reference catalogs', () => {
     const store = new ReferenceCatalogStore(undefined);
     const url = 'https://www.unodetech.xyz/api/pricing';
     const fetch: PriceFetch = async () => ({ ok: true, status: 200, text: async () => JSON.stringify(pricing) });
-    const refreshed = await store.refresh('unode', url, fetch, () => Date.parse('2026-12-11T00:00:00Z'));
+    const refreshed = await store.refresh('unode', url, fetch, () => Date.parse('2026-12-23T00:00:00Z'));
     expect(refreshed.liveAudioTranscription).toEqual(bundledReferenceCatalog('unode')?.liveAudioTranscription);
-    expect(store.catalogs().unode?.liveAudioTranscription?.observedAt).toBe('2026-12-10');
-    const test = await store.refresh('unode', 'https://test.unodetech.xyz/api/pricing', fetch, () => Date.parse('2026-12-12T00:00:00Z'));
+    expect(store.catalogs().unode?.liveAudioTranscription?.observedAt).toBe('2026-12-22');
+    const test = await store.refresh('unode', 'https://test.unodetech.xyz/api/pricing', fetch, () => Date.parse('2026-12-24T00:00:00Z'));
     expect(test.liveAudioTranscription).toBeUndefined();
   });
   it('refreshes one provider without a key or redirect, and keeps the old capture on failure', async () => {
@@ -80,7 +108,7 @@ describe('reference catalogs', () => {
       seen.push({ url, headers: init?.headers, redirect: init?.redirect });
       return { ok: true, status: 200, text: async () => JSON.stringify(pricing) };
     };
-    const later = Date.parse('2026-10-30T00:00:00.000Z');
+    const later = Date.parse('2026-12-23T00:00:00.000Z');
     const catalog = await store.refresh('roam', 'https://ai.weroam.xyz/api/pricing', ok, () => later);
     expect(seen).toEqual([{ url: 'https://ai.weroam.xyz/api/pricing', headers: { Accept: 'application/json' }, redirect: 'error' }]);
     expect(store.catalogs().roam?.catalogId).toBe(catalog.catalogId);
@@ -111,7 +139,7 @@ describe('reference catalogs', () => {
         data: Object.entries(rows).map(([name, ratio]) => ({ model_name: name, quota_type: 0, model_ratio: ratio, completion_ratio: 1 })),
       }),
     });
-    const later = Date.parse('2026-10-30T00:00:00.000Z');
+    const later = Date.parse('2026-12-23T00:00:00.000Z');
     // The row is still listed: the capture declares the alias itself, under its own digest, and keeps it on disk.
     const kept = await store.refresh('unode', url, listing({ 'deepseek-v4.1-flash': 1, m1: 1 }), () => later);
     expect(kept.aliases).toEqual({ [gatewayId]: 'deepseek-v4.1-flash' });
@@ -138,7 +166,7 @@ describe('reference catalogs', () => {
     // What an earlier version wrote after a refresh: the row, and no alias. It is newer than the bundled capture.
     const stored = catalogFromNewApiPricing(
       { group_ratio: { default: 1 }, data: [{ model_name: 'deepseek-v4.1-flash', quota_type: 0, model_ratio: 1, completion_ratio: 1 }] },
-      { provider: 'unode', capturedAt: '2026-10-02T00:00:00.000Z', sourceUrl: 'https://www.unodetech.xyz/api/pricing' },
+      { provider: 'unode', capturedAt: '2026-12-23T00:00:00.000Z', sourceUrl: 'https://www.unodetech.xyz/api/pricing' },
     );
     expect(stored.aliases).toEqual({});
     const dir = path.join(root, 'pricing', 'v1', 'unode');

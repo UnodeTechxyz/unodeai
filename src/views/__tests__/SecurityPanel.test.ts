@@ -39,6 +39,16 @@ const base: SecuritySnapshot = {
 const render = (s: SecuritySnapshot) => renderSecurityHtml(s, "default-src 'none'", 'nonce123');
 
 describe('renderSecurityHtml', () => {
+  it('shows the reviewer destination, data, quota and one-click project opt-out', () => {
+    const codexReview = { enabled: true, label: 'Codex CLI', help: "Sends the command, folder and Codex's reason to https://api.openai.com. Uses ChatGPT plan quota." };
+    const on = render({ ...base, codexReview });
+    expect(on).toContain('Turn off automatic review');
+    expect(on).toContain('Choose reviewer');
+    expect(on).toContain('https://api.openai.com');
+    expect(on).toContain('ChatGPT plan quota');
+    expect(on).toContain('command, folder and Codex');
+    expect(render({ ...base, codexReview: { ...codexReview, enabled: false } })).toContain('Turn on automatic review');
+  });
   it('renders the shared per-agent current policy as escaped display facts without new controls', () => {
     const policy = policyFixture({ connection: '<script>fixture</script>' });
     const html = render({ ...base, agents: [{ ...base.agents![0], backend: 'codex', effectivePolicy: policy, pythonCache: '<fixture-cache>' }] });
@@ -304,4 +314,19 @@ it.each(['unmanaged', 'managed', 'unverifiable'] as const)('renders organization
   expect(html.includes('Managed by your organization')).toBe(kind === 'managed');
   expect(html.includes('could not be verified')).toBe(kind === 'unverifiable');
   if (kind === 'managed' && managedPolicy) for (const line of [managedPolicy.commands, managedPolicy.writes, managedPolicy.web, managedPolicy.autonomy]) expect(html).toContain(line);
+});
+
+it('shows a removable Codex command approval with its escaped scope', () => {
+  const html = render({ ...base, codexCommandApprovals: [{
+    id: 'scope-id', agentName: '<Codex>', lifetime: 'project', effect: 'Delete',
+    directory: '<working-folder>', root: '<approved-folder>', match: 'Remove-Item -LiteralPath',
+    help: 'Matching commands may run outside the Codex sandbox.',
+  }] });
+  expect(html).toContain('Codex command approvals');
+  expect(html).toContain('data-codex-command-rule="scope-id">Remove</button>');
+  expect(html).toContain('&lt;Codex&gt;');
+  expect(html).toContain('&lt;working-folder&gt;');
+  expect(html).toContain('&lt;approved-folder&gt;');
+  expect(html).toContain('Remove-Item -LiteralPath');
+  expect(html).toContain('Delete');
 });

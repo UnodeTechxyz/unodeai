@@ -44,6 +44,11 @@ it('W1 inspect_office reads the Word-saved fixture: views equal Word Accept All 
   const paragraph = (records: typeof current.records, text: string) => records.find(item => item.kind === 'paragraph' && String(item.record.text).startsWith(text))!.record;
   expect(paragraph(markup.records, 'Keep').text).toBe('Keep [+Avery Fixture: [-Blake Fixture: drop ]]this.');
   expect(paragraph(markup.records, 'See').text).toBe('See commented words[#M1][#M2] and a point[#M3].');
+  const textPage = JSON.parse((await h.tools.run('inspect_office', { path: 'contract.docx', format: 'text', view: 'markup' })).output);
+  const commented = paragraph(textPage.prepared_fragments, 'See');
+  expect(commented.text).toContain('See commented words[#M1][#M2] and a point[#M3].\nComment M1: First comment line.\nSecond line.');
+  expect(commented.revisions).toBeUndefined();
+  expect(textPage.summary.revisions).toBe(12);
   const revisions = current.records.filter(item => item.kind === 'revision');
   expect(revisions.map(item => item.id)).toEqual(['R1', 'R2', 'R3', 'R4', 'R5', 'R6', 'R7', 'R8', 'R9', 'R10', 'R11', expect.stringMatching(/^P\d+-R1$/)]);
   expect(revisions[3].record).toMatchObject({ revision_ref: 'R4', kind: 'delete', author: 'Blake Fixture', date: '2026-11-02T09:00:00Z', word_id: '3', paragraph_refs: ['D2'], text: 'drop ', nested_in: 'R3', decidable: false });

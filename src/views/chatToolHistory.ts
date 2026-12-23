@@ -3,7 +3,7 @@
 // only in a transient in-memory map). Mirrors chatHistory.ts. Cline keeps the full transcript; this
 // brings the diff/output half of it to parity.
 
-import { parseToolResultFact, toolFactDisplayKind, toolFactSucceeded, type ToolResultFact } from '../backend/toolSummary';
+import { parseToolResultFact, toolFactDisplayKind, toolFactSucceeded, type ToolFailureKind, type ToolResultFact } from '../backend/toolSummary';
 import { parseMarkdownDocumentCard, type MarkdownDocumentCard } from '../content/document/DocumentWrite';
 import { isDocumentToolCardName } from '../content/document/DocumentTool';
 
@@ -12,7 +12,7 @@ export const CHAT_TOOLS_KEY_PREFIX = 'roam.chat.tools.';
 
 export type ChatToolPhase = 'use' | 'result';
 export type ChatToolCategory = 'read' | 'list' | 'edit' | 'run' | 'mcp' | 'tool';
-export type ChatToolFailureKind = 'blocked' | 'not_found' | 'error' | 'integration_error' | 'cancelled' | 'outcome_unknown';
+export type ChatToolFailureKind = ToolFailureKind;
 
 export interface ChatToolActivity {
   kind: 'tool';

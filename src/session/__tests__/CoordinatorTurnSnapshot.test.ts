@@ -63,6 +63,17 @@ describe('renderCoordinatorTurnSnapshot', () => {
     expect(text).not.toContain('h-done');
   });
 
+  it('tells the PM to inspect recorded work before deciding what remains', () => {
+    const at = AS_OF.toISOString();
+    const text = renderCoordinatorTurnSnapshot(base({ tasks: [{
+      handle: 'interrupted-draft', agentId: 'dev', lifecycle: 'interrupted',
+      interruption: { reason: 'worker-ended', lastObservedAt: at, detectedAt: at,
+        work: { execution: 'observed-end', changedFiles: ['draft.md'] } },
+    }] }));
+    expect(text).toContain('interrupted-draft · dev · ended without a result · 1 recorded file change (coverage may be incomplete)');
+    expect(text).toContain('inspect_task_status and verify existing work before deciding what remains');
+  });
+
   it('shows each teammate\'s actual lifecycle, and unknown when there is none', () => {
     const text = renderCoordinatorTurnSnapshot(base({
       roster: [

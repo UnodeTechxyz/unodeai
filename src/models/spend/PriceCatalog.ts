@@ -47,6 +47,8 @@ export interface PriceCatalogV1 {
 
 /** A reference figure turns stale 30 days after capture. */
 export const REFERENCE_STALE_AFTER_MS = 30 * 24 * 60 * 60 * 1000;
+export const UNODE_PUBLIC_PRICE_URL = 'https://www.unodetech.xyz/api/pricing';
+export const LONG_CONTEXT_CACHE_NOTE = '* For very long input, we estimate the price of cached text using Unode’s usual cache discount. Unode doesn’t publish this price.';
 const MAX_MODELS = 2_000;
 const MODEL_ID = /^[A-Za-z0-9._:@/+-]{1,200}$/;
 const CATALOG_ID = /^[A-Za-z0-9._-]{1,120}$/;
@@ -113,7 +115,7 @@ export function validatePriceCatalog(value: unknown): { ok: true; catalog: Price
   }
   if (value.liveAudioTranscription !== undefined) {
     const audio = value.liveAudioTranscription;
-    if (value.provider !== 'unode' || value.sourceUrl !== 'https://www.unodetech.xyz/api/pricing'
+    if (value.provider !== 'unode' || value.sourceUrl !== UNODE_PUBLIC_PRICE_URL
       || !isObject(audio) || !Object.keys(audio).every(key => ['modelId', 'nanoUsdPerSecond', 'observedAt', 'source'].includes(key))
       || audio.modelId !== 'gpt-live-transcribe' || parseNanoUsd(audio.nanoUsdPerSecond) === undefined
       || BigInt(audio.nanoUsdPerSecond as string) > 1_000_000_000_000_000n
@@ -138,10 +140,7 @@ export function validatePriceCatalog(value: unknown): { ok: true; catalog: Price
       if (!Array.isArray(row.higherTiers) || row.higherTiers.length > 512) return { ok: false, reason: 'higher tiers' };
       let previous = 0;
       for (const tier of row.higherTiers) {
-        if (!isObject(tier) || !Object.keys(tier).every(key => ['minLen', 'inputNanoUsdPerMillion', 'outputNanoUsdPerMillion', 'cachedInputNanoUsdPerMillion'].includes(key))
-          || typeof tier.minLen !== 'number' || !Number.isSafeInteger(tier.minLen) || tier.minLen <= previous
-          || parseNanoUsd(tier.inputNanoUsdPerMillion) === undefined || parseNanoUsd(tier.outputNanoUsdPerMillion) === undefined
-          || (tier.cachedInputNanoUsdPerMillion !== undefined && parseNanoUsd(tier.cachedInputNanoUsdPerMillion) === undefined)) return { ok: false, reason: 'higher tier' };
+        if (!validCatalogTier(tier, previous)) return { ok: false, reason: 'higher tier' };
         previous = tier.minLen;
       }
     }
@@ -165,6 +164,13 @@ export function validatePriceCatalog(value: unknown): { ok: true; catalog: Price
   const catalog = value as unknown as PriceCatalogV1;
   if (catalogDigest(catalog) !== catalog.contentDigest) return { ok: false, reason: 'digest mismatch' };
   return { ok: true, catalog };
+}
+
+function validCatalogTier(tier: unknown, previous: number): tier is CatalogTokenRates & { minLen: number } {
+  return isObject(tier) && Object.keys(tier).every(key => ['minLen', 'inputNanoUsdPerMillion', 'outputNanoUsdPerMillion', 'cachedInputNanoUsdPerMillion'].includes(key))
+    && typeof tier.minLen === 'number' && Number.isSafeInteger(tier.minLen) && tier.minLen > previous
+    && parseNanoUsd(tier.inputNanoUsdPerMillion) !== undefined && parseNanoUsd(tier.outputNanoUsdPerMillion) !== undefined
+    && (tier.cachedInputNanoUsdPerMillion === undefined || parseNanoUsd(tier.cachedInputNanoUsdPerMillion) !== undefined);
 }
 
 export interface CatalogRates {
@@ -229,6 +235,30 @@ interface NewApiBodyRow {
   effective_discount?: unknown;
   billing_mode?: unknown;
   billing_expr?: unknown;
+  long_context_ratio?: unknown;
+}
+
+/** Schema v1 infers the estimate. A future schema must distinguish it from a published tier cache price. */
+export function hasEstimatedLongContextCache(catalog: PriceCatalogV1): boolean {
+  return catalog.provider === 'unode' && catalog.sourceUrl === UNODE_PUBLIC_PRICE_URL
+    && catalog.models.some(row => row.higherTiers?.some(tier => tier.cachedInputNanoUsdPerMillion !== undefined));
+}
+
+function legacyLongContextTier(terms: Record<string, unknown>, input: Rational, output: Rational, cache?: Rational) {
+  const minLen = terms.threshold;
+  const inputMultiplier = Rational.of(terms.input_multiplier);
+  const outputMultiplier = Rational.of(terms.output_multiplier);
+  if (!Object.keys(terms).every(key => ['enabled', 'threshold', 'input_multiplier', 'output_multiplier'].includes(key))
+    || typeof minLen !== 'number' || !Number.isSafeInteger(minLen) || minLen <= 0
+    || !inputMultiplier || inputMultiplier.num <= 0n || !outputMultiplier || outputMultiplier.num <= 0n) return undefined;
+  const tierInput = input.times(inputMultiplier);
+  const tier = {
+    minLen,
+    inputNanoUsdPerMillion: tierInput.floorNano().toString(),
+    outputNanoUsdPerMillion: output.times(outputMultiplier).floorNano().toString(),
+    ...(cache ? { cachedInputNanoUsdPerMillion: tierInput.times(cache).floorNano().toString() } : {}),
+  };
+  return validCatalogTier(tier, 0) ? tier : undefined;
 }
 
 function newApiRows(body: unknown): NewApiBodyRow[] {
@@ -256,6 +286,17 @@ function discountFactor(percent: unknown): Rational | undefined {
  * skipped. A group other than `default` is never applied: which group bills a key is not public information.
  */
 export function ratesFromNewApiPricing(body: unknown, options: { applyDefaultGroup?: boolean } = {}): PriceCatalogModelV1[] {
+  return convertTokenRates(body, options.applyDefaultGroup !== false);
+}
+
+interface TokenSource {
+  modelId: string;
+  rowIndex: number;
+  omittedExpressionTerms?: Array<{ minLen: number; term: string; coefficient: string }>;
+}
+
+function convertTokenRates(body: unknown, applyDefaultGroup: boolean, omittedLongContext?: Set<string>,
+  onTokenSource?: (source: TokenSource) => void): PriceCatalogModelV1[] {
   const vendors = new Map<number, Rational>();
   const vendorList = isObject(body) && Array.isArray(body.vendors) ? body.vendors : [];
   for (const vendor of vendorList) {
@@ -266,19 +307,30 @@ export function ratesFromNewApiPricing(body: unknown, options: { applyDefaultGro
   }
   const groupRatios = isObject(body) && isObject(body.group_ratio) ? body.group_ratio : {};
   const defaultGroup = Rational.of(groupRatios.default);
-  const groupFactor = options.applyDefaultGroup !== false && defaultGroup && defaultGroup.num > 0n
+  const groupFactor = applyDefaultGroup && defaultGroup && defaultGroup.num > 0n
     ? defaultGroup
     : new Rational(1n, 1n);
   const out = new Map<string, PriceCatalogModelV1>();
-  for (const row of newApiRows(body)) {
+  const sources = new Map<string, TokenSource>();
+  for (const [rowIndex, row] of newApiRows(body).entries()) {
     if (!isObject(row)) continue;
     const name = typeof row.model_name === 'string' ? row.model_name : typeof row.model === 'string' ? row.model : undefined;
-    if (!name || !MODEL_ID.test(name) || out.has(name)) continue;
     if (typeof row.quota_type === 'number' && row.quota_type !== 0) continue;
+    const terms = omittedLongContext && isObject(row.long_context_ratio) && row.long_context_ratio.enabled === true
+      ? row.long_context_ratio : undefined;
+    if (!name || !MODEL_ID.test(name)) {
+      if (terms) omittedLongContext?.add(`invalid model ID at data index ${rowIndex}`);
+      continue;
+    }
+    if (!terms && out.has(name)) continue;
     const discount = discountFactor(row.effective_discount)
       ?? (typeof row.vendor_id === 'number' ? vendors.get(row.vendor_id) : undefined)
       ?? new Rational(1n, 1n);
     if (row.billing_mode === 'tiered_expr') {
+      if (terms) {
+        omittedLongContext?.add(name);
+        continue;
+      }
       const parsed = parseBillingExpression(row.billing_expr);
       if (parsed?.kind !== 'token') continue;
       const convert = (coefficients: Coefficients): CatalogTokenRates => {
@@ -291,27 +343,48 @@ export function ratesFromNewApiPricing(body: unknown, options: { applyDefaultGro
       };
       out.set(name, { modelId: name, ...convert(parsed.tiers[0].coefficients),
         ...(parsed.tiers.length > 1 ? { higherTiers: parsed.tiers.slice(1).map(tier => ({ minLen: tier.minLen, ...convert(tier.coefficients) })) } : {}) });
+      if (onTokenSource) sources.set(name, { modelId: name, rowIndex, omittedExpressionTerms: parsed.tiers.flatMap(tier =>
+        Object.entries(tier.coefficients).flatMap(([term, coefficient]) =>
+          term === 'p' || term === 'c' || term === 'cr' ? [] : [{ minLen: tier.minLen, term, coefficient }])) });
       continue;
     }
     const ratio = Rational.of(row.model_ratio);
-    if (!ratio || ratio.num <= 0n) continue;
+    if (!ratio || ratio.num <= 0n) {
+      if (terms) omittedLongContext?.add(name);
+      continue;
+    }
     const completion = Rational.of(row.completion_ratio);
     const completionFactor = completion && completion.num > 0n ? completion : new Rational(1n, 1n);
     const input = ratio.times(TWO).times(discount).times(groupFactor);
+    const output = input.times(completionFactor);
     const cache = Rational.of(row.cache_ratio);
+    const tier = terms && legacyLongContextTier(terms, input, output, cache);
+    if (terms && !tier) {
+      omittedLongContext?.add(name);
+      continue;
+    }
+    if (out.has(name)) continue;
     out.set(name, {
       modelId: name,
       inputNanoUsdPerMillion: input.floorNano().toString(),
-      outputNanoUsdPerMillion: input.times(completionFactor).floorNano().toString(),
+      outputNanoUsdPerMillion: output.floorNano().toString(),
       ...(cache ? { cachedInputNanoUsdPerMillion: input.times(cache).floorNano().toString() } : {}),
+      ...(tier ? { higherTiers: [tier] } : {}),
     });
+    if (onTokenSource) sources.set(name, { modelId: name, rowIndex });
   }
+  for (const name of omittedLongContext ?? []) out.delete(name);
+  if (onTokenSource) for (const [name, source] of sources) if (out.has(name)) onTokenSource(source);
   return [...out.values()].sort((a, b) => (a.modelId < b.modelId ? -1 : a.modelId > b.modelId ? 1 : 0));
 }
 
 /** Exact duration unit; no token, flat-price or alias inference. */
 export function liveDurationRate(body: unknown, applyDefaultGroup = true): string | undefined {
-  const rows = newApiRows(body).filter(row => isObject(row) && row.model_name === 'gpt-live-transcribe');
+  return durationRate(body, 'gpt-live-transcribe', applyDefaultGroup);
+}
+
+function durationRate(body: unknown, modelId: 'gpt-transcribe' | 'gpt-live-transcribe', applyDefaultGroup = true): string | undefined {
+  const rows = newApiRows(body).filter(row => isObject(row) && row.model_name === modelId);
   if (rows.length !== 1 || rows[0].quota_type !== 2) return undefined;
   const row = rows[0];
   const wireRate = row.audio_input_price_per_second;
@@ -339,20 +412,29 @@ export function unpricedTieredModels(body: unknown, priced: readonly PriceCatalo
 /** Build a validated, digested reference catalog from a public new-api body. */
 export function catalogFromNewApiPricing(
   body: unknown,
-  meta: { provider: ReferenceProvider; capturedAt: string; sourceUrl: string; aliases?: Record<string, string> },
+  meta: { provider: ReferenceProvider; capturedAt: string; sourceUrl: string; aliases?: Record<string, string>;
+    onOmittedLongContext?: (modelId: string) => void; onTokenSource?: (source: TokenSource) => void },
 ): PriceCatalogV1 {
-  const models = ratesFromNewApiPricing(body);
-  const liveRate = meta.provider === 'unode' && meta.sourceUrl === 'https://www.unodetech.xyz/api/pricing' ? liveDurationRate(body) : undefined;
+  const publicUnode = meta.provider === 'unode' && meta.sourceUrl === UNODE_PUBLIC_PRICE_URL;
+  const omitted = new Set<string>();
+  const models = convertTokenRates(body, true, publicUnode ? omitted : undefined, meta.onTokenSource);
+  for (const modelId of omitted) meta.onOmittedLongContext?.(modelId);
+  const batchRate = publicUnode ? durationRate(body, 'gpt-transcribe') : undefined;
+  const liveRate = publicUnode ? liveDurationRate(body) : undefined;
+  const observedAt = meta.capturedAt.slice(0, 10);
+  const identity = batchRate === undefined && liveRate === undefined ? models : { models, batchRate, liveRate };
   const payload: Omit<PriceCatalogV1, 'contentDigest'> = {
     schemaVersion: 1,
-    catalogId: `${meta.provider}-${meta.capturedAt.slice(0, 10)}-${createHash('sha256').update(canonicalJson(liveRate === undefined ? models : { models, liveRate })).digest('hex').slice(0, 12)}`,
+    catalogId: `${meta.provider}-${observedAt}-${createHash('sha256').update(canonicalJson(identity)).digest('hex').slice(0, 12)}`,
     provider: meta.provider,
     capturedAt: meta.capturedAt,
     sourceUrl: meta.sourceUrl,
     aliases: honouredAliases(meta.aliases ?? {}, models),
     models,
+    ...(batchRate === undefined ? {} : { audioTranscription: { modelId: 'gpt-transcribe', nanoUsdPerSecond: batchRate,
+      observedAt, source: meta.sourceUrl } }),
     ...(liveRate === undefined ? {} : { liveAudioTranscription: { modelId: 'gpt-live-transcribe', nanoUsdPerSecond: liveRate,
-      observedAt: meta.capturedAt.slice(0, 10), source: meta.sourceUrl } }),
+      observedAt, source: meta.sourceUrl } }),
   };
   return { ...payload, contentDigest: catalogDigest(payload) };
 }

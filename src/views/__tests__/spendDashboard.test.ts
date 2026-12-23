@@ -52,4 +52,16 @@ describe('Dashboard Spend section', () => {
     expect(renderSpendSection(view)).not.toContain('could not be saved yet');
     expect(renderSpendSection({ ...view, pendingWrites: 2 })).toContain('Usage updating: 2 usage record(s) could not be saved yet and are being retried');
   });
+
+  it('marks only the Unode date and puts the cache estimate below the Spend note', () => {
+    const [unode] = view.catalogs;
+    const roam = { ...unode, provider: 'roam' as const };
+    const html = renderSpendSection({ ...view, catalogs: [{ ...unode, estimatedLongContextCache: true }, roam] });
+    expect(html).toContain('Unode reference captured 2026-09-27* · Roam reference captured 2026-09-27.');
+    expect(html).toMatch(/class="spend-note"[^>]*>[^<]+<\/div>\s*<div[^>]*>\* For very long input/);
+    expect(html.match(/Unode doesn’t publish this price\./g)).toHaveLength(1);
+    for (const catalogs of [[], [unode], [roam]]) {
+      expect(renderSpendSection({ ...view, catalogs })).not.toContain('For very long input');
+    }
+  });
 });

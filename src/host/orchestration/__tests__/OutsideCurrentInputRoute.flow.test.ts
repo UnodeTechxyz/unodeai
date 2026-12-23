@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { MessageBus } from '../../../bus/MessageBus';
 import { ContentAssetStore } from '../../../content/ContentAssetStore';
 import { SessionLocalReadScopeConsent } from '../../../backend/localReadScope';
-import { ClaudeHeadlessBackend } from '../../../backend/ClaudeHeadlessBackend';
+import { feed, fixtureMeta, fixtureSession, fixtureUse, harness, hostedCall, noStop, permission, roots } from '../../../backend/__tests__/ClaudeLaunchGateFixture';
 import { TeamTools, type TeamRosterEntry } from '../../../backend/TeamTools';
 import { WorkspaceTools } from '../../../backend/WorkspaceTools';
 import type { TaskAttemptCard } from '../../../backend/TaskContract';
@@ -17,8 +17,8 @@ import type { AgentConfig, Message } from '../../../types';
  * reading the file is a host fact; the teammate's own tool must read it under the same access. The real dispatch entry
  * (TeamTools dispatch_task), the host's real admission view and resolver, the real grant store and each route's real
  * read tool run on real temporary folders: an OpenAI-compatible agent's host file tools, a Claude agent's UnodeAi files
- * bridge as its backend builds and serves it. Codex has no such tool, and admission says so. Only the model is absent:
- * the test makes the call the task card points the teammate to.
+ * bridge as its backend builds and serves it. Codex has no such tool, and admission says so. A CLI fixture supplies
+ * Claude's tool use and result events, with the backend's real hook endpoint and MCP transport in between.
  */
 
 const cleanups: Array<() => void | Promise<void>> = [];
@@ -29,7 +29,7 @@ const REQUEST = 'request-1';
 
 function folder(files: Record<string, string> = {}) {
   const made = tempFolder(files, 'unode-t1018-');
-  cleanups.push(made.cleanup);
+  roots.push(made.root);
   return realpathSync.native(made.root);
 }
 
@@ -80,7 +80,7 @@ function host(options: { full?: boolean; claude?: Partial<AgentConfig> } = {}) {
     (await tools.runOutcome('dispatch_task', { agent, instruction: 'Summarise the lease in English and Chinese.', contract: raw })).output;
   const card = (): TaskAttemptCard => assigned[assigned.length - 1].payload.taskAttempt;
   const readAt = (attemptId: string) => resolver.grantsForAttempt(attemptId).find((entry) => entry.inputId === 'lease')?.readAt;
-  return { root, outside, source, consent, resolver, store, assigned, offered, grant, dispatch, card, readAt, configs };
+  return { root, outside, source, consent, resolver, store, bus, assigned, offered, grant, dispatch, card, readAt, configs };
 }
 
 /** The field contract, with the source read by the teammate itself during its task unless `freshness` says otherwise. */
@@ -101,21 +101,16 @@ function leaseContract(source: string, freshness: 'current' | 'dispatch-snapshot
   };
 }
 
-/** The Claude agent's backend as the host composes it for this request: the live grants, the resolver, Full access. */
+/** The CLI fixture launches the teammate with the request's real bus, live grants and resolver. */
 async function claudeBridge(h: ReturnType<typeof host>) {
-  const backend = new ClaudeHeadlessBackend(h.configs['claude-dev'], undefined, undefined, {
+  const launch = harness('idle', {
+    messageBus: h.bus,
     livePathAccess: () => h.consent.pathAccessFor(REQUEST),
     taskInputResolver: h.resolver,
     fullFileAccess: () => false,
-  });
-  cleanups.push(() => backend.stop());
-  await (backend as any).prepareFilesBridge(h.root);
-  const bridgeId: string = (backend as any).bridgeIds.files;
-  const served = (backend as any).filesBridgeServer.localTools.get('read_file');
-  /** The bridge call Claude makes: by the served tool, as its MCP request reaches it. */
-  const read = async (args: Record<string, unknown>) =>
-    await served.handler(args, { signal: new AbortController().signal }) as { text: string; outcome: { status: string } };
-  return { backend, bridgeId, read };
+  }, {}, { config: h.configs['claude-dev'] });
+  await launch.start();
+  return launch;
 }
 
 describe('v0.9.101 T101-8: a granted outside current input is read under the access admission counted', () => {
@@ -149,25 +144,49 @@ describe('v0.9.101 T101-8: a granted outside current input is read under the acc
     expect(card.agentId).toBe('claude-dev');
 
     const claude = await claudeBridge(h);
-    const tool = `mcp__${claude.bridgeId}__read_file`;
+    const backend = claude.backend as any;
+    const tool = `mcp__${backend.bridgeIds.files}__read_file`;
     // The tool is on the surface the CLI is started with, and the turn names it for this input.
-    expect((claude.backend as any).localMcpToolNames()).toContain(tool);
-    const prompt: string = (claude.backend as any).turnText('Summarise the lease.', { taskAttempt: card }, false);
+    expect(backend.localMcpToolNames()).toContain(tool);
+    const prompt: string = backend.turnText('Summarise the lease.', { taskAttempt: card }, false);
     expect(prompt).toContain(`Read input "lease", outside the workspace, with ${tool}.`);
     expect(prompt).toContain('Your own Read tool is not checked against that access');
 
-    // The turn binds the attempt to the bridge, as the backend does when the task's turn starts.
-    (claude.backend as any).filesBridgeTools.setTaskAttempt(card);
-    const read = await claude.read({ path: h.source });
-    expect(read.outcome.status).toBe('success');
-    expect(read.text).toContain('Clause 1.');
+    claude.backend.sendUserTurn('Summarise the lease.', { taskAttempt: card });
+    feed(claude, { type: 'system', subtype: 'init', session_id: fixtureSession, tools: [tool] });
+    const input = { path: h.source };
+    const read = async (id: string) => {
+      fixtureUse(claude, tool, id, input);
+      const gate = claude.servers[0];
+      const response = await fetch(`http://127.0.0.1:${gate.port}/gate`, {
+        method: 'POST', headers: { authorization: `Bearer ${gate.token}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ hook_event_name: 'PreToolUse', session_id: fixtureSession, tool_use_id: id, tool_name: tool, tool_input: input }),
+      });
+      expect(response.status).toBe(200);
+      const frames = (await response.text()).trim().split('\n').map(line => JSON.parse(line));
+      expect(frames.at(-1)).toMatchObject({ allow: true });
+      return hostedCall(backend.filesBridgeServer, 'read_file', input, id);
+    };
+    const id = 'toolu_outside_lease';
+    const result = await read(id);
+    expect(result.isError).toBeUndefined();
+    expect(result.content[0].text).toContain('Clause 1.');
+    expect(h.readAt(card.attemptId)).toBeUndefined();
+    feed(claude, { type: 'user', session_id: fixtureSession, parent_tool_use_id: null,
+      tool_result_meta: fixtureMeta(permission(tool, 'accept'), id),
+      message: { content: [{ type: 'tool_result', tool_use_id: id, content: result.content, is_error: false }] } });
+    await backend.eventChain;
+    expect(claude.events.filter(event => event.kind === 'tool_result')).toEqual([expect.objectContaining({
+      name: tool, outcome: { status: 'success', observedBy: 'host' },
+    })]);
     expect(h.readAt(card.attemptId)).toBeDefined();
+    noStop(claude);
 
     // Revoked: the bridge's own read refuses, at the read.
     expect(h.consent.revokePathAccess(granted.id)).toBe(true);
-    const revoked = await claude.read({ path: h.source });
-    expect(revoked.outcome.status).not.toBe('success');
-    expect(revoked.text).not.toContain('Clause 1.');
+    const revoked = await read('toolu_revoked_lease');
+    expect(revoked.isError).toBe(true);
+    expect(revoked.content[0].text).not.toContain('Clause 1.');
   });
 
   it('Claude: an exact Folder Access file its bridge does not hold is not claimed readable for a current read', async () => {

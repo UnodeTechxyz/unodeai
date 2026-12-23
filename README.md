@@ -11,7 +11,7 @@
 
 UnodeAi has team presets for finance, marketing, sales, contracts and compliance, procurement, business operations, and software engineering.
 
-Start with one agent or have a project manager hand work to specialists. The Workbench shows recorded changes, checks, and open findings. UnodeAi runs in VS Code, Cursor, and Devin Desktop and connects through your API key or an existing Claude Code or Codex CLI login. UnodeAi sends no telemetry; see the [privacy policy](PRIVACY.md).
+Start with one agent or have a project manager hand work to specialists. The Workbench shows recorded changes, checks, and open findings. UnodeAi runs in VS Code, Cursor, and Devin Desktop and connects through your API key or an existing Claude Code or Codex CLI login. UnodeAi sends no telemetry; see the [privacy policy](PRIVACY.md). Under **Approve for me**, the default for Codex in Act mode, automatic review can send an eligible command, its working folder and Codex’s reason to a reviewer before the command runs outside the sandbox. Automatic review is on by default. You can turn it off in **Security**. Word text you select under **Attach full Word text** can go to a reviewer on another provider without a separate prompt, unless your settings require approval.
 
 After a new installation, UnodeAi opens its Workbench once. The Workbench shows the UnodeAi sidebar once per folder in your editor profile, whether you open the folder directly or through a saved workspace. With no folder open, it shows the sidebar once per window. To turn both off, set `unode.workbench.autoOpen` to `false`.
 

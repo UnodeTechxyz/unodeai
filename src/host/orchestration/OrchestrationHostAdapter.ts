@@ -6,11 +6,14 @@
  *  API, so the authority paths can be exercised without activating an extension host.
  *--------------------------------------------------------------------------------------------*/
 
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { realpathSync, statSync } from 'node:fs';
 import * as path from 'node:path';
 import { ContentAssetStore } from '../../content/ContentAssetStore';
 import { isAudioAttachment, storedTextAttachmentSource } from '../../attachments';
 import { MessageBus } from '../../bus/MessageBus';
+import { TeamMcpBridge } from '../../mcp/TeamMcpBridge';
+import type { PmTaskClosure, PmTaskTarget } from '../../observability/PmTaskClosure';
 import { AgentCommandPolicy } from '../../backend/AgentCommandPolicy';
 import { TaskClaimRegistry } from '../../backend/TaskClaimRegistry';
 import {
@@ -96,6 +99,9 @@ export interface OrchestrationWorkspaceAuthority {
 export interface CoordinatorRuntimePort {
   /** Host-selected dispatch authority for this team. Optional only for standalone legacy hosts. */
   coordinatorId?(): string | undefined;
+  isCurrentCoordinatorLaunch?(id: string, launchId: string): boolean;
+  bindQueuedDelegationRequest?(coordinatorId: string, handle: string): string | undefined;
+  holdCoordinatorResults?(id: string): void;
   workspace(): OrchestrationWorkspaceAuthority;
   messageBus(): MessageBus;
   teamEntries(): TeamRosterEntry[];
@@ -135,7 +141,7 @@ export interface CoordinatorRuntimePort {
   routeNotice(config: AgentConfig, line: string): void;
   verifyCommandOutsideRoot(message: string, outsidePath: string, command: string): void;
   /** Per-dispatch consent for a coordinator-authored brief crossing an independently resolved destination. */
-  approveCoordinatorBriefEgress?(coordinator: AgentConfig, target: AgentConfig): Promise<{ allowed: boolean; reason?: string }>;
+  approveCoordinatorBriefEgress?(coordinator: AgentConfig, target: AgentConfig, includesWordText?: boolean): Promise<{ allowed: boolean; reason?: string }>;
   taskClaims(): TaskClaimRegistry;
   escalateToFallback(agentId: string): ReturnType<NonNullable<TeamToolsOptions['escalate']>>;
   cancelDelegatedWorker(event: DelegationCancellationEvent): boolean;
@@ -144,6 +150,7 @@ export interface CoordinatorRuntimePort {
   /** v0.9.97: the host's view of the one execution that carries a delegation handle on a teammate. */
   liveAttemptActivity?(handle: string, agentId: string): import('../../session/PmLiveStrip').PmAttemptActivity | undefined;
   delegationExecution?(agentId: string, handle: string): DelegationExecutionObservation;
+  interruptedWork?: TeamView['interruptedWork'];
   /** v0.9.97: how far that execution, when it delivers in batches, is from its last saved batch. */
   delegationWorkProgress?(agentId: string, handle: string): CheckpointProgressSnapshot | undefined;
   /** v0.9.103 slice 2 (G2): the coordinator's answer to one question of a teammate's live task (`reply_to_task`). */
@@ -306,6 +313,7 @@ export interface OrchestrationEvidencePort {
   recordDeliveryPending(handle: string): void;
   recordDeliveryDelivered(handle: string, via: 'auto-wake' | 'collect-ready' | 'blocking-tool'): void;
   inspectTaskStatus(coordinatorId: string, handles?: readonly string[], correlationId?: string): readonly CoordinatorTaskStatus[];
+  inspectAssignedToolChecks?(agentId: string, handles?: readonly string[]): readonly Pick<CoordinatorTaskStatus, 'handle' | 'toolChecks'>[];
   /** Delivers a host-owned empty-delegation receipt to the UI/evidence projection. */
   recordEmptyOutcome(event: DelegationEmptyOutcomeEvent): void;
   runIdForDelegation(handle: string): string | undefined;
@@ -326,19 +334,86 @@ export type CoordinatorToolsCaller = { launchId: string } | 'host';
  */
 export class OrchestrationHostAdapter {
   private taskInputResolver: TaskInputResolver | undefined;
+  private readonly queuedAuthority = new AsyncLocalStorage<{ coordinatorId: string; requestId?: string }>();
+  private readonly claudeCoordinators = new Map<string, { tools: TeamTools; launchId: string; detached: boolean; resumeRequested: boolean }>();
 
   constructor(
     private readonly runtime: CoordinatorRuntimePort,
     private readonly evidence: OrchestrationEvidencePort,
   ) {}
 
+  bindClaudeCoordinator(config: AgentConfig, launchId: string, policy: AgentCommandPolicy): { tools: TeamTools; bridge: TeamMcpBridge } {
+    const id = config.id;
+    const previous = this.claudeCoordinators.get(id);
+    const caller = { launchId };
+    const tools = previous?.detached ? previous.tools : this.createCoordinatorTeamTools(config, caller, policy);
+    tools.bindCoordinatorLaunch(this.coordinatorLaunchBindings(config, caller, policy));
+    const slot = { tools, launchId, detached: false, resumeRequested: previous?.detached === true && previous.resumeRequested };
+    this.claudeCoordinators.set(id, slot);
+    const bridge = new TeamMcpBridge(tools, {
+      current: () => this.claudeCoordinators.get(id) === slot && !slot.detached
+        && (this.runtime.isCurrentCoordinatorLaunch?.(id, slot.launchId) ?? true),
+      hold: () => {
+        slot.detached = true;
+        slot.resumeRequested = false;
+        this.runtime.holdCoordinatorResults?.(id);
+      },
+      closed: () => {
+        if (this.claudeCoordinators.get(id) === slot) this.claudeCoordinators.delete(id);
+      },
+    });
+    return { tools, bridge };
+  }
+
+  resumeHeldCoordinator(id: string): void {
+    const slot = this.claudeCoordinators.get(id);
+    if (!slot) return;
+    if (slot.detached) slot.resumeRequested = true;
+    else slot.tools.resumeAfterEnforcement();
+  }
+
+  coordinatorReady(id: string): void {
+    const slot = this.claudeCoordinators.get(id);
+    if (!slot || slot.detached || !slot.resumeRequested) return;
+    slot.resumeRequested = false;
+    slot.tools.resumeAfterEnforcement();
+  }
+
+  closeDetachedTask(target: PmTaskTarget, kind: PmTaskClosure['kind']): Promise<PmTaskClosure | undefined> | undefined {
+    const slot = this.claudeCoordinators.get(target.coordinatorId);
+    return slot?.detached ? slot.tools.closePmTask(target, kind) : undefined;
+  }
+
+  endDetachedCoordinator(id: string, cause: 'user' | 'host', reason: string): void {
+    const slot = this.claudeCoordinators.get(id);
+    if (!slot?.detached) return;
+    this.claudeCoordinators.delete(id);
+    if (cause === 'user') slot.tools.cancelPending(reason);
+    else slot.tools.interruptPending();
+  }
+
+  private coordinatorLaunchBindings(config: AgentConfig, caller: CoordinatorToolsCaller, policy: AgentCommandPolicy) {
+    return {
+      commandPolicy: policy,
+      ...(this.runtime.runVerification ? { runVerification: () => this.runtime.runVerification!(config, caller === 'host' ? undefined : caller.launchId) } : {}),
+      firstAction: caller === 'host' ? undefined : {
+        arrived: (tool: FirstActionTeamTool) => this.runtime.firstActionCallArrived?.(config.id, caller.launchId, tool) ?? true,
+        answered: (tool: FirstActionTeamTool, accepted: boolean) =>
+          this.runtime.firstActionCallAnswered?.(config.id, caller.launchId, tool, accepted),
+      },
+    };
+  }
+
   /** Recovery offers an existing result to the normal idle-wake lane; it never starts a worker. */
   offerRecoveredResults(coordinatorId: string, recovered?: readonly AsyncDelegationResult[]): void {
+    if (this.claudeCoordinators.get(coordinatorId)?.detached) return;
     for (const result of recovered ?? this.runtime.recoveredAsyncResults(coordinatorId)) {
       this.runtime.queueAsyncDelegationWake(coordinatorId, result,
         () => this.runtime.resultEligible?.(coordinatorId, result.handle, result.resultRevision) ?? false,
         () => {
           if (!this.runtime.resultEligible?.(coordinatorId, result.handle, result.resultRevision)) return false;
+          const tools = this.claudeCoordinators.get(coordinatorId)?.tools;
+          if (tools?.isAsyncResultReady(result.handle, result.resultRevision)) return tools.consumeAsyncResult(result.handle);
           this.runtime.resultDelivered?.(coordinatorId, result.handle, 'auto-wake', result.resultRevision);
           this.evidence.recordDeliveryDelivered(result.handle, 'auto-wake'); return true;
         });
@@ -371,9 +446,8 @@ export class OrchestrationHostAdapter {
     const tools = new TeamTools(config.id, this.makeTeamView(), this.runtime.messageBus(), {
       coordinatorId: this.runtime.coordinatorId?.() ?? config.id,
       verifyCommand: this.runtime.verifyCommandFor(config),
-      ...(this.runtime.runVerification ? { runVerification: () => this.runtime.runVerification!(config, caller === 'host' ? undefined : caller.launchId) } : {}),
       cwd: this.runtime.workingDirectoryFor(config),
-      commandPolicy: agentCommandPolicy,
+      ...this.coordinatorLaunchBindings(config, caller, agentCommandPolicy),
       // v0.9.106 (F-1): the line in the coordinator's chat is the one record of a blocked check; no toast repeats it.
       onCommandBlocked: (reason) => {
         this.runtime.publishCoordinatorNotice?.(config.id, reason);
@@ -384,7 +458,7 @@ export class OrchestrationHostAdapter {
       onRoute: (line) => this.runtime.routeNotice(config, line),
       claims: this.runtime.taskClaims(),
       taskInputResolver: resolver,
-      approveCoordinatorBriefEgress: (coordinatorId, targetAgentId) => {
+      approveCoordinatorBriefEgress: (coordinatorId, targetAgentId, includesWordText) => {
         const coordinator = this.runtime.configForAgent(coordinatorId);
         const target = this.runtime.configForAgent(targetAgentId);
         if (!coordinator || !target || !this.runtime.approveCoordinatorBriefEgress) {
@@ -393,7 +467,7 @@ export class OrchestrationHostAdapter {
             reason: 'The host could not resolve the coordinator and worker destinations for brief consent; no attempt was created.',
           });
         }
-        return this.runtime.approveCoordinatorBriefEgress(coordinator, target);
+        return this.runtime.approveCoordinatorBriefEgress(coordinator, target, includesWordText);
       },
       escalate: (agentId) => this.runtime.escalateToFallback(agentId),
       evidenceEnabled: true,
@@ -469,17 +543,12 @@ export class OrchestrationHostAdapter {
       resultCloseoutBlockers: () => this.runtime.resultCloseoutBlockers?.(config.id) ?? [],
       liveAttemptActivity: (handle, agentId) => this.runtime.liveAttemptActivity?.(handle, agentId),
       inspectTaskStatus: (handles, correlationId) => this.evidence.inspectTaskStatus(config.id, handles, correlationId),
+      inspectAssignedToolChecks: this.evidence.inspectAssignedToolChecks
+        ? handles => this.evidence.inspectAssignedToolChecks!(config.id, handles) : undefined,
       taskResume: this.runtime.taskResume?.(),
       ...(this.runtime.replyToTask
         ? { replyToTask: (handle: string, exchangeId: string, text: string) => this.runtime.replyToTask!(config.id, handle, exchangeId, text) }
         : {}),
-      // Every call names the launch these tools were built for. A standalone host without the gate lets every
-      // call through, as before, and the host's own use of the tools is not gated: it is no provider's attempt.
-      firstAction: caller === 'host' ? undefined : {
-        arrived: (tool) => this.runtime.firstActionCallArrived?.(config.id, caller.launchId, tool) ?? true,
-        answered: (tool, accepted) =>
-          this.runtime.firstActionCallAnswered?.(config.id, caller.launchId, tool, accepted),
-      },
     });
     toolRef.current = tools;
     return tools;
@@ -494,38 +563,49 @@ export class OrchestrationHostAdapter {
   }
 
   /** The TeamTools routing view and its task-scope admission share the same host authority. */
+  private dispatchRequestId(coordinatorId: string): string | undefined {
+    const queued = this.queuedAuthority.getStore();
+    return queued && queued.coordinatorId === coordinatorId ? queued.requestId : this.runtime.currentRequestId?.(coordinatorId);
+  }
+
   makeTeamView(): TeamView {
     const delegationExecution = this.runtime.delegationExecution?.bind(this.runtime);
     const delegationWorkProgress = this.runtime.delegationWorkProgress?.bind(this.runtime);
     return {
       list: () => this.runtime.teamEntries(),
+      ...(this.runtime.coordinatorId ? { isDispatchOwner: id => this.runtime.coordinatorId?.() === id } : {}),
+      captureQueuedAuthority: (coordinatorId, handle) => {
+        const requestId = this.runtime.bindQueuedDelegationRequest?.(coordinatorId, handle);
+        return start => this.queuedAuthority.run({ coordinatorId, requestId }, start);
+      },
       resolve: (ref) => this.runtime.resolveTeam(ref),
       ...(delegationExecution ? { execution: (agentId: string, handle: string) => delegationExecution(agentId, handle) } : {}),
+      interruptedWork: (agentId, handle, attemptId, turnId) => this.runtime.interruptedWork?.(agentId, handle, attemptId, turnId),
       ...(delegationWorkProgress
         ? { workProgress: (agentId: string, handle: string) => delegationWorkProgress(agentId, handle) }
         : {}),
       preflightTaskScope: (agentId, scope, dispatcherId) => {
         const config = this.runtime.configForAgent(agentId);
         return config
-          ? this.resolveTaskWorkspaceAccess(config, scope, this.runtime.currentRequestId?.(dispatcherId)).reason
+          ? this.resolveTaskWorkspaceAccess(config, scope, this.dispatchRequestId(dispatcherId)).reason
           : `Agent ${agentId} is no longer available.`;
       },
       offerTaskScopeAccess: (agentId, scope, dispatcherId) => {
         const config = this.runtime.configForAgent(agentId);
         if (!config) return;
-        const { outOfReach } = this.resolveTaskWorkspaceAccess(config, scope, this.runtime.currentRequestId?.(dispatcherId));
+        const { outOfReach } = this.resolveTaskWorkspaceAccess(config, scope, this.dispatchRequestId(dispatcherId));
         for (const target of outOfReach ?? []) this.runtime.offerPathAccess?.(dispatcherId, target);
       },
       taskScopeShortfall: (agentId, scope, dispatcherId) => {
         const config = this.runtime.configForAgent(agentId);
         if (!config) return [];
-        const resolved = this.resolveTaskWorkspaceAccess(config, scope, this.runtime.currentRequestId?.(dispatcherId));
+        const resolved = this.resolveTaskWorkspaceAccess(config, scope, this.dispatchRequestId(dispatcherId));
         return resolved.access ? resolved.outOfReach ?? [] : [];
       },
       contractInputAccess: (agentId, target, dispatcherId) => {
         const config = this.runtime.configForAgent(agentId);
         return config
-          ? this.contractInputAccess(config, target, this.runtime.currentRequestId?.(dispatcherId))
+          ? this.contractInputAccess(config, target, this.dispatchRequestId(dispatcherId))
           : { status: 'unavailable', detail: `agent ${agentId} is no longer available` };
       },
       offerInputAccess: (target, dispatcherId, access, consumer) => this.runtime.offerPathAccess?.(dispatcherId, target, access, consumer),
@@ -1514,7 +1594,8 @@ export async function admitDelegationContentSources(
       attachment.contentAssetId = stored.assetId;
       attachment.originalRef = originalRefOf(store, stored.assetId);
       sources.push({ assetId: stored.assetId, kind: 'user-attachment', label: attachment.name, location: 'user binary attachment',
-        bytes: stored.byteLength, mediaKind: 'binary' });
+        bytes: stored.byteLength, mediaKind: 'binary',
+        ...(attachment.wordReviewViews?.length ? { wordReviewViews: attachment.wordReviewViews } : {}) });
     } catch { /* A carrier note names an unavailable copy; never claim contents were delivered. */ }
   }
   return sources;

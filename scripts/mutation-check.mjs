@@ -4315,8 +4315,8 @@ export const MUTATIONS = [
   {
     name: 'a coordinator brief bypasses destination-specific consent',
     file: TEAM_TOOLS,
-    from: '    if (contract.coordinatorBrief) {\n      const approval = await approveCoordinatorBriefEgress!(this.selfId, target.id);',
-    to: '    if (false && contract.coordinatorBrief) {\n      const approval = await approveCoordinatorBriefEgress!(this.selfId, target.id);',
+    from: '    if (needsEgress) {\n      const approval = includesWordText',
+    to: '    if (false && needsEgress) {\n      const approval = includesWordText',
   },
   {
     name: 'an ungranted coordinator brief basis is dispatched anyway',
@@ -4576,8 +4576,8 @@ export const MUTATIONS = [
     id: 'main-v0988-modal-no-deadline',
     name: 'a native-modal prompt has no deadline, so a late modal answer still decides',
     file: APPROVALS,
-    from: "    const opened = this.open(req, { timeoutMs, surface: 'modal' });",
-    to: "    const opened = this.open(req, { surface: 'modal' });",
+    from: "    const opened = this.open(req, { timeoutMs, surface: 'modal', signal });",
+    to: "    const opened = this.open(req, { surface: 'modal', signal });",
     testFile: 'src/views/__tests__/approvals.test.ts',
     testName: "ApprovalDecisionBroker expires a native-modal prompt at its deadline and drops the modal answer that comes later",
     proof: { kind: 'vitest' },
@@ -4656,8 +4656,8 @@ export const MUTATIONS = [
     id: 'main-v0988-sound-on-join',
     name: "a session joining an open approval raises the attention sound again",
     file: APPROVALS,
-    from: "    const prompt = this.prompts.get(approvalId);\n    return prompt ? this.addParticipant(prompt, sessionId) : undefined;",
-    to: "    const prompt = this.prompts.get(approvalId);\n    if (prompt) this.options.attention?.(`approval:${approvalId}:${sessionId}`);\n    return prompt ? this.addParticipant(prompt, sessionId) : undefined;",
+    from: "    const prompt = this.prompts.get(approvalId);\n    return prompt ? this.addParticipant(prompt, sessionId, signal) : undefined;",
+    to: "    const prompt = this.prompts.get(approvalId);\n    if (prompt) this.options.attention?.(`approval:${approvalId}:${sessionId}`);\n    return prompt ? this.addParticipant(prompt, sessionId, signal) : undefined;",
     testFile: 'src/views/__tests__/approvals.test.ts',
     testName: "ApprovalDecisionBroker adds no sound when another session joins the prompt, when one leaves, or when it expires",
     proof: { kind: 'vitest' },
@@ -6983,8 +6983,8 @@ export const MUTATIONS = [
     id: "main-v0991-codex-command-unpaired",
     name: "a Codex native command result gets a new host id instead of its item's",
     file: "src/backend/CodexBackend.ts",
-    from: "this.emit({ kind: 'tool_result', callId: this.toolCallIds.close(itemId), name, outcome: this.nativeItemFact(itemId, exitCode === 0),",
-    to: "this.emit({ kind: 'tool_result', callId: this.toolCallIds.open(), name, outcome: this.nativeItemFact(itemId, exitCode === 0),",
+    from: "const callId = this.toolCallIds.close(itemId);\n        const review = this.reviewedItems.get(itemId);",
+    to: "const callId = this.toolCallIds.open();\n        const review = this.reviewedItems.get(itemId);",
     testFile: "src/backend/__tests__/CodexBackend.test.ts",
     testName: "CodexBackend App Server v0.9.91: pairs interleaved native items by host call id and never exposes Codex ids",
     proof: { kind: 'vitest' },
@@ -7043,8 +7043,8 @@ export const MUTATIONS = [
     id: "main-v0991-claude-gate-refusal-ignored",
     name: "a Claude call the host gate refused is reported as Claude's own failure",
     file: "src/backend/ClaudeHeadlessBackend.ts",
-    from: "      const outcome: ToolResultFact = refusal.fact\n        ? { status: 'refused', observedBy: 'host', reason: refusal.fact }",
-    to: "      const outcome: ToolResultFact = false\n        ? { status: 'refused', observedBy: 'host', reason: refusal.fact }",
+    from: "        : !disposition && refusal.fact\n        ? { status: 'refused', observedBy: 'host', reason: refusal.fact }",
+    to: "        : false && refusal.fact\n        ? { status: 'refused', observedBy: 'host', reason: refusal.fact }",
     testFile: "src/backend/__tests__/ClaudeHeadlessBackend.test.ts",
     testName: "ClaudeHeadlessBackend fail-closed PreToolUse gate v0.9.91 host decisions joined to their Claude tool call reports a hook refusal joined by tool_use_id as that refusal, whatever Claude wrote",
     proof: { kind: 'vitest' },
@@ -7063,7 +7063,7 @@ export const MUTATIONS = [
   "id": "main-v0991-claude-hook-refusal-unrecorded",
   "name": "a Claude PreToolUse refusal is not recorded for its call",
   "file": "src/backend/ClaudeHeadlessBackend.ts",
-  "from": "      if (!decision.allow) this.recordGateRefusal(body.tool_use_id, decision.refusal, decision.userNote ? decision.note : undefined);\n",
+  "from": "      if (!decision.allow) this.recordGateRefusal(body.tool_use_id, decision.refusal, decision.note);\n",
   "to": "",
   "testFile": "src/backend/__tests__/ClaudeHeadlessBackend.test.ts",
   "testName": "ClaudeHeadlessBackend fail-closed PreToolUse gate v0.9.91 host decisions joined to their Claude tool call reports a hook refusal joined by tool_use_id as that refusal, whatever Claude wrote",
@@ -7075,7 +7075,7 @@ export const MUTATIONS = [
   "id": "main-v0991-claude-permission-refusal-unrecorded",
   "name": "a Claude permission-prompt refusal is not recorded for its call",
   "file": "src/backend/ClaudeHeadlessBackend.ts",
-  "from": "        if (decision.behavior === 'deny') this.recordGateRefusal(args.tool_use_id, decision.reason, decision.userNote ? decision.message : undefined);\n",
+  "from": "        if (decision.behavior === 'deny') this.recordPermissionPromptRefusal(args.tool_use_id, toolName, decision.reason, decision.message);\n",
   "to": "",
   "testFile": "src/backend/__tests__/ClaudeHeadlessBackend.test.ts",
   "testName": "ClaudeHeadlessBackend fail-closed PreToolUse gate v0.9.91 host decisions joined to their Claude tool call joins a permission-prompt refusal by the tool_use_id argument and answers Claude with only its contract",
@@ -7275,8 +7275,8 @@ export const MUTATIONS = [
     id: "main-v0991-claude-integrations-unobserved",
     name: "a Claude managed MCP server's typed results are never joined to their calls",
     file: "src/backend/ClaudeHeadlessBackend.ts",
-    from: "      server.observeToolOutcomes((observation) => this.noteBridgeOutcome(observation));\n      await server.start();\n      this.integrationsBridgeServer = server;",
-    to: "      await server.start();\n      this.integrationsBridgeServer = server;",
+    from: "      this.noteBridgeOutcome(observation, endpoint);",
+    to: "      if (endpoint !== this.bridgeIds.integrations) this.noteBridgeOutcome(observation, endpoint);",
     testFile: "src/backend/__tests__/ClaudeHeadlessBackend.test.ts",
     testName: "ClaudeHeadlessBackend team bridge MCP wiring proxies managed integrations through the host Hub with the exact per-agent grant",
     proof: { kind: 'vitest' },
@@ -7305,8 +7305,8 @@ export const MUTATIONS = [
     id: "main-v0991-claude-removed-tool-capability",
     name: "a Claude permission-prompt refusal of a removed tool is always recorded as capability",
     file: "src/backend/ClaudeHeadlessBackend.ts",
-    from: "          this.recordGateRefusal(args.tool_use_id, denial.refusal);",
-    to: "          this.recordGateRefusal(args.tool_use_id, 'capability');",
+    from: "          this.recordPermissionPromptRefusal(args.tool_use_id, toolName, denial.refusal, denial.note);",
+    to: "          this.recordPermissionPromptRefusal(args.tool_use_id, toolName, 'capability', denial.note);",
     testFile: "src/backend/__tests__/ClaudeHeadlessBackend.test.ts",
     testName: "ClaudeHeadlessBackend fail-closed PreToolUse gate v0.9.91 host decisions joined to their Claude tool call names the real boundary when the permission prompt refuses a removed tool ('before grant')",
     proof: { kind: 'vitest' },
@@ -8995,7 +8995,7 @@ export const MUTATIONS = [
     id: "main-v0993-team-gate-not-asked",
     name: "a dispatch from an attempt the host ended runs",
     file: "src/backend/TeamTools.ts",
-    from: "    if (firstAction && this.firstAction && !this.firstAction.arrived(firstAction)) {",
+    from: "    if (firstAction && firstActionHooks && !firstActionHooks.arrived(firstAction)) {",
     to: "    if (false) {",
     testFile: "src/backend/__tests__/TeamTools.test.ts",
     testName: "TeamTools (PM coordinator) asks the first-action gate before a dispatch or a close runs, and tells it the answer",
@@ -9005,8 +9005,8 @@ export const MUTATIONS = [
     id: "main-v0993-team-refusal-reported-accepted",
     name: "a refused dispatch is reported to the first-action gate as accepted",
     file: "src/backend/TeamTools.ts",
-    from: "    if (firstAction) this.firstAction?.answered(firstAction, outcome.status === 'success');",
-    to: "    if (firstAction) this.firstAction?.answered(firstAction, true);",
+    from: "    if (firstAction && scope?.current() !== false) firstActionHooks?.answered(firstAction, outcome.status === 'success');",
+    to: "    if (firstAction && scope?.current() !== false) firstActionHooks?.answered(firstAction, true);",
     testFile: "src/backend/__tests__/TeamTools.test.ts",
     testName: "TeamTools (PM coordinator) asks the first-action gate before a dispatch or a close runs, and tells it the answer",
     proof: { kind: 'vitest' },
@@ -9105,8 +9105,8 @@ export const MUTATIONS = [
     id: "main-v0993-team-tools-launch-unnamed",
     name: "a coordinator's team tools ask the first-action gate without naming the launch they serve",
     file: "src/host/orchestration/OrchestrationHostAdapter.ts",
-    from: "        arrived: (tool) => this.runtime.firstActionCallArrived?.(config.id, caller.launchId, tool) ?? true,",
-    to: "        arrived: (tool) => this.runtime.firstActionCallArrived?.(config.id, '', tool) ?? true,",
+    from: "        arrived: (tool: FirstActionTeamTool) => this.runtime.firstActionCallArrived?.(config.id, caller.launchId, tool) ?? true,",
+    to: "        arrived: (tool: FirstActionTeamTool) => this.runtime.firstActionCallArrived?.(config.id, '', tool) ?? true,",
     testFile: "src/host/orchestration/__tests__/OrchestrationHostAdapter.test.ts",
     testName: "OrchestrationHostAdapter builds the coordinator's candidate snapshot from the roster as it is, and asks the first-action gate with the launch the tools serve",
     proof: { kind: 'vitest' },
@@ -10795,8 +10795,8 @@ export const MUTATIONS = [
     id: "main-v0994-review-reset-keeps-receipts",
     name: "receipts survive the reset that begins another attempt",
     file: "src/backend/ReviewEvidence.ts",
-    from: "  reset(): void {\n    this.workbooks.release(this);\n    this.reads.clear();\n    this.searches.clear();\n    this.binarySources.clear(); this.visuals.clear();\n  }",
-    to: "  reset(): void {\n    this.workbooks.release(this);\n    this.binarySources.clear(); this.visuals.clear();\n  }",
+    from: "  reset(): void {\n    this.workbooks.release(this);\n    this.reads.clear();\n    this.searches.clear();\n    this.readSequence = 0;\n    this.searchSequence = 0;\n    this.binarySources.clear(); this.visuals.clear();\n  }",
+    to: "  reset(): void {\n    this.workbooks.release(this);\n    this.readSequence = 0;\n    this.searchSequence = 0;\n    this.binarySources.clear(); this.visuals.clear();\n  }",
     testFile: "src/backend/__tests__/ReviewEvidence.test.ts",
     testName: "review receipts of one attempt starts numbering again on reset and keeps nothing issued before it",
     proof: { kind: 'vitest' },
@@ -15485,8 +15485,8 @@ export const MUTATIONS = [
     "id": "main-v09100-s3-native-claude-turn-signal",
     "name": "claude turn signal",
     "file": "src/backend/ClaudeHeadlessBackend.ts",
-    "from": "{ signal: this.turnBoundaryAbort?.signal, wait: decision => this.awaitHumanDecision(decision, () => 'deny' as const) });",
-    "to": "{ signal: undefined, wait: decision => this.awaitHumanDecision(decision, () => 'deny' as const) });",
+    "from": "{ signal, wait: decision => this.awaitHumanDecision(decision, () => 'deny' as const, signal) });",
+    "to": "{ signal: undefined, wait: decision => this.awaitHumanDecision(decision, () => 'deny' as const, signal) });",
     "testFile": "src/backend/__tests__/S3NativeControls.test.ts",
     "testName": "S3 actual native file-control boundaries claude cannot use a late security once answer after Stop",
     "proof": {
@@ -15653,7 +15653,7 @@ export const MUTATIONS = [
     "id": "main-v09100-s3-native-after-ask-turn",
     "name": "ordinary native Ask survives a stopped or replacement turn",
     "file": "src/backend/ClaudeHeadlessBackend.ts",
-    "from": "if (turn?.aborted || turn !== this.turnBoundaryAbort?.signal) return { allow: false, refusal: 'consent',",
+    "from": "if (turn?.aborted || signal?.aborted || turn !== this.turnBoundaryAbort?.signal) return { allow: false, refusal: 'consent',",
     "to": "if (false) return { allow: false, refusal: 'consent',",
     "testFile": "src/backend/__tests__/S3NativeControls.test.ts",
     "testName": "S3 actual native file-control boundaries an ordinary native command Ask cannot survive Stop, replacement, Plan or a live no-write restriction",
@@ -15905,8 +15905,8 @@ export const MUTATIONS = [
     "id": "main-v09100-s3-delta-notes-write-human-origin",
     "name": "write human origin",
     "file": "src/extension.ts",
-    "from": "// \"Approve all writes\" is a session grant: only a contemporaneous human decision may set it.\n  if (outcome.settledBy !== 'human') {",
-    "to": "// \"Approve all writes\" is a session grant: only a contemporaneous human decision may set it.\n  if (false) {",
+    "from": "// \"Approve all writes\" is a session grant: only a contemporaneous human decision may set it.\n  if (outcome.settledBy !== 'human' || req.signal?.aborted) {",
+    "to": "// \"Approve all writes\" is a session grant: only a contemporaneous human decision may set it.\n  if (req.signal?.aborted) {",
     "testFile": "src/host/__tests__/S3ApprovalWiring.test.ts",
     "testName": "actual S3 host approvals through the real broker the existing Write Ask preserves a human decline note without treating host expiry as human text",
     "proof": {
@@ -17539,8 +17539,8 @@ export const MUTATIONS = [
     "file": "src/host/orchestration/ResultDeliveryHost.ts",
     "from": "\n          || found.has(resultMailboxKey(coordinatorId, identity.ref))) continue;",
     "to": ") continue;",
-    "testFile": "src/host/orchestration/__tests__/ResultDeliveryHost.test.ts",
-    "testName": "T2b actual host consumer with real body files and PersistenceManager restores an undelivered body, delivers once, then never reoffers it on a second reload",
+    "testFile": "src/host/orchestration/__tests__/ResultDeliveryHost.capacity.test.ts",
+    "testName": "result store capacity through the real host (v0.9.105 S8: 16 slots) keeps a verified saved body out of missing-body recovery when live reservations fill the mailbox",
     "proof": {
       "kind": "vitest"
     }
@@ -17609,7 +17609,7 @@ export const MUTATIONS = [
     "id": "main-v09100-audit-preflight-no-request",
     "name": "the dispatch's shortfall ignores a grant of its own request and names the granted folder as still missing",
     "file": "src/host/orchestration/OrchestrationHostAdapter.ts",
-    "from": "        const resolved = this.resolveTaskWorkspaceAccess(config, scope, this.runtime.currentRequestId?.(dispatcherId));\n",
+    "from": "        const resolved = this.resolveTaskWorkspaceAccess(config, scope, this.dispatchRequestId(dispatcherId));\n",
     "to": "        const resolved = this.resolveTaskWorkspaceAccess(config, scope, undefined);\n",
     "testFile": "src/host/orchestration/__tests__/OrchestrationHostAdapter.fullAccessTaskScope.test.ts",
     "testName": "a task contract that names a path outside the workspace the dispatch preflight and the worker's delivery name the task's request",
@@ -17873,8 +17873,8 @@ export const MUTATIONS = [
     "id": "main-v09100-redesign-ride-prepare-race-stuck",
     "name": "a wake that lost its race during its save leaves the notice waiting",
     "file": "src/session/SessionManager.ts",
-    "from": "      finally { this.asyncDelegationWakeFlushes.delete(sessionId); }\n      if (lostWake()) {\n        this.resumeOwedContinuation(sessionId);\n        return;",
-    "to": "      finally { this.asyncDelegationWakeFlushes.delete(sessionId); }\n      if (lostWake()) {\n        return;",
+    "from": "      if (lostWake(batchOf(allResults))) {\n        this.resumeOwedContinuation(sessionId);\n        return;",
+    "to": "      if (lostWake(batchOf(allResults))) {\n        return;",
     "testFile": "src/session/__tests__/grantNotices.flows.test.ts",
     "testName": "a wake that cannot be counted on the wake goes away while its result is being saved: the notice still gets its turn",
     "proof": {
@@ -17969,8 +17969,8 @@ export const MUTATIONS = [
     "id": "main-v09103-wake-mixes-requests",
     "name": "one wake carries the ready events of two requests",
     "file": "src/session/SessionManager.ts",
-    "from": "      : allResults.filter((entry) => !entry.result.runId))\n      .filter((entry) => this.wakeRequestOf(entry) === wakeRequest);\n",
-    "to": "      : allResults.filter((entry) => !entry.result.runId));\n",
+    "from": "      return entries.filter(entry => (runId ? entry.result.runId === runId : !entry.result.runId)\n        && this.wakeRequestOf(entry) === request);",
+    "to": "      return entries.filter(entry => runId ? entry.result.runId === runId : !entry.result.runId);",
     "testFile": "src/session/__tests__/taskMessages.test.ts",
     "testName": "v0.9.103 a teammate's message bound to its task a message for request A and a result for request B, ready together, go to separate PM turns, each of its own request",
     "proof": {
@@ -19220,7 +19220,7 @@ export const MUTATIONS = [
     "from": " && standing.delivery !== 'delivered';",
     "to": ";",
     "testFile": "src/host/orchestration/__tests__/ResultDeliveryHost.test.ts",
-    "testName": "T2b actual host consumer with real body files and PersistenceManager a hand-over a reload cut short a reply right after a confirmed hand-over is complete, before the saves behind it have run",
+    "testName": "T2b actual host consumer with real body files and PersistenceManager a hand-over a reload cut short a reply after reload is complete when the ledger confirms delivery and the conversation receipt is gone",
     "proof": {
       "kind": "vitest"
     }
@@ -22922,6 +22922,60 @@ export const MUTATIONS = [
     }
   },
   {
+    "id": "main-v104-b37-wake-before-marker",
+    "name": "include pending marker bodies in a mixed automatic wake",
+    "file": "src/session/SessionManager.ts",
+    "from": "allResults = liveResults.filter(entry => !entry.prepare || entry.preparation?.ready === true);",
+    "to": "allResults = liveResults.filter(entry => !entry.prepare || entry.preparation?.ready !== false);",
+    "testFile": "src/session/__tests__/routing.test.ts",
+    "testName": "SessionManager <-> MessageBus routing offers only marked results in a mixed wake and re-offers a slow result once",
+    "proof": { "kind": "vitest" }
+  },
+  {
+    "id": "main-v104-b37-recovery-marker-identity",
+    "name": "treat another digest or revision's handoff marker as exact",
+    "file": "src/state/DelegationResultBodyStore.ts",
+    "from": "identity.ref.revision, identity.attemptId, identity.settledEventId, sourceDigest])));",
+    "to": "identity.attemptId, identity.settledEventId])));",
+    "testFile": "src/host/orchestration/__tests__/ResultDeliveryHost.test.ts",
+    "testName": "B3.7 automatic wake recovery checks marker identity on reload with a different digest",
+    "proof": { "kind": "vitest" }
+  },
+  {
+    "id": "main-v104-b37-ack-required",
+    "name": "clear receipt uncertainty without a matching acknowledgement",
+    "file": "src/host/orchestration/ResultDeliveryHost.ts",
+    "from": "this.port.ledger.resultRecovery(entry.coordinatorId, entry.ref.handle, 'delivery-unknown');",
+    "to": "this.port.ledger.resultRecovery(entry.coordinatorId, entry.ref.handle, undefined);",
+    "testFile": "src/host/orchestration/__tests__/ResultDeliveryHost.test.ts",
+    "testName": "B3.7 automatic wake recovery reconciles a retained result wrong acknowledgement",
+    "proof": { "kind": "vitest" }
+  },
+  {
+    "id": "main-v104-a2-live-delivery-clear-skipped",
+    "name": "leave the provisional delivery uncertainty after exact acknowledgement",
+    "file": "src/host/orchestration/ResultDeliveryHost.ts",
+    "from": "if (this.port.ledger.inspectTaskStatus(coordinatorId, [handle])[0]?.result?.recovery === 'delivery-unknown') {",
+    "to": "if (this.port.ledger.inspectTaskStatus(coordinatorId, [handle])[0]?.result?.recovery === 'body-unavailable') {",
+    "testFile": "src/host/orchestration/__tests__/ResultDeliveryHost.test.ts",
+    "testName": "T2b actual host consumer with real body files and PersistenceManager a hand-over a reload cut short a reply right after a confirmed hand-over is complete, before the saves behind it have run",
+    "proof": {
+      "kind": "vitest"
+    }
+  },
+  {
+    "id": "main-v104-a2-acknowledged-marker-held",
+    "name": "apply the Stop hold to the acknowledged delivery marker",
+    "file": "src/host/orchestration/ResultDeliveryHost.ts",
+    "from": "      if (!entry?.body || !this.currentForRecord(identity)) return;",
+    "to": "      if (!entry?.body || !this.current(identity) || !this.currentForRecord(identity)) return;",
+    "testFile": "src/host/orchestration/__tests__/ResultDeliveryHost.test.ts",
+    "testName": "T2b actual host consumer with real body files and PersistenceManager the acknowledged delivery journal records the exact handoff across Stop without offering it again",
+    "proof": {
+      "kind": "vitest"
+    }
+  },
+  {
     "id": "main-v09102-act-stop-hold-unwired",
     "name": "the session manager is never told Stop holds the PM, so the strip neither says Stopped nor keeps the result owed",
     "file": "src/extension.ts",
@@ -23801,8 +23855,8 @@ export const MUTATIONS = [
     "id": "main-v09102-uncertain-beside-delivered",
     "name": "an uncertain hand-over is said without a contradictory certainty",
     "file": "src/session/PmLiveStrip.ts",
-    "from": "  else if (result?.delivery === 'delivered') {",
-    "to": "  if (result?.delivery === 'delivered') {",
+    "from": "  if (cause === 'receipt') return 'The PM’s receipt is unconfirmed.';",
+    "to": "  if (cause === 'receipt' && task.result?.delivery !== 'delivered') return 'The PM’s receipt is unconfirmed.';",
     "testFile": "src/session/__tests__/PmLiveStrip.obligations.test.ts",
     "testName": "the reminder says what is known, from its facts only (design §5, D3) a stored \"delivered\" beside a hand-over UnodeAi cannot confirm says only the uncertain fact",
     "proof": {
@@ -23871,10 +23925,10 @@ export const MUTATIONS = [
   },
   {
     "id": "main-v09102-interrupted-closed-run-shown",
-    "name": "an interrupted task of a closed request is not a reminder",
+    "name": "keep an interrupted task visible after its request closes",
     "file": "src/session/PmLiveStrip.ts",
-    "from": "  if (interruptedTask(task)) return endedForGood(task) || !facts.runOpen ? undefined : reminder('interrupted');",
-    "to": "  if (interruptedTask(task)) return endedForGood(task) ? undefined : reminder('interrupted');",
+    "from": "  if (interruptedTask(task)) return endedForGood(task) ? undefined : reminder('interrupted');",
+    "to": "  if (interruptedTask(task)) return endedForGood(task) || !facts.runOpen ? undefined : reminder('interrupted');",
     "testFile": "src/session/__tests__/PmLiveStrip.obligations.test.ts",
     "testName": "every reachable class is live status, one obligation with its valid action, or nothing (design §3, §9.1) interrupted, its request closed",
     "proof": {
@@ -23931,12 +23985,12 @@ export const MUTATIONS = [
   },
   {
     "id": "main-v09102-overflow-unbounded",
-    "name": "two reminders are named, the rest counted on one line",
+    "name": "only two informational updates are shown before the overflow",
     "file": "src/session/PmLiveStrip.ts",
-    "from": "  const lines: PmLiveLine[] = ordered.slice(0, MAX_REMINDERS).map((entry): PmLiveLine => {",
-    "to": "  const lines: PmLiveLine[] = ordered.map((entry): PmLiveLine => {",
+    "from": "  const lines: PmLiveLine[] = updates.slice(0, MAX_UPDATES).map(entry => ({",
+    "to": "  const lines: PmLiveLine[] = updates.map(entry => ({",
     "testFile": "src/session/__tests__/PmLiveStrip.obligations.test.ts",
-    "testName": "more than two open reminders: two named, then one line with Show all and Ask the PM about all (design §8) names the two newest, counts the rest, and lists each with its own message",
+    "testName": "exchange items, the waiting teammate and the silent line, slice 3 part B the overflow keeps updates after reminders, without a prompt, and asks the PM only about the reminders",
     "proof": {
       "kind": "vitest"
     }
@@ -24137,7 +24191,7 @@ export const MUTATIONS = [
     "id": "main-v09102-f1b-reply-hides-decision",
     "name": "a reply does not decide a result: its decision stays owed",
     "file": "src/session/PmLiveStrip.ts",
-    "from": "      else if (decisionOwed(task) && (facts.held || !inTurn)) undecided.push(task);\n",
+    "from": "      else if (decisionOwed(task)) undecided.push(task);\n",
     "to": "",
     "testFile": "src/backend/__tests__/PmStripObligations.flows.test.ts",
     "testName": "the decision owed and the report owed are separate: neither closes the other F1b: a result the PM replied about without a decision keeps its decision owed until the PM records one, also after a reload",
@@ -24147,12 +24201,12 @@ export const MUTATIONS = [
   },
   {
     "id": "main-v09102-f1b-reminder-during-turn",
-    "name": "a decision owed is not a reminder while the PM is in a turn that may record it",
+    "name": "keep the compact decision reminder while the PM is in a turn",
     "file": "src/session/PmLiveStrip.ts",
-    "from": "      else if (decisionOwed(task) && (facts.held || !inTurn)) undecided.push(task);",
-    "to": "      else if (decisionOwed(task)) undecided.push(task);",
+    "from": "      else if (decisionOwed(task)) undecided.push(task);",
+    "to": "      else if (decisionOwed(task) && (facts.held || !inTurn)) undecided.push(task);",
     "testFile": "src/session/__tests__/PmLiveStrip.obligations.test.ts",
-    "testName": "the decision owed and the report owed close only by their own facts (design §3 A, B) F1b: a result the PM replied about without a decision keeps its decision owed: a reminder, not while the PM is in a turn",
+    "testName": "the decision owed and the report owed close only by their own facts (design §3 A, B) F1b: a result the PM replied about without a decision keeps its decision owed: a reminder while the PM is idle or in a turn",
     "proof": {
       "kind": "vitest"
     }
@@ -24164,7 +24218,7 @@ export const MUTATIONS = [
     "from": "  return (result.state === 'ready' || result.state === 'awaiting-decision' || result.state === 'failed') && result.blocksComplete;",
     "to": "  return true;",
     "testFile": "src/session/__tests__/PmLiveStrip.obligations.test.ts",
-    "testName": "the decision owed and the report owed close only by their own facts (design §3 A, B) F1b: a result the PM replied about without a decision keeps its decision owed: a reminder, not while the PM is in a turn",
+    "testName": "the decision owed and the report owed close only by their own facts (design §3 A, B) F1b: a result the PM replied about without a decision keeps its decision owed: a reminder while the PM is idle or in a turn",
     "proof": {
       "kind": "vitest"
     }
@@ -30347,6 +30401,118 @@ export const MUTATIONS = [
     "testFile": "src/connections/__tests__/CustomGatewayKeyRevisions.test.ts",
     "testName": "keeps a pin when the endpoint, API kind, or other profile authority differs",
     "proof": { "kind": "vitest" }
+  },
+  {
+    "id": "main-v104-b42-diagnostic-attempt-identity",
+    "name": "Attribute a sandbox failure to a different command in the same turn",
+    "file": "src/backend/CodexSandboxDiagnostic.ts",
+    "from": "    && request.turnRun === failure.turnRun && request.command === failure.command && request.cwd === failure.cwd;",
+    "to": "    && request.turnRun === failure.turnRun && request.cwd === failure.cwd;",
+    "testFile": "src/backend/__tests__/CodexBackend.test.ts",
+    "testName": "Codex sandbox crossings: sandbox first, then the person (v0.9.102) attributes sandbox evidence only to the exact command in the running attempt",
+    "proof": { "kind": "vitest" }
+  },
+  {
+    "id": "main-v104-b34-admitted-replacement-join",
+    "name": "Treat an unadmitted replacement as closing an interrupted task",
+    "file": "src/observability/RunLedger.ts",
+    "from": "          if (replacement?.resultReservation && !replacement.pmPending) decision.replacementAdmitted = true;",
+    "to": "          if (replacement) decision.replacementAdmitted = true;",
+    "testFile": "src/backend/__tests__/PmStripObligations.flows.test.ts",
+    "testName": "interrupted work: abandoned or a real replacement closes it B3.4 joins a superseded interruption only to an admitted replacement of this PM",
+    "proof": { "kind": "vitest" }
+  },
+  {
+    "id": "main-v104-b34-one-group-projection",
+    "name": "Project a separate reminder group for each task",
+    "file": "src/session/PmLiveStrip.ts",
+    "from": "  if (grouped.length) lines.push(reminderGroup(grouped));",
+    "to": "  for (const item of grouped) lines.push(reminderGroup([item]));",
+    "testFile": "src/session/__tests__/PmLiveStrip.obligations.test.ts",
+    "testName": "B3.4 compact PM reminders projects exactly one group of three interrupted tasks while the PM is idle or busy",
+    "proof": { "kind": "vitest" }
+  },
+  {
+    "id": "main-v104-b45-proven-summary",
+    "name": "Describe an opaque Codex command as a proven local read",
+    "file": "src/host/CodexApprovalPresentation.ts",
+    "from": "    summary: evidence?.localMetadataRead === true\n      ? 'Reads file information in this folder.'",
+    "to": "    summary: evidence !== undefined\n      ? 'Reads file information in this folder.'",
+    "testFile": "src/views/__tests__/approvals.test.ts",
+    "testName": "describes a proven local read and falls back when the same request lacks that proof",
+    "proof": { "kind": "vitest" }
+  },
+  {
+    "id": "main-v104-b53-extracted-read-credit",
+    "name": "Treat binary extraction as exact file text",
+    "file": "src/backend/WorkspaceTools.ts",
+    "from": "    const exactFileText = !sniffed.binary;",
+    "to": "    const exactFileText = true;",
+    "testFile": "src/backend/__tests__/readFileLongLineContinuation.test.ts",
+    "testName": "read_file binary extraction guidance keeps binary-derived pages and whole extractions out of exact file delivery credit",
+    "proof": {
+      "kind": "vitest"
+    }
+  },
+  {
+    "id": "main-v104-b53-workbook-route",
+    "name": "Omit workbook guidance for XLSX files",
+    "file": "src/backend/WorkspaceTools.ts",
+    "from": "        const workbookHint = sniffed.label === 'ZIP archive' && path.extname(p).toLowerCase() === '.xlsx'",
+    "to": "        const workbookHint = sniffed.label === 'ZIP archive' && path.extname(p).toLowerCase() === '.zip'",
+    "testFile": "src/backend/__tests__/readFileLongLineContinuation.test.ts",
+    "testName": "read_file binary extraction guidance directs an XLSX to the workbook reader without decoding cells as text",
+    "proof": {
+      "kind": "vitest"
+    }
+  },
+  {
+    "id": "main-v104-b54-complete-claim",
+    "name": "Show delivery disagreement for a partial review claim",
+    "file": "src/observability/DelegationEvidencePresentation.ts",
+    "from": "  if (!requiredDocuments || claim !== 'complete'\n    || (delivery && delivery.delivered === delivery.required)) return undefined;",
+    "to": "  if (!requiredDocuments || !claim\n    || (delivery && delivery.delivered === delivery.required)) return undefined;",
+    "testFile": "src/observability/__tests__/DelegationEvidencePresentation.test.ts",
+    "testName": "delegation evidence presentation joins a complete Word review claim only to the delivery evidence of the settled result",
+    "proof": {
+      "kind": "vitest"
+    }
+  },
+  {
+    "id": "main-v104-b54-required-input-version",
+    "name": "Credit delivered text from a different input version",
+    "file": "src/backend/TaskContract.ts",
+    "from": "      const matching = input.versions.find(version => version.version === digest);",
+    "to": "      const matching = input.versions.at(-1);",
+    "testFile": "src/backend/__tests__/OfficeReadDelivery.test.ts",
+    "testName": "task document read delivery counts only the delivered version of a required review input",
+    "proof": {
+      "kind": "vitest"
+    }
+  },
+  {
+    "id": "main-v104-b55-staged-word-view-choice",
+    "name": "Delegate a Word view without the person's attachment choice",
+    "file": "src/backend/TaskContract.ts",
+    "from": "      if (input.wordViews?.some(view => !candidateAgent.attachmentWordViews?.[input.assetId]?.includes(view))) {",
+    "to": "      if (false) {",
+    "testFile": "src/backend/__tests__/TaskContractSnapshotScope.test.ts",
+    "testName": "requires the staged attachment choice and materializes only the selected Word views",
+    "proof": {
+      "kind": "vitest"
+    }
+  },
+  {
+    "id": "main-v104-b55-exact-rendered-word-view",
+    "name": "Credit a different rendering under the derived Word input ID",
+    "file": "src/backend/TaskContract.ts",
+    "from": "      const digest = snapshot ? snapshot.version",
+    "to": "      const digest = snapshot ? input.versions.at(-1)?.version",
+    "testFile": "src/backend/__tests__/OfficeReadDelivery.test.ts",
+    "testName": "credits only the exact derived Word view and digest after delivery",
+    "proof": {
+      "kind": "vitest"
+    }
   }
 ];
 

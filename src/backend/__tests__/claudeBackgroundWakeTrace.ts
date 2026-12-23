@@ -69,6 +69,7 @@ export function probeCli(sessionId = 'probe-session-1') {
     /** The CLI's tool result for a call (for a refused call, the denial it was given). */
     toolResult: (toolUseId: string, content: string, isError = false) => ({
       type: 'user', message: { role: 'user', content: [{ tool_use_id: toolUseId, type: 'tool_result', content, is_error: isError }] },
+      ...(isError ? { tool_result_meta: [{ id: toolUseId, permission_decision: { decision: 'reject', source: 'hook', reason_type: 'hook' } }] } : {}),
       parent_tool_use_id: null, session_id: sessionId, uuid: uuid('tr'), timestamp: '2026-11-14T23:29:34.560Z',
     }),
     thinking: () => ({

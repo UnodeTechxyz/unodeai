@@ -35,6 +35,9 @@ import { MessageBus } from '../bus/MessageBus';
 import type { Message } from '../types';
 import { OpenAICompatBackend } from '../backend/OpenAICompatBackend';
 import { TaskInputResolver } from '../backend/TaskContract';
+import { ResultDeliveryHost, recoveredResultDelivery, resultDeliveryMarkerMatches } from '../host/orchestration/ResultDeliveryHost';
+import { workspaceRootIdentity } from '../state/WorkspaceRootIdentity';
+import { DelegationResultBodyStore } from '../state/DelegationResultBodyStore';
 
 import {
   endFakeTimers, flush, memento, scripts, requests, textOf, latestUser, lastToolResult, chatScreen, base, workspace, sibling, elsewhere, context, agent, reloadedStrip, readReloadedStrip, storedDelegations, storedDelegationIn, replies, installActivatedExtension, type ModelRequest, type ModelAnswer, untilCurrent, pumpWhile, wallDeadline, beforeDeadline,
@@ -46,6 +49,12 @@ let screen: ReturnType<typeof chatScreen>;
 let chatProvider: any;
 installActivatedExtension(host, (ready) => { chatProvider = ready.chatProvider; screen = ready.screen; });
 
+const reportContract = (file: string) => ({
+  version: 2, objective: `Write ${file}.`, expected_deliverable: file,
+  effects: { read_files: [], expected_file_effect: 'create' }, inputs: [],
+  outputs: [{ output_id: 'report', path: path.join(workspace, file), kind: 'file', required: true }],
+  constraints: [], dependencies: [], required_capabilities: { version: 1, capabilities: ['write'] },
+  execution_strategy: 'delegate-required' });
 
 describe('v0.9.102 the extension through activate(): a PM and its teammate on scripted models', () => {
   it('a message to the PM, typed and sent in the chat, reaches its model and its reply is kept in the PM\'s chat', async () => {
@@ -97,13 +106,6 @@ describe('v0.9.102 the extension through activate(): a PM and its teammate on sc
     expect(screen.strip()).toEqual([]);
     expect(screen.footers().join(' ')).not.toMatch(/PM status/);
   });
-
-  const reportContract = (file: string) => ({
-    version: 2, objective: `Write ${file}.`, expected_deliverable: file,
-    effects: { read_files: [], expected_file_effect: 'create' }, inputs: [],
-    outputs: [{ output_id: 'report', path: path.join(workspace, file), kind: 'file', required: true }],
-    constraints: [], dependencies: [], required_capabilities: { version: 1, capabilities: ['write'] },
-    execution_strategy: 'delegate-required' });
 
   it('Cancel on the PM strip stops the selected task without sending the draft or waking the PM', async () => {
     let release!: () => void;
@@ -168,6 +170,23 @@ describe('v0.9.102 the extension through activate(): a PM and its teammate on sc
   });
 
   it('Stop before the PM reports a result: the result is owed, with Continue, until the PM, continued, reports it', async () => {
+    const requestStart = requests.length;
+    let releaseSave!: () => void;
+    const saveGate = new Promise<void>((resolve) => { releaseSave = resolve; });
+    const retainedSave = Promise.withResolvers<void>();
+    let attemptedEntry: Parameters<PersistenceManager['saveResultMailboxEntry']>[0] | undefined;
+    const save = PersistenceManager.prototype.saveResultMailboxEntry;
+    const slowSave = vi.spyOn(PersistenceManager.prototype, 'saveResultMailboxEntry').mockImplementation(async function (this: PersistenceManager, ...args) {
+      if (args[0].body && args[0].delivery === 'pending' && !args[0].deliveryAttempted) {
+        attemptedEntry = args[0];
+        const retained = await save.apply(this, args);
+        retainedSave.resolve();
+        await saveGate;
+        return retained;
+      }
+      return save.apply(this, args);
+    });
+    const saveMessages = vi.spyOn(PersistenceManager.prototype, 'saveMessages');
     let pmInTurn!: () => void;
     const pmWaiting = new Promise<void>((resolve) => { pmInTurn = resolve; });
     scripts.set('pm-model', (request) => {
@@ -180,37 +199,110 @@ describe('v0.9.102 the extension through activate(): a PM and its teammate on sc
     });
     scripts.set('dev-model', (request) => (lastToolResult(request) ? { text: 'Saved report.txt.' }
       : { calls: [{ name: 'write_file', args: { path: 'report.txt', content: 'The report.' } }] }));
-    await screen.select('pm');
-    await screen.send('Please write the report.');
-    // Bounded below the file's 60 s budget, so a stall names its step (the v0.9.102 release chain timed out here on
-    // Node 22 under the whole suite, twice, and never alone).
-    let wakeTimer: ReturnType<typeof setTimeout> | undefined;
-    await Promise.race([pmWaiting, new Promise<never>((_, reject) => {
-      wakeTimer = setTimeout(() => reject(new Error(
-        `the PM never received Dev's result within 45 s: report.txt ${fs.existsSync(path.join(workspace, 'report.txt')) ? 'was' : 'was not'} written; `
-        + `${requests.length} model requests so far`)), 45_000);
-    })]).finally(() => clearTimeout(wakeTimer));
-    expect(fs.readFileSync(path.join(workspace, 'report.txt'), 'utf8')).toBe('The report.');
-    await screen.stop();
-    const owed = 'Dev finished, but the PM has not reported on it. Continue Ask the PM Cancel';
-    await pumpWhile(() => !screen.strip().includes(owed), screen.pump);
-    expect(screen.strip()).toEqual([
-      'Stopped. The PM does not continue until you send a message.', owed,
-    ]);
-    expect(replies('pm')).not.toContain('The report is in report.txt.');
+    try {
+      await screen.select('pm');
+      await screen.send('Please write the report.');
+      // Bounded below the file's 60 s budget, so a stall names its step (the v0.9.102 release chain timed out here on
+      // Node 22 under the whole suite, twice, and never alone).
+      let wakeTimer: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([pmWaiting, new Promise<never>((_, reject) => {
+        wakeTimer = setTimeout(() => reject(new Error(
+          `the PM never received Dev's result within 45 s: report.txt ${fs.existsSync(path.join(workspace, 'report.txt')) ? 'was' : 'was not'} written; `
+          + `${requests.length} model requests so far`)), 45_000);
+      })]).finally(() => clearTimeout(wakeTimer));
+      expect(fs.readFileSync(path.join(workspace, 'report.txt'), 'utf8')).toBe('The report.');
+      const attempt = attemptedEntry;
+      if (!attempt?.body) throw new Error('The report result did not reach the gated attempt save');
+      const { sourceDigest } = attempt.body;
+      const pmWakes = () => requests.slice(requestStart).filter((request) => request.model === 'pm-model'
+        && latestUser(request).includes('Async delegation result')).length;
+      expect(pmWakes()).toBe(1);
+      await retainedSave.promise;
+      // Crash cut: admission happened, but only the retained mailbox row and the settled task
+      // made it to this snapshot. Neither the delivery acknowledgement nor its ledger update survived.
+      const crashState = memento();
+      for (const key of context.workspaceState.keys()) await crashState.update(key, context.workspaceState.get(key));
+      const crashContext = { ...context, workspaceState: crashState };
+      const crashPersistence = new PersistenceManager(crashContext as never, undefined, () => workspace, undefined, undefined,
+        new RootScopedWorkspaceState(crashState as never, workspace));
+      expect(crashPersistence.loadResultMailboxIndex()).toContain(resultMailboxKey('pm', attempt.ref));
+      expect(crashPersistence.loadMessages().some(message => resultDeliveryMarkerMatches(message, attempt, sourceDigest))).toBe(false);
+      const { ledger: cutLedger } = await readReloadedStrip();
+      const runs = cutLedger.snapshot();
+      const settled = runs.flatMap(run => run.delegations).find(task => task.handle === attempt.ref.handle)!;
+      settled.delivery = { state: 'pending' };
+      delete settled.resultRecovery;
+      for (const result of settled.resultHistory ?? []) { result.delivery = 'pending'; delete result.deliveredVia; }
+      const crashLedger = new RunLedger(runs, { host: { hostInstanceId: 'reloaded-host', epoch: 'b37-cut' } });
+      const crashNotice = vi.fn();
+      const crashHost = new ResultDeliveryHost({
+        persistence: crashPersistence, ledger: crashLedger, storageUri: context.storageUri,
+        workspaceId: workspaceRootIdentity(workspace), assertCurrent: () => {}, owns: () => true,
+        archive: () => { throw new Error('Retained snapshot already has an archive'); },
+        deliveryReceipt: (identity, digest) => recoveredResultDelivery(crashPersistence.loadMessages(), identity, digest),
+        recordDelivery: async () => {}, saveLedger: async () => {}, saveArchive: async () => {}, notice: crashNotice,
+      });
+      try {
+        await crashHost.open();
+        await crashHost.drain();
+        expect(crashHost.recover('pm').map(result => result.handle)).not.toContain(attempt.ref.handle);
+        expect(crashLedger.inspectTaskStatus('pm', [attempt.ref.handle])[0]?.result?.recovery).toBe('delivery-unknown');
+        expect(crashNotice).toHaveBeenCalledWith('pm', 'handoff-unconfirmed');
+        expect(crashHost.hasSavedReminderResult('pm', attempt.ref)).toBe(true);
+        expect(await crashHost.readSavedReminderResult('pm', attempt.ref)).toBe(attempt.body.text);
+        expect(await crashHost.readSavedReminderResult('dev', attempt.ref)).toBeUndefined();
+        expect(await crashHost.readSavedReminderResult('pm', { ...attempt.ref, revision: attempt.ref.revision + 1 })).toBeUndefined();
+        const tasks = crashLedger.inspectTaskStatusWhere('pm', pmLiveRelevant(''));
+        expect(pmLiveStrip({ tasks, held: false, repliedAt: '', queued: new Set(), starting: 0, waitingForAccess: [],
+          savedReminderResult: ref => crashHost.hasSavedReminderResult('pm', ref),
+        })?.lines).toContainEqual(expect.objectContaining({ kind: 'reminder-group', items: [
+          expect.objectContaining({ savedResult: attempt.ref, detail: 'The PM’s receipt is unconfirmed. Open the saved result or ask the PM to check it.' }),
+        ] }));
+      } finally { crashHost.close(); }
+      const beforeStop = requests.length;
+      await screen.stop();
+      const owed = 'Dev finished, but the PM has not reported on it. Continue Ask the PM Cancel';
+      await pumpWhile(() => !screen.strip().includes(owed), screen.pump, { detail: () => JSON.stringify(screen.strip()) });
+      expect(screen.strip()).toEqual([
+        'Stopped. The PM does not continue until you send a message.', owed,
+      ]);
+      expect(replies('pm')).not.toContain('The report is in report.txt.');
 
-    // Continue fills the box and sends nothing; the person sends it, the PM reports, and nothing is owed any more.
-    const before = requests.length;
-    expect(await screen.continueFromStrip()).toBe('Please review the finished results and report to me.');
-    await screen.pump();
-    expect(requests.length).toBe(before);
-    await screen.sendBox();
-    await pumpWhile(() => (screen.strip().length || !replies('pm').includes('The report is in report.txt.')), screen.pump);
-    expect(replies('pm')).toContain('The report is in report.txt.');
-    expect(screen.strip()).toEqual([]);
-    // The PM's final reply is kept where activation keeps it: this window's workspace state.
-    const kept = new RootScopedWorkspaceState(context.workspaceState as never, workspace).get<Record<string, string>>('unode.pmRepliedAt')!;
-    expect(Date.now() - Date.parse(kept.pm)).toBeLessThan(60_000);
+      releaseSave();
+      const markerSaveIndex = () => saveMessages.mock.calls.findIndex(([messages]) => messages.some((message) =>
+        resultDeliveryMarkerMatches(message, attempt, sourceDigest)));
+      await pumpWhile(() => markerSaveIndex() < 0, screen.pump);
+      await saveMessages.mock.results[markerSaveIndex()].value;
+      const restored = await reloadedStrip((lines) => lines.includes('Dev finished, but the PM has not reported on it.'));
+      expect(restored.lines).toEqual(['Dev finished, but the PM has not reported on it.']);
+      const state = new RootScopedWorkspaceState(context.workspaceState as never, workspace);
+      const priorReply = state.get<Record<string, string>>('unode.pmRepliedAt')?.pm;
+      const deliveredAt = restored.ledger.inspectTaskStatus('pm', [attempt.ref.handle])[0]?.delivery?.observedAt;
+      expect(Date.parse(priorReply ?? '')).toBeLessThanOrEqual(Date.parse(deliveredAt ?? ''));
+      await screen.pump();
+      await pumpWhile(() => !screen.strip().includes(owed), screen.pump);
+      expect(screen.strip()).toEqual(['Stopped. The PM does not continue until you send a message.', owed]);
+
+      // Continue fills the box and sends nothing; the person sends it, the PM reports, and nothing is owed any more.
+      const before = requests.length;
+      expect(await screen.continueFromStrip()).toBe('Please review the finished results and report to me.');
+      await screen.pump();
+      expect(requests.length).toBe(before);
+      expect(requests.length).toBe(beforeStop);
+      expect(pmWakes()).toBe(1);
+      await screen.sendBox();
+      await pumpWhile(() => (screen.strip().length || !replies('pm').includes('The report is in report.txt.')), screen.pump);
+      expect(replies('pm')).toContain('The report is in report.txt.');
+      expect(screen.strip()).toEqual([]);
+      expect(pmWakes()).toBe(1);
+      // The PM's final reply is kept where activation keeps it: this window's workspace state.
+      const kept = state.get<Record<string, string>>('unode.pmRepliedAt')!;
+      expect(Date.now() - Date.parse(kept.pm)).toBeLessThan(60_000);
+    } finally {
+      releaseSave();
+      slowSave.mockRestore();
+      saveMessages.mockRestore();
+    }
   });
 
   /*
@@ -292,7 +384,7 @@ describe('v0.9.102 the extension through activate(): a PM and its teammate on sc
     await screen.send('Please review the contract again.');
     // While Dev works, the run-ownership tick merges the stored older record; the strip then shows it (before v0.9.102's
     // field corrections, it said Dev might still be running).
-    const older$ = (line: string) => line.startsWith(`Reminder: Dev's task "Review the older contract."`) || line.includes('cannot confirm whether');
+    const older$ = (line: string) => line.includes('needs the PM’s attention.');
     const deadline = Date.now() + 40_000;
     while (Date.now() < deadline && !screen.strip().some(older$)) await screen.pump();
     expect(screen.strip().some(older$), JSON.stringify(screen.strip())).toBe(true);
@@ -301,12 +393,13 @@ describe('v0.9.102 the extension through activate(): a PM and its teammate on sc
     expect(replies('pm')).toContain('The revised review is delivered.');
     expect(fs.readFileSync(path.join(workspace, 'review.txt'), 'utf8')).toBe('The review.');
     await pumpWhile(() => screen.strip().some((line) => line.startsWith('Running:')), screen.pump);
+    await screen.pressOnStrip('Show details');
     const strip = screen.strip();
     // No line says the older, ended task may still be running. v0.9.102 (the Owner, 2026-11-13: every leftover item can be
     // resolved): its line names the task, says what is known, and what clears it, with the button that starts it.
     expect(strip.join(' '), JSON.stringify(strip)).not.toMatch(/still running|Running:/);
     expect(strip).toContainEqual(expect.stringMatching(
-      /^Reminder: Dev's task "Review the older contract\." \(finished \d{4}-\d\d-\d\d \d\d:\d\d\): its saved result text is not available in this window, and it has not been handed to the PM yet\. To clear this, press Ask the PM, then Send: the PM inspects it and records what to do with it\. Ask the PM Cancel$/));
+      /Dev's task "Review the older contract\."\. finished \d{4}-\d\d-\d\d \d\d:\d\d: its saved result text is not available in this window, and UnodeAi has no recorded handoff Ask the PM Cancel Dismiss/));
 
     // Ask the PM fills the box and sends nothing; the person sends it; the PM records the decision the tool accepts.
     let disposition = '';
@@ -319,13 +412,13 @@ describe('v0.9.102 the extension through activate(): a PM and its teammate on sc
     });
     const before = requests.length;
     const asked = await screen.pressOnStrip('Ask the PM');
-    expect(asked).toMatch(/^Please look at Dev's task "Review the older contract\." \(handle older-review, finished [^)]+\): its saved result text is not available in this window, and it has not been handed to the PM yet\. Inspect it with inspect_task_status\. .*record rejected or deferred with your reason\.$/);
+    expect(asked).toMatch(/^Dev's task "Review the older contract\." \(handle older-review, finished [^)]+\): its saved result text is not available in this window, and UnodeAi has no recorded handoff\. Inspect it with inspect_task_status\. .*record rejected or deferred with your reason\.$/);
     await screen.pump();
     expect(requests.length).toBe(before);
     await screen.sendBox();
     await pumpWhile(() => !replies('pm').includes('The older review is closed.'), screen.pump);
     expect(disposition).toContain('Recorded coordinator rejection for older-review');
-    await pumpWhile(() => screen.strip().some((line) => line.startsWith('Reminder:')), screen.pump);
+    await pumpWhile(() => screen.strip().some(older$), screen.pump);
     expect(screen.strip()).toEqual([]);
     // After a reload of this window it stays closed, and its request no longer waits on it.
     const reloaded = await reloadedStrip();
@@ -798,6 +891,104 @@ describe('v0.9.103 F1 the extension through activate(): a restart of the PM inte
     return handle;
   }
 
+  it('B3.4: expands one interruption group, dismisses one row and drafts the remaining exact handles without sending', async () => {
+    const handles: string[] = [];
+    for (const n of [1, 2, 3]) {
+      const handle = await restartedWhileDevRuns(`group-report-${n}.txt`, `Write group report ${n}.`, `Dev started group report ${n}.`);
+      await storedDelegationIn(handle, 'interrupted');
+      handles.push(handle);
+    }
+    await screen.pump();
+    const page = () => screen.page();
+    const descendants = (node: any): any[] => (node?.children ?? []).flatMap((child: any) => [child, ...descendants(child)]);
+    const group = () => descendants(page().elements.get('pmLiveLines')).find(node => node.dataset.kind === 'reminder-group');
+    const buttons = (label: string) => descendants(group()).filter(node => node.type === 'button' && node.textContent === label);
+    const click = async (button: any) => { expect(button).toBeDefined(); page().dispatchElementEvent(button, 'click'); await screen.pump(); };
+    const grouped = await untilCurrent(() => screen.strip(), lines => lines.some(line => line.startsWith('3 tasks were interrupted.')), screen.pump);
+    expect(grouped.filter(line => line.includes('tasks were interrupted'))).toHaveLength(1);
+    expect(buttons('Ask the PM')).toHaveLength(0);
+    await click(buttons('Show details')[0]);
+    expect(buttons('Ask the PM')).toHaveLength(3);
+    await click(buttons('Dismiss')[0]);
+    expect(buttons('Ask the PM')).toHaveLength(2);
+    const before = requests.length;
+    await click(buttons('Ask the PM about all')[0]);
+    const draft = page().elements.get('input')!.value;
+    expect(handles.filter(handle => draft.includes(`handle ${handle})`) || draft.includes(`handle ${handle},`))).toHaveLength(2);
+    expect(requests).toHaveLength(before);
+    expect((await storedDelegations()).filter(row => handles.includes(row.handle)).every(row => row.state === 'interrupted'
+      && row.dispositions.length === 0)).toBe(true);
+
+    scripts.set('pm-model', request => lastToolResult(request) ? { text: 'The group tasks are closed.' } : {
+      calls: handles.map(handle => ({ name: 'record_task_disposition', args: { handle, disposition: 'abandoned', reason: 'Fixture closed.' } })),
+    });
+    await screen.sendBox();
+    await pumpWhile(() => !replies('pm').includes('The group tasks are closed.'), screen.pump);
+    await pumpWhile(() => !!group(), screen.pump);
+    expect(group()).toBeUndefined();
+  });
+
+  it('keeps a worker’s recorded write when the turn ends without a reply', async () => {
+    const file = 'interrupted-work.txt';
+    let handle = '';
+    scripts.set('pm-model', request => {
+      const tool = lastToolResult(request);
+      if (tool) {
+        handle = /Handle: ([^\s.]+)/.exec(tool)?.[1] ?? handle;
+        return { text: 'Dev started the interrupted-work fixture.' };
+      }
+      return { calls: [{ name: 'dispatch_task', args: { agent: 'dev', instruction: 'Write the fixture.', contract: f1Contract(file) } }] };
+    });
+    scripts.set('dev-model', () => {
+      // The fixture returns HTTP 400 to the request following the write.
+      scripts.delete('dev-model');
+      return { calls: [{ name: 'write_file', args: { path: file, content: 'Keep the draft.' } }] };
+    });
+    await screen.select('pm');
+    await screen.send('Start the interrupted-work fixture.');
+    await pumpWhile(() => !replies('pm').includes('Dev started the interrupted-work fixture.'), screen.pump);
+    expect(handle).toBeTruthy();
+    await vi.waitFor(async () => {
+      const { ledger } = await readReloadedStrip();
+      expect(ledger.inspectTaskStatus('pm', [handle])[0]).toMatchObject({
+        lifecycle: 'interrupted', interruption: { work: { execution: 'observed-end', changedFiles: [file] } },
+      });
+    }, { timeout: 20_000 });
+    expect(fs.readFileSync(path.join(workspace, file), 'utf8')).toBe('Keep the draft.');
+    const descendants = (node: any): any[] => (node?.children ?? []).flatMap((child: any) => [child, ...descendants(child)]);
+    const row = () => descendants(screen.page().elements.get('transcript')).find(node => node.id === 'delegation-attempt-' + handle);
+    const button = (label: string) => descendants(row()).find(node => node.type === 'button' && node.textContent === label);
+    await pumpWhile(() => !button('Ask the PM') || !button('Open file'), screen.pump);
+    expect(descendants(row()).map(node => node.textContent)).toContain('Task ended without a result.');
+    expect(button('Try again')).toBeUndefined();
+    const before = requests.length;
+    screen.page().dispatchElementEvent(button('Ask the PM'), 'click');
+    await screen.pump();
+    expect(screen.page().elements.get('input')!.value).toContain(`existing work for task ${handle}`);
+    expect(requests).toHaveLength(before);
+
+    const open = button('Open file');
+    expect(open).toBeDefined();
+    const openDocument = vi.fn(async (uri: unknown) => ({ uri }));
+    const oldOpenDocument = host.overrides['vscode.workspace.openTextDocument'];
+    const oldRemote = host.overrides['vscode.env.remoteName'];
+    host.overrides['vscode.workspace.openTextDocument'] = openDocument;
+    try {
+      screen.page().dispatchElementEvent(open, 'click');
+      await screen.pump();
+      expect(openDocument).toHaveBeenCalledWith(expect.objectContaining({ fsPath: path.join(workspace, file) }));
+      host.overrides['vscode.env.remoteName'] = 'ssh-remote';
+      screen.page().dispatchElementEvent(open, 'click');
+      await screen.pump();
+      expect(openDocument).toHaveBeenCalledTimes(1);
+      expect(host.warnings).toContain('File is no longer available.');
+    } finally {
+      host.overrides['vscode.env.remoteName'] = oldRemote;
+      if (oldOpenDocument === undefined) delete host.overrides['vscode.workspace.openTextDocument'];
+      else host.overrides['vscode.workspace.openTextDocument'] = oldOpenDocument;
+    }
+  });
+
   it('2: the task is interrupted, durably and after a reload, its result is not delivered, and the restarted PM replaces it', async () => {
     const send = vi.spyOn(MessageBus.prototype, 'send');
     let handle = '';
@@ -978,4 +1169,26 @@ it('adds a teammate without a PM model request and carries the update in the nex
 
 it('rejects every unexpected CLI executable before spawning it when no fake is configured', async () => {
   await proveActivatedCliGuard(base);
+});
+
+it('B3.7: a failed wake marker shows the task-record notice and keeps the result out of the PM turn', async () => {
+  const marker = vi.spyOn(DelegationResultBodyStore.prototype, 'writeHandoffStarted').mockRejectedValueOnce(new Error('disk error'));
+  const notice = vi.spyOn(chatProvider, 'postRuntimeNotice');
+  const firstRequest = requests.length;
+  scripts.set('pm-model', (request) => lastToolResult(request) ? { text: 'Dev is writing the marker report.' }
+    : { calls: [{ name: 'dispatch_task', args: { agent: 'dev', instruction: 'Write marker-report.txt.', contract: reportContract('marker-report.txt') } }] });
+  scripts.set('dev-model', (request) => lastToolResult(request) ? { text: 'Saved marker-report.txt.' }
+    : { calls: [{ name: 'write_file', args: { path: 'marker-report.txt', content: 'The retained report.' } }] });
+  const text = 'The result could not be saved for automatic handoff. Check the task record.';
+  try {
+    await screen.select('pm');
+    await screen.send('Please write the marker report.');
+    await pumpWhile(() => !notice.mock.calls.some(([id, message]) => id === 'pm' && message === text), screen.pump);
+    expect(marker).toHaveBeenCalledOnce();
+    expect(requests.slice(firstRequest).filter(request => request.model === 'pm-model' && latestUser(request).includes('Async delegation result'))).toEqual([]);
+    expect(fs.readFileSync(path.join(workspace, 'marker-report.txt'), 'utf8')).toBe('The retained report.');
+  } finally {
+    notice.mockRestore();
+    marker.mockRestore();
+  }
 });

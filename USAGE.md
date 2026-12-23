@@ -4,7 +4,7 @@
 
 # UnodeAi User Manual
 
-Version covered: UnodeAi 1.0.3
+Version covered: UnodeAi 1.0.4
 
 **Accountable AI teams for office work and coding.**
 
@@ -719,7 +719,7 @@ A new agent opens blank, with **Select a role…** in the Role dropdown. Picking
   If the destination, credentials or reviewed context change, or an earlier send may have occurred, review
   again when prompted. **New Model Conversation (keep chat)** explicitly starts fresh without clearing the
   transcript. The chat tells you when a conversation saved by an older Claude CLI integration needs a fresh start.
-- **Capabilities are real limits** — unavailable controls are disabled with an explanation. The host rejects forged or hand-edited requests for them. Codex CLI acts through its consent-gated App Server and native permission profile. Eligible escalations receive single-use approvals. Claude or Codex may lead when the host selects that agent as coordinator. Only that selected coordinator receives team tools. Naming an agent `pm` or editing a project file does not grant delegation.
+- **Capabilities are real limits** — unavailable controls are disabled with an explanation. The host rejects forged or hand-edited requests for them. Codex CLI acts through its consent-gated App Server and native permission profile. Requests that still need your decision show an approval card. Claude or Codex may lead when the host selects that agent as coordinator. Only that selected coordinator receives team tools. Naming an agent `pm` or editing a project file does not grant delegation.
 - **Model** — pick from the selected connection's model list, which shows prices. Each price shown names its gateway and source, for example `$1.7/$5.1 per 1M · Roam (live)`. `list` means the offline fallback, not a refreshed gateway response. This makes it visible when a gateway's API and page disagree, without changing the rate calculation. The Claude CLI list retains family aliases and older pinned models, and adds the 5.5 family and Fable 5.2. New teams use the Opus/Sonnet/Haiku 5.5 pins for Claude CLI, Opus 5.5 for premium Roam, Unode and OpenRouter members, and Haiku 5.5 for Roam economy. Other tier choices and existing explicit models remain unchanged; individual role overrides still apply. A listing is not proof of account entitlement.
 - **Tool calling method** — **Auto** starts with the model's native tool protocol. The builder marks a few model
   families because their first native tool call may arrive as text. If that happens, UnodeAi completes the
@@ -1376,8 +1376,8 @@ command/write choice, open VS Code **Settings**, select **User**, then search fo
 settings screen grants no permission by itself.
 
 Host and Claude commands start in their working folder and follow command policy, but have no OS filesystem
-sandbox. Approve for me therefore does not confine shell effects to the project. Codex uses its own native sandbox
-and reviewer: native Ask concerns escalation, not review of every ordinary edit.
+sandbox. Approve for me therefore does not confine shell effects to the project. Codex uses its own sandbox.
+Under **Ask for approval**, you review eligible requests that Codex sends to cross that boundary.
 With **Full access**, native Codex runs without a sandbox, enables network access and has no approval prompts.
 The **Security** panel calls this profile **Full access (unsafe)**. Choose **Enable full access** to confirm it.
 Native Full access bypasses UnodeAi's command, deletion, outward-action and checkpoint checks; native reads are
@@ -1744,8 +1744,8 @@ be lost if the host exits abruptly or storage is unavailable.
 ### Reply suggestions
 
 **After an answer, the message box can offer one suggested reply.** It appears under the box as **Suggestion:** with
-the text. Press **Tab** or **Accept suggestion (Tab)** to put it in the box. Nothing is sent until you press **Send**,
-and you can change the text first.
+the text. Press **Tab** or **Accept suggestion (Tab)** to put it in the box. The suggestion service receives the recent
+chat text described below. You can edit the suggested reply and press **Send** when you want to send it as a chat message.
 
 - **Off by default.** Open **Settings > Providers > Defaults > Reply suggestions**. Choose a listed model or
   **Enter a model ID on &lt;service&gt;…** and enter the exact ID. If the row reports a key problem, use the service card
@@ -1770,6 +1770,13 @@ and you can change the text first.
 - **When none comes.** The Providers row says why the last attempt for the current setting gave nothing, for example
   no key, a declined destination, a provider failure, or a connection without a text API. It never adds a chat
   message.
+
+**Models for suggestions (1.0.4).** Reply suggestions recommend up to three value models per connection, with the
+first marked **Recommended**. A valid saved model can also appear. To enter another ID, use a choice such as
+**Enter a model ID on Unode…**. When UnodeAi finds the CLI program, the reply suggestion picker offers **Claude CLI**
+or **Codex CLI**. These suggestions run without tools and use your plan quota. The Claude CLI help says **Uses your
+Claude plan quota. Each suggestion is one CLI request.** The Codex CLI help says **Uses your ChatGPT plan quota.
+Each suggestion is one CLI request that includes Codex's own instructions and your personal Codex instructions.**
 
 ### Dictate a message
 
@@ -2027,6 +2034,23 @@ has already started; they arrive with the next new model conversation. To get th
    **UnodeAi: New Model Conversation (keep chat)**.
 3. Send the document request again, with the context the new model needs. Earlier messages stay visible, but the
    new model conversation does not inherit them. **Clear Chat is not a model-context reset.**
+
+### Long Word files and tracked changes (1.0.4)
+
+- **Page by page.** Agents can read the available Word text in chunks, starting with the body and then headers
+  and footers. Long paragraphs carry on in the next chunk.
+- **Tracked changes.** The markup view shows supported tracked changes beside the text, with author names where
+  recorded. Changes without a paragraph are listed at the end.
+- **The ordinary file reader.** It returns the extracted Word body text in sections. It tells the agent how to
+  continue or request tracked changes. This read doesn't count as reading the whole file.
+- **Send selected Word text with a review.** When you attach a `.docx` file in the Project Manager's chat,
+  **Attach full Word text** lets you choose **Accepted**, **Original** or **Markup with authors**. Only selected
+  views can go to the reviewer. Each uses the same attachment version, and UnodeAi records any extraction limits.
+  By default, the selected text can go to the reviewer's provider without a separate prompt. If your settings
+  require approval for that dispatch, UnodeAi asks once and offers **Send Word text** or **Do not send**.
+- **The reviewer's claim beside what was delivered.** If a reviewer reports complete coverage but UnodeAi
+  recorded fewer required documents as fully delivered, the task row shows the difference, for example
+  **Reviewer: complete · Delivered: 1 of 3**.
 
 ### Table and chart formatting
 
@@ -2400,6 +2424,27 @@ A file written three times is one entry; a file written and then deleted reads `
 - **Try again** can appear on a task that finished ready but wrote nothing, while it can still be retried on the same
   connection. A failed or partly delivered task has none: check its files, then ask the Project Manager to finish the
   rest.
+
+### Interrupted tasks and the PM (1.0.4)
+
+- **File changes on an interrupted task.** An interrupted task can show **Task ended without a result.**, **Task
+  execution is unconfirmed.** or **Stop not confirmed**. It lists the files UnodeAi saw the task change, or says
+  **No changes were recorded. The task may still have changed files.** Use **Open file** where a recorded file
+  has a link. In the responsible PM's chat, **Ask the PM** drafts a message if the task has no replacement. Press
+  **Send** to send it.
+- **One line for several reminders.** Interrupted tasks and other tasks that need the PM's attention can share
+  one reminder line, such as **3 tasks were interrupted.** **Show details** lists the tasks. **Ask the PM about
+  all** drafts one message. **Dismiss** hides an entry. An interrupted-task reminder is resolved when the PM
+  abandons the task or starts its replacement.
+- **Teammates can keep working when UnodeAi stops the PM.** When UnodeAi stops a Claude Code Project Manager
+  because it cannot confirm a tool check, teammates can finish work already assigned. Send the PM a message to
+  resume it and let it review the saved results.
+- **No repeated handoff after a restart.** If VS Code closes after UnodeAi marks an automatic handoff as
+  attempted but before receipt is confirmed, the task reminder says **The PM’s receipt is unconfirmed.** Under
+  **Show details**, choose **Open result** when a saved result is available.
+- **The PM on a CLI can count.** When UnodeAi records successful reads, searches, writes or commands through its
+  own tools, the job's participation count can now credit a Claude CLI or Codex CLI Project Manager, for example
+  **3 agents worked on this**.
 
 ### What the product no longer does
 
@@ -4088,6 +4133,13 @@ Example:
 - Keep PM tasks scoped to non-overlapping file sets when using parallel agents.
 ```
 
+### Rule packs (1.0.4)
+
+**Add a rule pack** in Team Rules offers **Vibe Coding Engineering**, **Shared case file** and the four presets
+**Software crew**, **Business & analysis**, **Careful delivery** and **Lean & fast**. A pack goes below your own rules
+as its own block and never replaces your text. **Remove** takes out only that block. Vibe Coding Engineering and Shared
+case file let you pick their parts first. No pack is added by default, and nothing is saved until **Save**.
+
 ## 10. Settings
 
 Open the UnodeAi settings panel with:
@@ -4383,11 +4435,10 @@ configuration.
 
 In Act mode Codex defaults to **Approve for me**: `workspace-write`, `on-request`. Since v0.9.102 Codex's own reviewer
 (`auto_review`) decides nothing in any profile: every request to run a command outside the sandbox reaches UnodeAi.
-- **Ask for approval** shows your card for every such request.
-- **Approve for me** first declines it and asks Codex to try inside its sandbox (one chat line says so). Reads anywhere,
-  and writes inside the agent's folders, work there. If Codex asks again, or a command has already failed inside the
-  sandbox in that turn, it is your card. A recognised destructive or outward command (push, publish, deploy, post) is
-  your card at once.
+- **Ask for approval** sends requests that pass UnodeAi's permission checks to your card.
+- **Approve for me** can ask Codex to try inside its sandbox first. If the request still needs
+  approval, UnodeAi may use a matching approval rule or automatic review for an eligible file command. Requests
+  that still need your decision show the command on a card.
 - **The card** shows the exact command and says it would run once outside the sandbox, with everything it does. It
   may also offer one lasting choice it names exactly: **Grant `<folder>` Read + Write to your team for this session, then run once** (the same crew-wide grant Grant access makes)
   (when exactly one folder can be named), or **Allow network for `<agent>` for this session, then run once** (after
@@ -4399,7 +4450,8 @@ In Act mode Codex defaults to **Approve for me**: `workspace-write`, `on-request
   `Codex command (git): run once at 14:02, outside the sandbox.`. The command's own activity card keeps its text and
   output, as for every command.
 - **Reads are not confined.** Codex can read any file this Windows account can read, including credential files.
-  Network off is what keeps what it reads from being sent elsewhere by its commands.
+  With sandbox network off, tested Windows Codex commands could still reach local services, including a local
+  proxy that can reach the internet.
 - **Your own Codex rules still apply.** A command your Codex settings always allow (rules saved in `~/.codex/rules`,
   for example by choosing not to be asked again in Codex) runs outside the sandbox with no card: Codex does not ask
   UnodeAi, so the network and folder limits above do not reach it. UnodeAi does not read or change those rules.
@@ -4444,15 +4496,12 @@ on the folder's item, or Security → File access, from the next turn. **Full
 access (unsafe)** uses no sandbox and enables network access. It has no approval prompts. It may read or change any
 file the account can reach, and it may run any command. It creates no UnodeAi checkpoints. It requires
 confirmation each time it is enabled. Routine local commands and edits inside the granted workspace boundary run
-without a card. An approval appears only when Codex **requests** an escalation — to cross that sandbox boundary,
-use blocked network access, request additional permissions, or invoke a prompted MCP effect. Whether to request one
-is Codex's decision, not UnodeAi's. When Codex does not request one, the blocked action simply fails. In
-measurements of the Windows 0.155.1 binary, a blocked network command or out-of-workspace write under Ask for
-approval produced a card. In the release checks of 0.163.0, Codex let a blocked network command and an
-out-of-workspace shell write simply fail, without asking; when it did ask to run a command outside the sandbox, the
-request reached a card. Under Approve for me it now goes through the sandbox-first step above. These are Codex
-escalation approvals, not “ask before every command” or “ask before every write.” The Workbench therefore replaces
-the old permission selectors with the **Autonomy** menu. Open **Security** to see the active native policy and any change for the next turn. Approve for me, Ask for approval and Full access map to native policies. A separately
+without a card. Codex can ask to cross the sandbox boundary, use blocked network access, request extra permissions or
+invoke an MCP action that needs approval. If Codex does not ask, the blocked action fails. On Windows, Codex 0.155.1
+sent a blocked network command and an out-of-workspace write for approval under **Ask for approval**. Codex 0.163.0
+sometimes let the action fail without asking. Under **Approve for me**, a command request follows the steps above.
+Use the **Autonomy** menu. Open **Security** to see the active native policy and any change for the next turn.
+The three Autonomy choices map to native policies. A separately
 saved native choice remains effective until deliberately edited. Plan mode, Workspace Trust, write-folder and
 tool ceilings still constrain that policy. **In Plan mode a Codex agent reads files
 with UnodeAi's `read_file`**, since Codex reads files only by running commands and Plan runs none. It reads what the
@@ -5043,6 +5092,45 @@ invocation in the body must be explicitly one-shot** — `vitest && vitest run` 
 first half never ends. If no eligible script exists, UnodeAi runs the direct call with `run` added. It does not
 choose a watching script for you.
 
+### Codex command approvals (1.0.4)
+
+- **What the card says.** A Codex card says **Codex asked to run outside its sandbox.** and explains what the
+  command does above the raw command. If it can't verify the command, it says **UnodeAi couldn’t verify what this
+  command does. Check the command below before allowing it.**
+- **Approve a simple command once.** Under **Approve for me**, the card can offer **Allow for this conversation**
+  and **Always allow commands like this** when UnodeAi verifies a supported command that reads file information,
+  writes one file or deletes one file in the agent's approved folders. Other commands need a fresh decision if
+  they reach an approval card. In **Security**, find **Codex command approvals** and use **Remove** to delete a
+  rule. **Matching commands may run outside the Codex sandbox.**
+- **Read a web page instead of running `curl`.** **Allow reading from this site for this conversation** declines
+  the command and lets that Codex agent ask UnodeAi to fetch public HTTPS pages without a query or fragment on the
+  approved hostname during this conversation. Web access settings, Workspace Trust and the agent's read permission
+  still apply.
+- **Simultaneous requests.** When two or more Codex commands are waiting for approval, they appear in one group,
+  for example **Commands waiting for approval (2)**, with a separate decision for each.
+- **Automatic review, on by default.** Automatic review applies to eligible **Approve for me** requests. UnodeAi
+  applies existing approvals and permission checks first. The reviewer can allow an eligible command outside the
+  sandbox or leave the decision to you. If review cannot run, an eligible request goes to the ordinary approval
+  card.
+- The default uses Codex CLI if it already has permission to send data. Otherwise UnodeAi tries the first
+  recommended model it finds on a connection with a saved key and uses it only if that connection is approved and a
+  price estimate is available. In **Security**, find **Codex command approvals** and use **Choose reviewer** to pick a
+  model, including Claude CLI.
+- The first review notice names the CLI or gateway model used for review. Hover to see what is sent (the command,
+  folder and Codex's reason), where it goes, and the plan quota or estimated price. While a review runs,
+  **Checking a command.** offers **Choose now**.
+  If automatic review allows a command, you see **Automatic review allowed this command.** Use **Turn off** on the
+  notice or receipt, or **Turn off automatic review** in **Security**.
+
+### Claude Code tool checks (1.0.4)
+
+When Claude's tool check blocks a call before it runs, the card shows **Blocked** and the turn can continue. When the
+check leaves a call's outcome uncertain, the card can show **Result unknown** and **The call may have taken effect.
+Check the result before repeating it.** Claude’s pre-tool check gives up after 10 seconds without a reply or status
+signal from UnodeAi. If confirmation is lost for an eligible UnodeAi text read, the card shows
+**Read result unavailable** and **UnodeAi couldn’t confirm this read. Try the read again if you still need it.**
+The turn can continue.
+
 ### Per-agent command narrowing
 
 The command approval described above is a **workspace-wide** policy. From 0.9.48, you can also narrow an
@@ -5574,7 +5662,7 @@ prefix, and it never matches a name that only looks similar. Any other prefixed 
 reads `Price unavailable`, and its tokens are still counted. If you set a price for the model under the
 gateway's own name in `unode.modelPrices`, that price is used as before.
 
-**Reference prices are dated.** UnodeAi ships a Unode and a Roam reference captured on 2026-09-27. Each figure
+**Reference prices are dated.** UnodeAi ships Unode and Roam references captured on 2026-12-22. Each figure
 names its capture date and is marked **stale** after 30 days in the model picker and Spend. An update
 contacts only that gateway's public price list, over HTTPS. It sends no key and refuses redirects. If a manual
 update fails, UnodeAi reports the failure and keeps the previous snapshot. Earlier receipts keep their original prices.

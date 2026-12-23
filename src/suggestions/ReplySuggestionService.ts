@@ -2,8 +2,8 @@
  *  UnodeAi - Reply suggestions (v0.9.110)
  *
  *  After an answer, one text request to the reply suggestion model the person chose in User Settings, for one
- *  sentence the composer can offer. It is a single request on the host's one-request text transport: no tools, no
- *  memory, no retrieval, no retry and no fallback to another connection or model. It is its own usage unit under the
+ *  sentence the composer can offer. It uses the host's text transport or a one-shot CLI process and never retries
+ *  or switches connections or models. It is its own usage unit under the
  *  root request of the answer, uses what is left of that request's allowed tranche, and never asks the person anything
  *  about a limit: when nothing is left, the request is waiting for a decision or stopped, or its budget cannot be
  *  shown, there is no suggestion and nothing is sent.
@@ -25,6 +25,8 @@ import { responseRouteKey, responsesProtocolRefusal, textProtocol, textProtocolC
 import { summaryCompletionUsage } from '../compaction/CompactionUsage';
 import type { AuxiliaryParentPin, AuxiliaryRefusal, AuxiliaryReservation, AuxiliaryReservationResult } from '../host/RequestCeiling';
 import type { MediaModel } from '../models/MediaModelSelection';
+import type { CliRuntimeProvider } from '../backend/cliRuntime';
+import { CLI_TEXT_MODELS, TEXT_MODEL_UNAVAILABLE, cliSuggestionFailure, cliTextProvider, savedTextModelProblem, type TextModelCatalog } from './CuratedTextModels';
 import {
   normalizeSuggestionOutput,
   selectSuggestionInput,
@@ -48,6 +50,7 @@ export interface SuggestionConnection {
   endpointBase?: string;
   /** SecretStorage name of its key; absent means no key slot is configured. */
   apiKeySecretName?: string;
+  cliInstalled?: boolean;
 }
 
 /** Why there is no suggestion. Content-free: no text, path or key. */
@@ -71,7 +74,7 @@ export interface SuggestionSpendPort {
   /** One usage unit of the suggestion, under the root request, priced on the chosen connection and model. */
   beginUsageUnit(unit: {
     usageUnitId: string; requestId: string; agentId: string; modelId: string;
-    route: { connectionId: string; connectionName: string; route: 'gateway' };
+    route: { connectionId: string; connectionName: string; route: 'gateway' | 'subscription' };
     purpose: 'reply-suggestion';
   }): void;
   noteModelRequest(usageUnitId: string): void;
@@ -98,6 +101,10 @@ export interface ReplySuggestionServiceDeps {
   settingsRevision(): number;
   connection(connectionId: string): SuggestionConnection | undefined;
   apiKey(secretName: string): Promise<string | undefined>;
+  catalog?(connection: SuggestionConnection, apiKey?: string): TextModelCatalog;
+  runCli?(request: {
+    provider: CliRuntimeProvider; transcript: string; signal: AbortSignal; admit(): boolean; onSpawn(): void;
+  }): Promise<string>;
   /** The existing model-egress decision for this connection; throws when it is declined. Nothing is sent before. */
   approveEgress(url: string, scope: { profileId: string; profileRevision: number }, requester: string): Promise<void>;
   /** The host text transport's network call. */
@@ -163,14 +170,23 @@ export class ReplySuggestionService {
   constructor(private readonly deps: ReplySuggestionServiceDeps) {}
 
   /** The Providers row: None, or the connection and exact model, with why it cannot be used, or why the last try gave nothing. */
-  settingView(): SuggestionSettingView {
+  settingView(catalog?: TextModelCatalog): SuggestionSettingView {
     const model = this.deps.readModel();
     if (!model) return { configured: false, label: 'None' };
     const connection = this.deps.connection(model.connectionId);
     const label = `${connection?.displayName ?? model.connectionId} · ${model.modelId}`;
-    if (!connection || !connection.textApi || !connection.endpointBase) return { configured: true, label, problem: CANNOT_PROVIDE_SUGGESTIONS };
-    if (!connection.apiKeySecretName) return { configured: true, label, problem: 'API key required' };
     const status = this.currentStatus(model);
+    const provider = cliTextProvider(model.connectionId);
+    if (provider) {
+      const problem = !connection?.cliInstalled || model.modelId !== CLI_TEXT_MODELS[provider].modelId
+        ? cliSuggestionFailure(provider) : status?.problem;
+      return { configured: true, label: CLI_TEXT_MODELS[provider].label, problem };
+    }
+    if (!connection) return { configured: true, label, problem: TEXT_MODEL_UNAVAILABLE };
+    if (!connection.textApi || !connection.endpointBase) return { configured: true, label, problem: CANNOT_PROVIDE_SUGGESTIONS };
+    const modelProblem = this.modelProblem(model, connection, undefined, catalog);
+    if (modelProblem) return { configured: true, label, problem: modelProblem };
+    if (!connection.apiKeySecretName) return { configured: true, label, problem: 'API key required' };
     return status
       ? { configured: true, label, problem: status.problem, ...(status.keyAction ? { keyAction: status.keyAction } : {}) }
       : { configured: true, label };
@@ -228,10 +244,17 @@ export class ReplySuggestionService {
     const settingsRevision = this.deps.settingsRevision();
     const epoch = this.authorityEpoch;
     const connection = this.deps.connection(model.connectionId);
-    if (!connection || !connection.textApi || !connection.endpointBase) {
+    const provider = cliTextProvider(model.connectionId);
+    if (provider && (!connection?.cliInstalled || !this.deps.runCli || model.modelId !== CLI_TEXT_MODELS[provider].modelId)) {
+      return this.problem(model, settingsRevision, 'failed', cliSuggestionFailure(provider));
+    }
+    if (!connection) return this.problem(model, settingsRevision, 'cannot-provide', TEXT_MODEL_UNAVAILABLE);
+    if (!provider && (!connection.textApi || !connection.endpointBase)) {
       return this.problem(model, settingsRevision, 'cannot-provide', CANNOT_PROVIDE_SUGGESTIONS);
     }
-    if (!connection.apiKeySecretName) return this.problem(model, settingsRevision, 'no-key', 'API key required');
+    const modelProblem = this.modelProblem(model, connection);
+    if (modelProblem) return this.problem(model, settingsRevision, 'cannot-provide', modelProblem);
+    if (!provider && !connection.apiKeySecretName) return this.problem(model, settingsRevision, 'no-key', 'API key required');
     const pin = request.budget instanceof SuggestionBudgetPin ? request.budget.pin : undefined;
     // A parent whose budget cannot be shown funds nothing; asked before the key or consent, so nothing waits for it.
     if (!pin || pin.state === 'unavailable') return { kind: 'none', reason: 'budget-unavailable' };
@@ -256,18 +279,99 @@ export class ReplySuggestionService {
         && nowConnection.apiKeySecretName === connection.apiKeySecretName;
     };
     try {
-      const apiKey = await this.deps.apiKey(connection.apiKeySecretName);
+      if (provider) return await this.sendCli(request, pin, model, settingsRevision, connection, provider, input, signal, current);
+      const secretName = connection.apiKeySecretName!;
+      const apiKey = await this.deps.apiKey(secretName);
       if (signal.aborted) return { kind: 'none', reason: 'cancelled' };
       if (!current()) return { kind: 'none', reason: 'stale' };
       if (!apiKey) {
         return this.problem(model, settingsRevision, 'no-key', 'API key required: no key is stored for this connection',
-          { secretName: connection.apiKeySecretName });
+          { secretName });
       }
+      const problem = this.modelProblem(model, connection, apiKey);
+      if (problem) return this.problem(model, settingsRevision, 'cannot-provide', problem);
       return await this.send(request, pin, model, settingsRevision, connection, apiKey, input, signal, current);
     } finally {
       request.signal.removeEventListener('abort', onAbort);
       this.operations.delete(controller);
     }
+  }
+
+  private modelProblem(model: MediaModel, connection: SuggestionConnection, apiKey?: string, catalog?: TextModelCatalog) {
+    return savedTextModelProblem(model, catalog ?? this.deps.catalog?.(connection, apiKey) ?? { staticModels: [] });
+  }
+
+  private async sendCli(
+    request: SuggestionRequest, pin: AuxiliaryParentPin, model: MediaModel, revision: number,
+    connection: SuggestionConnection, provider: CliRuntimeProvider, input: ReturnType<typeof selectSuggestionInput>,
+    signal: AbortSignal, current: () => boolean,
+  ): Promise<SuggestionOutcome> {
+    const accounting = this.accounting(request, pin, model, connection, 'subscription');
+    let refusal: SuggestionSkip | undefined;
+    let text: string;
+    try {
+      text = await this.deps.runCli!({
+        provider, transcript: suggestionRequestMessages(input)[1].content, signal,
+        admit: () => {
+          refusal = signal.aborted ? 'cancelled' : !current() ? 'stale' : accounting.reserve();
+          return refusal === undefined;
+        },
+        onSpawn: accounting.noteSent,
+      });
+    } catch {
+      if (signal.aborted || !current() || refusal) return { kind: 'none', reason: refusal ?? (signal.aborted ? 'cancelled' : 'stale') };
+      return this.problem(model, revision, 'failed', cliSuggestionFailure(provider), undefined, accounting.sentUnit());
+    } finally {
+      accounting.finish();
+    }
+    if (signal.aborted || !current()) return { kind: 'none', reason: signal.aborted ? 'cancelled' : 'stale' };
+    this.clearStatus(model);
+    const suggestion = normalizeSuggestionOutput(text);
+    return suggestion ? { kind: 'suggestion', text: suggestion, usageUnitId: accounting.id }
+      : { kind: 'none', reason: 'empty', usageUnitId: accounting.id };
+  }
+
+  private accounting(request: SuggestionRequest, pin: AuxiliaryParentPin, model: MediaModel,
+    connection: SuggestionConnection, route: 'gateway' | 'subscription') {
+    const id = `suggestion-${this.deps.newId()}`;
+    const guarded = (call: () => unknown): void => {
+      try { call(); } catch (error) { this.deps.log?.(`[reply-suggestion] accounting skipped: ${String(error)}`); }
+    };
+    let reservation: AuxiliaryReservation | undefined;
+    let sent = false;
+    return {
+      id,
+      sentUnit: () => sent ? id : undefined,
+      reservedUnit: () => reservation ? id : undefined,
+      reserve: (): SuggestionSkip | undefined => {
+        const reserved = this.deps.ceiling.tryReserveAuxiliary(pin, id);
+        if (!reserved.ok) return `budget-${reserved.reason}`;
+        reservation = reserved.reservation;
+        guarded(() => this.deps.meter.beginUsageUnit({ usageUnitId: id, requestId: pin.requestId, agentId: reserved.reservation.meterAgentId }, 'request'));
+        guarded(() => this.deps.spend.beginUsageUnit({
+          usageUnitId: id, requestId: pin.requestId, agentId: request.agentId, modelId: model.modelId,
+          route: { connectionId: connection.connectionId, connectionName: connection.displayName, route },
+          purpose: 'reply-suggestion',
+        }));
+        return reserved.reservation.confirmBeforeSend() ? undefined : 'budget-limit-reached';
+      },
+      noteSent: () => {
+        sent = true;
+        guarded(() => this.deps.meter.noteModelRequest(id));
+        guarded(() => this.deps.spend.noteModelRequest(id));
+      },
+      finish: (usage?: TurnUsage) => {
+        if (!reservation) return;
+        if (usage) {
+          guarded(() => this.deps.meter.settleUsageUnit(id, usage));
+          guarded(() => this.deps.spend.settleUsageUnit(id, usage));
+        } else {
+          guarded(() => this.deps.meter.closeUsageUnit(id));
+          guarded(() => this.deps.spend.closeUsageUnit(id));
+        }
+        reservation.end();
+      },
+    };
   }
 
   private async send(
@@ -285,20 +389,11 @@ export class ReplySuggestionService {
       endpointBase: connection.endpointBase!, model: model.modelId };
     const routeKey = responseRouteKey(route);
     const protocol = textProtocol(route, this.refusedResponsesEndpoints.get(route.connectionId)?.has(routeKey) ?? false);
-    const usageUnitId = `suggestion-${this.deps.newId()}`;
-    const guarded = (call: () => unknown): void => {
-      try { call(); } catch (error) { this.deps.log?.(`[reply-suggestion] accounting skipped: ${String(error)}`); }
-    };
-    let reservation: AuxiliaryReservation | undefined;
+    const accounting = this.accounting(request, pin, model, connection, 'gateway');
+    const usageUnitId = accounting.id;
     let refusal: SuggestionSkip | undefined;
-    let sent = false;
     let declined = false;
-    const close = (): void => {
-      if (!reservation) return;
-      guarded(() => this.deps.meter.closeUsageUnit(usageUnitId));
-      guarded(() => this.deps.spend.closeUsageUnit(usageUnitId));
-      reservation.end();
-    };
+    let invalidModel: string | undefined;
     let response: { ok: boolean; status: number; text: string } | undefined;
     try {
       response = await sendOneTextRequest({
@@ -308,11 +403,7 @@ export class ReplySuggestionService {
         scope: { profileId: connection.connectionId, profileRevision: connection.revision },
         signal,
         // Counted as it leaves, once. The meter turns the reservation into the count.
-        onRequestSent: () => {
-          sent = true;
-          guarded(() => this.deps.meter.noteModelRequest(usageUnitId));
-          guarded(() => this.deps.spend.noteModelRequest(usageUnitId));
-        },
+        onRequestSent: accounting.noteSent,
       }, {
         approveEgress: async (url, scope) => {
           try {
@@ -328,30 +419,24 @@ export class ReplySuggestionService {
         finalCheck: () => {
           if (signal.aborted) { refusal = 'cancelled'; return false; }
           if (!current()) { refusal = 'stale'; return false; }
-          const reserved = this.deps.ceiling.tryReserveAuxiliary(pin, usageUnitId);
-          if (!reserved.ok) { refusal = `budget-${reserved.reason}`; return false; }
-          reservation = reserved.reservation;
-          guarded(() => this.deps.meter.beginUsageUnit({ usageUnitId, requestId: pin.requestId, agentId: reserved.reservation.meterAgentId }, 'request'));
-          guarded(() => this.deps.spend.beginUsageUnit({
-            usageUnitId, requestId: pin.requestId, agentId: request.agentId, modelId: model.modelId,
-            route: { connectionId: connection.connectionId, connectionName: connection.displayName, route: 'gateway' },
-            purpose: 'reply-suggestion',
-          }));
-          if (!reserved.reservation.confirmBeforeSend()) { refusal = 'budget-limit-reached'; return false; }
-          return true;
+          invalidModel = this.modelProblem(model, connection, apiKey);
+          if (invalidModel) return false;
+          refusal = accounting.reserve();
+          return refusal === undefined;
         },
       });
     } catch (error) {
-      close();
+      accounting.finish();
       if (declined) {
         return signal.aborted || !current()
           ? { kind: 'none', reason: signal.aborted ? 'cancelled' : 'stale' }
           : this.problem(model, settingsRevision, 'egress-declined',
             'Sending to this connection is not allowed. Suggestions do not ask again until you change the model here; choose Allow when an agent of yours next uses this connection, or press Turn off and choose the model again');
       }
-      if (error instanceof TextRequestCancelledError && !sent) {
+      if (error instanceof TextRequestCancelledError && !accounting.sentUnit()) {
+        if (invalidModel) return this.problem(model, settingsRevision, 'cannot-provide', invalidModel);
         const reason: SuggestionSkip = refusal ?? (signal.aborted ? 'cancelled' : 'stale');
-        return { kind: 'none', reason, ...(reservation ? { usageUnitId } : {}) };
+        return { kind: 'none', reason, ...(accounting.reservedUnit() ? { usageUnitId } : {}) };
       }
       // The request left and did not come back: what it used is unknown, recorded as such, never as free.
       if (signal.aborted) return { kind: 'none', reason: 'cancelled', usageUnitId };
@@ -372,13 +457,7 @@ export class ReplySuggestionService {
       text = undefined;
     }
     // Whatever became of the suggestion, the request was sent and its usage is recorded, after the closeout.
-    if (usage) {
-      guarded(() => this.deps.meter.settleUsageUnit(usageUnitId, usage));
-      guarded(() => this.deps.spend.settleUsageUnit(usageUnitId, usage));
-      reservation?.end();
-    } else {
-      close();
-    }
+    accounting.finish(usage);
     if (signal.aborted) return { kind: 'none', reason: 'cancelled', usageUnitId };
     if (!current()) return { kind: 'none', reason: 'stale', usageUnitId };
     if (failure) {

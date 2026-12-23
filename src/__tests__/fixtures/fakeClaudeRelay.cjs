@@ -46,7 +46,7 @@ async function runHook(event, input) {
         child.on('error', reject);
         child.stdin.on('error', reject);
         child.on('close', code => code === 0 ? resolve(out) : reject(new Error(`${event} hook exited ${code}`)));
-        child.stdin.end(JSON.stringify({ cwd: process.cwd(), hook_event_name: event, ...input }));
+        child.stdin.end(JSON.stringify({ cwd: process.cwd(), hook_event_name: event, session_id: sessionId, ...input }));
       });
       if (event === 'PreToolUse') {
         const decision = JSON.parse(output).hookSpecificOutput;
@@ -87,7 +87,7 @@ async function start() {
   lines.on('line', async line => {
     const message = JSON.parse(line);
     if (!message.fixtureHook) {
-      process.stdout.write(line + '\n');
+      process.stdout.write(JSON.stringify({ session_id: sessionId, ...message }) + '\n');
       return;
     }
     const input = message.fixtureHook;

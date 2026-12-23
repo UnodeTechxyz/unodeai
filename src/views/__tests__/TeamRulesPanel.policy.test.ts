@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest';
-import vm from 'node:vm';
+import { bootWebviewScript } from './support/webviewBoot';
 import { join } from 'node:path';
 import { readFile } from 'node:fs/promises';
 import { temporaryFolder, removeTemporaryFolders } from '../../backend/__tests__/pathSafetyFixtures';
@@ -54,18 +54,54 @@ it('keeps a legacy strict choice in the real panel and saves the actual select v
   expect(ui.html).toMatch(/value="strict-different-reported-model" selected/);
   expect(ui.html).toContain('Different when author known (recommended)');
   expect(reviewPolicyMode(policy.current())).toBe('strict-different-reported-model');
-  const listeners = new Map<string, () => void>(); const pending: Promise<void>[] = [];
-  const nodes: Record<string, any> = { rules: { value: 'User advisory guidance.' }, reviewPolicy: { value: 'strict-different-reported-model' },
-    save: { addEventListener: (name: string, fn: () => void) => listeners.set(name, fn) }, saved: { classList: { add() {}, remove() {} } } };
-  const script = /<script nonce="[^"]+">([\s\S]*?)<\/script>/.exec(ui.html)![1];
-  vm.runInNewContext(script, { document: { getElementById: (id: string) => nodes[id] }, window: { addEventListener() {} },
-    acquireVsCodeApi: () => ({ postMessage: (message: unknown) => { pending.push(ui.received!(message)); } }), setTimeout });
-  nodes.reviewPolicy.value = 'different-when-author-known';
+  const boot = bootWebviewScript(ui.html, { initialValues: { reviewPolicy: 'strict-different-reported-model' } });
+  boot.elements.get('rules')!.value = 'User advisory guidance.';
+  boot.elements.get('reviewPolicy')!.value = 'different-when-author-known';
   expect(reviewPolicyMode(policy.current())).toBe('strict-different-reported-model');
-  listeners.get('click')!(); await Promise.all(pending);
+  boot.dispatchElementEvent(boot.elements.get('save')!, 'click');
+  await ui.received!(boot.postedMessages.at(-1));
   expect(reviewPolicyMode(policy.current())).toBe('different-when-author-known');
   expect(await readFile(rulesFilePath, 'utf8')).toBe('User advisory guidance.');
   expect(ui.shown).toHaveBeenCalledWith('Team policy and advisory guidance saved.');
   closeTeamRulesPanel(); await openTeamRulesPanel({ rulesFilePath, currentPolicy: () => policy.current() });
   expect(ui.html).toMatch(/value="different-when-author-known" selected/);
+});
+
+it('stages Strict only through the explicit opt-in and saves the policy row choice', async () => {
+  const root = await temporaryFolder('unode-pack-policy-');
+  const rulesFilePath = join(root, '.unode', 'rules.md');
+  const setMode = vi.fn(async () => true);
+  await openTeamRulesPanel({ rulesFilePath, initialContent: 'My rules', setReviewPolicyFromHumanPanel: setMode });
+  expect(ui.html).toContain('Add a rule pack');
+  const boot = bootWebviewScript(ui.html, { initialValues: { reviewPolicy: 'off' } });
+  const get = (id: string) => boot.elements.get(id)!;
+  const fire = (id: string, event: string) => boot.dispatchElementEvent(get(id), event);
+  get('rulePack').value = 'vibe-coding';
+  fire('rulePack', 'change');
+  expect(get('packStrict').checked).toBe(false);
+  fire('addPack', 'click');
+  expect(get('reviewPolicy').value).toBe('off');
+  expect(boot.postedMessages).toEqual([]);
+  await expect(readFile(rulesFilePath, 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
+
+  get('rulePack').value = 'vibe-coding';
+  fire('rulePack', 'change');
+  fire('packStrict', 'change');
+  expect(get('reviewPolicy').value).toBe('off');
+  get('packStrict').checked = true;
+  fire('packStrict', 'change');
+  expect(get('reviewPolicy').value).toBe('strict-different-reported-model');
+  get('packStrict').checked = false;
+  fire('packStrict', 'change');
+  expect(get('reviewPolicy').value).toBe('off');
+  get('packStrict').checked = true;
+  fire('packStrict', 'change');
+  fire('cancelPack', 'click');
+  expect(get('reviewPolicy').value).toBe('strict-different-reported-model');
+  expect(setMode).not.toHaveBeenCalled();
+
+  fire('save', 'click');
+  await ui.received!(boot.postedMessages.at(-1));
+  expect(setMode).toHaveBeenCalledExactlyOnceWith('strict-different-reported-model');
+  expect(await readFile(rulesFilePath, 'utf8')).toContain('My rules\n<!-- unode:rule-pack:vibe-coding:start -->');
 });

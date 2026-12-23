@@ -284,21 +284,23 @@ describe('Codex human decline notes on the supported protocol channels', () => {
   });
 
   it('a late human decline cannot steer Stop or a replacement thread/turn/run', async () => {
-    for (let iteration = 0; iteration < 25; iteration++) for (const ending of ['stop', 'thread', 'turn', 'run', 'signal']) {
+    for (let iteration = 0; iteration < 25; iteration++) for (const ending of ['stop', 'stdin-closed', 'thread', 'turn', 'run', 'signal']) {
       const h = await nativeFixture('codex'); const messages = attachFakeAppServer(h);
       const asked = deferred<void>(); const answer = deferred<{ allow: boolean; note: string }>();
       h.runtime.deps.requestApproval = async () => { asked.resolve(); return answer.promise; };
       const events: Array<{ kind?: string; line?: string }> = []; h.backend.onEvent(event => events.push(event as never));
       const pending = h.runtime.handleServerRequest('late-note', 'item/commandExecution/requestApproval', { command: 'echo fixture' }); await asked.promise;
       if (ending === 'stop') await h.backend.stop();
+      // Stdin can close before the App Server exit event clears the current child.
+      else if (ending === 'stdin-closed') h.runtime.proc.stdin.writable = false;
       else if (ending === 'thread') h.runtime.threadId = 'replacement-thread';
       else if (ending === 'turn') h.runtime.turnId = 'replacement-turn';
       else if (ending === 'run') h.runtime.turnRun = {};
       else h.runtime.managedToolAbortController = new AbortController();
       answer.resolve({ allow: false, note: 'NEVER-STEER-THIS-LATE-NOTE' }); await pending;
       expect(messages.some(message => message.method === 'turn/steer')).toBe(false);
-      // v0.9.103: since a refusal that cannot be written is logged instead of thrown, the stopped-transport guard is seen
-      // only here. After Stop the late decline is dropped quietly; it is never tried on the closed transport.
+      if (ending === 'stop' || ending === 'stdin-closed') expect(messages).toEqual([]);
+      // A response attempted on closed stdin falls through to the unanswered-request log.
       expect(events.filter(event => event.kind === 'log' && String(event.line).includes('was not answered'))).toEqual([]);
     }
   });

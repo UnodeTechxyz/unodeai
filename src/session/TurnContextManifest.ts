@@ -63,6 +63,7 @@ export interface DelegationContentSource {
   textBytes?: number;
   bytes?: number;
   mediaKind: 'text' | 'pdf' | 'image' | 'binary';
+  wordReviewViews?: readonly import('../office/word/WordReviewViews').WordReviewView[];
 }
 
 export type ContextStaleness = 'modified-within-90-days' | 'unchanged-90-days-or-more' | 'unavailable';

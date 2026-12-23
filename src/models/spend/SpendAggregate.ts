@@ -60,7 +60,7 @@ export interface Contribution {
   /** The unit's providers attempts could not all be attributed to its final total. */
   unattributed?: boolean;
   /** v0.9.110: a reply suggestion's usage, shown as its own row too. */
-  purpose?: 'reply-suggestion';
+  purpose?: 'reply-suggestion' | 'automatic-review';
   audioSeconds?: number;
   audioSecondsBasis?: UsageReceipt['audio_seconds_basis'];
   liveUpstreamSeconds?: number;

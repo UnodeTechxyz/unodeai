@@ -153,6 +153,12 @@ export interface CliStartRequest {
 
 export type CliSpawn = (program: { executable: string; shell: boolean; managed?: ManagedLaunchPlan; codexLaunch?: CodexLaunchPlanResolver }) => ChildProcess | Promise<ChildProcess>;
 
+type TransientStartRequest = Omit<CliStartRequest, 'sessionId' | 'pin'> & {
+  /** Use the explicit picker selection or current local discovery for this use only. */
+  external?: () => ExternalProgram;
+  diagnose?: false;
+};
+
 const CHECKING: Record<CliRuntimeProvider, string> = { 'claude-cli': 'Checking the Claude program…', 'codex-cli': 'Checking the Codex program…' };
 
 function noRelease(): void { /* nothing is leased for an external program */ }
@@ -279,7 +285,7 @@ export class CliRuntimeResolver {
    * A start that belongs to no session and is asked for by the person, such as loading Codex's model list: managed
    * Codex through its admission when it is set up and selected, otherwise the external program, No pin is saved.
    */
-  async startTransient(request: Omit<CliStartRequest, 'sessionId' | 'pin'>, spawn: CliSpawn): Promise<ResolvedCliStart> {
+  async startTransient(request: TransientStartRequest, spawn: CliSpawn): Promise<ResolvedCliStart> {
     if (request.provider === 'codex-cli' && this.deps.managed) {
       const use = managedChoice(this.deps.managed.status());
       if (use.kind === 'refuse') throw new CliStartRefused(use.reason, use.message);
@@ -299,11 +305,11 @@ export class CliRuntimeResolver {
    * The external program for a use that belongs to no session and that the person asked for (the model list):
    * checked by hash, with no pin saved and nothing started.
    */
-  resolveExternalTransient(request: Omit<CliStartRequest, 'sessionId' | 'pin'>): Promise<ResolvedExternalProgram> {
+  resolveExternalTransient(request: TransientStartRequest): Promise<ResolvedExternalProgram> {
     return this.freshExternal({ ...request, sessionId: '', pin: 'take' }, false);
   }
 
-  private async freshExternal(request: CliStartRequest, savePin = true): Promise<ResolvedExternalProgram> {
+  private async freshExternal(request: CliStartRequest & Pick<TransientStartRequest, 'external' | 'diagnose'>, savePin = true): Promise<ResolvedExternalProgram> {
     const resolved = await this.externalClosure(request);
     const verdict = this.externalVerdict(request.provider, resolved.closure);
     if (verdict.kind === 'blocked-bad') throw new CliStartRefused('blocked-bad', verdict.message);
@@ -311,7 +317,7 @@ export class CliRuntimeResolver {
     const pin: Extract<SessionRuntimePin, { mode: 'external' }> = { pinVersion: 1, mode: 'external', provider: request.provider, executable: resolved.physical, closureDigest: resolved.closure.digest, version: verdict.version };
     // The consent comes before the pin: a declined start keeps the session's earlier pin.
     await request.beforeStart?.(resolved.physical);
-    if (!savePin) return this.external(resolved, pin, verdict);
+    if (!savePin) return this.external(resolved, pin, verdict, request.diagnose);
     try {
       await this.deps.pins.save(request.sessionId, pin);
     } catch (error) {
@@ -324,9 +330,10 @@ export class CliRuntimeResolver {
     resolved: { program: ExternalProgram; physical: string; closure: CliClosure },
     pin: Extract<SessionRuntimePin, { mode: 'external' }>,
     verdict: { kind: 'qualified' | 'external'; version: string },
+    diagnose = true,
   ): ResolvedExternalProgram {
     try {
-      this.deps.diagnose?.(pin.provider, resolved.physical, resolved.closure, resolved.program);
+      if (diagnose) this.deps.diagnose?.(pin.provider, resolved.physical, resolved.closure, resolved.program);
     } catch { /* diagnostics cannot prevent a start */ }
     return {
       executable: resolved.program.shell ? resolved.program.executable : resolved.physical,
@@ -341,8 +348,8 @@ export class CliRuntimeResolver {
   }
 
   /** The configured external program, its physical path, the store rule, and its closure hashed now. */
-  private async externalClosure(request: CliStartRequest): Promise<{ program: ExternalProgram; physical: string; closure: CliClosure }> {
-    let program = this.configuredProgram(request.provider);
+  private async externalClosure(request: CliStartRequest & Pick<TransientStartRequest, 'external'>): Promise<{ program: ExternalProgram; physical: string; closure: CliClosure }> {
+    let program = request.external ? request.external() : this.configuredProgram(request.provider);
     // v0.9.106 (retest R3): an empty program is never resolved, since realpath('') only says ENOENT. An agent's start
     // asks for a program once; a start that belongs to no session (the model list) asks on its own path.
     if (!program.executable && request.sessionId && this.deps.chooseProgram) {

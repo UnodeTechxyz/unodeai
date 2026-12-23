@@ -264,7 +264,7 @@ it('sends three pieces in order and joins text, timestamp offsets, and gateway r
   expect(calls).toEqual([240, 240, 1]);
   expect(settled).toHaveBeenCalledTimes(3);
   expect(result).toMatchObject({
-    state: 'succeeded', usage: { seconds: 480, pricing: { estimatedUsdAtList: 0.036 } },
+    state: 'succeeded', usage: { seconds: 480, pricing: { estimatedUsdAtList: 0.0324 } },
     parts: [{ requestId: 'audio-1' }, { requestId: 'audio-2' }, { requestId: 'audio-3' }],
     transcript: { text: 'part 1\npart 2\npart 3', languages: ['en'], segments: [
       { start: 0, end: 0.5 }, { start: 240, end: 240.5 }, { start: 480, end: 480.5 },
@@ -430,9 +430,9 @@ it('sends only the checked WAV as multipart, and retains reported seconds withou
   expect(fetch).toHaveBeenCalledExactlyOnceWith('https://www.unodetech.xyz/v1/audio/transcriptions',
     expect.objectContaining({ redirect: 'manual', headers: { authorization: 'Bearer fixture-only' } }));
   expect(outcome).toMatchObject({ state: 'succeeded', transcript: { text: 'An approved transcript.', languages: ['en'], segments: [] },
-    usage: { seconds: 17, pricing: { basis: 'Unode Usage Logs', date: '2026-11-23' } } });
+    usage: { seconds: 17, pricing: { basis: 'https://www.unodetech.xyz/api/pricing', date: '2026-12-22' } } });
   if (outcome.state === 'succeeded' && 'estimatedUsdAtList' in outcome.usage.pricing) {
-    expect(outcome.usage.pricing.estimatedUsdAtList).toBeCloseTo(0.001275);
+    expect(outcome.usage.pricing.estimatedUsdAtList).toBe(0.0011475);
   }
 });
 

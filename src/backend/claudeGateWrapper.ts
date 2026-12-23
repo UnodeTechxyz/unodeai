@@ -19,6 +19,7 @@ import { WEB_ACCESS_HUMAN_WINDOW_MS } from './WebAccessPolicy';
 const NON_LITERAL_PATH_CHAR = /[\u0000-\u001f\u007f"“”„$`%!&<>()@^|]/u;
 export const SESSION_START_TIMEOUT_SECONDS = 10;
 export const TOOL_GATE_HEARTBEAT_MS = 1_000;
+const TOOL_GATE_LIVENESS_MS = { SessionStart: 3_000, PreToolUse: 10_000 };
 
 export function claudeHookCommand(wrapper: string): string {
   // A doubled or final backslash would also be interpreted inside sh's double quotes.
@@ -34,7 +35,7 @@ export function claudeSessionStartHook(wrapper: string) {
   return { hooks: [{ type: 'command' as const, command: claudeHookCommand(wrapper), timeout: SESSION_START_TIMEOUT_SECONDS }] };
 }
 
-/** These two entry points use the same wrapper grammar; only the fixed event marker differs. */
+/** Both entry points use the same wrapper grammar and carry their event-specific deadline. */
 export function claudeToolGateWrapperSource(node: string, script: string, endpoint: string, token: string,
   platform: NodeJS.Platform, event: 'PreToolUse' | 'SessionStart' = 'PreToolUse'): string {
   const values = {
@@ -42,7 +43,7 @@ export function claudeToolGateWrapperSource(node: string, script: string, endpoi
     UNODE_CLAUDE_TOOL_GATE_URL: endpoint,
     UNODE_CLAUDE_TOOL_GATE_TOKEN: token,
     UNODE_CLAUDE_TOOL_GATE_TIMEOUT_MS: String(WEB_ACCESS_HUMAN_WINDOW_MS),
-    UNODE_CLAUDE_TOOL_GATE_LIVENESS_MS: String(TOOL_GATE_HEARTBEAT_MS * 3),
+    UNODE_CLAUDE_TOOL_GATE_LIVENESS_MS: String(TOOL_GATE_LIVENESS_MS[event]),
     UNODE_CLAUDE_TOOL_GATE_EVENT: event,
   };
   const quote = (value: string) => {

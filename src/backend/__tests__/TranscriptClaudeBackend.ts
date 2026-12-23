@@ -35,7 +35,9 @@ export class TranscriptClaudeBackend extends ClaudeHeadlessBackend {
         try {
           const evt = JSON.parse(line);
           if (evt.type === 'assistant') for (const block of evt.message?.content ?? []) {
-            if (block.type === 'tool_use') launch.callbacks.add(block.id);
+            if (block.type === 'tool_use' && !launch.decisions.has(block.id)) {
+              launch.decisions.set(block.id, { name: block.name, session: evt.session_id, turn: backend.turnRun, allow: true });
+            }
           }
         } catch { /* partial chunks are handled by the production parser */ }
       }

@@ -15,6 +15,26 @@ import {
   toolApprovalLabel,
 } from '../approvals';
 import type { RequestLimitCard, RequestLimitCardEnd, RequestLimitCardSettlement } from '../../host/RequestLimitPrompt';
+import { codexApprovalPresentation } from '../../host/CodexApprovalPresentation';
+
+it('describes a proven local read and falls back when the same request lacks that proof', () => {
+  const request = {
+    kind: 'command' as const, title: 'Codex command',
+    command: 'Get-Item -LiteralPath fixture', detail: 'Reads file information in this folder.', timeoutMs: 5000,
+  };
+  const diagnostic = {
+    origin: 'same-attempt-failure', cwd: 'inside', target: 'inside', profile: 'ask-for-approval',
+    network: 'off', networkRequested: false, failure: 'command-failed',
+  } as const;
+  const proven = codexApprovalPresentation('Test', { ...request,
+    sandboxDiagnostic: { ...diagnostic, localMetadataRead: true } }, {});
+  const opaque = codexApprovalPresentation('Test', { ...request,
+    sandboxDiagnostic: { ...diagnostic, localMetadataRead: false } }, {});
+  expect(proven.codexCommand?.summary).toBe('Reads file information in this folder.');
+  expect(opaque.codexCommand?.summary).toBe('UnodeAi couldn’t verify what this command does. Check the command below before allowing it.');
+  expect(opaque.codexCommand?.crossing).toBe('Codex asked to run outside its sandbox.');
+  expect(opaque.codexCommand?.help).toContain('This command previously failed inside the sandbox.');
+});
 
 describe('ApprovalQueue', () => {
   it('resolves a request with the user decision and removes it from the queue', async () => {
@@ -542,6 +562,21 @@ describe('the request limit card on the approval surface', () => {
 });
 
 describe('ApprovalDecisionBroker withdraw', () => {
+  it('withdraws just the cancelled participant from a shared prompt', async () => {
+    const broker = new ApprovalDecisionBroker();
+    const original = new AbortController();
+    const second = new AbortController();
+    const opened = broker.open({ kind: 'command', agentName: 'dev', sessionId: 'dev', command: 'npm test' }, { signal: original.signal });
+    const sibling = broker.join(opened.approvalId, 'dev', second.signal);
+    original.abort();
+    await expect(opened.outcome).resolves.toMatchObject({ settledBy: 'withdrawn' });
+    expect(broker.isOpen(opened.approvalId)).toBe(true);
+    second.abort();
+    await expect(sibling).resolves.toMatchObject({ settledBy: 'withdrawn' });
+    expect(broker.isOpen(opened.approvalId)).toBe(false);
+    expect(broker.settle(opened.approvalId, { action: 'always' }, 'human', 'local:owner')).toBe(false);
+  });
+
   it('ends one prompt for everyone waiting on it, grants nothing, and leaves the others open', async () => {
     const broker = new ApprovalDecisionBroker();
     const events: ApprovalEvent[] = [];
@@ -638,7 +673,7 @@ describe('extension approval call sites', () => {
     expect(source).toMatch(/new OpenAICompatBackend\([^\n]*, writeApprovalAsk, approveWriteForAgent, memoryWriter, /);
     expect(source).toContain('requestWriteApproval: approveWriteForAgent,');
     // No default for whose write it is, so the compiler refuses the function where an approver is expected.
-    expect(source).toMatch(/async function requestWriteApproval\(\s+req: \{[^}]*\},\s+agentName: string,\s+origin: \{ agentId\?: string; sessionId\?: string \},\s+\): Promise/);
+    expect(source).toMatch(/async function requestWriteApproval\(\s+req: Parameters<WriteApprover>\[0\],\s+agentName: string,\s+origin: \{ agentId\?: string; sessionId\?: string \},\s+\): Promise/);
   });
 
   // v0.9.92: the time a person takes is not the agent's. This covers the approvals that go through the broker or
@@ -651,7 +686,7 @@ describe('extension approval call sites', () => {
       // `brokeredApproval` and `abortableBrokeredApproval` only forward to `openBrokeredApproval`; the wait is at
       // their callers.
       .filter((index) => !source.slice(index).startsWith('openBrokeredApproval(request, timeoutMs, showModal).outcome'))
-      .filter((index) => !source.slice(index).startsWith('chatViewProvider.openApproval(request, timeoutMs)'))
+      .filter((index) => !source.slice(index).startsWith('chatViewProvider.openApproval(request, timeoutMs, signal)'))
       .filter((index) => !source.slice(index).startsWith('openBrokeredApproval(request, timeoutMs, showModal), signal);'));
     // One exception, by name: the request limit card (v0.9.94) pauses no clock where it is opened. The wait for
     // it is paused at every boundary it holds; the next test pins that, and why a second pause would be wrong.
@@ -770,4 +805,12 @@ describe('settleOnAbort (v0.9.96)', () => {
     expect(broker.settle(plain.approvalId, { action: 'once' }, 'human', 'local:owner')).toBe(true);
     await expect(outcome).resolves.toMatchObject({ action: 'once', settledBy: 'human' });
   });
+});
+
+it('describes proven Codex deletion before the raw command', () => {
+  const card = codexApprovalPresentation('Codex', {
+    kind: 'command', title: 'Codex command', detail: '', command: 'opaque', timeoutMs: 1000,
+    provenLocalEffect: 'Delete',
+  }, {});
+  expect(card.codexCommand?.summary).toBe('Deletes files in an approved folder.');
 });

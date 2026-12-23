@@ -1,8 +1,13 @@
 import { createHash, randomUUID } from 'node:crypto';
+import type { WordView } from '../office/word/WordRevisionViews';
 
 /** Host-only receipt custody. No model input may construct or promote these tokens. */
 export interface WorkbookDeliveryFragment { unit: string; start: number; end: number; total: number }
-export interface WorkbookDeliveryScope { sourceVersion: string; selection: string; sourceSha256?: string }
+/** Coverage is scoped to a story of one Word projection. Units are paragraph selectors, not reading or comprehension claims. */
+export interface WordTextDeliverySelection {
+  format: 'text'; view: WordView; storyRef: string; storyParagraphs: number; documentParagraphs: number; documentStories: number; limited: boolean;
+}
+export interface WorkbookDeliveryScope { sourceVersion: string; selection: string; sourceSha256?: string; wordText?: WordTextDeliverySelection }
 export interface WorkbookDeliveryFact {
   id: string; scope: WorkbookDeliveryScope; payload_sha256: string;
   state: 'prepared' | 'payload-submitted' | 'observed' | 'unknown';
@@ -30,7 +35,7 @@ export class WorkbookDeliveryRegistry {
         || fragment.start > fragment.end || fragment.end > fragment.total) throw new Error('invalid-delivery-fragment');
     }
     const token = {}; this.prepared.set(token, { holder, characters: payload.length, idOffset: payload.indexOf(id), fragments: fragments.map(fragment => ({ ...fragment })),
-      fact: { id, scope: { ...scope }, payload_sha256: digest(payload), state: 'prepared', submitted_units: [], observed_units: [] } });
+      fact: { id, scope: { ...scope, ...(scope.wordText ? { wordText: { ...scope.wordText } } : {}) }, payload_sha256: digest(payload), state: 'prepared', submitted_units: [], observed_units: [] } });
     return token;
   }
 
@@ -51,6 +56,11 @@ export class WorkbookDeliveryRegistry {
 
   facts(holder: object): WorkbookDeliveryFact[] {
     return [...this.prepared.values()].filter(entry => entry.holder === holder).map(entry => structuredClone(entry.fact));
+  }
+
+  discardPrepared(holder: object, token: object): void {
+    const entry = this.prepared.get(token);
+    if (entry?.holder === holder && entry.fact.state === 'prepared') this.prepared.delete(token);
   }
 
   fact(holder: object, id: string): WorkbookDeliveryFact | undefined {

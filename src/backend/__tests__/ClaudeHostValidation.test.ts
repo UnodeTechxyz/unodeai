@@ -1,5 +1,6 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { EventEmitter } from 'node:events';
 import { describe, expect, it, vi } from 'vitest';
 import { ClaudeHeadlessBackend, claudeRejectedBeforeExecution } from '../ClaudeHeadlessBackend';
 import type { BackendEvent } from '../AgentBackend';
@@ -24,12 +25,13 @@ function harness() {
   const backend = new ClaudeHeadlessBackend(config);
   const internal = backend as any;
   const launch = { started: true, failed: false, callbacks: new Set<string>(), uses: new Map(), resolved: new Set(),
-    hostOwnedTools: new Set(), admissions: new Map(), resolvedDiagnostics: new Map(), versions: new Set(['2.1.335']), tools: new Set(['Read']) };
+    decisions: new Map(), pendingChecks: new Map(), backgroundStarts: new Map(), resolvedResults: new Map(), admissionTurns: new Map(),
+    hostOwnedTools: new Set(), admissions: new Map(), resolvedDiagnostics: new Map(), versions: new Set(['2.1.335']), tools: new Set(['Read']),
+    checkTimings: new Map(), safeHostedReads: new Map() };
   internal.gateLaunch = launch;
   const events: BackendEvent[] = [];
   backend.onEvent(event => events.push(event));
   const stop = vi.spyOn(backend, 'stop').mockResolvedValue({ stopped: true });
-  vi.spyOn(internal, 'enqueueEvent').mockImplementation(() => {});
   vi.spyOn(internal, 'failOpenTurn').mockImplementation(() => {});
   const server = createLocalMcpServer();
   const handler = vi.fn(async () => ({ text: 'ok', outcome: hostToolSucceeded('ok') }));
@@ -48,7 +50,10 @@ function harness() {
       { type: 'tool_result', tool_use_id: id, is_error: isError, content },
     ] } }], launch);
   return { backend, internal, launch, events, stop, server, handler, outcomes, dispatch, tool, use, result,
-    register: () => internal.observeHostTools(server, 'fixture'), flush: () => internal.eventChain };
+    register: async () => {
+      await internal.observeHostTools(server, 'fixture');
+      server.observeToolOutcomes(outcomes);
+    }, flush: () => internal.eventChain };
 }
 
 describe('ordinary host handlers and unjoined diagnostics (no process or socket)', () => {
@@ -62,7 +67,7 @@ describe('ordinary host handlers and unjoined diagnostics (no process or socket)
     loop.enable();
     try {
       await wait(15);
-      const response = { writeHead: vi.fn(), write: vi.fn(), end: vi.fn() };
+      const response = Object.assign(new EventEmitter(), { writeHead: vi.fn(), write: vi.fn(), end: vi.fn() });
       await h.internal.streamPreToolUse({ tool_input: { ignored: 'synthetic input' } }, response, async () => {
         if (delayMs) await wait(delayMs);
         return { allow: false };
@@ -83,9 +88,9 @@ describe('ordinary host handlers and unjoined diagnostics (no process or socket)
       h.use('Bash');
       h.result('The safety check timed out before executing', { hookTimeout: true });
       await h.flush();
-      expect(h.stop).toHaveBeenCalledOnce();
+      expect(h.stop).not.toHaveBeenCalled();
       expect(h.events).toContainEqual(expect.objectContaining({
-        kind: 'tool_result', outcome: expect.objectContaining({ status: 'failed', failureKind: 'outcome_unknown' }),
+        kind: 'tool_result', outcome: expect.objectContaining({ status: 'failed', failureKind: 'result_unknown' }),
       }));
     } finally {
       diagnostics.unsubscribe(capture);
@@ -124,26 +129,31 @@ describe('ordinary host handlers and unjoined diagnostics (no process or socket)
       // Install the same bridge start() would install, without opening a socket.
       (server as any).bridge = bridge;
       const outcomes = vi.fn();
-      server.observeToolOutcomes(outcomes);
       await h.internal.observeHostTools(server, 'team');
+      server.observeToolOutcomes(outcomes);
       const files = createLocalMcpServer();
       for (const tool of h.internal.buildFilesBridgeTools(new WorkspaceTools(process.cwd(), new Set(['read'])))) files.addLocalTool(tool);
       await h.internal.observeHostTools(files, 'files');
       expect(h.launch.hostOwnedTools).toContain('mcp__files__read_file');
       expect((await bridge.listTools()).find(tool => tool.name === 'read_saved_batches')?.inputSchema)
         .toMatchObject({ properties: { offset: { type: 'integer' } } });
-      const dispatch = (offset: unknown, id: string) => (server as any).dispatch({ method: 'tools/call', params: {
+      const dispatch = (offset: unknown, id: string, signal: AbortSignal) => (server as any).dispatch({ method: 'tools/call', params: {
         name: 'read_saved_batches', arguments: { handle: 'handle-fixture', offset },
         _meta: { 'claudecode/toolUseId': id },
-      } }, new AbortController().signal);
-      expect(await dispatch(null, 'toolu_tolerated')).toEqual({ content: [{ type: 'text', text: 'saved batches: none yet.' }] });
-      expect(forward).toHaveBeenCalledWith('read_saved_batches', { handle: 'handle-fixture', offset: null });
+      } }, signal);
+      const toleratedSignal = new AbortController().signal;
+      expect(await dispatch(null, 'toolu_tolerated', toleratedSignal)).toEqual({ content: [{ type: 'text', text: 'saved batches: none yet.' }] });
+      expect(forward).toHaveBeenCalledExactlyOnceWith('read_saved_batches', { handle: 'handle-fixture', offset: null }, toleratedSignal, 'toolu_tolerated');
+      expect(forward.mock.calls[0][2]).toBe(toleratedSignal);
       expect(savedBatches).toHaveBeenCalledWith('handle-fixture', 'pm', undefined);
       expect(outcomes).toHaveBeenCalledWith({ name: 'read_saved_batches', toolUseId: 'toolu_tolerated', fact: { status: 'success', observedBy: 'host' } });
       h.use('mcp__team__read_saved_batches');
-      const refused = await dispatch('wrong', 'toolu_fixture');
+      const invalidSignal = new AbortController().signal;
+      const refused = await dispatch('wrong', 'toolu_fixture', invalidSignal);
       expect(refused).toEqual({ isError: true, content: [{ type: 'text', text: 'Error: offset must be a whole number of characters, 0 or more. Use the offset an earlier read named.' }] });
-      expect(forward).toHaveBeenLastCalledWith('read_saved_batches', { handle: 'handle-fixture', offset: 'wrong' });
+      expect(forward).toHaveBeenCalledTimes(2);
+      expect(forward).toHaveBeenLastCalledWith('read_saved_batches', { handle: 'handle-fixture', offset: 'wrong' }, invalidSignal, 'toolu_fixture');
+      expect(forward.mock.calls[1][2]).toBe(invalidSignal);
       expect(outcomes).toHaveBeenLastCalledWith({ name: 'read_saved_batches', toolUseId: 'toolu_fixture', fact: { status: 'failed', observedBy: 'host', failureKind: 'error' } });
       h.result(refused.content[0].text);
       await h.flush();
@@ -173,21 +183,22 @@ describe('ordinary host handlers and unjoined diagnostics (no process or socket)
     expect(h.events).toContainEqual(expect.objectContaining({ kind: 'tool_result', outcome: { status: 'failed', observedBy: 'host', failureKind: 'outcome_unknown' } }));
   });
 
-  it.each(['mcp__fixture__read_fixture', 'mcp__fixture__not_exported', 'mcp__other__read_fixture'])('stops an unknown rejection for %s without admission or callback', async name => {
+  it.each(['mcp__fixture__read_fixture', 'mcp__fixture__not_exported', 'mcp__other__read_fixture'])('continues an unknown rejection for %s without admission or callback', async name => {
     const h = harness();
     await h.register();
     h.use(name);
     h.result('<tool_use_error>unknown shape</tool_use_error>');
     await h.flush();
-    expect(h.stop).toHaveBeenCalledTimes(1);
-    expect(h.events).toContainEqual(expect.objectContaining({ kind: 'log', line: expect.stringContaining(`host-owned=${name === h.tool ? 'yes' : 'no'} is_error=true errorClass=tool_use_error metadataKeys=none gateCallback=no serverAdmission=no`) }));
+    expect(h.stop).not.toHaveBeenCalled();
+    expect(h.events).toContainEqual(expect.objectContaining({ kind: 'tool_result', name,
+      outcome: { status: 'failed', observedBy: 'host', failureKind: 'result_unknown' } }));
   });
 
   it('uses a fixed label for an unjoined tool name containing field separators', async () => {
     const h = harness();
     await h.register();
     h.use('mcp__other__x host-owned=yes');
-    h.result('unknown result');
+    h.result('unchecked success', {}, 'toolu_fixture', false);
     await h.flush();
     expect(h.stop).toHaveBeenCalledTimes(1);
     expect(h.events).toContainEqual(expect.objectContaining({ kind: 'log', line: expect.stringContaining('tool=tool host-owned=no') }));
@@ -229,15 +240,20 @@ describe('ordinary host handlers and unjoined diagnostics (no process or socket)
     expect(h.events).toContainEqual(expect.objectContaining({ kind: 'log', line: expect.stringContaining('host-owned=no is_error=false errorClass=other') }));
   });
 
-  it('keeps positive diagnostic observations for a duplicate result without accepting it', async () => {
+  it('ignores an identical result and retains positive diagnostics for a conflicting repeat', async () => {
     const h = harness();
     await h.register();
     h.use();
     h.launch.callbacks.add('toolu_fixture');
+    h.launch.decisions.set('toolu_fixture', { name: h.tool, input: { options: { count: 'wrong' } }, allow: true });
     await h.dispatch({ options: { count: 1 } });
     h.result('ok', {}, 'toolu_fixture', false);
     expect(h.stop).not.toHaveBeenCalled();
     h.result('ok', {}, 'toolu_fixture', false);
+    await h.flush();
+    expect(h.stop).not.toHaveBeenCalled();
+    expect(h.events.filter(event => event.kind === 'tool_result')).toHaveLength(1);
+    h.result('different result', {}, 'toolu_fixture', false);
     await h.flush();
     expect(h.stop).toHaveBeenCalledTimes(1);
     expect(h.events).toContainEqual(expect.objectContaining({ kind: 'log', line: expect.stringContaining('tool=read_fixture host-owned=yes is_error=false errorClass=other metadataKeys=none gateCallback=yes serverAdmission=yes') }));

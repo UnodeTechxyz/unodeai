@@ -3,6 +3,7 @@ import * as fs from 'node:fs/promises';
 import { join, dirname, basename } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createHash } from 'node:crypto';
+import type { ChildProcess } from 'node:child_process';
 import PptxGenJS from 'pptxgenjs';
 import { WorkspaceTools } from '../WorkspaceTools';
 import { CommandPolicy } from '../CommandPolicy';
@@ -14,7 +15,10 @@ import { WINDOWS_PDF_RASTER_SCRIPT } from '../../office/WindowsPdfScript';
 import { OfficeReader } from '../../office/OfficeReader';
 import type { NativeOfficeRenderJob, NativeOfficeRenderResult } from '../../office/NativeOfficeRenderer';
 import { CodexBackend, CODEX_CLI_DEFAULT_MODEL } from '../CodexBackend';
-import { TranscriptClaudeBackend as ClaudeHeadlessBackend } from './TranscriptClaudeBackend';
+import { ClaudeHeadlessBackend } from '../ClaudeHeadlessBackend';
+import type { BackendEvent } from '../AgentBackend';
+import { fixtureMeta, fixtureSession, permission } from './ClaudeLaunchGateFixture';
+import { createLocalMcpServer } from '../../mcp/LocalMcpServer';
 import { OpenAICompatBackend, type FetchFn, type StreamFetchFn } from '../OpenAICompatBackend';
 import { managedCodexTransport, managedClaudeTransport } from './managedNativeFixtures';
 import { fixedCodexProgram } from './codexProgramFixture';
@@ -495,20 +499,54 @@ it.each([false, true])('Codex actual dynamic entry preserves session network all
 
 it.each(['observed', 'text-only', 'wrong-image', 'error', 'unjoined'] as const)('Claude real private MCP entry renders and joins exact image observation: %s', async observation => {
   const f = await host(); const transport = managedClaudeTransport();
-  const backend = new ClaudeHeadlessBackend(config(f.root, 'claude'), undefined, undefined, { hostFileTools: f.tools, spawn: transport.spawn,
+  const gate = createLocalMcpServer();
+  const postGate = async (body: Record<string, unknown>) => {
+    const response = await fetch(`http://127.0.0.1:${gate.port}/gate`, { method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${gate.token}` },
+      body: JSON.stringify({ session_id: fixtureSession, ...body }) });
+    expect(response.status).toBe(200);
+    expect(JSON.parse((await response.text()).trimEnd().split('\n').at(-1)!)).toMatchObject({ allow: true });
+  };
+  let proc: ChildProcess;
+  const spawned = deferred();
+  const backend = new ClaudeHeadlessBackend(config(f.root, 'claude'), undefined, undefined, { hostFileTools: f.tools,
+    toolGateServerFactory: () => gate,
+    resolveClaudeLaunch: async () => ({ executable: process.execPath, shell: false }),
+    spawn: (...args) => {
+      proc = transport.spawn(...args);
+      proc.once('spawn', spawned.resolve);
+      return proc;
+    },
     officeVisionCapability: model => model === 'sonnet',
     writeRoots: [f.root], terminateProcessTree: async child => { child.kill(); return { status: 'confirmed-stopped' }; } });
-  backends.push(backend); await backend.start({}, { pin: 'take' }); backend.sendUserTurn('Inspect and render.');
+  backends.push(backend);
+  const events: BackendEvent[] = [];
+  backend.onEvent(event => events.push(event));
+  await Promise.all([
+    backend.start({}, { pin: 'take' }),
+    spawned.promise.then(() => postGate({ hook_event_name: 'SessionStart' })),
+  ]);
+  backend.sendUserTurn('Inspect and render.');
+  const feed = (event: Record<string, unknown>) =>
+    proc.stdout!.emit('data', JSON.stringify({ session_id: fixtureSession, parent_tool_use_id: null, ...event }) + '\n');
+  const beginToolUse = async (id: string, name: string, input: Record<string, unknown>) => {
+    feed({ type: 'assistant', message: { content: [{ type: 'tool_use', id, name, input, caller: { type: 'direct' } }] } });
+    await postGate({ hook_event_name: 'PreToolUse', tool_use_id: id, tool_name: name, tool_input: input });
+  };
   const readTools: WorkspaceTools = (backend as any).filesBridgeTools; readTools.setOfficeReader(new OfficeReader((reader as any).worker));
   const settings = JSON.parse(await fs.readFile((backend as any).mcpConfigPath, 'utf8'));
   const server = settings.mcpServers[Object.keys(settings.mcpServers).find(name => name.startsWith('unode_files_'))!];
   const call = async (id: number, method: string, params: unknown = {}) => (await fetch(server.url, { method: 'POST',
     headers: { 'content-type': 'application/json', ...server.headers }, body: JSON.stringify({ jsonrpc: '2.0', id, method, params }) })).json() as Promise<any>;
   const names = (await call(1, 'tools/list')).result.tools.map((t: any) => t.name); expect(names).toContain('render_office');
+  feed({ type: 'system', subtype: 'init', model: 'sonnet' });
+  const inspectId = 'office-inspect';
   const inspectName = `mcp__${(backend as any).bridgeIds.files}__inspect_office`;
-  (backend as any).handleEvent({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'office-inspect', name: inspectName, input: { path: 'source.pptx' } }] } });
-  const inspected = await call(2, 'tools/call', { name: 'inspect_office', arguments: { path: 'source.pptx' }, _meta: { 'claudecode/toolUseId': 'office-inspect' } });
-  (backend as any).handleEvent({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'office-inspect', content: inspected.result.content }] } });
+  const inspectInput = { path: 'source.pptx' };
+  await beginToolUse(inspectId, inspectName, inspectInput);
+  const inspected = await call(2, 'tools/call', { name: 'inspect_office', arguments: inspectInput, _meta: { 'claudecode/toolUseId': inspectId } });
+  feed({ type: 'user', tool_result_meta: fixtureMeta(permission(inspectName, 'accept'), inspectId),
+    message: { content: [{ type: 'tool_result', tool_use_id: inspectId, content: inspected.result.content }] } });
   await (backend as any).eventChain;
   expect(readTools.workbookDeliveryFacts()).toEqual([expect.objectContaining({ state: 'observed', route: 'claude',
     scope: expect.objectContaining({ sourceSha256: digest(source) }), observed_units: expect.arrayContaining(['object:S1-O1']) })]);
@@ -518,8 +556,9 @@ it.each(['observed', 'text-only', 'wrong-image', 'error', 'unjoined'] as const)(
   expect(JSON.parse(response.result.content[0].text)).toMatchObject({ state: 'finished', result: { captured_pages: 1 }, images: [{ page: 1 }] });
   const imageId = JSON.parse(response.result.content[0].text).images[0].asset_id; f.policy.reload('none', []);
   const toolUseId = 'office-view'; const viewName = `mcp__${(backend as any).bridgeIds.files}__view_office_images`;
-  (backend as any).handleEvent({ type: 'assistant', message: { content: [{ type: 'tool_use', id: toolUseId, name: viewName, input: { asset_ids: [imageId] } }] } });
-  const viewed = await call(4, 'tools/call', { name: 'view_office_images', arguments: { asset_ids: [imageId] },
+  const viewInput = { asset_ids: [imageId] };
+  await beginToolUse(toolUseId, viewName, viewInput);
+  const viewed = await call(4, 'tools/call', { name: 'view_office_images', arguments: viewInput,
     ...(observation === 'unjoined' ? {} : { _meta: { 'claudecode/toolUseId': toolUseId } }) });
   expect(viewed.result.content[1]).toEqual({ type: 'image', mimeType: 'image/png', data: PRESENTATION_PNG.toString('base64') });
   expect(JSON.stringify(viewed)).not.toContain(f.root);
@@ -528,9 +567,12 @@ it.each(['observed', 'text-only', 'wrong-image', 'error', 'unjoined'] as const)(
   expect(JSON.parse(receipt.result.content[0].text).deliveries[0]).toMatchObject({ state: 'payload-submitted', route: 'claude', connection_id: 'claude-cli', model: 'sonnet', viewed: 'unknown', visual_review: 'not-run' });
   const content = [viewed.result.content[0], ...(observation === 'text-only' ? [] : [{ type: 'image', source: {
     type: 'base64', media_type: 'image/png', data: observation === 'wrong-image' ? 'different-image-bytes' : viewed.result.content[1].data } }])];
-  (backend as any).handleEvent({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: toolUseId,
+  feed({ type: 'user', tool_result_meta: fixtureMeta(permission(viewName, 'accept'), toolUseId),
+    message: { content: [{ type: 'tool_result', tool_use_id: toolUseId,
     ...(observation === 'error' ? { is_error: true } : {}), content }] } });
   await (backend as any).eventChain;
+  expect(events).toContainEqual(expect.objectContaining({ kind: 'tool_result', name: viewName,
+    claudeObservation: { id: toolUseId } }));
   const after = await call(6, 'tools/call', { name: 'view_office_images', arguments: { operation: 'inspect', delivery_ids: [deliveryId] } });
   expect(JSON.parse(after.result.content[0].text).deliveries[0]).toMatchObject({
     viewed: observation === 'observed' ? 'observed' : 'unknown', visual_review: 'not-run',

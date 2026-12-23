@@ -5,7 +5,7 @@ import JSZip from 'jszip';
 import { attachment, saveHost, sha } from './attachmentSaveFixtures';
 import { userTurnSources } from '../../host/orchestration/OrchestrationHostAdapter';
 import { composeUserTextAttachments } from '../../attachments';
-import { officeRouteDocument, officeRouteEditor, officeRouteReader } from './officeInventoryRouteFixtures';
+import { officeRouteDocument, officeRouteEditor, officeRouteReader, officeRouteWordText } from './officeInventoryRouteFixtures';
 import { workbookRouteReader } from './workbookRouteFixtures';
 import { typedXlsxFixture } from '../../content/__tests__/xlsxFixtures';
 import { COMPUTE_CSV, workbookSumPlan, WorkbookRecordCollector } from './workbookComputeFixtures';
@@ -26,6 +26,22 @@ async function host(name: string, bytes: Buffer, allowed: Array<'read' | 'write'
 const edit = (snapshot: string) => ({ schema_version: 1, snapshot_ref: snapshot, path: 'copy.docx', edits: [
   { op: 'replace_text', target_ref: 'D1', find: 'Actual Office 名称', replace: 'Attachment result' },
 ] });
+
+it('continues stored Word text from the same attachment and rechecks attachment access', async () => {
+  const h = await host('stories.docx', await officeRouteWordText('<w:p><w:r><w:t>Body clause</w:t></w:r></w:p>'));
+  const result = await h.tools.run('inspect_office', { source_ref: h.ref, format: 'text', view: 'markup' });
+  expect(result.status, result.output).toBe('success');
+  const body = JSON.parse(result.output);
+  expect(body.prepared_fragments[0].record.text).toBe('Body clause');
+  const next = await h.tools.run('inspect_office', { source_ref: h.ref, cursor: body.next_cursor });
+  expect(next.status, next.output).toBe('success');
+  const header = JSON.parse(next.output);
+  expect(header).toMatchObject({ snapshot_ref: body.snapshot_ref, source_sha256: body.source_sha256, format: 'text', view: 'markup', story: { label: 'Header' }, next_cursor: null });
+  const selected = await h.tools.run('inspect_office', { source_ref: h.ref, format: 'text', story_ref: header.story.ref });
+  expect(JSON.parse(selected.output)).toMatchObject({ story: { ref: header.story.ref }, next_cursor: null });
+  h.tools.setDelegationContentSources([]);
+  expect((await h.tools.run('inspect_office', { source_ref: h.ref, cursor: body.next_cursor })).output).toContain('unavailable to this agent');
+});
 
 it('admits original Office bytes and edits their source_ref without inventing a workspace source path', async () => {
   const bytes = await officeRouteDocument(); const h = await host('contract.DOCX', bytes);

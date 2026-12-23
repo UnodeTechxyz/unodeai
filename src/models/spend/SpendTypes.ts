@@ -85,7 +85,7 @@ export interface UsageReceipt {
    * v0.9.110: the unit was a reply suggestion made after the request's answer, not part of the answer. Display only;
    * absent on every other record and on records written before v0.9.110.
    */
-  purpose?: 'reply-suggestion';
+  purpose?: 'reply-suggestion' | 'automatic-review';
 }
 
 export type SpendEventPayload =
@@ -281,7 +281,7 @@ export function validUsageReceipt(value: unknown): value is UsageReceipt {
     && validReminderValue(value.reminderValue)
     && (value.coverageGap === undefined || value.coverageGap === 'one-or-more-attempts-unattributed')
     && (value.billingRoute === undefined || value.billingRoute === 'subscription')
-    && (value.purpose === undefined || value.purpose === 'reply-suggestion')
+    && (value.purpose === undefined || value.purpose === 'reply-suggestion' || value.purpose === 'automatic-review')
     && (value.web_search_requests === undefined || isCount(value.web_search_requests))
     && (value.audio_seconds === undefined || (typeof value.audio_seconds === 'number'
       && Number.isFinite(value.audio_seconds) && value.audio_seconds >= 0 && value.audio_seconds <= Number.MAX_SAFE_INTEGER));

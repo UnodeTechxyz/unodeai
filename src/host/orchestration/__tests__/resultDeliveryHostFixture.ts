@@ -21,7 +21,7 @@ export async function setup(options: { storageFolder?: string; saveStateChanged?
   await fs.mkdir(base, { recursive: true }); const dir = await fs.mkdtemp(path.join(base, 'case-')); dirs.push(dir);
   const storageFolder = options.storageFolder ? path.join(dir, options.storageFolder) : dir;
   const data = new Map<string, unknown>();
-  let fail = false; let current = true;
+  let fail = false; let current = true; let owns = true;
   let heldLedger: Promise<void> | undefined;
   const state = { get: (key: string, fallback?: unknown) => data.get(key) ?? fallback, keys: () => [...data.keys()],
     update: async (key: string, value: unknown) => { if (fail) throw new Error('storage failed');
@@ -34,12 +34,22 @@ export async function setup(options: { storageFolder?: string; saveStateChanged?
   const archives = new Map<string, string>();
   const archive = vi.fn((_identity, text: string) => { const messageId = `archive-${archives.size + 1}`;
     archives.set(messageId, text); return { conversationId: 'pm', messageId }; }); const notice = vi.fn(); const logRecoveryWarning = vi.fn();
+  const recordDelivery = vi.fn<ResultDeliveryHostPort['recordDelivery']>(async (id, digest) => {
+    if (fail) throw new Error('marker save failed');
+    markers.set(id.settledEventId, digest);
+  });
+  const saveLedger = vi.fn(async () => {
+    await heldLedger;
+    if (fail) throw new Error('run save failed');
+    persistedRuns = ledger.snapshot();
+  });
   const port = (): ResultDeliveryHostPort => ({ persistence, ledger, storageUri: { scheme: 'file', fsPath: storageFolder },
-    workspaceId: workspaceRootIdentity(dir), assertCurrent: () => { if (!current) throw new Error('stale'); }, owns: () => true,
-    archive, hasDelivery: (id, digest) => markers.get(id.settledEventId) === digest,
-    recordDelivery: async (id, digest) => { if (fail) throw new Error('marker save failed'); markers.set(id.settledEventId, digest); },
+    workspaceId: workspaceRootIdentity(dir), assertCurrent: () => { if (!current) throw new Error('stale'); }, owns: () => owns,
+    archive, deliveryReceipt: (id, digest) => markers.get(id.settledEventId) === digest
+      ? { via: 'auto-wake', observedAt: new Date().toISOString() } : undefined,
+    recordDelivery,
     saveArchive: async () => { if (fail) throw new Error('archive save failed'); },
-    saveLedger: async () => { await heldLedger; if (fail) throw new Error('run save failed'); persistedRuns = ledger.snapshot(); },
+    saveLedger,
     notice, logRecoveryWarning, recoveryReady, saveStateChanged: options.saveStateChanged });
   let host = new ResultDeliveryHost(port()); await host.open();
   // open() deliberately returns after 500 ms; these ready-store scenarios need the actual initialization.
@@ -61,6 +71,7 @@ export async function setup(options: { storageFolder?: string; saveStateChanged?
   };
   const queued = () => (host as unknown as { tail: Promise<unknown> }).tail;
   return { dispatch, settle, settleNow, queued, data, markers, notice, logRecoveryWarning, archive, dir, persistence, recoveryReady,
+    recordDelivery, saveLedger, loseOwner: () => { owns = false; },
     host: () => host, ledger: () => ledger, fail: (value: boolean) => { fail = value; }, stale: () => { current = false; },
     holdLedger: (value: Promise<void> | undefined) => { heldLedger = value; },
     reload: async () => { await host.drain(); host.close(); ledger = new RunLedger(persistedRuns, ledgerOptions); host = new ResultDeliveryHost(port()); await host.open(); await host.drain(); },

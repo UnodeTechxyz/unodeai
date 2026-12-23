@@ -474,6 +474,7 @@ describe('v0.9.103 the extension through activate(): a teammate\'s message bound
   it('I2: a message wake of request A carries none of B\'s automatic review; B\'s review takes its own turn, charged to B', async () => {
     const before = settledUnits();
     const pmMayEndB = gate();
+    const pmMayReportB1 = gate();
     const devMayAsk = gate();
     const devMayFinish = gate();
     const writerMayDoPartTwo = gate();
@@ -481,8 +482,6 @@ describe('v0.9.103 the extension through activate(): a teammate\'s message bound
     const pmInB = new Promise<void>((resolve) => { inB = resolve; });
     let asked!: () => void;
     const devAsked = new Promise<void>((resolve) => { asked = resolve; });
-    let partOne!: () => void;
-    const partOneDone = new Promise<void>((resolve) => { partOne = resolve; });
     const handles: Record<string, string> = {};
     const questionWakes: string[] = [];
     const reviewTurns: string[] = [];
@@ -500,7 +499,10 @@ describe('v0.9.103 the extension through activate(): a teammate\'s message bound
         return tool ? { text: 'Part one is accepted.' } : { calls: [{ name: 'record_task_disposition', args: { handle: handles.b1, disposition: 'accepted' } }] };
       }
       if (said.includes('Async delegation result')) {
-        if (said.includes('Saved b1.txt.')) return { text: 'Writer finished part one.' };
+        if (said.includes('Saved b1.txt.')) {
+          await pmMayReportB1.shut;
+          return { text: 'Writer finished part one.' };
+        }
         const [handle, done] = said.includes('Saved b2.txt.') ? [handles.b2, 'Part two is accepted.'] : [handles.a2, 'A2 is accepted.'];
         return tool ? { text: done } : { calls: [{ name: 'record_task_disposition', args: { handle, disposition: 'accepted' } }] };
       }
@@ -530,7 +532,7 @@ describe('v0.9.103 the extension through activate(): a teammate\'s message bound
     });
     scripts.set('writer-model', async (request) => {
       const partTwo = latestUser(request).includes('Write b2.txt.');
-      if (lastToolResult(request)) { if (!partTwo) partOne(); return { text: partTwo ? 'Saved b2.txt.' : 'Saved b1.txt.' }; }
+      if (lastToolResult(request)) return { text: partTwo ? 'Saved b2.txt.' : 'Saved b1.txt.' };
       if (partTwo) await writerMayDoPartTwo.shut;
       return { calls: [{ name: 'write_file', args: { path: partTwo ? 'b2.txt' : 'b1.txt', content: partTwo ? 'B2.' : 'B1.' } }] };
     });
@@ -540,11 +542,24 @@ describe('v0.9.103 the extension through activate(): a teammate\'s message bound
     expect(replies('pm')).toContain('Dev is on A2.');
     await screen.send('Please write both parts of B.');
     await reach(pmInB, 'the PM never dispatched B');
-    await reach(partOneDone, 'Writer never finished part one of B');
-    devMayAsk.open();
-    await reach(devAsked, 'Dev never asked about A2');
-    for (let i = 0; i < 5; i++) await screen.pump();
+    const { sessionManager } = host.views.get('unode.teamPanel') as { sessionManager: SessionManager };
+    const facts = () => sessionManager.coordinatorLiveFacts('pm');
     pmMayEndB.open();
+    // Hold the PM's result turn until B1's receipt is recorded and A's question is queued.
+    // The turn then schedules B's review before A's wake can enter the PM.
+    try {
+      await pumpWhile(() => {
+        const result = facts()?.tasks.find(task => task.handle === handles.b1)?.result;
+        return result?.delivery !== 'delivered' || !!result.recovery;
+      }, screen.pump);
+      devMayAsk.open();
+      await reach(devAsked, 'Dev never asked about A2');
+      await pumpWhile(() => !facts()?.queued.has(handles.a2), screen.pump);
+    } finally {
+      pmMayReportB1.open();
+    }
+    await pumpWhile(() => !questionWakes.length, screen.pump);
+    expect(questionWakes[0]).not.toContain('no recorded decision');
     await pumpWhile(() => !replies('pm').includes('Part one is accepted.'), screen.pump);
     expect(replies('pm'), JSON.stringify(replies('pm').slice(-6))).toContain('Part one is accepted.');
     expect(replies('pm')).toContain('Writer finished part one.');
@@ -552,7 +567,6 @@ describe('v0.9.103 the extension through activate(): a teammate\'s message bound
     // A's question turn carried A's message only; B's review came in a turn of its own.
     expect(questionWakes).toHaveLength(1);
     expect(questionWakes[0]).toContain('Is A2 a draft?');
-    expect(questionWakes[0]).not.toContain('no recorded decision');
     expect(reviewTurns).toHaveLength(1);
     expect(reviewTurns[0]).not.toContain('Is A2 a draft?');
 
@@ -592,6 +606,7 @@ describe('v0.9.103 the extension through activate(): a teammate\'s message bound
     const writerMayDoB2 = gate();
     const pmMayReportA1 = gate();
     const pmMayReportB1 = gate();
+    const firstResultTurns: Array<{ handle: string; mayReport: ReturnType<typeof gate> }> = [];
     let inB!: () => void;
     const pmInB = new Promise<void>((resolve) => { inB = resolve; });
     const handles: Record<string, string> = {};
@@ -607,10 +622,12 @@ describe('v0.9.103 the extension through activate(): a teammate\'s message bound
       }
       if (said.includes('Async delegation result')) {
         if (said.includes('Saved r-b1.txt.')) {
+          firstResultTurns.push({ handle: handles.b1, mayReport: pmMayReportB1 });
           await pmMayReportB1.shut;
           return { text: 'Writer finished R-B1.' };
         }
         if (said.includes('Saved r-a1.txt.')) {
+          firstResultTurns.push({ handle: handles.a1, mayReport: pmMayReportA1 });
           await pmMayReportA1.shut;
           return { text: 'Dev finished R-A1.' };
         }
@@ -642,8 +659,9 @@ describe('v0.9.103 the extension through activate(): a teammate\'s message bound
     const { sessionManager } = host.views.get('unode.teamPanel') as { sessionManager: SessionManager };
     const facts = () => sessionManager.coordinatorLiveFacts('pm');
     const resultQueued = (handle: string) => facts()?.queued.has(handle);
+    const resultOf = (handle: string) => facts()?.tasks.find(task => task.handle === handle)?.result;
     const deliveryRecorded = (handle: string) => {
-      const result = facts()?.tasks.find(task => task.handle === handle)?.result;
+      const result = resultOf(handle);
       return result?.delivery === 'delivered' && !result.recovery;
     };
     await screen.select('pm');
@@ -656,15 +674,31 @@ describe('v0.9.103 the extension through activate(): a teammate\'s message bound
     await pumpWhile(() => !resultQueued(handles.b1), screen.pump);
     devMayFinishA.open();
     await pumpWhile(() => !resultQueued(handles.a1), screen.pump);
-    // Both results wait for the PM; it reports each without a decision, so both reviews are owed.
-    pmMayEndB.open();
-    // The model sees each result before the host finishes saving its delivery receipt. Keep the fake
-    // reply open until that receipt is recorded, so turn close can schedule review of that result.
-    await pumpWhile(() => !deliveryRecorded(handles.b1), screen.pump);
-    pmMayReportB1.open();
-    await pumpWhile(() => !deliveryRecorded(handles.a1), screen.pump);
-    pmMayReportA1.open();
-    await pumpWhile(() => reviewTurns.length < 2, screen.pump);
+    // Disk preparation can make either result ready first and leave a gap between their wakes.
+    // Hold standalone review admission through that gap. Restore it before the second result
+    // turn closes, so the real scheduler must choose from both owed reviews on the next idle.
+    const reviewAdmission = vi.spyOn(sessionManager as unknown as {
+      sendReviewContinuation(sessionId: string): void | Promise<void>;
+    }, 'sendReviewContinuation').mockImplementation(() => {});
+    try {
+      pmMayEndB.open();
+      await pumpWhile(() => !firstResultTurns.length, screen.pump);
+      const first = firstResultTurns[0];
+      await pumpWhile(() => !deliveryRecorded(first.handle), screen.pump);
+      first.mayReport.open();
+      await pumpWhile(() => firstResultTurns.length < 2, screen.pump);
+      const second = firstResultTurns[1];
+      expect([first.handle, second.handle].sort()).toEqual([handles.a1, handles.b1].sort());
+      await pumpWhile(() => !deliveryRecorded(second.handle), screen.pump);
+      expect(resultOf(first.handle)?.reviewContinuation).toBe('scheduled');
+      expect(resultOf(second.handle)?.state).toBe('awaiting-decision');
+    } finally {
+      reviewAdmission.mockRestore();
+      pmMayReportA1.open();
+      pmMayReportB1.open();
+    }
+    await pumpWhile(() => !reviewTurns.length, screen.pump);
+    expect(reviewTurns[0].includes('dev (') !== reviewTurns[0].includes('writer ('), reviewTurns[0]).toBe(true);
     await pumpWhile(() => !replies('pm').includes('Review 2 of R done.'), screen.pump);
     expect(replies('pm'), JSON.stringify(replies('pm').slice(-8))).toEqual(expect.arrayContaining(['Writer finished R-B1.', 'Dev finished R-A1.', 'Review 2 of R done.']));
     expect(reviewTurns).toHaveLength(2);

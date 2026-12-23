@@ -67,17 +67,23 @@ export class TurnProviderFacts<F> {
   private readonly pending = new Map<string, F>();
   private readonly conflicted = new Set<string>();
 
-  constructor(private readonly callIds: TurnToolCallIds) {}
+  constructor(private readonly callIds: TurnToolCallIds, private readonly discard?: (fact: F) => void) {}
 
   /** A new host turn: no fact carries over. */
   reset(): void {
+    if (this.discard) for (const fact of this.pending.values()) this.discard(fact);
     this.pending.clear();
     this.conflicted.clear();
   }
 
   note(providerId: string, fact: F): void {
-    if (this.conflicted.has(providerId)) return;
+    if (this.conflicted.has(providerId)) {
+      this.discard?.(fact);
+      return;
+    }
     if (this.pending.has(providerId)) {
+      this.discard?.(this.pending.get(providerId)!);
+      this.discard?.(fact);
       this.pending.delete(providerId);
       this.conflicted.add(providerId);
       return;
@@ -90,8 +96,14 @@ export class TurnProviderFacts<F> {
    * was noted for the id but cannot be attached to this result.
    */
   take(providerId: string): { fact?: F; unjoined: boolean } {
-    const fact = this.pending.get(providerId);
+    const joined = this.peek(providerId);
+    if (joined.unjoined && this.pending.has(providerId)) this.discard?.(this.pending.get(providerId)!);
     this.pending.delete(providerId);
+    return joined;
+  }
+
+  peek(providerId: string): { fact?: F; unjoined: boolean } {
+    const fact = this.pending.get(providerId);
     if (this.conflicted.has(providerId) || this.callIds.isAmbiguous(providerId)) {
       return { unjoined: fact !== undefined || this.conflicted.has(providerId) };
     }

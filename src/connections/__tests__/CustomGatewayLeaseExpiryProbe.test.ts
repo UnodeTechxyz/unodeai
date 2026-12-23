@@ -98,37 +98,26 @@ async function fixture() {
 
 type Fixture = Awaited<ReturnType<typeof fixture>>;
 
-// Exercise actual filesystem notifications and the production supervisor, on the SAME store.
-// The inaccessible extension-host wrapper is reproduced as its 50ms debounce and contained load.
+// Observe an actual filesystem notification through the supervisor before reloading the same store.
 function watchReload(f: Fixture) {
-  const first = deferred<Awaited<ReturnType<typeof loadCustomGatewayRegistryFailClosed>>>();
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const pending: Promise<unknown>[] = [];
+  const changed = deferred<void>();
   const supervisor = new CustomGatewayRegistryWatchSupervisor({
     directory: f.directory,
     registryFileName: CUSTOM_GATEWAY_REGISTRY_FILE_NAME,
     watchDirectory: (directory, onChange) => watch(directory, { persistent: false }, onChange),
-    onRegistryChange: () => {
-      if (timer) clearTimeout(timer);
-      timer = setTimeout(() => {
-        timer = undefined;
-        pending.push(loadCustomGatewayRegistryFailClosed(f.store).then((loaded) => {
-          if (loaded.snapshot) supervisor.markCurrent();
-          first.resolve(loaded);
-        }));
-      }, 50);
-    },
+    onRegistryChange: () => changed.resolve(),
     onWatcherError: (error) => { throw error; },
     onWatcherRecovered: () => { throw new Error('Unexpected watcher recovery in normal-flow probe'); },
   });
   supervisor.start();
   return {
-    first: first.promise,
-    close: async () => {
-      supervisor.dispose();
-      if (timer) clearTimeout(timer);
-      await Promise.all(pending);
+    reload: async () => {
+      await changed.promise;
+      const loaded = await loadCustomGatewayRegistryFailClosed(f.store);
+      if (loaded.snapshot) supervisor.markCurrent();
+      return loaded;
     },
+    close: () => supervisor.dispose(),
   };
 }
 
@@ -175,11 +164,12 @@ describe('custom gateway lease release regressions', () => {
       try {
         const identity = await assertCommitted(f, saving, 1);
         if (watcher) {
-          const loaded = await watcher.first;
+          // The reload takes its own lease. Check the Add lease before letting it run.
+          const loaded = await watcher.reload();
           expect(loaded.error).toBeUndefined();
           expect(loaded.snapshot).toMatchObject({ registryRevision: 1, profiles: [{ secretRef: identity.secretName }] });
           expect(loaded.snapshot?.pendingOperation).toBeUndefined();
-          await watcher.close();
+          watcher.close();
         }
         if (variant !== 'A') f.expire();
         if (variant === 'B') {
@@ -192,7 +182,7 @@ describe('custom gateway lease release regressions', () => {
       } finally {
         f.resume.resolve(); f.refreshResume.resolve();
         await saving.catch(() => undefined);
-        await watcher?.close();
+        watcher?.close();
       }
     });
   }

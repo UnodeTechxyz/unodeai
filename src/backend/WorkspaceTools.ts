@@ -17,7 +17,7 @@ import { normalizeFilePath, filePathAliasSchema } from './FilePathAlias';
 import { spawn, ChildProcess } from 'child_process';
 import { SKILL_RESOURCE_CHANGED_MESSAGE, type SkillResourceScope } from '../skills/SkillResourceScope';
 import { READ_TASK_DOCUMENT, READ_TASK_DOCUMENT_SPEC, TASK_DOCUMENT_CHANGED, TASK_DOCUMENT_PAGE_LIMIT_NOTE, TASK_DOCUMENT_UNAVAILABLE,
-  taskDocumentInputs, taskDocumentLabel, type TaskDocumentReads } from './TaskDocumentRead';
+  TASK_DOCUMENT_COVERAGE, TASK_DOCUMENT_PAGED, taskDocumentInputs, taskDocumentLabel, taskDocumentTextKey, type TaskDocumentReads } from './TaskDocumentRead';
 import { HOST_WORKSPACE_TOOL_NAMES } from './HostToolNames';
 import { FileTargetBusyError } from '../history/FileWriterLeases';
 import {
@@ -32,8 +32,9 @@ import { shortenedResultText, MODEL_TOOL_RESULT_MAX_CHARS } from './boundToolRes
 import { WorkbookReader, type WorkbookReadArgs } from '../content/WorkbookReader';
 import { AttachmentDocumentSources } from '../content/AttachmentDocumentSources';
 import { READ_WORKBOOK_SPEC, READ_WORKBOOK_TOOL } from '../content/WorkbookTool';
-import { INSPECT_OFFICE_SPEC, INSPECT_OFFICE_TOOL } from '../office/OfficeTool';
-import { isWordView, type WordView } from '../office/word/WordRevisionViews';
+import { INSPECT_OFFICE_SPEC, INSPECT_OFFICE_TOOL, type OfficeInspectionSelection } from '../office/OfficeTool';
+import { isWordView } from '../office/word/WordRevisionViews';
+import type { officeWordTextPage } from '../office/OfficeWordTextPage';
 import { resolveWordAuthor, wordRevisionDate, type OfficeAuthoring } from '../office/word/WordAuthor';
 import { OfficeReader, type OfficeSnapshotSource } from '../office/OfficeReader';
 import { NativeRenderOperations, type NativeRenderOperation } from '../office/NativeRenderOperations';
@@ -415,6 +416,7 @@ function readCharOffset(raw: unknown): number {
  */
 function partialLineNote(
   path: string, line: number, from: number, to: number, length: number, more: boolean, hasNextLine: boolean,
+  extracted = false,
 ): string {
   const lead = from === 0
     ? `${RECEIPT_LINE_TOO_LONG_NOTE}: line ${line} has ${length} characters; characters 0–${to} are shown.`
@@ -424,7 +426,7 @@ function partialLineNote(
     : ' This part ends the line.';
   const next = hasNextLine
     ? (more ? ` To skip to the next line, use offset=${line + 1}.` : ` To continue with the next line, use offset=${line + 1}.`)
-    : (more ? '' : ' This is the end of the file.');
+    : (more || extracted ? '' : ' This is the end of the file.');
   return `[${lead} This is part of the line, not the whole line, and cannot be cited as the whole line.${rest}${next}]`;
 }
 
@@ -529,6 +531,8 @@ export type WriteApprover = (req: {
   signal?: AbortSignal;
   /** A host can bind the approval to the rules under which the person answered. */
   bindApproval?: (approvalCurrent: () => boolean) => void;
+  /** A hook can stage a session-wide approval until its decision is ready to send. */
+  stageApproval?: (apply: () => void) => void;
 }) => Promise<WriteApprovalDecision>;
 
 /** Shared team memory writer, injected by the extension so WorkspaceTools stays storage-agnostic. */
@@ -770,6 +774,32 @@ export class WorkspaceTools {
    * output. `run` may add host notes around that output; the final fact is taken against the visible text.
    */
   private pendingReadCapture: PendingReadCapture | undefined;
+  private readonly provisionalReads = new AsyncLocalStorage<Array<(accepted: boolean) => void>>();
+
+  /** Claude's files bridge may return text before the CLI supplies proof of its delivery. */
+  async captureProvisionalRead<T>(run: () => Promise<T>): Promise<{ result: T; finish: (accepted: boolean) => void }> {
+    const pending: Array<(accepted: boolean) => void> = [];
+    const finish = (accepted: boolean) => {
+      for (const settle of pending.splice(0)) settle(accepted);
+    };
+    try {
+      return { result: await this.provisionalReads.run(pending, run), finish };
+    } catch (error) {
+      finish(false);
+      throw error;
+    }
+  }
+
+  private onReadDelivery(accept: () => void, discard?: () => void): void {
+    const pending = this.provisionalReads.getStore();
+    if (pending) pending.push(accepted => accepted ? accept() : discard?.());
+    else accept();
+  }
+
+  private noteTaskWorkspaceRead(physical: string, raw: Buffer): void {
+    const attemptId = this.activeTaskAttempt?.attemptId;
+    if (attemptId) this.onReadDelivery(() => this.taskInputResolver?.noteWorkspaceRead(attemptId, this.agentId, physical, raw));
+  }
   private bgCommands = new Map<string, BgCommand>();
   /** Ends each wait that a check_command is in. Stop calls them all: a wait is never what keeps a turn alive. */
   private commandWaits = new Set<() => void>();
@@ -2170,11 +2200,14 @@ export class WorkspaceTools {
     // v0.9.94: reuse is decided by the scan's own typed coverage, not by the wording of its result.
     const finished = searchKey ? this.runMetadata() : undefined;
     if (searchKey && result.status === 'success' && finished?.searchScan?.coverage === 'complete') {
-      this.completeSearches.set(searchKey, {
+      const rememberedSearch = {
         output: result.output,
         scan: finished.searchScan,
         ...(finished.searchReceipt ? { receipt: finished.searchReceipt } : {}),
         ...(this.pendingReadCapture ? { capture: this.pendingReadCapture } : {}),
+      };
+      this.onReadDelivery(() => {
+        if (authority === this.searchAuthority && fullRevision === this.searchFullAccessRevision) this.completeSearches.set(searchKey, rememberedSearch);
       });
     } else if (mayMutateWorkspace(name)) {
       // A later same-query scan must see this turn's own edits and any command side effects.
@@ -2240,15 +2273,29 @@ export class WorkspaceTools {
 
   workbookDeliveryFacts(): WorkbookDeliveryFact[] { return this.reviewReceipts.workbooks.facts(this.reviewReceipts); }
 
-  private prepareWorkbookPage(page: { delivery_ref?: string; transformation_ref?: string; snapshot_ref?: string; source_sha256?: string; kind?: string; sheet_id?: string; range?: string; visibility?: string; prepared_fragments?: unknown[] }, output: string, source?: Pick<ReviewBinarySource, 'kind' | 'key'>): void {
+  private prepareWorkbookPage(page: (ReturnType<typeof officeWordTextPage> | { delivery_ref?: string; transformation_ref?: string; snapshot_ref?: string; source_sha256?: string;
+    kind?: string; view?: string; prepared_fragments?: unknown[] }) & { sheet_id?: string; range?: string; visibility?: string },
+    output: string, source?: Pick<ReviewBinarySource, 'kind' | 'key'>): void {
     try {
       const office = page.delivery_ref?.startsWith('office-delivery-') === true;
-      const units = workbookDeliveryFragments({ prepared_fragments: page.prepared_fragments ?? [] }, office); const version = page.transformation_ref ?? page.snapshot_ref;
+      const isWordText = 'format' in page && page.format === 'text';
+      const wordText = isWordText ? { format: page.format, view: page.view, storyRef: page.story.ref, storyParagraphs: page.story.paragraphs,
+        documentParagraphs: page.summary.paragraphs, documentStories: page.summary.stories, limited: page.coverage.limited } : undefined;
+      const units = workbookDeliveryFragments({ prepared_fragments: page.prepared_fragments ?? [] }, wordText ? 'word-text' : office);
+      const version = ('transformation_ref' in page ? page.transformation_ref : undefined) ?? page.snapshot_ref;
+      const selection = isWordText ? ['office', 'docx', page.format, page.view, page.story.ref]
+        : office ? (page.kind === 'docx' ? ['office', page.kind, 'structure', page.view] : ['office', page.kind])
+          : [page.sheet_id ?? null, page.range ?? null, page.visibility ?? null];
       // Receipt id is inside the fixed page, counted before the worker asserts its route budget.
-      if (!units.unknown && typeof page.delivery_ref === 'string' && version) this.reviewReceipts.workbooks.prepare(this.reviewReceipts,
-        { sourceVersion: version, selection: office ? JSON.stringify(['office', page.kind]) : JSON.stringify([page.sheet_id ?? null, page.range ?? null, page.visibility ?? null]),
-          ...(page.source_sha256 ? { sourceSha256: page.source_sha256 } : {}) }, output, units.fragments, page.delivery_ref);
-      if (source && page.snapshot_ref && page.source_sha256) this.reviewReceipts.bindBinarySource(page.snapshot_ref, { ...source, sha256: page.source_sha256 });
+      const registry = this.reviewReceipts;
+      const token = !units.unknown && typeof page.delivery_ref === 'string' && version
+        ? registry.workbooks.prepare(registry,
+          { sourceVersion: version, selection: JSON.stringify(selection), ...(wordText ? { wordText } : {}),
+            ...(page.source_sha256 ? { sourceSha256: page.source_sha256 } : {}) }, output, units.fragments, page.delivery_ref)
+        : undefined;
+      this.onReadDelivery(() => {
+        if (source && page.snapshot_ref && page.source_sha256) registry.bindBinarySource(page.snapshot_ref, { ...source, sha256: page.source_sha256 });
+      }, () => { if (token) registry.workbooks.discardPrepared(registry, token); });
     } catch { /* A sidecar cannot change a successful read; prepared is never delivery evidence. */ }
   }
 
@@ -4637,7 +4684,8 @@ export class WorkspaceTools {
   }
 
   /** The attachment reader never records a fabricated workspace path or grants filesystem access. */
-  private async readAttachmentDocument(args: Record<string, unknown>, kind: 'office' | 'workbook', signal: AbortSignal | undefined, budget?: PageBudget): Promise<HostToolOutcome> {
+  private async readAttachmentDocument(args: Record<string, unknown>, kind: 'office' | 'workbook', signal: AbortSignal | undefined, budget?: PageBudget,
+    selection?: OfficeInspectionSelection): Promise<HostToolOutcome> {
     const origin = this.documentTurn; const context = this.workbookContext(); const ref = args.source_ref as string;
     const active = () => !this.retired && this.allowed.has('read') && origin === this.documentTurn && context === this.workbookContext();
     const name = kind === 'office' ? INSPECT_OFFICE_TOOL : READ_WORKBOOK_TOOL;
@@ -4650,7 +4698,7 @@ export class WorkspaceTools {
         if (label && label !== 'ZIP archive') return failed('This attachment is not readable CSV or XLSX bytes. Use an unencrypted XLSX or CSV source copy. No cells returned.');
       }
       const page = kind === 'office'
-        ? await this.officeReader.read(source.key, source.bytes, args.cursor as string | undefined, bound, context, signal, current, args.view as WordView | undefined)
+        ? await this.officeReader.read(source.key, source.bytes, args.cursor as string | undefined, bound, context, signal, current, selection)
         : await this.workbookReader.read(source.key, source.bytes, args as unknown as WorkbookReadArgs, bound, signal, current, context);
       if (!current()) throw new Error('cancelled');
       const output = JSON.stringify(page);
@@ -4671,6 +4719,7 @@ export class WorkspaceTools {
         : code === 'source-unreadable' ? 'The host could not read the attachment as originally stored. Attach the source file again.'
         : code === 'source-memory' ? 'The attachment needs more source memory than this VS Code window can hold. Use a machine with more memory or a smaller source copy.'
         : code === 'invalid-cursor' || code === 'source-changed' ? `Repeat ${name} with the same source_ref and no cursor to start a current snapshot.`
+        : code === 'unknown-word-story' ? 'Use body or a returned Word story ref. Omit story_ref to read the stored stories in order.'
         : code === 'cancelled' ? 'Document reading stopped or its source access changed.'
         : code === 'route-bound-too-small' ? `Read pending notices, then repeat ${name}; the current transport has no room for this page.`
         : code === 'invalid-range' ? 'Use an ordered A1 range and a sheet_id returned by inspect. XLSX reads do not accept CSV encoding or delimiter settings.'
@@ -4801,7 +4850,7 @@ export class WorkspaceTools {
       for (const output of rendered.outputs) {
         const page = await verification.read(output.declaration.name, output.bytes, undefined,
           { unit: 'chars', limit: MODEL_TOOL_RESULT_MAX_CHARS, reserved: 0, carrier: 'text' }, context, signal, current);
-        if (page.kind !== output.declaration.format || page.summary.macro_enabled || page.summary.template) throw Error('managed-output-format-check-failed');
+        if ('format' in page || page.kind !== output.declaration.format || page.summary.macro_enabled || page.summary.template) throw Error('managed-output-format-check-failed');
         structure.push({ name: output.declaration.name, kind: page.kind, summary: page.summary, coverage: page.coverage });
       }
       // v0.9.110 R1: every output is decided first (checks, approvals), then every output's writer lease is taken, or none,
@@ -4869,12 +4918,16 @@ export class WorkspaceTools {
 
   private async inspectOffice(args: Record<string, unknown>, signal?: AbortSignal, budget?: PageBudget): Promise<HostToolOutcome> {
     if (!this.allowed.has('read')) return refused('Error: read not permitted.', 'capability');
-    if (Object.keys(args).some(key => !['path', 'source_ref', 'cursor', 'view'].includes(key)) || !this.documentSourceInput(args)
-      || (args.cursor !== undefined && (typeof args.cursor !== 'string' || !args.cursor)) || (args.view !== undefined && !isWordView(args.view))) return failed(
-        'Invalid inspect_office input at path/source_ref/cursor/view. inspect_office requires exactly one authorized path or source_ref, an optional cursor returned by this request and an optional Word view (current, original or markup). '
-        + 'Allowed fields: path, source_ref, cursor, view. snapshot_ref is an output, not an inspect_office argument; use its returned value for render_office or edit_office.');
+    const { format, view, story_ref: storyRef, cursor } = args;
+    if (Object.keys(args).some(key => !['path', 'source_ref', 'cursor', 'view', 'format', 'story_ref'].includes(key)) || !this.documentSourceInput(args)
+      || (cursor !== undefined && (typeof cursor !== 'string' || !cursor)) || (view !== undefined && !isWordView(view))
+      || (format !== undefined && format !== 'structure' && format !== 'text')
+      || (storyRef !== undefined && (typeof storyRef !== 'string' || !/^(?:body|P[1-9]\d*)$/.test(storyRef) || (!cursor && format !== 'text')))) return failed(
+        'Invalid inspect_office input. Use one authorized path or source_ref, with optional cursor, format and Word view (current, original or markup). '
+        + 'Use story_ref with Word text. snapshot_ref is an output for render_office or edit_office.');
+    const selection: OfficeInspectionSelection = { format, view, storyRef };
     signal = signal ? AbortSignal.any([this.workbookReadAbort.signal, signal]) : this.workbookReadAbort.signal;
-    if (args.source_ref !== undefined) return this.readAttachmentDocument(args, 'office', signal, budget);
+    if (args.source_ref !== undefined) return this.readAttachmentDocument(args, 'office', signal, budget, selection);
     const p = args.path as string; const origin = this.documentTurn; const context = this.workbookContext(); const access = this.liveLease(path.resolve(this.pathBase, p), 'read');
     const current = () => !this.retired && this.allowed.has('read') && origin === this.documentTurn && context === this.workbookContext() && (!access || access.current());
     let candidates: ReadCandidate[];
@@ -4896,19 +4949,20 @@ export class WorkspaceTools {
     const raw = await fs.readFile(physical);
     const bound = budget ?? { unit: 'chars', limit: MODEL_TOOL_RESULT_MAX_CHARS, reserved: 0, carrier: 'text' };
     try {
-      const result = await this.officeReader.read(physical, raw, args.cursor as string | undefined, bound, context, signal, current, args.view as WordView | undefined);
+      const result = await this.officeReader.read(physical, raw, cursor, bound, context, signal, current, selection);
       if (!current() || signal.aborted) throw new Error('cancelled');
       const output = JSON.stringify(result);
       if (workbookOutputSize(output, bound) + bound.reserved > bound.limit) throw new Error('route-bound-too-small');
-      if (!chosen.readOnly) { this.coordinator.recordRead(this.agentId, physical, raw); this.fileWrites.noteRead(physical, readSnapshotState(stat, raw)); }
-      if (this.activeTaskAttempt && this.taskInputResolver) this.taskInputResolver.noteWorkspaceRead(this.activeTaskAttempt.attemptId, this.agentId, physical, raw);
+      this.noteBytesRead(chosen, physical, stat, raw);
+      this.noteTaskWorkspaceRead(physical, raw);
       if (!current() || signal.aborted) throw new Error('cancelled');
       this.prepareWorkbookPage(result, output, { kind: 'file', key: physical });
       this.lastResult = { name: INSPECT_OFFICE_TOOL, kind: 'read', path: physical, output, observedRead: { path: physical } }; return succeeded(output);
     } catch (error) {
       const code = error instanceof Error ? error.message : 'worker-failed';
       const hint = code === 'source-changed' ? 'Source bytes changed. Repeat inspect_office with the same path and no cursor to inspect the new version.'
-        : code === 'invalid-cursor' ? 'Repeat inspect_office with the source path and no cursor; this cursor does not belong to the current source, request and view (a continuation keeps the view it started with).'
+        : code === 'invalid-cursor' ? 'This cursor does not belong to this source, request or selection. A continuation keeps the view it started with. Repeat inspect_office with the source path and omit cursor to start again.'
+        : code === 'unknown-word-story' ? 'Use body or a returned Word story ref. Omit story_ref to read the stored stories in order.'
         : code === 'cancelled' ? 'Office inspection stopped or its file access changed.'
         : code === 'route-bound-too-small' ? 'Read the pending notices, then repeat inspect_office; this transport has no room for the inspection page.'
         : code === 'out-of-memory' ? 'The Office worker reached its memory budget. Read a smaller source copy or use a machine with more memory.'
@@ -4969,8 +5023,8 @@ export class WorkspaceTools {
       const output = JSON.stringify(result);
       if (workbookOutputSize(output, bound) + bound.reserved > bound.limit) throw new Error('route-bound-too-small');
       this.prepareWorkbookPage(result, output, { kind: 'file', key: physical });
-      if (!chosen.readOnly) { this.coordinator.recordRead(this.agentId, physical, raw); this.fileWrites.noteRead(physical, readSnapshotState(stat, raw)); }
-      if (this.activeTaskAttempt && this.taskInputResolver) this.taskInputResolver.noteWorkspaceRead(this.activeTaskAttempt.attemptId, this.agentId, physical, raw);
+      this.noteBytesRead(chosen, physical, stat, raw);
+      this.noteTaskWorkspaceRead(physical, raw);
       if (!current() || signal?.aborted) return failed('Workbook read stopped or its file access changed. No cells returned.');
       this.lastResult = { name: READ_WORKBOOK_TOOL, kind: 'read', path: physical, output, observedRead: { path: physical } };
       return succeeded(output);
@@ -5008,6 +5062,11 @@ export class WorkspaceTools {
 
   observeTaskDocumentDelivery(text: string): void {
     if (!this.retired) this.documentReads()?.deliver(text);
+  }
+
+  discardTaskDocumentDelivery(text: string): void {
+    const receipt = this.documentReads()?.discard(text);
+    if (receipt) this.reviewReceipts.discardRead(receipt);
   }
 
   taskDocumentFallback(args: Record<string, unknown>): string | undefined {
@@ -5056,7 +5115,8 @@ export class WorkspaceTools {
     try {
       if (assetId) {
         accessCurrent = () => current() && resolver.canReadContentAsset(attempt.attemptId, this.agentId, assetId)
-          && this.contentAssets.getReceipt(assetId) !== undefined;
+          && this.contentAssets.getReceipt(assetId) !== undefined
+          && (!grant.wordView || resolver.taskDocumentSnapshot(attempt.attemptId, this.agentId, grant.inputId) !== undefined);
         if (!accessCurrent()) return failed(TASK_DOCUMENT_UNAVAILABLE);
         const snapshot = resolver.taskDocumentSnapshot(attempt.attemptId, this.agentId, grant.inputId);
         if (snapshot) {
@@ -5064,9 +5124,12 @@ export class WorkspaceTools {
           version = snapshot.version;
           coverageLimits = snapshot.coverageLimits;
           bodyCoverageLimits = snapshot.bodyCoverageLimits;
-          if ('text' in result) content = result.text;
-          else extractionError = result.error;
+          if ('text' in result) {
+            if (grant.wordView && taskDocumentTextKey(result.text) !== snapshot.version) return failed(TASK_DOCUMENT_UNAVAILABLE);
+            content = result.text;
+          } else extractionError = result.error;
         } else {
+          if (grant.wordView) return failed(TASK_DOCUMENT_UNAVAILABLE);
           const result = await this.contentAssets.readUserAttachment(assetId);
           if (result.status !== 'ready') {
             reads.unavailable(grant.inputId, 'Could not read');
@@ -5097,7 +5160,7 @@ export class WorkspaceTools {
         this.assertLiveReadCandidates([chosen]);
         if (!samePath(physicalPath(chosen.abs), physical)) throw new PathAccessExpiredError();
         this.noteBytesRead(chosen, physical, stat, raw);
-        resolver.noteWorkspaceRead(attempt.attemptId, this.agentId, physical, raw);
+        this.noteTaskWorkspaceRead(physical, raw);
         version = contentDigestOf(raw);
         content = extracted.documentText;
         extractionError = extracted.error;
@@ -5112,24 +5175,29 @@ export class WorkspaceTools {
       reads.unavailable(grant.inputId, 'Could not read');
       return failed('No text was returned for this input. The read stopped or its access changed.');
     }
-    reads.encounter(grant.inputId, version);
-    if (offset > 0 && reads.mustRestart(grant.inputId)) return failed(`No text was returned for this input. ${TASK_DOCUMENT_CHANGED}`);
+    const previous = reads.latestVersion(grant.inputId);
+    this.onReadDelivery(() => reads.encounter(grant.inputId, version));
+    if (offset > 0 && (reads.mustRestart(grant.inputId) || previous && previous !== version)) {
+      return failed(`No text was returned for this input. ${TASK_DOCUMENT_CHANGED}`);
+    }
     if (!content?.trim()) {
       reads.unavailable(grant.inputId, 'Could not read');
       const reason = extractionError ? `Document extraction is ${extractionError}.`
-        : ['The document has no extractable body text.', ...(bodyCoverageLimits ?? [])].join(' ');
-      return failed(`No text was returned for this input. ${reason}`);
+        : grant.wordView ? 'The selected Word view contains no text.'
+          : ['The document has no extractable body text.', ...(bodyCoverageLimits ?? [])].join(' ');
+      return failed(`No text was returned for this input. ${grant.wordView?.coverageLimits.length ? TASK_DOCUMENT_COVERAGE : reason}`);
     }
     const label = taskDocumentLabel(attempt, grant);
     const lines = content.replace(/\n$/, '').split('\n');
     if (offset >= lines.length) return failed(`No text was returned for this input. Offset ${offset} is beyond ${lines.length} lines.`);
     const bound = budget ?? { unit: 'chars', limit: MODEL_TOOL_RESULT_MAX_CHARS, reserved: 0 };
     const size = (text: string) => receiptTextSize(text, bound.unit);
-    const source = `Input ${grant.inputId} (${label}), source version ${version}, attempt ${attempt.attemptId}.`;
+    const source = `Input ${grant.inputId} (${label}), source version ${grant.wordView?.sourceVersion ?? version}, attempt ${attempt.attemptId}.`
+      + (grant.wordView ? ` Rendered text version ${version}.` : '');
     const coverage = coverageLimits.length
-      ? `\nOnly the content covered by the reader can support a citation. ${coverageLimits.join(' ')}` : '';
+      ? `\n${grant.wordView ? TASK_DOCUMENT_COVERAGE + ' ' : ''}Only the content covered by the reader can support a citation. ${coverageLimits.join(' ')}` : '';
     const cite = (id: string, last: number) => `Cite the file and the numbered lines that support your result. Use [[${id}:${offset + 1}-${last}]] or a smaller range.`;
-    const pageNote = (last: number) => `This read covers lines ${offset + 1}–${last}.` + (last < lines.length ? ` Continue at line ${last + 1} using offset ${last}.` : '');
+    const pageNote = (last: number) => (grant.wordView && (offset > 0 || last < lines.length) ? `${TASK_DOCUMENT_PAGED} ` : '') + `This read covers lines ${offset + 1}–${last}.` + (last < lines.length ? ` Continue at line ${last + 1} using offset ${last}.` : '');
     const reviewPath = lexical && isBelow(this.pathBase, lexical) ? path.relative(this.pathBase, lexical) : lexical ?? label;
     const review = this.delegatedReviewAttempt() !== undefined;
     let used = size(`${source}\n${pageNote(lines.length - 1)}\n${cite('D9999', lines.length)}${coverage}`)
@@ -5148,13 +5216,18 @@ export class WorkspaceTools {
       if (charOffset > 0 && charOffset >= line.length) return failed('No text was returned for this input. The character offset is past the line.');
       const from = charOffset > 0 && isLowSurrogate(line.charCodeAt(charOffset)) && isHighSurrogate(line.charCodeAt(charOffset - 1))
         ? charOffset - 1 : charOffset;
-      const partialNote = (to: number) => 'Only part of this line is shown. It cannot support a citation.'
+      const partialNote = (to: number) => (grant.wordView ? `${TASK_DOCUMENT_PAGED} ` : '') + 'Only part of this line is shown. It cannot support a citation.'
         + (to < line.length ? ` Continue using offset ${offset} and char_offset ${to}.`
           : offset + 1 < lines.length ? ` Continue using offset ${offset + 1} without char_offset.` : '');
       const room = Math.min(bound.limit - bound.reserved, READ_FILE_MAX_OUTPUT) - size(`${source}\n\n${partialNote(line.length - 1)}${coverage}`);
       const part = receiptPrefix(line.slice(from), room, bound.unit);
       if (!part) return failed('No text was returned for this input. The result has no room for this line.');
-      return { ...succeeded(`${source}\n${part}\n${partialNote(from + part.length)}${coverage}`), contentSource: 'mixed-external' };
+      const end = from + part.length;
+      const output = `${source}\n${part}\n${partialNote(end)}${coverage}`;
+      const reference = grant.wordView && reads.reference();
+      if (reference) reads.prepare(output, { reference, inputId: grant.inputId, version, total: lines.length, coverageLimits,
+        current: accessCurrent, fragment: { line: offset + 1, first: from, last: end - 1, total: line.length } });
+      return { ...succeeded(output), contentSource: 'mixed-external' };
     }
     const last = offset + shown.length;
     const registry = this.reviewReceipts;
@@ -5216,9 +5289,10 @@ export class WorkspaceTools {
     // Text keeps its direct decode path; supported documents are extracted in a bounded worker and return
     // through this exact read_file channel, not through the content-asset/receipt surface.
     const sniffed = sniffContent(raw);
+    let extractionNotes = '';
     let fullContent: string;
     if (sniffed.binary) {
-      const extracted = await extractWorkspaceDocument(raw);
+      const extracted = await extractWorkspaceDocument(raw, { taskDocumentView: true });
       if (!extracted.text) {
         this.noteWorkspaceInputFailure(p, 'unreadable');
         // A file refused as not text is still read: its bytes are here. Recording them lets write_file replace the
@@ -5231,9 +5305,16 @@ export class WorkspaceTools {
           const documentKind = sniffed.label ?? 'document';
           return failed(`Error: ${p} ${documentKind} extraction is ${extracted.error ?? 'failed'}; no content was returned. No bytes were added to context.${replaceable}`);
         }
-        return failed(`Error: ${p} ${describeSniffRefusal(sniffed)} and was not read as text. No bytes were added to context.${replaceable}`);
+        const workbookHint = sniffed.label === 'ZIP archive' && path.extname(p).toLowerCase() === '.xlsx'
+          ? ' Use read_workbook to list sheets and read their cells. Start with inspect, then use range.'
+          : '';
+        return failed(`Error: ${p} ${describeSniffRefusal(sniffed)} and was not read as text. No bytes were added to context.${replaceable}${workbookHint}`);
       }
       fullContent = extracted.text;
+      if (extracted.documentText !== undefined) {
+        extractionNotes = "\nFor tracked changes, use inspect_office with format 'text' and view 'markup'.";
+        if (extracted.coverageLimits?.length) extractionNotes += `\n${extracted.coverageLimits.join(' ')}`;
+      }
     } else {
       const decoded = decodeUtf8Strict(raw);
       if (decoded === undefined) {
@@ -5245,10 +5326,8 @@ export class WorkspaceTools {
     // The bytes read, not the text shown: a Word file's extracted text, or text decoded without its BOM, is not the
     // file, and every later save of it would be refused as changed (smoke of f7dd744c).
     this.noteBytesRead(chosen, chosenPhysicalPath, stat, raw);
-    if (this.activeTaskAttempt && this.taskInputResolver) {
-      // v0.9.101 (H2b): the exact bytes read here, before decoding or extraction, digest the source for the attempt.
-      this.taskInputResolver.noteWorkspaceRead(this.activeTaskAttempt.attemptId, this.agentId, chosenPhysicalPath, raw);
-    }
+    const exactFileText = !sniffed.binary;
+    if (exactFileText) this.noteTaskWorkspaceRead(chosenPhysicalPath, raw);
 
     if (access && !access.current()) throw new PathAccessExpiredError();
     const lines = fullContent.split('\n');
@@ -5278,13 +5357,17 @@ export class WorkspaceTools {
       ? numberedLine(index + 1, lines[index] ?? '')
       : lines[index] ?? '';
     const reviewPath = lineNumbers ? this.reviewPathOf(p, chosen, chosenPhysicalPath) : undefined;
+    const extractionStatus = (more: boolean) => !sniffed.binary ? '' : (more
+      ? '\nMore text is available. Continue with the returned offset.'
+      : '\nThis is the end of the extracted text.') + extractionNotes;
+    const pageBudget = receiptBudget ?? (sniffed.binary ? { unit: 'bytes' as const, limit: READ_FILE_MAX_OUTPUT, reserved: 0 } : undefined);
 
     // A receipt read returns whole lines only, all within the route's bound together with every note around
     // them, so the receipt covers exactly what the model receives. Ordinary reads keep the byte cap below.
     let contentBudget = Number.POSITIVE_INFINITY;
-    if (receiptBudget) {
-      const size = (text: string) => receiptTextSize(text, receiptBudget.unit);
-      contentBudget = receiptBudget.limit - receiptBudget.reserved - size(readOnlyNote)
+    if (pageBudget) {
+      const size = (text: string) => receiptTextSize(text, pageBudget.unit);
+      contentBudget = pageBudget.limit - pageBudget.reserved - size(readOnlyNote) - size(extractionStatus(true))
         - (localScopeReceipt ? size(`\n\n${localScopeReceipt}`) : 0)
         - size(`\n${formatPaginationFooter(start, totalLines, totalLines)}`);
       // The numbered view adds its own first line and a footer in its own numbers; both are reserved at their longest.
@@ -5299,8 +5382,8 @@ export class WorkspaceTools {
     for (let i = start; i < hardEnd; i++) {
       const lineBytes = Buffer.byteLength(shown(i), 'utf8') + 1;
       if (i > start && bytes + lineBytes > READ_FILE_MAX_OUTPUT) { break; }
-      if (receiptBudget) {
-        const lineUnits = receiptTextSize(shown(i), receiptBudget.unit) + (i > start ? 1 : 0);
+      if (pageBudget) {
+        const lineUnits = receiptTextSize(shown(i), pageBudget.unit) + (i > start ? 1 : 0);
         if (receiptUnits + lineUnits > contentBudget) { break; }
         receiptUnits += lineUnits;
       }
@@ -5308,7 +5391,7 @@ export class WorkspaceTools {
       end = i + 1;
     }
     const charOffset = readCharOffset(charOffsetRaw);
-    if (charOffset > 0 || (receiptBudget && end === start)) {
+    if (charOffset > 0 || (receiptBudget && end === start) || (sniffed.binary && end === start && hardEnd > start)) {
       // v0.9.99: one line alone exceeds the bound, or the call continues a line part-way. The model sees a bounded
       // part of that line and, outside the part's budget, the exact call that reads the rest. A part is not exact
       // whole content, so there is no receipt.
@@ -5321,15 +5404,15 @@ export class WorkspaceTools {
         return failed(`Error: char_offset ${charOffset} is at or past the end of line ${start} (${line.length} characters). `
           + (hasNextLine ? `To read the next line, use offset=${start + 1}.` : 'It is the last line of the file.'));
       }
-      const unit = receiptBudget?.unit ?? 'bytes';
+      const unit = pageBudget?.unit ?? 'bytes';
       const size = (text: string) => receiptTextSize(text, unit);
       // An ordinary read keeps its own size cap; a receipt read keeps the route's bound computed above.
-      const budget = receiptBudget
+      const budget = pageBudget
         ? contentBudget
         : READ_FILE_MAX_OUTPUT - size(readOnlyNote) - (localScopeReceipt ? size(`\n\n${localScopeReceipt}`) : 0);
       // Only the part that starts the line carries its number; a later part does not start the line.
       const numberPrefix = lineNumbers && from === 0 && start < numberedTotal ? numberedLine(start + 1, '') : '';
-      const note = (to: number, more = to < line.length) => partialLineNote(String(p), start, from, to, line.length, more, hasNextLine);
+      const note = (to: number, more = to < line.length) => partialLineNote(String(p), start, from, to, line.length, more, hasNextLine, sniffed.binary);
       // v0.9.94: a numbered line shown only in part is not a view of that line, so it gets no read receipt either.
       const uncitable = lineNumbers ? `\n[no read receipt: numbered line ${start + 1} is shown only in part and cannot be cited.]` : '';
       // The note is sized at its longest (its numbers are no longer than the line's length, in either wording), so
@@ -5339,7 +5422,8 @@ export class WorkspaceTools {
       let part = receiptPrefix(line.slice(from), Math.max(0, partBudget), unit);
       // At least one character, so every continuation moves forward.
       if (part.length === 0 && from < line.length) part = String.fromCodePoint(line.codePointAt(from)!);
-      const bounded = `${numberPrefix}${part}\n${note(from + part.length)}${uncitable}${readOnlyNote}`;
+      const bounded = `${numberPrefix}${part}\n${note(from + part.length)}${uncitable}${readOnlyNote}`
+        + extractionStatus(from + part.length < line.length || hasNextLine);
       this.lastResult = {
         name: 'read_file',
         kind: 'read',
@@ -5351,7 +5435,7 @@ export class WorkspaceTools {
     }
 
     const sliced = lines.slice(start, end).join('\n');
-    let output = start === 0 && end >= totalLines
+    let output = end >= totalLines && (start === 0 || sniffed.binary)
       ? sliced + readOnlyNote
       : sliced + '\n' + formatPaginationFooter(start, end, totalLines) + readOnlyNote;
     // v0.9.99: where the file text sits in `output`. Notes, footers and receipt lines around it stay host text.
@@ -5362,20 +5446,24 @@ export class WorkspaceTools {
       const lastShown = Math.min(end, numberedTotal);
       const numbered = lines.slice(start, lastShown).map((line, index) => numberedLine(start + index + 1, line)).join('\n');
       const wholeFile = start === 0 && lastShown >= numberedTotal;
-      const footer = wholeFile || lastShown <= start
+      const footer = wholeFile || lastShown <= start || (sniffed.binary && lastShown >= numberedTotal)
         ? ''
         : `\n${formatNumberedPaginationFooter(start + 1, lastShown, numberedTotal)}`;
       // The receipt records the view, never the text: which file, which numbers, and a digest of the bytes read.
+      const registry = this.reviewReceipts;
+      const provisional = this.provisionalReads.getStore() !== undefined;
       readReceipt = lastShown > start
-        ? this.reviewReceipts.issueRead({
+        ? registry.issueRead({
             path: reviewPath.path,
             pathAliases: reviewPath.aliases,
             startLine: start + 1,
             endLine: lastShown,
             contentDigest: contentDigestOf(raw),
-            coverage: wholeFile ? 'complete' : 'partial',
-          })
+            coverage: exactFileText && wholeFile ? 'complete' : 'partial',
+          }, provisional)
         : undefined;
+      const receipt = readReceipt;
+      if (receipt && provisional) this.onReadDelivery(() => registry.confirmReadDelivery(receipt), () => registry.discardRead(receipt));
       const receiptLine = readReceipt
         ? readReceiptLine(readReceipt, numberedTotal)
         : lastShown > start ? READ_RECEIPT_LIMIT_NOTE : READ_RECEIPT_NO_LINES_NOTE;
@@ -5385,13 +5473,14 @@ export class WorkspaceTools {
     // Keep the deliverable sensor bound to document content alone. Pagination/read-root annotations are
     // host metadata for the model, not text a person asked to see in the final reply.
     const observedRead = this.observedRead(chosenPhysicalPath);
+    output += extractionStatus(end < totalLines);
     this.lastResult = {
       name: 'read_file',
       kind: 'read',
       observedRead,
       output: localScopeReceipt ? `${output}\n\n${localScopeReceipt}` : output,
       path: p,
-      readContent: sliced,
+      ...(exactFileText ? { readContent: sliced } : {}),
       ...(readReceipt ? { readReceipt } : {}),
     };
     if (payloadSpan.end > payloadSpan.start) {
@@ -5410,7 +5499,7 @@ export class WorkspaceTools {
         rerun: { tool: 'read_file', args },
         output: this.lastResult.output,
         span: payloadSpan,
-        truncated: start > 0 || end < totalLines,
+        truncated: !exactFileText || start > 0 || end < totalLines,
       };
     }
     return succeeded(this.lastResult.output);
@@ -7602,10 +7691,13 @@ export class WorkspaceTools {
     const scan: SearchScan = { filesScanned, resultCap: max, stopReason, coverage: searchCoverageOf(stopReason) };
     // The receipt is bound to what this search asked: every folder it was to walk, and a digest of those folders,
     // the query and the cap. A scan that stopped early names the same scope and says it covered it only in part.
-    const receipt = this.reviewReceipts.issueSearch(scan, {
+    const registry = this.reviewReceipts;
+    const provisional = this.provisionalReads.getStore() !== undefined;
+    const receipt = registry.issueSearch(scan, {
       scope: startCandidates.map((candidate) => this.reviewScopeOf(candidate)),
       query,
-    });
+    }, provisional);
+    if (receipt && provisional) this.onReadDelivery(() => registry.confirmSearchDelivery(receipt), () => registry.discardSearch(receipt));
     // An incomplete scan must say so on the same line as its result. A caller acting on "No matches" is
     // concluding absence, and absence is exactly the claim a budget-truncated scan cannot support.
     const incomplete = stopReason === 'file-cap'
@@ -7847,9 +7939,11 @@ export class WorkspaceTools {
   /** Record the exact bytes a read saw, for the overwrite check and the request's write record. False for a read-only root. */
   private noteBytesRead(chosen: ReadCandidate, physical: string, stat: BigIntStats, raw: Buffer): boolean {
     if (chosen.readOnly) return false;
-    this.coordinator.recordRead(this.agentId, physical, raw);
-    // v0.9.97: what this request read of a file it may later change. The bytes are already here; nothing more is read.
-    this.fileWrites.noteRead(physical, readSnapshotState(stat, raw));
+    this.onReadDelivery(() => {
+      if (chosen.access?.current() === false) return;
+      this.coordinator.recordRead(this.agentId, physical, raw);
+      this.fileWrites.noteRead(physical, readSnapshotState(stat, raw));
+    });
     return true;
   }
 
@@ -7948,7 +8042,8 @@ export class WorkspaceTools {
         folders?.clear();
       }
       if (r.status === 'running') {
-        return succeeded(boundedText(`${gated.notes.join('\n')}\n${this.trackContinuingCommand(gated.command, r.continuation)}`.trim(), COMMAND_MAX_OUTPUT), { contentSource: 'mixed-external' });
+        return succeeded(boundedText(`${gated.notes.join('\n')}\n${this.trackContinuingCommand(gated.command, r.continuation)}`.trim(), COMMAND_MAX_OUTPUT),
+          { contentSource: 'mixed-external', commandStartedInBackground: true });
       }
       return commandResultOutcome(r, timeoutMs, gated.notes);
     } finally {
@@ -8061,7 +8156,7 @@ export class WorkspaceTools {
     if (!started.ok) {
       return failed(`${lead}Error: Failed to start the command: ${started.error}`, { contentSource: 'mixed-external' });
     }
-    return succeeded(`${lead}${this.trackBackgroundCommand(gated.command, started.process)}`);
+    return succeeded(`${lead}${this.trackBackgroundCommand(gated.command, started.process)}`, { commandStartedInBackground: true });
   }
 
   private temporaryFolderWriteRoot(target: string): string | undefined {
@@ -8461,12 +8556,12 @@ export class WorkspaceTools {
     this.contentReceiptObserver?.(receipt);
   }
 
-  private async fetchUrl(url: string, signal?: AbortSignal): Promise<HostToolOutcome> {
+  async fetchUrl(url: string, signal?: AbortSignal, scopedGet?: { origin: string; current: () => boolean }): Promise<HostToolOutcome> {
     if (!this.allowed.has('read')) { return refused('Error: read not permitted.', 'capability'); }
     let beforeContact: (() => Promise<string | undefined>) | undefined;
     if (this.webAccess || adminPolicyInstalled()) {
       const policyDecision = resolveWebAccessPolicy(this.webAccess?.policy(), true);
-      const decision = policyDecision ?? (this.webAccess ? await this.webAccess.requestApproval({
+      const decision = policyDecision ?? (scopedGet?.current() ? { allow: true } : this.webAccess ? await this.webAccess.requestApproval({
         agentName: this.agentId,
         toolName: 'fetch_url',
         url,
@@ -8479,7 +8574,7 @@ export class WorkspaceTools {
         beforeContact = async () => {
           await refreshAdminPolicy();
           const current = resolveWebAccessPolicy(this.webAccess?.policy(), true);
-          if (current?.allow === false || current === undefined && policyDecision?.allow === true) {
+          if (current?.allow === false || current === undefined && policyDecision?.allow === true && !scopedGet?.current()) {
             return 'Public web access policy changed. The fetch stopped before contacting the next destination.';
           }
           return undefined;
@@ -8499,6 +8594,7 @@ export class WorkspaceTools {
     const current = () => !this.retired && !signal?.aborted && this.allowed.has('read') && searchTurn === this.webSearchTurn;
     const result = await webFetchOutcome(url, {
       ...(beforeContact ? { beforeContact } : {}),
+      ...(scopedGet ? { scopedGet } : {}),
       maxBodyBytes: CONTENT_ASSET_MAX_BYTES,
       // v0.9.99: no deadline of its own; the turn's Stop ends a slow fetch.
       ...(signal ? { signal } : {}),
@@ -9879,6 +9975,9 @@ function workspaceRefusalMessage(tool: string, reason: HostToolRefusalReason, st
     case 'execution-hook':
       action = 'A host execution hook declined this call. Choose another approach or ask the user.';
       break;
+    case 'tool-check':
+      action = 'The call did not run. You can try it again if it is still needed and permitted.';
+      break;
     case 'safety-limit':
       // v0.9.101 (audit R2): only the request limit the person stopped at says so. A command whose approved working
       // folder or effect changed is refused for that, not because anyone stopped the request; its own detail follows.
@@ -10041,3 +10140,4 @@ const MARKDOWN_DRAFT_CORRECTION = 'Line and column numbers count across all join
 /** v0.9.99: a real out-of-memory names what happened and the one thing to do; it is never called a length limit. */
 const DOCUMENT_OUT_OF_MEMORY_TEXT = ' The document renderer ran out of memory on this machine, so nothing was written. '
   + 'Ask the user to close other programs and try again.';
+import { AsyncLocalStorage } from 'node:async_hooks';

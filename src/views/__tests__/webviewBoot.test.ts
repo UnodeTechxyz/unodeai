@@ -1008,6 +1008,47 @@ describe('inline webview boot harness', () => {
       }
     });
 
+    it(`B3.4 keeps reminder expansion and focus in the PM view (${container})`, () => {
+      const provider = new ChatViewProvider({} as never, {
+        listAgents: () => [{ id: 'pm', name: 'Project Manager', role: 'Project Manager', backend: 'openai' }],
+        send() {}, interject() {}, interrupt() {}, onReply: () => ({ dispose() {} }),
+        state: { get: () => undefined, update: async () => {} },
+        getApprovals: () => ({ command: 'ask', write: 'none' }), setApproval() {},
+      } as never);
+      provider.selectAgent('pm');
+      const booted = bootWebviewScript((provider as any).getHtml({ cspSource: 'test:' }, container), { focusModel: {} });
+      const base = (provider as any).currentState();
+      const items = ['one', 'two'].map(handle => ({
+        label: handle, detail: 'The PM’s receipt is unconfirmed.', prompt: 'Check ' + handle, dismissKey: 'notice:' + handle,
+        ...(handle === 'one' ? { savedResult: { handle, revision: 1 } } : {}),
+      }));
+      const post = (agentId: string, visible: typeof items) => {
+        booted.listeners.message?.[0]?.({ data: projectionFixture(booted, { ...base, selectedAgentId: agentId, pmLive: { lines: [
+          { kind: 'reminder-group', text: 'Tasks need attention.', prompt: 'Check tasks', items: visible },
+        ] } }, []) });
+      };
+      const descendants = (node: any): any[] => (node?.children ?? []).flatMap((child: any) => [child, ...descendants(child)]);
+      const buttons = (label: string) => descendants(booted.elements.get('pmLiveLines')).filter(node => node.type === 'button' && node.textContent === label);
+      post('pm', items);
+      buttons('Show details')[0].focus();
+      booted.dispatchElementEvent(buttons('Show details')[0], 'click');
+      expect(booted.activeElement()).toBe(buttons('Hide details')[0]);
+      expect(buttons('Open result')).toHaveLength(1);
+      booted.dispatchElementEvent(buttons('Open result')[0], 'click');
+      expect(booted.postedMessages).toContainEqual({ command: 'pmLiveOpenResult', ref: 'notice:one' });
+      const dismiss = buttons('Dismiss')[0];
+      dismiss.focus();
+      booted.dispatchElementEvent(dismiss, 'click');
+      post('pm', items.slice(1));
+      expect(booted.activeElement()).toBe(buttons('Hide details')[0]);
+      expect(buttons('Ask the PM')).toHaveLength(1);
+      expect(buttons('Open result')).toHaveLength(0);
+      post('other-pm', items);
+      expect(buttons('Show details')).toHaveLength(1);
+      post('pm', items.slice(1));
+      expect(buttons('Hide details')).toHaveLength(1);
+    });
+
     // v0.9.102 (the Owner, 2026-11-13: every leftover item can be resolved): each open item has the button that starts
     // its action. A button fills the box or asks the host to run its own command; nothing is sent.
     it(`gives each open item on the PM strip its button (${container}): Ask the PM, Continue rework, Review Delivered Work, Show all`, () => {

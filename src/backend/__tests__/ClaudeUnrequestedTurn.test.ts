@@ -119,7 +119,7 @@ async function harness(): Promise<Harness> {
   };
   const h: Harness = {
     backend, cli, proc, events, writes, feed,
-    hook: (tool_name, tool_input, tool_use_id) => route.handler({ tool_name, tool_input, tool_use_id }) as Promise<{ allow: boolean; reason?: string }>,
+    hook: (tool_name, tool_input, tool_use_id) => route.handler({ tool_name, tool_input, tool_use_id, session_id: cli.sessionId }) as Promise<{ allow: boolean; reason?: string }>,
     completions: () => events.filter((event): event is Extract<BackendEvent, { kind: 'turn_complete' }> => event.kind === 'turn_complete'),
     wakes: () => events.filter((event): event is Extract<BackendEvent, { kind: 'unrequested_turn' }> => event.kind === 'unrequested_turn'),
     notices: () => events.filter((event) => event.kind === 'runtime_notice').map((event) => (event as { text: string }).text),

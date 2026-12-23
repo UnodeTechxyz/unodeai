@@ -22,8 +22,9 @@ const MAX_DECISION_TIMEOUT_MS = 30 * 60 * 1000;
 const DEFAULT_LIVENESS_TIMEOUT_MS = 5_000;
 const MAX_LIVENESS_TIMEOUT_MS = 10_000;
 const WATCHDOG_BUFFER_MS = 250;
+const PRE_TOOL_USE_STDIN_TIMEOUT_MS = 3_250;
 
-const STARTED = Date.now();
+const STARTED = performance.now();
 
 /**
  * v0.9.111 (Codex's card of 2026-11-28, F1): why a check failed, as one fixed stage. The hook's stderr is what Claude
@@ -60,7 +61,7 @@ function failClosed(error) {
   if (failing) { return; }
   failing = true;
   const stage = error instanceof GateFailure ? error.stage : 'internal';
-  const seconds = ((Date.now() - STARTED) / 1000).toFixed(1);
+  const seconds = ((performance.now() - STARTED) / 1000).toFixed(1);
   try {
     fs.writeSync(2, `UnodeAi could not check this tool call: ${STAGES[stage]} (${stage}, after ${seconds} s). The call was not run; it can be tried again.\n`);
   } catch {
@@ -233,7 +234,9 @@ async function main() {
   // Only stdin is governed by this one-shot watchdog. Once an authenticated gate has ACKed, `postGate`
   // owns the liveness deadline and resets it on each heartbeat; a human approval may legitimately outlive
   // several liveness intervals.
-  const stdinWatchdog = setTimeout(() => failClosed(new GateFailure('stdin-late')), livenessTimeoutMs() + WATCHDOG_BUFFER_MS);
+  const event = process.env.UNODE_CLAUDE_TOOL_GATE_EVENT;
+  const stdinTimeout = event === 'PreToolUse' ? PRE_TOOL_USE_STDIN_TIMEOUT_MS : livenessTimeoutMs() + WATCHDOG_BUFFER_MS;
+  const stdinWatchdog = setTimeout(() => failClosed(new GateFailure('stdin-late')), stdinTimeout);
   let raw;
   try {
     raw = await readStdin();
@@ -251,7 +254,6 @@ async function main() {
   }
   // The host-owned wrapper, not the input, identifies the event. Legacy standalone test callers
   // without the marker keep their existing PreToolUse shape.
-  const event = process.env.UNODE_CLAUDE_TOOL_GATE_EVENT;
   if (event) input.hook_event_name = event;
   const decision = await postGate(endpoint, token, input);
   if (event === 'SessionStart') {

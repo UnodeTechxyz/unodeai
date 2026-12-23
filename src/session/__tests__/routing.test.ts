@@ -1513,6 +1513,41 @@ describe('SessionManager <-> MessageBus routing', () => {
     expect(consumed).toEqual(['a-1', 'b-1']);
   });
 
+  it('offers only marked results in a mixed wake and re-offers a slow result once', async () => {
+    mgr.create(makeConfig('pm', 'pm'));
+    await mgr.start('pm', { pin: 'take' });
+    const backend = backends.get('pm')!;
+    backend.emit({ kind: 'ready' });
+    const slow = Promise.withResolvers<boolean>();
+    const prepareSlow = vi.fn(() => slow.promise);
+    const consumeSlow = vi.fn(() => true);
+    const consumeReady = vi.fn(() => true);
+    const consumeFailed = vi.fn(() => true);
+    vi.useFakeTimers();
+    try {
+      mgr.queueAsyncDelegationWake('pm', { handle: 'slow', ref: 'dev', text: 'Slow result' }, () => true, consumeSlow, prepareSlow);
+      mgr.queueAsyncDelegationWake('pm', { handle: 'failed', ref: 'dev', text: 'Failed result' }, () => true, consumeFailed, async () => false);
+      mgr.queueAsyncDelegationWake('pm', { handle: 'ready', ref: 'dev', text: 'Ready result' }, () => true, consumeReady, async () => true);
+      await vi.advanceTimersByTimeAsync(499);
+      expect(backend.turns).toEqual([]);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(backend.turns).toHaveLength(1);
+      expect(backend.turns[0]).toContain('Ready result');
+      expect(backend.turns[0]).not.toMatch(/Slow result|Failed result/);
+      expect(consumeReady).toHaveBeenCalledOnce();
+      backend.emit({ kind: 'turn_complete', result: { text: 'Ready reviewed', isError: false } });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(backend.turns).toHaveLength(1);
+      slow.resolve(true);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(backend.turns).toHaveLength(2);
+      expect(backend.turns[1]).toContain('Slow result');
+      expect(prepareSlow).toHaveBeenCalledOnce();
+      expect(consumeSlow).toHaveBeenCalledOnce();
+      expect(consumeFailed).not.toHaveBeenCalled();
+    } finally { vi.useRealTimers(); }
+  });
+
   // v0.9.88: a turn the host started on its own says why, from typed facts only.
   it('carries the wake\'s typed trigger to the woken turn\'s reply, rework replies named as such', async () => {
     mgr.create(makeConfig('pm', 'pm'));

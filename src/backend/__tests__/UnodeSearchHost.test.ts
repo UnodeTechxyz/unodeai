@@ -178,7 +178,7 @@ describe('host public search', () => {
     expect(f.ports.activity).not.toHaveBeenCalledWith(f.turn, expect.stringContaining('private search terms'));
     expect(result).toMatchObject({ state: 'completed', details: { searchFeeNanoUsd: '10000000',
       estimatedSearchFee: expect.stringContaining('discount observed on 2026-11-23: 40%. It can change.'),
-      total: { nanoUsd: '10378200', sourceDate: '2026-11-23', basis: 'unode-reference' } } });
+      total: { nanoUsd: '10226920', sourceDate: '2026-11-23', basis: 'unode-reference' } } });
     expect(unodeSearchCost({})).toEqual({ total: { basis: 'unavailable' } });
     expect(f.ports.settled).toHaveBeenCalledWith(f.turn, expect.objectContaining({ requestId: 'test-request' }), result, ['rewritten private query']);
   });

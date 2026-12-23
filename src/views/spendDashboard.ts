@@ -9,6 +9,7 @@
 import { referenceProviderDisplayName } from '../routes/connectionNames';
 import type { CounterView, SpendViewModel } from '../host/SpendCoordinator';
 import { formatUsd } from '../models/spend/Money';
+import { LONG_CONTEXT_CACHE_NOTE } from '../models/spend/PriceCatalog';
 import { esc, escAttr } from './webviewSecurity';
 
 export const SPEND_DASHBOARD_STYLES = /* css */`
@@ -74,9 +75,10 @@ function counterCard(view: CounterView): string {
 
 export function renderSpendSection(view: SpendViewModel | undefined): string {
   if (!view) return '';
+  const estimatedCache = view.catalogs.some(catalog => catalog.provider === 'unode' && catalog.estimatedLongContextCache);
   const catalogs = view.catalogs.map((catalog) => {
     const name = referenceProviderDisplayName(catalog.provider);
-    return `${name} reference captured ${esc(catalog.capturedAt.slice(0, 10))}${catalog.stale ? ' (<b>stale</b>)' : ''}`;
+    return `${name} reference captured ${esc(catalog.capturedAt.slice(0, 10))}${catalog.provider === 'unode' && estimatedCache ? '*' : ''}${catalog.stale ? ' (<b>stale</b>)' : ''}`;
   }).join(' · ');
   const mode = view.referenceMode === 'unselected'
     ? 'Reference prices are shown for comparison; dollar reminders use only billed or exact account prices until you choose a reference.'
@@ -113,6 +115,7 @@ export function renderSpendSection(view: SpendViewModel | undefined): string {
     </div>
     ${warnings.map((line) => `<div class="spend-warn">${line}</div>`).join('')}
     <div class="spend-note">${catalogs ? `${catalogs}. ` : ''}${esc(mode)}</div>
+    ${estimatedCache ? `<div class="spend-note">${LONG_CONTEXT_CACHE_NOTE}</div>` : ''}
     <div class="spend-counters">${counters.join('') || '<div class="spend-note">No usage recorded yet.</div>'}</div>
   </section>`;
 }

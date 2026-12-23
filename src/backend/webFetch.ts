@@ -1,6 +1,9 @@
 import { looksLikeAudioContainer } from '../media/TranscriptionFormats';
 import { inspectTranscriptionAudio } from '../media/TranscriptionAudio';
 import { lookup } from 'dns/promises';
+import { isIP } from 'node:net';
+import { request as httpsRequest, type RequestOptions } from 'node:https';
+import { Readable } from 'node:stream';
 import { decodeUtf8Strict, sniffContent } from '../contentSniff';
 import { imageMimeFromBytes } from '../content/ContentAssetStore';
 import { hostToolFailed, hostToolSucceeded, type HostToolOutcome } from './toolSummary';
@@ -96,6 +99,13 @@ function isBlocked(hostname: string): boolean {
 
 export { isBlocked as isBlockedWebHost };
 
+function isPublicSiteAddress(value: string): boolean {
+  if (isBlocked(value)) return false;
+  if (isIP(value) === 6) return /^[23]/.test(value) && !/^2001:(?:db8|0):|^2002:/i.test(value);
+  if (isIP(value) !== 4) return false;
+  return !/^(?:100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.|192\.(?:0|88)\.|198\.(?:18|19|51)\.|203\.0\.113\.|(?:22[4-9]|23\d|24\d|25\d)\.)/.test(value);
+}
+
 function stripHtml(html: string): string {
   return html.replace(/<[^>]*>/g, '').replace(/\s+/g, ' ').trim();
 }
@@ -165,6 +175,10 @@ export interface WebFetchOptions<BinaryResult = string> {
   signal?: AbortSignal;
   /** Recheck the host's public-web decision before each DNS lookup and HTTP request. */
   beforeContact?: () => Promise<string | undefined>;
+  /** A conversation's host-mediated GET, rechecked after DNS and before the HTTP request. */
+  scopedGet?: { origin: string; current: () => boolean };
+  /** Injectable socket boundary for browser-free, offline tests. */
+  scopedTransport?: typeof pinnedHttpsGet;
   /** Override DNS resolution (tests). Defaults to dns.lookup. */
   resolve?: HostResolver;
   /** Higher only for a host-owned binary asset store; text output remains capped by the default. */
@@ -183,6 +197,29 @@ export interface WebFetchOptions<BinaryResult = string> {
 }
 
 /** v0.9.99: a network error in plain words: a silent connection the runtime closed is named as that. */
+function pinnedHttpsGet(url: URL, address: string, signal: AbortSignal): Promise<Response> {
+  return new Promise((resolve, reject) => {
+    const family = isIP(address);
+    const options: RequestOptions & { autoSelectFamily: boolean } = {
+      method: 'GET', signal, agent: false, family, autoSelectFamily: false,
+      lookup: (_hostname, _options, callback) => callback(null, address, family),
+    };
+    const request = httpsRequest(url, options, (message) => {
+      const headers = new Headers();
+      for (const [header, value] of Object.entries(message.headers)) {
+        if (typeof value === 'string') headers.append(header, value);
+        else for (const part of value ?? []) headers.append(header, part);
+      }
+      const status = message.statusCode ?? 502;
+      if (status === 204 || status === 205 || status === 304) message.resume();
+      resolve(new Response(status === 204 || status === 205 || status === 304 ? null
+        : Readable.toWeb(message) as ReadableStream<Uint8Array>, { status, headers }));
+    });
+    request.once('error', reject);
+    request.end();
+  });
+}
+
 function networkErrorText(err: any): string {
   const code = err?.cause?.code ?? err?.code;
   if (code === 'UND_ERR_HEADERS_TIMEOUT' || code === 'UND_ERR_BODY_TIMEOUT') return WEB_FETCH_SILENT_CONNECTION_ERROR;
@@ -265,7 +302,15 @@ export async function webFetchOutcome(url: string, opts: WebFetchOptions<HostToo
     const lookupRefusal = await opts.beforeContact?.();
     if (opts.signal?.aborted) return fetchStopped();
     if (lookupRefusal) return fetchFailed(lookupRefusal);
-    const resolvedPrivate = await unlessStopped(resolvesToPrivate(current.hostname, resolve), opts.signal);
+    const lease = opts.scopedGet;
+    if (lease && (current.protocol !== 'https:' || current.origin !== lease.origin || current.username
+      || current.password || current.search || current.hash || !lease.current())) return fetchFailed('Site read permission changed.');
+    const addresses = lease ? await unlessStopped(resolve(current.hostname).catch(() => []), opts.signal) : undefined;
+    if (addresses === STOPPED) return fetchStopped();
+    if (addresses && (!addresses.length || addresses.some((address) => !isPublicSiteAddress(address)))) {
+      return fetchFailed('Error: URL not allowed - could not verify a public address');
+    }
+    const resolvedPrivate = lease ? false : await unlessStopped(resolvesToPrivate(current.hostname, resolve), opts.signal);
     if (resolvedPrivate === STOPPED) {
       return fetchStopped();
     }
@@ -275,6 +320,7 @@ export async function webFetchOutcome(url: string, opts: WebFetchOptions<HostToo
     const requestRefusal = await opts.beforeContact?.();
     if (opts.signal?.aborted) return fetchStopped();
     if (requestRefusal) return fetchFailed(requestRefusal);
+    if (lease && !lease.current()) return fetchFailed('Site read permission changed.');
 
     const controller = new AbortController();
     const abortFromCaller = () => controller.abort();
@@ -289,7 +335,9 @@ export async function webFetchOutcome(url: string, opts: WebFetchOptions<HostToo
 
     let response: Response;
     try {
-      response = await fetch(current.toString(), { signal: controller.signal, redirect: 'manual' });
+      response = addresses
+        ? await (opts.scopedTransport ?? pinnedHttpsGet)(current, addresses[0], controller.signal)
+        : await fetch(current.toString(), { signal: controller.signal, redirect: 'manual' });
     } catch (err: any) {
       cleanupRequest();
       if (opts.signal?.aborted) {
@@ -301,6 +349,10 @@ export async function webFetchOutcome(url: string, opts: WebFetchOptions<HostToo
     try {
       // Follow redirects ourselves so the next hop goes through the same SSRF checks.
       if (response.status >= 300 && response.status < 400) {
+        if (lease) {
+          void response.body?.cancel().catch(() => undefined);
+          return fetchFailed('The site redirected the read. Approve the destination separately.');
+        }
         const location = response.headers.get('location');
         if (!location) {
           return fetchFailed(`Error: HTTP ${response.status}`);
@@ -366,6 +418,7 @@ export async function webFetchOutcome(url: string, opts: WebFetchOptions<HostToo
       // Stop covers the body, not only the response headers: a server that sends headers and then stalls is ended by
       // Stop, or by the network layer's own inactivity error.
       cleanupRequest();
+      if (lease && response.body && !response.body.locked) void response.body.cancel().catch(() => undefined);
     }
   }
 

@@ -51,6 +51,25 @@ const error = (reason: string) => expect.objectContaining({ reason });
 // parallel suite on Windows, isolated runs of 0.2-0.5 s have exceeded the 5 s default, one case at a time.
 // Give the whole block the Windows I/O budget instead of chasing the next case; a hang still fails at 30 s.
 describe('T2b private body-file backing (no production activation)', { timeout: 30_000 }, () => {
+  it('publishes and reclaims a charged handoff-started marker under exact result custody', async () => {
+    const h = await fixture();
+    const identity = { coordinatorId: 'pm', ref: { handle: 'handle-0', revision: 1 },
+      attemptId: 'attempt-1', settledEventId: 'settled-1' };
+    const sourceDigest = digest('worker answer');
+    expect(await h.store.hasHandoffStarted(identity, sourceDigest)).toBe(false);
+    await h.store.writeHandoffStarted(identity, sourceDigest);
+    await h.store.writeHandoffStarted(identity, sourceDigest);
+    const reopened = await DelegationResultBodyStore.open(h.options);
+    expect(await reopened.hasHandoffStarted(identity, sourceDigest)).toBe(true);
+    expect(await reopened.hasHandoffStarted({ ...identity, settledEventId: 'settled-2' }, sourceDigest)).toBe(false);
+    expect(await reopened.hasHandoffStarted({ ...identity, attemptId: 'attempt-2' }, sourceDigest)).toBe(false);
+    expect((await reopened.usage()).physicalSlots).toBe(1);
+    await expect(reopened.reclaimHandoffStarted(identity, sourceDigest, () => { throw new Error('still open'); })).rejects.toBeDefined();
+    expect(await reopened.hasHandoffStarted(identity, sourceDigest)).toBe(true);
+    await reopened.reclaimHandoffStarted(identity, sourceDigest, () => {});
+    expect(await reopened.hasHandoffStarted(identity, sourceDigest)).toBe(false);
+    expect((await reopened.usage()).physicalSlots).toBe(0);
+  });
   it('reclaims only the exact archived body, freeing a charged slot while other results remain', async () => {
     const h = await fixture(); h.reservations.add(key(1)); h.reservations.add(key(2));
     const ref = await h.store.write(key(1), 'archived result'); const other = await h.store.write(key(2), 'still pending');

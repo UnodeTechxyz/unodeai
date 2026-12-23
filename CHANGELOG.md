@@ -2,6 +2,57 @@
 
 All notable changes to UnodeAi are documented here.
 
+## [1.0.4] - 2026-12-22
+
+### Documents and Word files
+
+- **Read long Word files in chunks.** Agents can read the available Word text in chunks, starting with the body and then headers and footers. Long paragraphs carry on in the next chunk.
+- **Tracked changes beside the text.** The markup view shows supported tracked changes beside the text, with author names where recorded. Changes without a paragraph are listed at the end.
+- **Word files opened as plain files.** The ordinary file reader returns the extracted Word body text in sections and tells the agent how to continue or request tracked changes. This read doesn’t count as reading the whole file.
+- **Send selected Word text with a review.** In the Project Manager’s chat, attach a `.docx` file and use **Attach full Word text** to choose **Accepted**, **Original** or **Markup with authors**. Only selected views can go to the reviewer, and each uses the same attachment version with any extraction limits recorded. By default, the selected text can go to the reviewer’s provider without a separate prompt. If your settings require approval for that dispatch, UnodeAi asks once and offers **Send Word text** or **Do not send**.
+- **The reviewer’s claim beside what UnodeAi delivered.** If a reviewer reports complete coverage but UnodeAi recorded fewer required documents as fully delivered, the task row shows the difference, for example **Reviewer: complete · Delivered: 1 of 3**. For citation-checked reviews, UnodeAi includes the same comparison in the task result sent to the PM when delivery counts are available.
+
+### Teams and the Project Manager
+
+- **Rule packs in Team Rules.** **Add a rule pack** offers **Vibe Coding Engineering**, **Shared case file** and the four presets **Software crew**, **Business & analysis**, **Careful delivery** and **Lean & fast**. A pack goes below your own rules as its own block and never replaces your text. **Remove** takes out only that block. Vibe Coding Engineering and Shared case file let you pick their parts first. No pack is added by default, and nothing is saved until **Save**.
+- **File changes on an interrupted task.** An interrupted task can show **Task ended without a result.**, **Task execution is unconfirmed.** or **Stop not confirmed**. Use **Open file** for recorded file changes with links. In the responsible PM’s chat, **Ask the PM** drafts a message if the task has no replacement. Press **Send** to send it.
+- **One line for several reminders.** Interrupted tasks and other tasks that need the PM’s attention can share one reminder line. **Show details** lists the tasks, and **Ask the PM about all** drafts one message. **Dismiss** hides an entry. An interrupted-task reminder is resolved when the PM abandons the task or starts its replacement.
+- **Teammates can keep working when UnodeAi stops the PM.** When UnodeAi stops a Claude Code Project Manager because it cannot confirm a tool check, teammates can finish work already assigned. Send the PM a message to resume it and let it review the saved results.
+- **A CLI Project Manager can count toward participation.** When UnodeAi records successful reads, searches, writes or commands through its own tools, the job’s participation count can now credit a Claude CLI or Codex CLI Project Manager, for example **3 agents worked on this**.
+- **No repeated handoff after a restart.** If VS Code closes after UnodeAi marks an automatic handoff as attempted but before receipt is confirmed, the task reminder says **The PM’s receipt is unconfirmed.** Under **Show details**, choose **Open result** when a saved result is available. If saving fails, Chat says **The result could not be saved for automatic handoff. Check the task record.**
+
+### Approvals and permissions
+
+- **Clearer Codex approval cards.** The Codex approval card says **Codex asked to run outside its sandbox.**, then what the command does, above the raw command. UnodeAi describes only commands it can verify, such as **Reads file information in this folder.** For other commands, the card says **UnodeAi couldn’t verify what this command does. Check the command below before allowing it.**
+- **Approve a simple Codex command once.** Under **Approve for me**, the card can offer **Allow for this conversation** and **Always allow commands like this** when UnodeAi verifies a supported command that reads file information, writes one file or deletes one file in the agent’s approved folders. Other commands need a fresh decision if they reach a card. In **Security**, find **Codex command approvals** and use **Remove** to delete a rule. **Matching commands may run outside the Codex sandbox.**
+- **Let UnodeAi read a web page instead of running `curl`.** **Allow reading from this site for this conversation** declines the command and lets that Codex agent ask UnodeAi to fetch public HTTPS pages without a query or fragment on the approved hostname during this conversation. Web access settings, Workspace Trust and the agent’s read permission still apply.
+- **Approve simultaneous commands together.** When two or more Codex commands are waiting for approval, they appear in one group, for example **Commands waiting for approval (2)**, with a separate decision for each.
+- **Automatic review of Codex commands, on by default.** Automatic review applies to eligible **Approve for me** requests. UnodeAi checks permissions and existing approvals first, then the reviewer can allow the command outside the sandbox or leave it for your approval card. The default uses Codex CLI if it already has permission to send data. Otherwise UnodeAi tries the first recommended model it finds on a connection with a saved key and uses it only if that connection is approved and a price estimate is available. **Choose reviewer** can also select Claude CLI, and **Turn off automatic review** disables review.
+- **What the first automatic review notice shows.** The first review notice names the CLI or gateway model used for review. Hover over it to see what is sent, where it goes, and the plan quota or estimated price. If review cannot run, an eligible request goes to the ordinary approval card.
+
+### Suggestions
+
+- **Value models for reply suggestions.** Reply suggestions recommend up to three value models per connection, with the first marked **Recommended**. A valid saved model can also appear. To enter another ID, use a choice such as **Enter a model ID on Unode…**.
+- **Claude CLI and Codex CLI for suggestions.** When UnodeAi finds the CLI program, the reply suggestion picker offers **Claude CLI** or **Codex CLI**. These suggestions run without tools and use your plan quota. The Claude CLI help says **Uses your Claude plan quota. Each suggestion is one CLI request.** The Codex CLI help says **Uses your ChatGPT plan quota. Each suggestion is one CLI request that includes Codex's own instructions and your personal Codex instructions.**
+
+### Spend
+
+- **Reference prices captured on 2026-12-22.** The bundled Unode and Roam reference prices were captured again on 2026-12-22. Both reference lists added and removed models. Spend still counts reported tokens and shows **Price unavailable (tokens only)** when it has no applicable price.
+- **Estimated cache prices are marked.** In Spend settings and the Spend dashboard, an asterisk after the Unode date marks estimated cache prices. The note reads **\* For very long input, we estimate the price of cached text using Unode’s usual cache discount. Unode doesn’t publish this price.**
+
+### Reliability
+
+- **The turn can continue after a blocked Claude Code tool call.** When Claude’s tool check blocks a call before it runs, the card shows **Blocked** and the turn can continue. When the check leaves a call’s outcome uncertain, the card can show **Result unknown** and **The call may have taken effect. Check the result before repeating it.** Claude’s pre-tool check gives up after 10 seconds without a reply or status signal from UnodeAi. When timing data is available, open **Details** to see it. UnodeAi also keeps it in the assigned task’s record.
+- **The turn can continue after a lost read confirmation.** If confirmation is lost for an eligible UnodeAi text read, the card shows **Read result unavailable** and the turn can continue.
+- **Stop keeps the report reminder while a result is still saving.** If you stop the PM after a teammate’s result reached it but before the save finished, the reminder that the PM has yet to report stays, with **Continue**.
+- **Copy a reply.** The copy button on a reply now copies it. It shows **Copy failed** if the clipboard write is rejected or UnodeAi gets no confirmation within three seconds.
+
+### Security
+
+- **Dependency update.** UnodeAi updates Hono, which the MCP library depends on, to 4.13.27. This version fixes a
+  low-severity advisory in Hono's AWS Lambda adapters (GHSA-fchq-xxfc-3c5m). UnodeAi does not use those adapters, and
+  the extension package does not include Hono.
+
 ## [1.0.3] - 2026-12-21
 
 ### Documents and files
@@ -194,9 +245,10 @@ On the Windows candidate, checks passed for Claude CLI tuning, the missing-key d
 
 ### Voice input and Chat
 
-- **Dictate into your draft.** Choose **Unode realtime** in **Settings > Providers > Voice input** on a local
-  Windows x64 desktop or Apple Silicon Mac. Mac testing covered macOS 26 only. The microphone shows an estimate
-  before Start when a price is available. Grey preview words become draft text when dictation finishes.
+- **Dictate into your draft.** Choose **Unode realtime** in **Settings > Providers > Defaults > Voice input** on a
+  local Windows x64 desktop or a local macOS desktop running the arm64 build of your editor. Testing covered macOS 26
+  only. The microphone shows an estimate before Start when a price is available. Grey preview words become draft text
+  when dictation finishes.
   Stop or let it finish at 60 seconds, or cancel with Escape. Review the draft before you send it.
 - **Copy as Markdown.** Copy request summaries, job outcomes, delegation rows and tool cards from Chat.
 - **Send large images.** When an attachment exceeds the inline limit, UnodeAi sends a reduced copy if it can prepare one. It keeps the original.
@@ -233,7 +285,7 @@ On the Windows candidate, checks passed for Claude CLI tuning, the missing-key d
 
 ### Known limits
 
-- Installed release candidates were checked for live dictation on Windows x64 and Apple Silicon on macOS 26,
+- Installed release candidates were checked for live dictation on Windows x64 and macOS 26,
   including final draft insertion and cancellation. The Mac check also covered microphone permission.
   Windows checks covered Workbench report copying, audit export, Word and PDF table layouts, and
   content-filter handling with a simulated response. A separate production gateway run completed the Word and PDF currency exports.
@@ -368,7 +420,7 @@ On the Windows candidate, checks passed for Claude CLI tuning, the missing-key d
   the reply finished before it could be observed.
 - The remote-file wording and executable Skills behind a linked extensions folder were checked by code
   review and automated tests, not in an installed remote (WSL) window or with a linked extensions folder.
-- On a real Apple Silicon Mac (macOS 26.5.2), focused Skill, registry, environment and fixture checks
+- On macOS 26.5.2, focused Skill, registry, environment and fixture checks
   passed on an earlier test tree. Full macOS and Linux runs of this release have not been done. The
   Win+H hint appears on Windows only.
 
@@ -430,7 +482,7 @@ On the Windows candidate, checks passed for Claude CLI tuning, the missing-key d
 - **Check the npm Codex installation.** On macOS and Linux, for a recognized Codex 0.174.0 npm layout,
   the approval covers the launcher, the native program and companion files, and the selected Node
   interpreter. UnodeAi starts it with the checked Node, and checks those files again at startup, including when loading account models,
-  and changes require a new approval. The complete Apple Silicon layout was checked on a real Mac;
+  and changes require a new approval. One complete macOS layout was checked on a Mac;
   other POSIX layouts were tested with fixtures. This is not blanket qualification of npm installations.
 - **Stop work more reliably.** Stop reaches a running executable Skill, including its child processes;
   if its approval is still waiting, Stop withdraws it. A Skill timeout also checks whether its processes
@@ -495,7 +547,7 @@ On the Windows candidate, checks passed for Claude CLI tuning, the missing-key d
   the remote host, without Open PDF or Reveal shortcuts.
 - Stop may report a direct or terminal command as stopped when its original process had already
   exited; that cannot prove that background processes it started have ended.
-- macOS was checked with host tests on a real Mac (Apple Silicon) and an installed Remote-SSH session from Windows;
+- macOS was checked with host tests on a Mac and an installed Remote-SSH session from Windows;
   Linux host and font checks used WSL2 Ubuntu.
   Native Linux desktop and Dev Containers have not been verified. Linux LibreOffice export was
   tested with fixtures, not with LibreOffice installed in WSL.

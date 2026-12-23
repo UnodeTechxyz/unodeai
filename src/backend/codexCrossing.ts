@@ -81,7 +81,7 @@ export function codexProgramLabel(transportedCommand: string): string {
   return PROGRAM_LABELS.has(label) ? label : 'a program';
 }
 
-export type CodexCardChoice = 'run once' | 'grant folder, then run once' | 'allow network, then run once' | 'declined' | 'expired';
+export type CodexCardChoice = 'run once' | 'grant folder, then run once' | 'allow network, then run once' | 'declined' | 'expired' | 'allowed by project rule' | 'allowed for this conversation';
 
 /** The fixed record kept of a Codex command card: closed-list words and a time, nothing from the command. */
 export function codexCardRecordLine(programLabel: string, choice: CodexCardChoice, at: Date): string {

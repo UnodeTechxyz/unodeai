@@ -51,8 +51,11 @@ import type { VerificationCheckOutcome } from './CompletionVerificationCheck';
 import { TaskClaimRegistry } from './TaskClaimRegistry';
 import { DelegationTurnEvidence, type EmptyReplyAttempt, type TurnResponseOutcome } from './AgentBackend';
 import { describeEmptyReply, emptyReplyReason, parseResponseOutcome } from './emptyReplyOutcome';
+import { describeInterruptedWork, parseInterruptedWork, type InterruptedWork } from './InterruptedWork';
+import { undeliveredExchangeLine } from '../session/TaskExchanges';
 import { DelegationCompletionState, DelegationTaskScope, type Message, type SessionStatus } from '../types';
 import type { DelegationContentSource } from '../session/TurnContextManifest';
+import { parseWordReviewViews } from '../office/word/WordReviewViews';
 import { isDispatchCandidate } from '../session/CoordinatorIdentity';
 import {
   evaluateVerificationPlan,
@@ -88,7 +91,8 @@ import {
   TaskInputResolver,
 } from './TaskContract';
 import type { ReviewPolicyPreflightDecision } from '../policy/ReviewPolicyPreflight';
-import { formatTaskDocumentEvidence, type TaskDocumentEvidence } from './TaskDocumentRead';
+import { formatTaskDocumentEvidence, type ReviewDocumentDelivery, type TaskDocumentEvidence } from './TaskDocumentRead';
+import { reviewDocumentCoverageLine } from '../observability/DelegationEvidencePresentation';
 import { describeReviewEvidenceState, reviewEvidenceParameter, type ReviewEvidenceState } from './ReviewEvidence';
 import {
   FINDING_ACTIONS, FINDING_REASON_MAX_CHARACTERS, FINDING_REASON_REQUIRED, MAX_FINDING_DISPOSITIONS, parseFindingRefText,
@@ -201,6 +205,9 @@ export interface DelegationExecutionObservation {
 
 /** Minimal read view of the team, supplied by the extension from SessionManager. */
 export interface TeamView {
+  /** Capture the request that owns a queue entry, for its live scope checks when the worker is free. */
+  captureQueuedAuthority?(coordinatorId: string, handle: string): (start: () => Promise<string>) => Promise<string>;
+  isDispatchOwner?(coordinatorId: string): boolean;
   list(): TeamRosterEntry[];
   resolve(ref: string): { id: string } | undefined;
   /** Host-owned dry run of the real folder-scope intersection; no task is sent when it returns a reason. */
@@ -233,6 +240,7 @@ export interface TeamView {
    * running a later turn is not running this task.
    */
   execution?(agentId: string, handle: string): DelegationExecutionObservation;
+  interruptedWork?(agentId: string, handle: string, attemptId: string, turnId: string): InterruptedWork | undefined;
   /**
    * v0.9.97: how far the running task that carries `handle` is from its last saved batch, for a task dispatched for
    * delivery in batches. Undefined when that handle is not running on the agent, or the host cannot say.
@@ -335,7 +343,15 @@ export interface PublishedTurnDelivery {
   verbatim?: VerbatimSpan;
 }
 
+export interface TeamMcpCallScope {
+  current(): boolean;
+  signal?: AbortSignal;
+  dispatched(handle: string): void;
+}
+
 interface ActiveDispatch {
+  admittedOrQueued(): boolean;
+  acceptQueue(): void;
   closeUserWait: (confirmedStop?: boolean) => void;
   /** Returns whether the host found the attempt running or queued; undefined when this host cannot stop one. */
   cancel: (reason?: string, provenance?: CoordinatorCancellationProvenance) => boolean | undefined;
@@ -377,6 +393,9 @@ interface QueuedDispatch {
    */
   state: 'queued' | 'starting' | 'cancelled' | 'interrupted';
   stopListening: () => void;
+  advance?: () => void;
+  turn: number;
+  sources: readonly DelegationContentSource[];
   cancelledAt?: string;
   /** v0.9.103 (F1): what its durable interrupted record is written from; the coordinator already holds its handle. */
   instruction: string;
@@ -449,6 +468,7 @@ export type AsyncResultReason = 'delegation-result' | 'rework-reply';
 
 /** Bounded durable facts returned by the host-owned delegation-status query. */
 export interface CoordinatorTaskStatus {
+  toolChecks?: ClaudeToolCheck[];
   executionOutcome?: 'unknown' | 'not-executed' | 'observed';
   /** Live-only overlay; never written to the ledger. */
   nativeSubagent?: NativeSubagentSnapshot;
@@ -486,6 +506,7 @@ export interface CoordinatorTaskStatus {
     lastObservedAt: string;
     detectedAt: string;
     notStarted?: true;
+    work?: InterruptedWork;
   };
   delivery?: { state: 'pending' | 'delivered' | 'not-observed'; observedAt?: string; via?: 'auto-wake' | 'collect-ready' | 'blocking-tool' };
   progress?: { observedAt: string; activity: string };
@@ -494,9 +515,15 @@ export interface CoordinatorTaskStatus {
   requiredInputCount?: number;
   requiredInputReadNotObservedCount?: number;
   documentReads?: TaskDocumentEvidence;
+  reviewDocumentCoverage?: string;
   contextGaps?: Array<{ inputId: string; reason: ContextGapReason }>;
   inputReceipts?: Array<{ inputId: string; supplied: boolean; reachable: boolean; readReceipt: 'observed' | 'not-observed' }>;
-  disposition?: { value: CoordinatorDisposition; replacementHandle?: string };
+  disposition?: { value: CoordinatorDisposition; replacementHandle?: string; resultRevision?: number; replacementAdmitted?: true };
+}
+
+export function formatAssignedToolChecks(rows: readonly Pick<CoordinatorTaskStatus, 'handle' | 'toolChecks'>[]): string {
+  return rows.flatMap(row => row.toolChecks?.map(check => `Task ${row.handle} · Tool check ${check.correlation}\n${formatClaudeToolCheck(check)}`) ?? [])
+    .join('\n\n') || 'No tool-check timings were recorded for your matching tasks.';
 }
 
 /** A framework verdict on one delegated reply. Never derived from the worker's self-report alone. */
@@ -694,6 +721,7 @@ export interface DelegationEvidenceRecord {
   taskArtifacts?: ReadyTaskArtifact[];
   inputGrants?: InputGrant[];
   documentReads?: TaskDocumentEvidence;
+  reviewDocumentDelivery?: ReviewDocumentDelivery;
   /** v0.9.90 §7: the worker backend's typed delivery outcome when it was not an ordinary reply. */
   responseOutcome?: TurnResponseOutcome;
   /**
@@ -823,11 +851,11 @@ export interface DelegationCancellationEvent {
  * Why work ended without a result. v0.9.103 (F1): `host-stopped` is a stop UnodeAi made (a restart, a settings
  * change, closing the window, a process ending), never the person's Stop, which cancels.
  */
-export type DelegationInterruptionReason = 'host-restarted' | 'worker-lost' | 'host-stopped';
+export type DelegationInterruptionReason = 'host-restarted' | 'worker-lost' | 'host-stopped' | 'worker-ended';
 
 /** The typed reason of an interruption receipt; anything else is a lost worker. */
 export function delegationInterruptionReasonOf(value: unknown): DelegationInterruptionReason {
-  return value === 'host-restarted' || value === 'host-stopped' ? value : 'worker-lost';
+  return value === 'host-restarted' || value === 'host-stopped' || value === 'worker-ended' ? value : 'worker-lost';
 }
 
 /** A terminal receipt for work whose live worker/host continuity was lost. */
@@ -840,6 +868,7 @@ export interface DelegationInterruptionEvent {
   reason: DelegationInterruptionReason;
   lastObservedAt: string;
   detectedAt: string;
+  work?: InterruptedWork;
   /**
    * The task never started (it waited behind overlapping work, or in its teammate's inbox). For a host stop, these
    * details also let the ledger record the interruption if no row exists yet.
@@ -1105,6 +1134,7 @@ export interface TeamToolsOptions {
   approveCoordinatorBriefEgress?: (
     coordinatorId: string,
     targetAgentId: string,
+    includesWordText?: boolean,
   ) => Promise<{ allowed: boolean; reason?: string }>;
   /** L3 agent-robustness escalation: switch a stuck teammate (returns nothing twice) to its fallback
    *  model for one more attempt. Wired to SessionManager.escalateToFallback. Returns what happened so
@@ -1190,6 +1220,7 @@ export interface TeamToolsOptions {
   liveAttemptActivity?: (handle: string, agentId: string) => PmAttemptActivity | undefined;
   /** Read-only durable status projection scoped by the host to this coordinator. */
   inspectTaskStatus?: (handles?: readonly string[], correlationId?: string) => readonly CoordinatorTaskStatus[];
+  inspectAssignedToolChecks?: (handles?: readonly string[]) => readonly Pick<CoordinatorTaskStatus, 'handle' | 'toolChecks'>[];
   /** v0.9.103: how a required output's place is looked at (tests). Defaults to the host's own local stat. */
   statOutputPlace?: StatPlace;
   /**
@@ -1308,7 +1339,7 @@ export class TeamTools {
   private readonly toolOutcomeObservation = new AsyncLocalStorage<TeamToolOutcomeObservation>();
   private timeoutMs: number;
   private verifyCommand: string;
-  private readonly runVerification?: TeamToolsOptions['runVerification'];
+  private runVerification?: TeamToolsOptions['runVerification'];
   /** Last framework-observed passing coordinator check. Evidence records remain immutable. */
   private lastPassingVerificationAt?: number;
   private cwd: string;
@@ -1352,6 +1383,7 @@ export class TeamTools {
   private isAsyncResultEligible?: TeamToolsOptions['isAsyncResultEligible'];
   private resultCloseoutBlockers?: TeamToolsOptions['resultCloseoutBlockers'];
   private inspectTaskStatusQuery?: TeamToolsOptions['inspectTaskStatus'];
+  private inspectAssignedToolChecks?: TeamToolsOptions['inspectAssignedToolChecks'];
   private liveAttemptActivity?: TeamToolsOptions['liveAttemptActivity'];
   private onDelegationEmptyOutcome?: TeamToolsOptions['onDelegationEmptyOutcome'];
   private onTurnDelegationReceiptChanged?: TeamToolsOptions['onTurnDelegationReceiptChanged'];
@@ -1360,6 +1392,42 @@ export class TeamTools {
   private dispatchOrigins = new Map<string, DispatchTurnOrigin>();
   private firstAction?: TeamToolsOptions['firstAction'];
   private requestBoundary?: RequestBoundary;
+  private readonly mcpCall = new AsyncLocalStorage<TeamMcpCallScope | undefined>();
+  private enforcementHeld = false;
+  private enforcementEpoch = 0;
+
+  private mcpCallEnded(): boolean { return this.mcpCall.getStore()?.current() === false; }
+
+  bindCoordinatorLaunch(bindings: Pick<TeamToolsOptions, 'firstAction' | 'runVerification' | 'commandPolicy'>): void {
+    this.firstAction = bindings.firstAction;
+    this.runVerification = bindings.runVerification;
+    this.commandPolicy = bindings.commandPolicy;
+  }
+
+  holdForEnforcement(offendingHandle: string | undefined): void {
+    this.enforcementHeld = true;
+    this.enforcementEpoch++;
+    this.finishCoordinatorAttempt('cancelled');
+    this.delegationContentSources = [];
+    this.pendingSteer = undefined;
+    this.turnContentReceipts.clear();
+    this.acceptedTurnDelivery = undefined;
+    this.pendingTurnDelivery = undefined;
+    if (offendingHandle) {
+      const queued = this.queuedDispatches.get(offendingHandle);
+      if (queued && !this.activeDispatches.has(offendingHandle)) this.interruptQueuedDispatch(offendingHandle, queued);
+    }
+    const stops = [...this.activeDispatches].flatMap(([handle, dispatch]) =>
+      handle === offendingHandle || !dispatch.admittedOrQueued() ? [dispatch.interrupt()] : []);
+    for (const stop of stops) stop?.();
+    for (const result of this.readyAsync.values()) result.wakeQueued = false;
+  }
+
+  resumeAfterEnforcement(): void {
+    if (!this.enforcementHeld) return;
+    this.enforcementHeld = false;
+    for (const queued of this.queuedDispatches.values()) queued.advance?.();
+  }
   private readonly taskResume?: TaskResumeAdmission;
   private readonly replyToTask?: TeamToolsOptions['replyToTask'];
   /** Opaque receipt id -> original host-owned dispatch recipe. Never serialized into a model response. */
@@ -1513,6 +1581,7 @@ export class TeamTools {
     this.isAsyncResultEligible = opts.isAsyncResultEligible;
     this.resultCloseoutBlockers = opts.resultCloseoutBlockers;
     this.inspectTaskStatusQuery = opts.inspectTaskStatus;
+    this.inspectAssignedToolChecks = opts.inspectAssignedToolChecks;
     this.liveAttemptActivity = opts.liveAttemptActivity;
     this.statOutputPlace = opts.statOutputPlace ?? statPlace;
     this.onDelegationEmptyOutcome = opts.onDelegationEmptyOutcome;
@@ -1708,6 +1777,10 @@ export class TeamTools {
     return true;
   }
 
+  discardPendingTurnContentReceipt(receiptId: string): void {
+    if (this.turnContentReceipts.get(receiptId)?.delivered === false) this.turnContentReceipts.delete(receiptId);
+  }
+
   /** Read exactly once after a successful terminal call; this text becomes the real assistant reply. */
   takePublishedTurnDelivery(): PublishedTurnDelivery | undefined {
     const delivery = this.pendingTurnDelivery;
@@ -1783,6 +1856,8 @@ export class TeamTools {
       if (!source || !/^content-[1-9]\d*$/.test(source.assetId)) { return []; }
       if (source.kind !== 'user-request' && source.kind !== 'context-mention' && source.kind !== 'user-attachment') { return []; }
       if (source.mediaKind !== 'text' && source.mediaKind !== 'pdf' && source.mediaKind !== 'image' && source.mediaKind !== 'binary') { return []; }
+      const wordReviewViews = source.kind === 'user-attachment' && source.mediaKind === 'binary'
+        ? parseWordReviewViews(source.wordReviewViews) : undefined;
       return [{
         assetId: source.assetId,
         kind: source.kind,
@@ -1791,6 +1866,7 @@ export class TeamTools {
         ...(Number.isSafeInteger(source.textBytes) && source.textBytes! >= 0 ? { textBytes: source.textBytes } : {}),
         ...(Number.isSafeInteger(source.bytes) && source.bytes! >= 0 ? { bytes: source.bytes } : {}),
         mediaKind: source.mediaKind,
+        ...(wordReviewViews?.length ? { wordReviewViews } : {}),
       }];
     });
   }
@@ -1873,7 +1949,9 @@ export class TeamTools {
       ),
       spec(
         'inspect_task_status',
-        'Inspect durable history merged with host-owned live worker, wait, result, and read-receipt state for your own delegation handles, including policy-refused dispatches and not-started dispatches with their recorded reasons. A not-started dispatch has no admitted worker result. This never waits, consumes a result, wakes a worker, or changes scheduling.',
+        this.isCoordinator()
+          ? 'Inspect durable history merged with host-owned live worker, wait, result, read-receipt and tool-check state for your own delegation handles, including reasons tasks could not start.'
+          : 'Read recorded tool-check timings for tasks assigned to you.',
         {
           handles: {
             type: 'array',
@@ -2005,21 +2083,26 @@ export class TeamTools {
     ];
     return this.isCoordinator()
       ? specs
-      : specs.filter((entry) => !isDispatchTool(entry.function.name));
+      : specs.filter((entry) => !isDispatchTool(entry.function.name)
+        || (entry.function.name === 'inspect_task_status' && this.inspectAssignedToolChecks));
   }
 
   async run(name: string, args: Record<string, any>): Promise<string> {
     if (isDispatchTool(name) && !this.isCoordinator()) {
+      if (name === 'inspect_task_status' && this.inspectAssignedToolChecks) {
+        return formatAssignedToolChecks(this.inspectAssignedToolChecks(Array.isArray(args.handles) ? args.handles.map(String) : undefined));
+      }
       this.markToolRefused('capability');
       return 'Error: task dispatch belongs to the coordinator. Ask the coordinator directly to consider and dispatch the work; no task was dispatched.';
     }
     // v0.9.94: a dispatch, a broadcast and a check run are effects of the request. At a reached request limit
     // the call waits here for the person, and is refused when they stop the request.
     if (this.requestBoundary && isGovernedTeamTool(name, args)
-      && await awaitRequestBoundary(this.requestBoundary, 'effect', { tool: name }) === 'stopped') {
+      && await awaitRequestBoundary(this.requestBoundary, 'effect', { tool: name, signal: this.mcpCall.getStore()?.signal }) === 'stopped') {
       this.markToolRefused('safety-limit');
       return REQUEST_LIMIT_STOPPED_REFUSAL;
     }
+    if (this.mcpCallEnded() || this.enforcementHeld && this.mcpCall.getStore()) return this.toolFailure(ENDED_ATTEMPT_REFUSAL);
     switch (name) {
       case 'list_agents':
         return this.listAgents();
@@ -2126,14 +2209,22 @@ export class TeamTools {
    * Structured host boundary used by the in-process tool loop. `run` remains the explicit text adapter
    * for the MCP bridge and older embedders; its text is never handed to toolSummary as a host result.
    */
-  async runOutcome(name: string, args: Record<string, any>): Promise<HostToolOutcome> {
+  async runOutcome(name: string, args: Record<string, any>, scope?: TeamMcpCallScope): Promise<HostToolOutcome> {
     const firstAction = firstActionTeamTool(name);
+    const firstActionHooks = this.firstAction;
     // Asked before anything runs: a call from an attempt the host already ended has no effect at all.
-    if (firstAction && this.firstAction && !this.firstAction.arrived(firstAction)) {
+    if (firstAction && firstActionHooks && !firstActionHooks.arrived(firstAction)) {
       return hostToolRefused(ENDED_ATTEMPT_REFUSAL, 'safety-limit');
     }
-    const outcome = await this.observedOutcome(name, args);
-    if (firstAction) this.firstAction?.answered(firstAction, outcome.status === 'success');
+    const handles = new Set<string>();
+    const outcome = await this.mcpCall.run(scope && {
+      ...scope,
+      dispatched: handle => { handles.add(handle); scope.dispatched(handle); },
+    }, () => this.observedOutcome(name, args));
+    if (scope?.current() && outcome.status === 'success') {
+      for (const handle of handles) this.activeDispatches.get(handle)?.acceptQueue();
+    }
+    if (firstAction && scope?.current() !== false) firstActionHooks?.answered(firstAction, outcome.status === 'success');
     return outcome;
   }
 
@@ -3490,8 +3581,7 @@ export class TeamTools {
     return correlationId || turnId ? { ...(correlationId ? { correlationId } : {}), ...(turnId ? { turnId } : {}) } : undefined;
   }
 
-  private rememberDispatchOrigin(handle: string): DispatchTurnOrigin | undefined {
-    const origin = this.currentTurnOrigin();
+  private rememberDispatchOrigin(handle: string, origin = this.currentTurnOrigin()): DispatchTurnOrigin | undefined {
     if (!origin) return undefined;
     this.dispatchOrigins.set(handle, origin);
     while (this.dispatchOrigins.size > DISPATCH_ORIGINS_RETAINED) {
@@ -3599,6 +3689,8 @@ export class TeamTools {
     // v0.9.94: for an admitted review, what closing it recorded. Read from the host's attempt registry here, like
     // the counts above, so a worker's message can neither supply nor hide it.
     const reviewEvidence = attempt ? this.taskInputResolver?.reviewEvidenceForAttempt(attempt.attemptId) : undefined;
+    const reviewDocumentDelivery = snapshotKind === 'terminal' && attempt && reviewEvidence?.state === 'citations-checked'
+      ? this.taskInputResolver?.reviewDocumentDelivery(attempt.attemptId) : undefined;
     // v0.9.102 (R4): what that review covers is the file as dispatched. A settling review whose file is not that any
     // more says so here, whoever changed it, so its earlier close is never taken for the content there now.
     const reviewTargetChange = attempt
@@ -3612,6 +3704,7 @@ export class TeamTools {
       ...(snapshotKind ? { receiptSnapshots: { ...evidence.receiptSnapshots, [snapshotKind]: snapshot } } : {}),
       ...(reviewTargetChange ? { reviewTargetChange } : {}),
       ...(documentReads ? { documentReads } : {}),
+      ...(reviewDocumentDelivery ? { reviewDocumentDelivery } : {}),
       ...(reviewEvidence ? { reviewEvidence } : {}),
     };
   }
@@ -3665,6 +3758,7 @@ export class TeamTools {
     // correct. A contract that allows the coordinator to do the work gets that at once, by the coordinator's
     // own filters; one that forbids it is refused.
     if (candidateSet.roster.length === 0) {
+      if (queued) return this.noExecutor(ref, 'there is no teammate to dispatch this queued assignment to');
       return contract.executionStrategy === 'delegate-preferred'
         ? this.authorizeCoordinatorExecution(contract, '[no teammate to dispatch to]')
         : this.noExecutor(ref, 'there is no teammate to dispatch to');
@@ -3676,7 +3770,7 @@ export class TeamTools {
     // the work is told about, as before.
     const outputsWait = !queued && (!resume || !!resume.reservation.preparationHandle) && !!this.taskResume?.prepareDispatch;
     const evaluated = candidateSet.candidates.map((candidate) => {
-      const failures = this.contractCandidateFailures(contract, candidate, 'dispatch-task');
+      const failures = this.contractCandidateFailures(contract, candidate, 'dispatch-task', queued?.handle);
       if (!outputsWait || !failures.every((failure) => failure.startsWith('grant-needed:'))) return { candidate, failures };
       return { candidate, failures: [...failures, ...this.grantNeededOutputs(contract, candidate)
         .map((need) => `grant-needed: required output ${need.label} (${need.target}) needs Read + Write`)] };
@@ -3728,6 +3822,7 @@ export class TeamTools {
     let draftCard = '';
     if (resume?.reservation.draft) {
       const plan = await this.planDraftAdoption(resume, target.id, contract);
+      if (this.mcpCallEnded()) return this.toolFailure(ENDED_ATTEMPT_REFUSAL);
       if (plan?.kind === 'wait' && resume.reservation.preparationHandle && resume.reservation.waitAgain?.(plan.needs)) {
         for (const need of plan.needs) {
           this.view.offerInputAccess?.(need.target, this.selfId, need.access, { agentId: target.id, handle: resume.reservation.preparationHandle });
@@ -3750,10 +3845,12 @@ export class TeamTools {
       if (plan?.kind === 'card') draftCard = plan.text;
     }
     const started = await this.startContractAttempt(target.id, ref, `${instruction}${draftCard}`, contract, replacement.value, undefined, queued?.handle);
+    if (this.mcpCallEnded() && !started.ok) return this.toolFailure(ENDED_ATTEMPT_REFUSAL);
     if (!started.ok && queued) return `Error: ${started.error}`;
     if (!started.ok) {
       if (started.briefConsentDeclined) {
-        const error = `Error: coordinator brief dispatch was not approved. ${started.error}`;
+        const error = contractIncludesWordText(contract)
+          ? `Error: ${started.error}` : `Error: coordinator brief dispatch was not approved. ${started.error}`;
         this.recordRefusedDispatch(ref, error, undefined, { refusalReason: 'consent' });
         return error;
       }
@@ -3771,7 +3868,10 @@ export class TeamTools {
     const fields = similarTaskFieldsOf(contract);
     const similar = replacement.value ? '' : this.similarTaskNotice(started.handle, target.id, instruction, fields);
     this.rememberSimilarTaskCandidate(started.handle, target.id, instruction, fields);
-    const compliant = started.promise.then((result) => this.enforceContractCompliance(ref, target.id, instruction, result, contract, started.handle));
+    const enforcementEpoch = this.enforcementEpoch;
+    const compliant = started.promise.then(result => this.mcpCall.run(undefined, () =>
+      this.enforcementHeld || this.enforcementEpoch !== enforcementEpoch
+        ? result : this.enforceContractCompliance(ref, target.id, instruction, result, contract, started.handle)));
     const task: PendingAsyncTask = { ref: target.id, promise: queued && started.requestedScopeNotEnforced
       ? compliant.then((text) => appendScopeFallbackNote(text, target.id, true)) : compliant };
     this.pending.set(started.handle, task);
@@ -4015,8 +4115,13 @@ export class TeamTools {
     };
   }
 
-  private candidateFacts(entry: TeamRosterEntry, contract?: EffectiveTaskContract): CandidateContractAgent {
-    const sourceIds = this.delegationContentSources.map((source) => source.assetId);
+  private dispatchContentSources(queued?: QueuedDispatch): readonly DelegationContentSource[] {
+    return queued?.sources ?? this.delegationContentSources;
+  }
+
+  private candidateFacts(entry: TeamRosterEntry, contract?: EffectiveTaskContract, queuedHandle?: string): CandidateContractAgent {
+    const sources = this.dispatchContentSources(queuedHandle ? this.queuedDispatches.get(queuedHandle) : undefined);
+    const sourceIds = sources.map((source) => source.assetId);
     const ownedIds = (contract?.inputs ?? [])
       .filter((input) => input.kind === 'contentAsset')
       .map((input) => input.assetId)
@@ -4031,6 +4136,8 @@ export class TeamTools {
       taskScope: entry.capabilities?.taskScope,
       verificationSensors: entry.capabilities?.verificationSensors,
       authorizedContentAssetIds,
+      attachmentWordViews: Object.fromEntries(sources.flatMap(source =>
+        source.kind === 'user-attachment' && source.wordReviewViews?.length ? [[source.assetId, source.wordReviewViews]] : [])),
       liveContentAssetIds: this.taskInputResolver?.liveContentAssetIds(authorizedContentAssetIds) ?? [],
       readyArtifacts: this.taskInputResolver?.readyArtifacts() ?? [],
       ...this.outsideInputFacts(entry, contract),
@@ -4110,10 +4217,12 @@ export class TeamTools {
     }
   }
 
-  private contractCandidateFailures(contract: EffectiveTaskContract, entry: TeamRosterEntry, policy: ContractAdmissionPolicy = 'strict'): string[] {
+  private contractCandidateFailures(
+    contract: EffectiveTaskContract, entry: TeamRosterEntry, policy: ContractAdmissionPolicy = 'strict', queuedHandle?: string,
+  ): string[] {
     const failures: string[] = [];
     if (isUnavailableStatus(entry.status)) failures.push('connection status is error');
-    const facts = this.candidateFacts(entry, contract);
+    const facts = this.candidateFacts(entry, contract, queuedHandle);
     const preflight = preflightInputGrants(contract, facts, policy);
     failures.push(...preflight.failures.map((failure) => `${failure.filter}: ${failure.reason}`));
     const missingBriefGrant = contract.coordinatorBrief?.basisRefs.find((inputId) =>
@@ -4174,32 +4283,51 @@ export class TeamTools {
     const queued: QueuedDispatch = {
       ref, contractId: contract.contractId, placeholder, state: 'queued', stopListening: () => {},
       instruction, contract, queuedAt: new Date().toISOString(), origin: this.currentTurnOrigin(),
+      turn: this.turnSequence, sources: [...this.delegationContentSources],
     };
     this.queuedDispatches.set(handle, queued);
+    this.mcpCall.getStore()?.dispatched(handle);
     this.pmTaskClosure?.ledger.recordPmPendingTask({ coordinatorId: this.selfId, handle, agentId: ref, instruction, contract,
       ...originFields(queued.origin), stage: 'queued' });
-    queued.stopListening = claims.onRelease(() => {
-      if (queued.state !== 'queued') return;
+    const needsCoordinator = !!contract.coordinatorBrief || !!resume || contractIncludesWordText(contract);
+    const withAuthority = this.view.captureQueuedAuthority?.(this.selfId, handle) ?? (start => start());
+    queued.advance = () => {
+      if (queued.state !== 'queued' || needsCoordinator && this.enforcementHeld) return;
+      if (this.view.isDispatchOwner?.(this.selfId) === false) {
+        this.interruptQueuedDispatch(handle, queued);
+        return;
+      }
       if (this.pmFollowUpBlocked(handle)) return;
       if (this.pending.get(handle) !== placeholder) { queued.stopListening(); return; }
       if (!claims.check(contract.contractId, contractWriteClaims(contract)).ok) return;
       queued.state = 'starting';
       queued.stopListening();
+      const epoch = this.enforcementEpoch;
       // Sent, or reported as not started; a cancellation meanwhile keeps the entry and delivers nothing.
       const ended = (detail?: string) => {
         if (queued.state === 'cancelled' || queued.state === 'interrupted') return;
+        if (needsCoordinator && epoch !== this.enforcementEpoch && this.pending.get(handle) === placeholder) {
+          queued.state = 'queued';
+          queued.stopListening = claims.onRelease(queued.advance!);
+          queued.advance?.();
+          return;
+        }
         this.queuedDispatches.delete(handle);
         if (detail !== undefined) {
           this.pmTaskClosure?.ledger.endPmPendingTask(this.selfId, handle, detail);
           if (this.pending.get(handle) === placeholder) settle(`Error: queued contract ${contract.contractId} could not start. ${detail}`);
         }
       };
-      const starting = resume
+      const starting = withAuthority(() => this.mcpCall.run(needsCoordinator ? {
+        current: () => epoch === this.enforcementEpoch && !this.enforcementHeld && queued.state === 'starting',
+        dispatched: () => {},
+      } : undefined, () => resume
         ? this.startQueuedResume(ref, instruction, contract, resume.ref, handle)
-        : this.assignContract(ref, instruction, contract, rawReplacesHandle, rawReplacementReason, { handle });
+        : this.assignContract(ref, instruction, contract, rawReplacesHandle, rawReplacementReason, { handle })));
       void starting
         .then((text) => ended(this.pending.get(handle) === placeholder ? text : undefined), (error) => ended(String(error)));
-    });
+    };
+    queued.stopListening = claims.onRelease(queued.advance);
     this.onRoute?.(`Queued contract ${contract.contractId} "${ref}" behind overlapping in-flight work`);
     return `Queued contract ${contract.contractId}: its files overlap work in flight (${reasons}). It starts automatically `
       + `when that work settles. Handle: ${handle}. `
@@ -4236,22 +4364,27 @@ export class TeamTools {
     followUpHandle?: string,
   ): Promise<{ ok: true; handle: string; promise: Promise<string>; admission: Promise<boolean>; requestedScopeNotEnforced?: true } | { ok: false; error: string; taskState?: 'policy-refused'; briefConsentDeclined?: true }> {
     const parentHandle = followUpHandle ?? replacement?.handle ?? replacement?.resume?.reservation.preparationHandle ?? retry?.retryOfHandle;
-    const followUpClosed = () => !!parentHandle && this.pmFollowUpBlocked(parentHandle);
+    const followUpClosed = () => this.mcpCallEnded() || this.view.isDispatchOwner?.(this.selfId) === false || !!parentHandle && this.pmFollowUpBlocked(parentHandle);
     if (followUpClosed()) return { ok: false, error: 'The user closed this task’s PM follow-up.' };
     let target = this.delegatableRoster().find((entry) => entry.id === targetId);
     if (!target || !this.taskInputResolver) return { ok: false, error: `target ${targetId} is unavailable` };
-    const failures = this.contractCandidateFailures(contract, target, 'dispatch-task');
+    const failures = this.contractCandidateFailures(contract, target, 'dispatch-task', presetHandle);
     if (failures.length) return { ok: false, error: failures.join('; ') };
     const approveCoordinatorBriefEgress = this.approveCoordinatorBriefEgress;
-    if (contract.coordinatorBrief && !approveCoordinatorBriefEgress) {
+    const includesWordText = contractIncludesWordText(contract);
+    const needsEgress = contract.coordinatorBrief || includesWordText;
+    if (needsEgress && !approveCoordinatorBriefEgress) {
       return {
         ok: false,
-        error: 'The host cannot obtain destination-specific consent for the coordinator-authored brief; no attempt was created.',
+        error: includesWordText ? 'The host could not check the destination for this Word text.'
+          : 'The host cannot obtain destination-specific consent for the coordinator-authored brief; no attempt was created.',
         briefConsentDeclined: true,
       };
     }
-    if (contract.coordinatorBrief) {
-      const approval = await approveCoordinatorBriefEgress!(this.selfId, target.id);
+    if (needsEgress) {
+      const approval = includesWordText
+        ? await approveCoordinatorBriefEgress!(this.selfId, target.id, true)
+        : await approveCoordinatorBriefEgress!(this.selfId, target.id);
       if (!approval.allowed) {
         return {
           ok: false,
@@ -4263,17 +4396,19 @@ export class TeamTools {
     // v0.9.99: a queued dispatch cancelled while this waited is not started; after the grants, what it took is undone.
     if (this.queuedDispatchCancelled(presetHandle) || followUpClosed()) return { ok: false, error: 'cancelled before it started' };
     // Consent can yield before the attempt starts; recheck the selected member after it.
-    if (contract.coordinatorBrief) {
+    if (needsEgress) {
       target = this.delegatableRoster().find((entry) => entry.id === targetId);
       if (!target) return { ok: false, error: `target ${targetId} is unavailable` };
-      const currentFailures = this.contractCandidateFailures(contract, target, 'dispatch-task');
+      const currentFailures = this.contractCandidateFailures(contract, target, 'dispatch-task', presetHandle);
       if (currentFailures.length) return { ok: false, error: currentFailures.join('; ') };
     }
     const handle = presetHandle ?? uuidv4();
     const claimed = this.claims?.claim(contract.contractId, target.id, contractWriteClaims(contract), instruction);
     if (claimed && !claimed.ok) return { ok: false, error: `file-claim: ${(claimed.conflicts ?? []).join('; ')}` };
     this.contractClaimByHandle.set(handle, contract.contractId);
-    const attempt = await this.taskInputResolver.beginAttempt(contract, this.candidateFacts(target, contract), this.selfId, 'dispatch-task');
+    const attempt = await this.taskInputResolver.beginAttempt(
+      contract, this.candidateFacts(target, contract, presetHandle), this.selfId, 'dispatch-task',
+    );
     if (!attempt.card || this.queuedDispatchCancelled(presetHandle) || followUpClosed()) {
       if (attempt.card) this.taskInputResolver.endAttempt(attempt.card.attemptId, 'cancelled');
       this.claims?.release(contract.contractId);
@@ -4319,6 +4454,7 @@ export class TeamTools {
     }
     const second = await secondAttempt.promise;
     this.contractClaimByHandle.delete(secondAttempt.handle);
+    if (this.mcpCallEnded() || this.enforcementHeld) return second;
     const secondEmpty = this.settledEmpty(secondAttempt.handle, second);
     this.carryDelegationFact(secondAttempt.handle, originHandle);
     if (!secondEmpty) return appendScopeFallbackNote(second, targetId, secondAttempt.requestedScopeNotEnforced);
@@ -4366,9 +4502,11 @@ export class TeamTools {
     const claimed = this.claims?.claim(contract.contractId, coordinator.id, contractWriteClaims(contract), contract.objective);
     if (claimed && !claimed.ok) return this.noExecutor(this.selfId, `file-claim: ${(claimed.conflicts ?? []).join('; ')}`);
     const attempt = await this.taskInputResolver.beginAttempt(contract, this.candidateFacts(coordinator, contract), this.selfId);
-    if (!attempt.card) {
+    if (!attempt.card || this.mcpCallEnded()) {
+      if (attempt.card) this.taskInputResolver.endAttempt(attempt.card.attemptId, 'cancelled');
       this.claims?.release(contract.contractId);
-      return this.noExecutor(this.selfId, attempt.error ?? 'coordinator input grants could not be issued');
+      return attempt.card ? this.toolFailure(ENDED_ATTEMPT_REFUSAL)
+        : this.noExecutor(this.selfId, attempt.error ?? 'coordinator input grants could not be issued');
     }
     const admission = this.admitCoordinatorAttempt?.(attempt.card);
     if (admission && !admission.allowed) {
@@ -4957,6 +5095,7 @@ export class TeamTools {
   private async runChecks(): Promise<string> {
     if (this.runVerification) {
       const check = await this.runVerification();
+      if (this.mcpCallEnded()) return this.toolFailure(ENDED_ATTEMPT_REFUSAL);
       if (check.kind === 'passed') {
         this.noteCoordinatorVerificationPassed();
         return `[checks passed] \`${check.command}\` exited 0.\n${check.output}`.trimEnd();
@@ -5010,6 +5149,7 @@ export class TeamTools {
           : gate.kind === 'shell-compatibility' ? 'shell-compatibility' : 'capability',
       );
     }
+    if (this.mcpCallEnded()) return this.toolFailure(ENDED_ATTEMPT_REFUSAL);
     const result = await prepared.execute(this.verifyCommand, { cwd: this.cwd, timeoutMs: RUN_CHECKS_TIMEOUT_MS,
       maxOutputChars: RUN_CHECKS_MAX_OUTPUT, beforeEffect: gate.revalidate });
     if (result.status === 'not-started') {
@@ -5098,7 +5238,9 @@ export class TeamTools {
     const fields = similarTaskFieldsOf(undefined, undefined, scope);
     const similar = this.similarTaskNotice(first.handle, target.id, instruction, fields);
     this.rememberSimilarTaskCandidate(first.handle, target.id, instruction, fields);
-    const result = await this.enforceCompliance(ref, target.id, instruction, await first.promise, scope, verificationPlan, undefined, contract, first.handle);
+    const firstResult = await first.promise;
+    const result = this.mcpCallEnded() ? firstResult
+      : await this.enforceCompliance(ref, target.id, instruction, firstResult, scope, verificationPlan, undefined, contract, first.handle);
     // This runs inside the assign_task invocation, so the settlement recorded in a callback marks this call.
     this.markDelegationOutcome(aggregateDelegationFacts([this.takeDelegationFact(first.handle)]));
     // A blocking timeout delivers the wait outcome, not the worker's still-pending result. Marking the
@@ -5106,7 +5248,9 @@ export class TeamTools {
     if (this.liveDispatchStateByHandle.get(first.handle)?.waitState === 'settled-on-time') {
       this.onAsyncResultRetained?.({ handle: first.handle, ref: target.id, text: result, ...this.takeReviewReport(first.handle) });
       const revision = this.resultRevisionFor?.(first.handle);
+      if (this.mcpCallEnded()) return this.toolFailure(ENDED_ATTEMPT_REFUSAL);
       await this.prepareAsyncResultDelivery?.(first.handle, typeof revision === 'number' ? revision : undefined);
+      if (this.mcpCallEnded()) return this.toolFailure(ENDED_ATTEMPT_REFUSAL);
       this.updateLiveDispatch(first.handle, { resultState: 'delivered' });
       this.onAsyncResultDelivered?.(first.handle, 'blocking-tool', typeof revision === 'number' ? revision : undefined);
     }
@@ -5190,6 +5334,7 @@ export class TeamTools {
     originHandle = '',
   ): Promise<string> {
     const second = await retry.promise;
+    if (this.mcpCallEnded() || this.enforcementHeld) return second;
     const secondEmpty = this.settledEmpty(retry.handle, second);
     this.carryDelegationFact(retry.handle, originHandle);
     if (!secondEmpty) { return second; }
@@ -5408,7 +5553,7 @@ export class TeamTools {
       const closure = row.pmClosure?.state !== 'failed' ? row.pmClosure : undefined;
       const liveStateUnavailable = !closure && row.waitState === 'live-state-unavailable';
       const interrupted = row.lifecycle === 'interrupted';
-      const neverStarted = row.interruption?.notStarted === true;
+      const neverStarted = row.interruption?.notStarted === true || (row.lifecycle === 'cancelled' && row.pmPending === 'queued');
       // v0.9.103 (field smoke of d71485c5, item 8): a dispatch its teammate has not taken up yet (waiting behind the
       // teammate's other work) is recorded at its admission; until then the ledger's unknown row must not hide it.
       const unadmitted = row.lifecycle === 'unknown' ? this.liveDispatchStateByHandle.get(row.handle) : undefined;
@@ -5421,7 +5566,7 @@ export class TeamTools {
           : unadmitted
           ? unadmittedStateLine(unadmitted, row.execution, row.agentId ?? unadmitted.agentId)
           : interrupted
-          ? `state: interrupted${neverStarted ? ' before it started' : ''} (${row.interruption?.reason ?? 'worker continuity lost'}; no active worker)`
+          ? `state: interrupted${neverStarted ? ' before it started' : ''} (${row.interruption?.reason ?? 'worker continuity lost'})`
           : liveStateUnavailable
           ? `state: interrupted (durable lifecycle: ${row.lifecycle}; no live assignment in this host)`
           : row.lifecycle === 'not-started' && row.pmPending
@@ -5432,13 +5577,17 @@ export class TeamTools {
         // v0.9.97: this handle's own execution, then the teammate's agent-wide activity, worded apart. The
         // teammate's status used to be shown as this handle's "worker state", so an old handle read as running
         // while the same teammate ran a later turn.
-        `execution state: ${neverStarted ? 'never started' : describeExecution(row.execution)}`,
+        `execution state: ${neverStarted ? 'never started'
+          : interrupted && row.execution?.state !== 'stop-unconfirmed' && row.execution?.state !== 'stopped'
+            ? row.interruption?.work?.execution === 'observed-end' ? 'ended without a result' : 'unconfirmed'
+            : describeExecution(row.execution)}`,
         `teammate activity: ${describeTeammateActivity(row)}`,
         `wait state: ${row.waitState ?? 'not-started'}`,
         `result state: ${row.resultState ?? 'none'}`,
         `read receipt state: ${row.readReceiptState ?? 'not-applicable'}`,
       ];
       if (row.nativeSubagent) lines.push(describeNativeSubagent(row.nativeSubagent, Date.now()));
+      for (const check of row.toolChecks ?? []) lines.push(`Tool check ${check.correlation}\n${formatClaudeToolCheck(check)}`);
       if (row.pmClosure?.followUpClosed) lines.push('PM follow-up closed by the user.');
       if (closure?.state === 'unconfirmed' || closure?.stopReceipt?.outcome === 'unconfirmed'
         || closure?.followUpClosed && closure.stop === 'unconfirmed') lines.push('Stop is unverified.');
@@ -5446,6 +5595,7 @@ export class TeamTools {
       if (row.interruption && !closure) {
         if (!neverStarted) lines.push(`last observed activity: ${row.interruption.lastObservedAt}`);
         lines.push(`interruption detected: ${row.interruption.detectedAt}`);
+        if (!neverStarted) lines.push(...describeInterruptedWork(row.interruption.work));
       }
       if (row.runId) lines.push(`run: ${row.runId}`);
       if (row.result) {
@@ -5474,6 +5624,7 @@ export class TeamTools {
       if (typeof row.requiredInputCount === 'number' && typeof row.requiredInputReadNotObservedCount === 'number') {
         lines.push(`required inputs: ${row.requiredInputCount} declared · ${row.requiredInputReadNotObservedCount} read receipt(s) not observed`);
       }
+      if (row.reviewDocumentCoverage) lines.push(row.reviewDocumentCoverage);
       if (row.documentReads) lines.push(...formatTaskDocumentEvidence(row.documentReads, true));
       for (const input of row.inputReceipts ?? []) {
         if (row.documentReads?.inputs.some(document => document.inputId === input.inputId)) continue;
@@ -5693,6 +5844,7 @@ export class TeamTools {
   }
 
   private retireIneligibleReadyResults(): void {
+    if (this.enforcementHeld) return;
     for (const [handle, entry] of this.readyAsync) if (!this.pmFollowUpBlocked(handle)
       && this.isAsyncResultEligible?.(handle, entry.resultRevision) === false) {
       this.readyAsync.delete(handle);
@@ -5711,6 +5863,7 @@ export class TeamTools {
     if (this.prepareAsyncResultDelivery) {
       await Promise.all(ready.map(entry => this.prepareAsyncResultDelivery!(entry.handle, entry.resultRevision)));
       // Stop, a wake or another collector may have won while recovery intent was being saved.
+      if (this.mcpCallEnded()) return this.toolFailure(ENDED_ATTEMPT_REFUSAL);
       ready = ready.filter(entry => this.readyAsync.get(entry.handle) === entry && this.pending.get(entry.handle) === entry.task
         && !this.pmFollowUpBlocked(entry.handle) && this.isAsyncResultEligible?.(entry.handle, entry.resultRevision) !== false);
     }
@@ -5822,10 +5975,11 @@ export class TeamTools {
   }
 
   /** True only while this settled result is still eligible for host auto-delivery. */
-  isAsyncResultReady(handle: string): boolean {
+  isAsyncResultReady(handle: string, revision?: number): boolean {
     if (this.pmFollowUpBlocked(handle)) return false;
     const ready = this.readyAsync.get(handle);
-    return !!ready && this.pending.get(handle) === ready.task && this.isAsyncResultEligible?.(handle, ready.resultRevision) !== false;
+    return !!ready && (revision === undefined || ready.resultRevision === revision)
+      && this.pending.get(handle) === ready.task && this.isAsyncResultEligible?.(handle, ready.resultRevision) !== false;
   }
 
   /** Record a settled result, then batch every same-turn completion into one host wake opportunity. */
@@ -5884,7 +6038,7 @@ export class TeamTools {
 
   private flushAsyncResultReady(): void {
     this.asyncWakeFlushQueued = false;
-    if (!this.onAsyncResultReady) {
+    if (this.enforcementHeld || !this.onAsyncResultReady) {
       return;
     }
     // Keep ownership in `pending` while notifying the host. It removes a result only after it has
@@ -5945,7 +6099,10 @@ export class TeamTools {
      */
     waitTimer = false,
   ): { ok: true; handle: string; ref: string; promise: Promise<string>; admission: Promise<boolean> } | { ok: false; error: string; taskState?: 'policy-refused' } {
-    const dispatchTurn = this.turnSequence;
+    if (this.mcpCallEnded() || this.view.isDispatchOwner?.(this.selfId) === false) return { ok: false, error: ENDED_ATTEMPT_REFUSAL };
+    const queued = handle ? this.queuedDispatches.get(handle) : undefined;
+    const sources = this.dispatchContentSources(queued);
+    const dispatchTurn = queued?.turn ?? this.turnSequence;
     const target = this.resolveTarget(ref);
     if (!target) {
       return { ok: false, error: `Error: no teammate "${ref}". ${this.rosterHint()}` };
@@ -5998,7 +6155,7 @@ export class TeamTools {
       }
     }
     // Read now, while the call runs in the coordinator's turn. The receipt below is published at admission.
-    const dispatchOrigin = this.rememberDispatchOrigin(pendingId);
+    const dispatchOrigin = queued && !queued.origin ? undefined : this.rememberDispatchOrigin(pendingId, queued?.origin);
     this.markBusy(target.id);
 
     let resolvePromise!: (text: string) => void;
@@ -6130,6 +6287,8 @@ export class TeamTools {
       reason: DelegationInterruptionReason,
       lastObservedAt?: string,
       detectedAt?: string,
+      work?: InterruptedWork,
+      exchangeNote = '',
     ) => {
       if (this.pmFollowUpBlocked(pendingId)) { closeUserWait(); return; }
       // v0.9.97: also after a timeout. The wait ended then, the attempt did not; its loss is still its end.
@@ -6161,6 +6320,7 @@ export class TeamTools {
         reason,
         lastObservedAt: lastObservedAt ?? interruptedAt,
         detectedAt: interruptedAt,
+        ...(work ? { work } : {}),
       };
       if (dispatchReceiptPublished) this.onDelegationInterrupted?.(event);
       // A host stop or the loss of a dispatch still waiting for admission ends any pending row under its existing handle.
@@ -6178,8 +6338,9 @@ export class TeamTools {
         });
       } else deferredInterruption = event;
       // The worker may have acted before it was lost: whether the task took effect is unknown.
-      this.noteDelegationFact(pendingId, delegationFailed('outcome_unknown'));
-      const text = reason === 'host-stopped'
+      this.noteDelegationFact(pendingId, delegationFailed(work?.execution === 'observed-end' ? 'error' : 'outcome_unknown'));
+      const text = work ? `[INTERRUPTED] Handle: ${pendingId}. ${describeInterruptedWork(work).join('\n')}${exchangeNote}`
+        : reason === 'host-stopped'
         ? `[INTERRUPTED] ${target.id}'s task was interrupted: its coordinator's session was stopped by UnodeAi before a terminal result was observed.`
         : `[INTERRUPTED] ${target.id} lost its live worker before a terminal result was observed.`;
       // Only a promise that is still to settle carries the interruption; it must not become a ready result.
@@ -6352,14 +6513,20 @@ export class TeamTools {
       finish(stopped ? `${framed}${continuationPrompt}${exchangesNote}` : `${this.withDispositionPrompt(framed, pendingId)}${exchangesNote}`, record.outcome, record);
     };
 
+    let workerTurnId: string | undefined;
+    const matchesWorkerTurn = (metadata: Record<string, unknown> | undefined) =>
+      !!workerTurnId && metadata?.turnId === workerTurnId && !!taskAttempt && metadata.delegationAttemptId === taskAttempt.attemptId;
+    const acceptsWorkerResult = (message: Message) => message.correlationId === pendingId
+      && message.from === target.id && message.to === this.selfId
+      && (!workerTurnId || matchesWorkerTurn(message.payload.metadata));
     offComplete = this.bus.onType('task.complete', (m) => {
-      if (m.correlationId !== pendingId) return;
+      if (!acceptsWorkerResult(m)) return;
       // Keep the raw reply for evidence. Replacing an empty result with display prose here used to let
       // the placeholder satisfy T4's non-empty-delivery check and incorrectly turn tool activity green.
       settleCompletion(typeof m.payload.instruction === 'string' ? m.payload.instruction : '', m.payload.metadata, 'complete');
     });
     offPartial = this.bus.onType('task.partial', (m) => {
-      if (m.correlationId !== pendingId) return;
+      if (!acceptsWorkerResult(m)) return;
       const stopped = m.payload.metadata as {
         stopped?: unknown;
         stopReason?: unknown;
@@ -6377,7 +6544,7 @@ export class TeamTools {
       settleCompletion(m.payload.instruction, m.payload.metadata, 'partial');
     });
     offError = this.bus.onType('system.error', (m) => {
-      if (m.correlationId === pendingId) {
+      if (m.correlationId === pendingId && m.from === target.id && m.to === this.selfId) {
         const policyMetadata = m.payload.metadata as {
           policyRefused?: unknown;
           policyId?: unknown;
@@ -6385,12 +6552,18 @@ export class TeamTools {
           interruptionReason?: unknown;
           lastObservedAt?: unknown;
           detectedAt?: unknown;
+          turnId?: unknown;
+          delegationAttemptId?: unknown;
+          interruptedWork?: unknown;
         } | undefined;
+        if (policyMetadata?.interruptedWork !== undefined && !matchesWorkerTurn(m.payload.metadata)) return;
         if (policyMetadata?.interrupted === true) {
           finishInterrupted(
             delegationInterruptionReasonOf(policyMetadata.interruptionReason),
             typeof policyMetadata.lastObservedAt === 'string' ? policyMetadata.lastObservedAt : undefined,
             typeof policyMetadata.detectedAt === 'string' ? policyMetadata.detectedAt : m.timestamp,
+            parseInterruptedWork(policyMetadata.interruptedWork),
+            undeliveredExchangesNote(m.payload.metadata),
           );
           return;
         }
@@ -6480,6 +6653,10 @@ export class TeamTools {
       }
     });
     offStatus = this.bus.onType('task.status', (m) => {
+      const metadata = m.payload.metadata;
+      if (m.correlationId === pendingId && m.from === target.id && m.to === this.selfId && workerTurnId
+        && metadata?.admittedContinuation === true && metadata.delegationAttemptId === taskAttempt?.attemptId
+        && typeof metadata.turnId === 'string') workerTurnId = metadata.turnId;
       if (m.correlationId !== pendingId || timedOut || settled) {
         return;
       }
@@ -6507,7 +6684,10 @@ export class TeamTools {
       void latePromise.then(text => this.noteAsyncResultUnlessInterrupted(pendingId, task, text));
       resolvePromise('The user closed this task’s PM follow-up.');
     };
+    let acceptedQueue = !!queued;
     this.activeDispatches.set(pendingId, {
+      admittedOrQueued: () => admitted || acceptedQueue,
+      acceptQueue: () => { acceptedQueue = true; },
       closeUserWait,
       agentId: target.id,
       cancel: (reason = DEFAULT_CANCEL_REASON, provenance) => {
@@ -6534,7 +6714,9 @@ export class TeamTools {
       // stops the attempt, so its teammate's receipt finds it settled.
       interrupt: () => {
         if (cancelled || executionEnded || (settled && !timedOut)) { return undefined; }
-        finishInterrupted('host-stopped');
+        const work = taskAttempt && workerTurnId
+          ? this.view.interruptedWork?.(target.id, pendingId, taskAttempt.attemptId, workerTurnId) : undefined;
+        finishInterrupted('host-stopped', undefined, undefined, work?.changedFiles.length ? work : undefined);
         const event: DelegationCancellationEvent = {
           coordinatorId: this.selfId,
           handle: pendingId,
@@ -6572,9 +6754,9 @@ export class TeamTools {
       selectionReason: target.reason,
     };
     const grantedAssetIds = new Set(taskAttempt?.grants.flatMap((grant) => grant.resolvedContentAssetId ? [grant.resolvedContentAssetId] : []) ?? []);
-    const handedSources = taskAttempt
-      ? this.delegationContentSources.filter((source) => grantedAssetIds.has(source.assetId))
-      : this.delegationContentSources;
+    const handedSources = (taskAttempt
+      ? sources.filter((source) => grantedAssetIds.has(source.assetId))
+      : sources).map(({ wordReviewViews: _personChoice, ...source }) => source);
     this.dispatchedAtByHandle.set(pendingId, dispatchedAt);
     if (retry) this.retryLinks.set(pendingId, retry);
     const dispatchEvent: DelegationDispatchEvent = {
@@ -6642,6 +6824,9 @@ export class TeamTools {
         // coordinator's wait timed out. Its admission still records the delegation and reserves its result, or its
         // finished result would have no identity to be delivered under.
         if (message.from !== target.id || message.to !== this.selfId || message.correlationId !== pendingId || admitted || cancelled || executionEnded || (settled && !timedOut)) return;
+        const metadata = message.payload.metadata;
+        if (taskAttempt && metadata?.delegationAttemptId === taskAttempt.attemptId && typeof metadata.turnId === 'string')
+          workerTurnId = metadata.turnId;
         admitted = true;
         pendingInReceipt = false;
         offAdmitted();
@@ -6651,6 +6836,7 @@ export class TeamTools {
       });
     }
     this.dispatchReceipts.set(pendingId, { agentId: target.id, requestedAgent: ref });
+    this.mcpCall.getStore()?.dispatched(pendingId);
     if (replacement?.resume) {
       const resume = replacement.resume;
       resume.bound = true;
@@ -6910,6 +7096,8 @@ function taskContractParameter(scopeGuidance: string): Record<string, unknown> {
             provenance,
             freshness: { type: 'string', enum: ['attempt-start', 'current', 'dispatch-snapshot', 'artifact-ready'] },
             asset_id: { type: 'string' },
+            word_views: { type: 'array', items: { type: 'string', enum: ['accepted', 'original', 'markup'] },
+              description: 'Optional on a contentAsset input. List only the Word views the person selected on this attachment.' },
             result_ref: { type: 'string', description: 'contentAsset only, instead of asset_id: a result reference you hold. The teammate gets that source.' },
             path: { type: 'string' },
             artifact_id: { type: 'string' },
@@ -7009,6 +7197,10 @@ function deliveryParameter(): Record<string, unknown> {
     },
     required: ['mode'],
   };
+}
+
+function contractIncludesWordText(contract: EffectiveTaskContract): boolean {
+  return contract.inputs.some(input => input.kind === 'contentAsset' && input.wordViews?.length);
 }
 
 /** Write claims derive from the same contract field that defines writable effects. Read files never imply writes. */
@@ -7401,6 +7593,9 @@ export function formatDelegationEvidence(reply: string, evidence: DelegationEvid
       lines.push('[task state: required-input-read-not-observed] No structured read receipt was observed for any declared required input. This is a sensor boundary, not a claim that bytes were not read.');
     }
   }
+  const coverage = evidence.reviewEvidence?.state === 'citations-checked'
+    ? reviewDocumentCoverageLine(evidence.reviewEvidence.receipt.reportedCoverage, evidence.reviewDocumentDelivery) : undefined;
+  if (coverage) lines.push(coverage.summary);
   if (evidence.documentReads) lines.push(...formatTaskDocumentEvidence(evidence.documentReads, true));
   for (const gap of evidence.contextGaps ?? []) {
     lines.push(`[task state: context-gap] input ${gap.inputId}; reason ${gap.reason}; purpose: ${gap.purpose}. `
@@ -7477,7 +7672,7 @@ function undeliveredExchangesNote(metadata: unknown): string {
   if (!Array.isArray(undelivered)) return '';
   const lines = undelivered.flatMap((entry: { exchangeId?: unknown; kind?: unknown; reason?: unknown }) =>
     typeof entry?.exchangeId === 'string' && typeof entry.reason === 'string'
-      ? [`${entry.kind === 'blocker' ? 'Blocker' : 'Question'} ${entry.exchangeId.slice(0, 40)} closed without its answer reaching the teammate: ${entry.reason.slice(0, 300)}. It cannot be answered any more.`]
+      ? [undeliveredExchangeLine({ exchangeId: entry.exchangeId, kind: entry.kind, reason: entry.reason })]
       : []);
   return lines.length ? `\n\n[exchanges] ${lines.join(' ')}` : '';
 }
@@ -7532,3 +7727,4 @@ function spec(
 const RUN_CHECKS_TIMEOUT_MS = 300_000;
 /** The output run_checks shows, head and tail. */
 const RUN_CHECKS_MAX_OUTPUT = 8_000;
+import { formatClaudeToolCheck, type ClaudeToolCheck } from '../observability/ClaudeToolCheck';

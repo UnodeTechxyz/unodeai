@@ -16327,8 +16327,8 @@
       "sourceFile": "src/host/orchestration/ResultDeliveryHost.ts",
       "proof": {
         "kind": "vitest",
-        "testFile": "src/host/orchestration/__tests__/ResultDeliveryHost.test.ts",
-        "testName": "T2b actual host consumer with real body files and PersistenceManager restores an undelivered body, delivers once, then never reoffers it on a second reload"
+        "testFile": "src/host/orchestration/__tests__/ResultDeliveryHost.capacity.test.ts",
+        "testName": "result store capacity through the real host (v0.9.105 S8: 16 slots) keeps a verified saved body out of missing-body recovery when live reservations fill the mailbox"
       }
     },
     {
@@ -16868,7 +16868,7 @@
       "proof": {
         "kind": "vitest",
         "testFile": "src/host/orchestration/__tests__/ResultDeliveryHost.test.ts",
-        "testName": "T2b actual host consumer with real body files and PersistenceManager a hand-over a reload cut short a reply right after a confirmed hand-over is complete, before the saves behind it have run"
+        "testName": "T2b actual host consumer with real body files and PersistenceManager a hand-over a reload cut short a reply after reload is complete when the ledger confirms delivery and the conversation receipt is gone"
       }
     },
     {
@@ -20812,6 +20812,56 @@
       }
     },
     {
+      "id": "main-v104-b37-wake-before-marker",
+      "boundary": "include pending marker bodies in a mixed automatic wake",
+      "sourceFile": "src/session/SessionManager.ts",
+      "proof": {
+        "kind": "vitest",
+        "testFile": "src/session/__tests__/routing.test.ts",
+        "testName": "SessionManager <-> MessageBus routing offers only marked results in a mixed wake and re-offers a slow result once"
+      }
+    },
+    {
+      "id": "main-v104-b37-recovery-marker-identity",
+      "boundary": "treat another digest or revision's handoff marker as exact",
+      "sourceFile": "src/state/DelegationResultBodyStore.ts",
+      "proof": {
+        "kind": "vitest",
+        "testFile": "src/host/orchestration/__tests__/ResultDeliveryHost.test.ts",
+        "testName": "B3.7 automatic wake recovery checks marker identity on reload with a different digest"
+      }
+    },
+    {
+      "id": "main-v104-b37-ack-required",
+      "boundary": "clear receipt uncertainty without a matching acknowledgement",
+      "sourceFile": "src/host/orchestration/ResultDeliveryHost.ts",
+      "proof": {
+        "kind": "vitest",
+        "testFile": "src/host/orchestration/__tests__/ResultDeliveryHost.test.ts",
+        "testName": "B3.7 automatic wake recovery reconciles a retained result wrong acknowledgement"
+      }
+    },
+    {
+      "id": "main-v104-a2-live-delivery-clear-skipped",
+      "boundary": "leave the provisional delivery uncertainty after exact acknowledgement",
+      "sourceFile": "src/host/orchestration/ResultDeliveryHost.ts",
+      "proof": {
+        "kind": "vitest",
+        "testFile": "src/host/orchestration/__tests__/ResultDeliveryHost.test.ts",
+        "testName": "T2b actual host consumer with real body files and PersistenceManager a hand-over a reload cut short a reply right after a confirmed hand-over is complete, before the saves behind it have run"
+      }
+    },
+    {
+      "id": "main-v104-a2-acknowledged-marker-held",
+      "boundary": "apply the Stop hold to the acknowledged delivery marker",
+      "sourceFile": "src/host/orchestration/ResultDeliveryHost.ts",
+      "proof": {
+        "kind": "vitest",
+        "testFile": "src/host/orchestration/__tests__/ResultDeliveryHost.test.ts",
+        "testName": "T2b actual host consumer with real body files and PersistenceManager the acknowledged delivery journal records the exact handoff across Stop without offering it again"
+      }
+    },
+    {
       "id": "main-v09102-act-stop-hold-unwired",
       "boundary": "the session manager is never told Stop holds the PM, so the strip neither says Stopped nor keeps the result owed",
       "sourceFile": "src/extension.ts",
@@ -21603,7 +21653,7 @@
     },
     {
       "id": "main-v09102-interrupted-closed-run-shown",
-      "boundary": "an interrupted task of a closed request is not a reminder",
+      "boundary": "keep an interrupted task visible after its request closes",
       "sourceFile": "src/session/PmLiveStrip.ts",
       "proof": {
         "kind": "vitest",
@@ -21653,12 +21703,12 @@
     },
     {
       "id": "main-v09102-overflow-unbounded",
-      "boundary": "two reminders are named, the rest counted on one line",
+      "boundary": "only two informational updates are shown before the overflow",
       "sourceFile": "src/session/PmLiveStrip.ts",
       "proof": {
         "kind": "vitest",
         "testFile": "src/session/__tests__/PmLiveStrip.obligations.test.ts",
-        "testName": "more than two open reminders: two named, then one line with Show all and Ask the PM about all (design §8) names the two newest, counts the rest, and lists each with its own message"
+        "testName": "exchange items, the waiting teammate and the silent line, slice 3 part B the overflow keeps updates after reminders, without a prompt, and asks the PM only about the reminders"
       }
     },
     {
@@ -21833,12 +21883,12 @@
     },
     {
       "id": "main-v09102-f1b-reminder-during-turn",
-      "boundary": "a decision owed is not a reminder while the PM is in a turn that may record it",
+      "boundary": "keep the compact decision reminder while the PM is in a turn",
       "sourceFile": "src/session/PmLiveStrip.ts",
       "proof": {
         "kind": "vitest",
         "testFile": "src/session/__tests__/PmLiveStrip.obligations.test.ts",
-        "testName": "the decision owed and the report owed close only by their own facts (design §3 A, B) F1b: a result the PM replied about without a decision keeps its decision owed: a reminder, not while the PM is in a turn"
+        "testName": "the decision owed and the report owed close only by their own facts (design §3 A, B) F1b: a result the PM replied about without a decision keeps its decision owed: a reminder while the PM is idle or in a turn"
       }
     },
     {
@@ -21848,7 +21898,7 @@
       "proof": {
         "kind": "vitest",
         "testFile": "src/session/__tests__/PmLiveStrip.obligations.test.ts",
-        "testName": "the decision owed and the report owed close only by their own facts (design §3 A, B) F1b: a result the PM replied about without a decision keeps its decision owed: a reminder, not while the PM is in a turn"
+        "testName": "the decision owed and the report owed close only by their own facts (design §3 A, B) F1b: a result the PM replied about without a decision keeps its decision owed: a reminder while the PM is idle or in a turn"
       }
     },
     {
@@ -27069,6 +27119,106 @@
         "kind": "vitest",
         "testFile": "src/connections/__tests__/CustomGatewayKeyRevisions.test.ts",
         "testName": "keeps a pin when the endpoint, API kind, or other profile authority differs"
+      }
+    },
+    {
+      "id": "main-v104-b42-diagnostic-attempt-identity",
+      "boundary": "Attribute a sandbox failure to a different command in the same turn",
+      "sourceFile": "src/backend/CodexSandboxDiagnostic.ts",
+      "proof": {
+        "kind": "vitest",
+        "testFile": "src/backend/__tests__/CodexBackend.test.ts",
+        "testName": "Codex sandbox crossings: sandbox first, then the person (v0.9.102) attributes sandbox evidence only to the exact command in the running attempt"
+      }
+    },
+    {
+      "id": "main-v104-b34-admitted-replacement-join",
+      "boundary": "Treat an unadmitted replacement as closing an interrupted task",
+      "sourceFile": "src/observability/RunLedger.ts",
+      "proof": {
+        "kind": "vitest",
+        "testFile": "src/backend/__tests__/PmStripObligations.flows.test.ts",
+        "testName": "interrupted work: abandoned or a real replacement closes it B3.4 joins a superseded interruption only to an admitted replacement of this PM"
+      }
+    },
+    {
+      "id": "main-v104-b34-one-group-projection",
+      "boundary": "Project a separate reminder group for each task",
+      "sourceFile": "src/session/PmLiveStrip.ts",
+      "proof": {
+        "kind": "vitest",
+        "testFile": "src/session/__tests__/PmLiveStrip.obligations.test.ts",
+        "testName": "B3.4 compact PM reminders projects exactly one group of three interrupted tasks while the PM is idle or busy"
+      }
+    },
+    {
+      "id": "main-v104-b45-proven-summary",
+      "boundary": "Describe an opaque Codex command as a proven local read",
+      "sourceFile": "src/host/CodexApprovalPresentation.ts",
+      "proof": {
+        "kind": "vitest",
+        "testFile": "src/views/__tests__/approvals.test.ts",
+        "testName": "describes a proven local read and falls back when the same request lacks that proof"
+      }
+    },
+    {
+      "id": "main-v104-b53-extracted-read-credit",
+      "boundary": "Treat binary extraction as exact file text",
+      "sourceFile": "src/backend/WorkspaceTools.ts",
+      "proof": {
+        "kind": "vitest",
+        "testFile": "src/backend/__tests__/readFileLongLineContinuation.test.ts",
+        "testName": "read_file binary extraction guidance keeps binary-derived pages and whole extractions out of exact file delivery credit"
+      }
+    },
+    {
+      "id": "main-v104-b53-workbook-route",
+      "boundary": "Omit workbook guidance for XLSX files",
+      "sourceFile": "src/backend/WorkspaceTools.ts",
+      "proof": {
+        "kind": "vitest",
+        "testFile": "src/backend/__tests__/readFileLongLineContinuation.test.ts",
+        "testName": "read_file binary extraction guidance directs an XLSX to the workbook reader without decoding cells as text"
+      }
+    },
+    {
+      "id": "main-v104-b54-complete-claim",
+      "boundary": "Show delivery disagreement for a partial review claim",
+      "sourceFile": "src/observability/DelegationEvidencePresentation.ts",
+      "proof": {
+        "kind": "vitest",
+        "testFile": "src/observability/__tests__/DelegationEvidencePresentation.test.ts",
+        "testName": "delegation evidence presentation joins a complete Word review claim only to the delivery evidence of the settled result"
+      }
+    },
+    {
+      "id": "main-v104-b54-required-input-version",
+      "boundary": "Credit delivered text from a different input version",
+      "sourceFile": "src/backend/TaskContract.ts",
+      "proof": {
+        "kind": "vitest",
+        "testFile": "src/backend/__tests__/OfficeReadDelivery.test.ts",
+        "testName": "task document read delivery counts only the delivered version of a required review input"
+      }
+    },
+    {
+      "id": "main-v104-b55-staged-word-view-choice",
+      "boundary": "Delegate a Word view without the person's attachment choice",
+      "sourceFile": "src/backend/TaskContract.ts",
+      "proof": {
+        "kind": "vitest",
+        "testFile": "src/backend/__tests__/TaskContractSnapshotScope.test.ts",
+        "testName": "requires the staged attachment choice and materializes only the selected Word views"
+      }
+    },
+    {
+      "id": "main-v104-b55-exact-rendered-word-view",
+      "boundary": "Credit a different rendering under the derived Word input ID",
+      "sourceFile": "src/backend/TaskContract.ts",
+      "proof": {
+        "kind": "vitest",
+        "testFile": "src/backend/__tests__/OfficeReadDelivery.test.ts",
+        "testName": "credits only the exact derived Word view and digest after delivery"
       }
     }
   ]

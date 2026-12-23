@@ -5,7 +5,7 @@ export interface ToolActivitySummary {
 }
 
 /** Why a tool failed, when it ran or was attempted. A refusal is not a failure and never has one of these. */
-export type CanonicalToolFailureKind = 'not_found' | 'error' | 'integration_error' | 'cancelled' | 'outcome_unknown';
+export type CanonicalToolFailureKind = 'not_found' | 'error' | 'integration_error' | 'cancelled' | 'outcome_unknown' | 'result_unknown' | 'read_unavailable';
 
 /** The display vocabulary of a tool card: a refusal is shown as `blocked`. Never a fact on its own. */
 export type ToolFailureKind = 'blocked' | CanonicalToolFailureKind;
@@ -21,6 +21,7 @@ export type HostToolRefusalReason =
   | 'consent'
   | 'shell-compatibility'
   | 'execution-hook'
+  | 'tool-check'
   | 'safety-limit';
 
 /** Every refusal reason and failure kind, so a stored value is checked against the whole vocabulary and no more. */
@@ -35,6 +36,7 @@ export const HOST_TOOL_REFUSAL_REASONS = Object.keys({
   consent: true,
   'shell-compatibility': true,
   'execution-hook': true,
+  'tool-check': true,
   'safety-limit': true,
 } satisfies Record<HostToolRefusalReason, true>) as readonly HostToolRefusalReason[];
 export const CANONICAL_TOOL_FAILURE_KINDS = Object.keys({
@@ -43,6 +45,8 @@ export const CANONICAL_TOOL_FAILURE_KINDS = Object.keys({
   integration_error: true,
   cancelled: true,
   outcome_unknown: true,
+  result_unknown: true,
+  read_unavailable: true,
 } satisfies Record<CanonicalToolFailureKind, true>) as readonly CanonicalToolFailureKind[];
 
 /**
@@ -62,7 +66,8 @@ export type ToolResultObserver = 'host' | 'provider-protocol';
  * a bare success/failure Boolean is recorded as that, never refined from its wording.
  */
 export type ToolResultFact =
-  | (Extract<ToolDecision, { status: 'success' }> & ({ observedBy: 'host'; notRunReason?: string } | { observedBy: 'provider-protocol'; notRunReason?: never }))
+  | (Extract<ToolDecision, { status: 'success' }> & { commandStartedInBackground?: true }
+    & ({ observedBy: 'host'; notRunReason?: string } | { observedBy: 'provider-protocol'; notRunReason?: never }))
   | (Extract<ToolDecision, { status: 'refused' }> & { observedBy: 'host' })
   | (Extract<ToolDecision, { status: 'failed' }> & { observedBy: ToolResultObserver });
 
@@ -91,6 +96,7 @@ export type HostToolOutcome =
   | (Extract<ToolDecision, { status: 'success' }> & HostToolPayload & {
     exitCode?: number;
     notRunReason?: string;
+    commandStartedInBackground?: true;
     /**
      * v0.9.89 F7-21: host-only token for a background command's observed progress. It changes only when the
      * host sees new output, a state change, an exit code or an error. Never advertised or read from model args.
@@ -126,11 +132,12 @@ export type ToolOutcome = HostToolOutcome | ExternalToolOutcome;
 
 export function hostToolSucceeded(
   output: string,
-  options: { exitCode?: number; contentSource?: 'host' | 'mixed-external'; notRunReason?: string } = {},
+  options: { exitCode?: number; contentSource?: 'host' | 'mixed-external'; notRunReason?: string; commandStartedInBackground?: true } = {},
 ): HostToolOutcome {
   const base = { source: 'host' as const, contentSource: options.contentSource ?? 'host', status: 'success' as const, output };
   return { ...base, ...(options.exitCode === undefined ? {} : { exitCode: options.exitCode }),
-    ...(options.notRunReason === undefined ? {} : { notRunReason: options.notRunReason }) };
+    ...(options.notRunReason === undefined ? {} : { notRunReason: options.notRunReason }),
+    ...(options.commandStartedInBackground === true ? { commandStartedInBackground: true } : {}) };
 }
 
 export function hostToolRefused(
@@ -197,6 +204,7 @@ export function toolOutcomeFact(outcome: ToolOutcome): ToolResultFact {
   }
   switch (outcome.status) {
     case 'success': return { status: 'success', observedBy: 'host',
+      ...(outcome.commandStartedInBackground ? { commandStartedInBackground: true } : {}),
       ...(outcome.notRunReason === undefined ? {} : { notRunReason: outcome.notRunReason }) };
     case 'refused': return { status: 'refused', observedBy: 'host', reason: outcome.reason };
     case 'failed': return { status: 'failed', observedBy: 'host', failureKind: outcome.failureKind };
@@ -241,7 +249,7 @@ export function toolFactDisplayKind(fact: ToolResultFact): ToolFailureKind | und
  */
 export function parseToolResultFact(raw: unknown): ToolResultFact | undefined {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
-  const value = raw as { status?: unknown; observedBy?: unknown; reason?: unknown; failureKind?: unknown; notRunReason?: unknown };
+  const value = raw as { status?: unknown; observedBy?: unknown; reason?: unknown; failureKind?: unknown; notRunReason?: unknown; commandStartedInBackground?: unknown };
   const observedBy = value.observedBy === 'host' || value.observedBy === 'provider-protocol' ? value.observedBy : undefined;
   if (!observedBy) return undefined;
   if (value.status === 'success') {
@@ -249,6 +257,7 @@ export function parseToolResultFact(raw: unknown): ToolResultFact | undefined {
     if (observedBy === 'host' && typeof value.notRunReason === 'string' && value.notRunReason.trim()) {
       return { status: 'success', observedBy, notRunReason: value.notRunReason.slice(0, 1000) };
     }
+    if (value.commandStartedInBackground === true) return { status: 'success', observedBy, commandStartedInBackground: true };
     return { status: 'success', observedBy };
   }
   if (value.status === 'refused') {

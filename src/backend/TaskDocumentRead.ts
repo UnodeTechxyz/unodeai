@@ -1,12 +1,14 @@
 import { createHash } from 'node:crypto';
 import path from 'node:path';
 import type { ReviewReadReceipt } from './ReviewEvidence';
-import type { InputGrant, TaskAttemptCard } from './TaskContract';
+import type { InputGrant, TaskAttemptCard, TaskWordView } from './TaskContract';
 import type { ToolSpec } from './WorkspaceTools';
+import { WORD_REVIEW_VIEWS } from '../office/word/WordReviewViews';
 
 export const READ_TASK_DOCUMENT = 'read_task_document';
 export const TASK_DOCUMENT_UNAVAILABLE = 'No text was returned for this input. The task document reader is unavailable in this conversation.';
 export const TASK_DOCUMENT_CHANGED = 'This file changed. Start reading the current version from the first page.';
+export const TASK_DOCUMENT_PAGED = 'This document is available in pages.';
 export const TASK_DOCUMENT_COVERAGE = 'Some document content may be missing.';
 export const TASK_DOCUMENT_READ_TITLE = 'The worker received the text this reader could extract from this version of the file.';
 
@@ -50,7 +52,12 @@ export function taskDocumentGuidance(
   if (!inputs.length) return undefined;
   return inputs.map(grant => {
     const label = taskDocumentLabel(card, grant);
-    if (tool) return `${label}: Use ${tool} with input ID ${grant.inputId}. Cite the numbered lines you used.`;
+    if (tool) {
+      const word = grant.wordView;
+      const size = word?.textBytes === undefined ? 'Size estimate unavailable.' : `Extracted text: ${word.textBytes} bytes.`;
+      return `${label}: Use ${tool} with input ID ${grant.inputId}. Cite the numbered lines you used.`
+        + (word ? ` ${size}${word.coverageLimits.length ? ' ' + TASK_DOCUMENT_COVERAGE : ''}` : '');
+    }
     if (fallback && grant.kind === 'workspacePath' && !grant.resolvedContentAssetId) {
       return `${label}: Use ${fallback} with path ${JSON.stringify(grant.sourceRef)} and line_numbers: true. Cite the numbered lines you used.`;
     }
@@ -76,10 +83,26 @@ export interface TaskDocumentReadStatus {
   label: string;
   status: 'Read not recorded' | 'Partly read' | 'Read' | 'Changed during reading' | 'Waiting for access' | 'Could not read' | 'Read not confirmed';
   versions: DeliveredReadVersion[];
+  wordView?: TaskWordView;
 }
 export interface TaskDocumentEvidence {
   inputs: TaskDocumentReadStatus[];
   citations: TaskDocumentCitation[];
+}
+
+export interface ReviewDocumentDelivery {
+  attemptId: string;
+  required: number;
+  delivered?: number;
+}
+
+export function parseReviewDocumentDelivery(value: unknown): ReviewDocumentDelivery | undefined {
+  if (!value || typeof value !== 'object') return undefined;
+  const { attemptId, required, delivered } = value as ReviewDocumentDelivery;
+  if (typeof attemptId !== 'string' || !attemptId || attemptId.length > 500
+    || !Number.isSafeInteger(required) || required < 1 || required > MAX_PAGES
+    || (delivered !== undefined && (!Number.isSafeInteger(delivered) || delivered < 0 || delivered > required))) return undefined;
+  return { attemptId, required, ...(delivered !== undefined ? { delivered } : {}) };
 }
 
 export const TASK_DOCUMENT_UNCONFIRMED = 'UnodeAi could not verify that the text reached this conversation.';
@@ -92,10 +115,22 @@ interface DocumentPage {
   inputId: string;
   version: string;
   total: number;
-  receipt: ReviewReadReceipt;
   coverageLimits: string[];
   current(): boolean;
-  checkReceipt(): boolean;
+}
+type DocumentPiece = DocumentPage & (
+  { receipt: ReviewReadReceipt; checkReceipt(): boolean; fragment?: never }
+  | { receipt?: never; fragment: { line: number; first: number; last: number; total: number } }
+);
+
+function mergeRanges(ranges: DocumentLineRange[], range: DocumentLineRange): DocumentLineRange[] {
+  const merged: DocumentLineRange[] = [];
+  for (const item of [...ranges, range].sort((a, b) => a.first - b.first)) {
+    const previous = merged.at(-1);
+    if (previous && item.first <= previous.last + 1) previous.last = Math.max(previous.last, item.last);
+    else merged.push({ ...item });
+  }
+  return merged;
 }
 
 export function taskDocumentTextKey(text: string): string {
@@ -104,8 +139,9 @@ export function taskDocumentTextKey(text: string): string {
 
 /** One attempt's host records. Pending wire results retain a digest, never a copy of the source text. */
 export class TaskDocumentReads {
-  private readonly pending = new Map<string, DocumentPage>();
-  private readonly delivered = new Map<string, Pick<DocumentPage, 'inputId' | 'version' | 'receipt'>>();
+  private readonly pending = new Map<string, DocumentPiece>();
+  private readonly delivered = new Map<string, { inputId: string; version: string; receipt: ReviewReadReceipt }>();
+  private readonly lineFragments = new Map<string, DocumentLineRange[]>();
   private nextReference = 1;
 
   constructor(private readonly onChange?: () => void) {}
@@ -140,7 +176,7 @@ export class TaskDocumentReads {
     this.onChange?.();
   }
 
-  prepare(output: string, page: DocumentPage): void {
+  prepare(output: string, page: DocumentPiece): void {
     if (this.pending.size + this.delivered.size >= MAX_PAGES) return;
     this.pending.set(taskDocumentTextKey(output), page);
     if (!this.status.has(page.inputId)) {
@@ -157,27 +193,43 @@ export class TaskDocumentReads {
     this.pending.set(taskDocumentTextKey(output), page);
   }
 
+  discard(output: string): ReviewReadReceipt | undefined {
+    const key = taskDocumentTextKey(output);
+    const page = this.pending.get(key);
+    if (!page) return undefined;
+    this.pending.delete(key);
+    return page.receipt;
+  }
+
   deliver(output: string): void {
     const key = taskDocumentTextKey(output);
     const page = this.pending.get(key);
-    if (!page || !page.current() || !page.checkReceipt()) return;
+    if (!page || !page.current() || (page.receipt && (page.receipt.contentDigest !== page.version || !page.checkReceipt()))) return;
     this.pending.delete(key);
     const { inputId, version: digest, receipt } = page;
-    this.delivered.set(page.reference, { inputId, version: digest, receipt });
+    let range: DocumentLineRange | undefined;
+    if (receipt) {
+      this.delivered.set(page.reference, { inputId, version: digest, receipt });
+      range = { first: receipt.startLine, last: receipt.endLine };
+    } else {
+      const { line, first, last, total } = page.fragment;
+      const key = JSON.stringify([inputId, digest, line]);
+      const fragments = mergeRanges(this.lineFragments.get(key) ?? [], { first, last });
+      if (fragments.length === 1 && fragments[0].first === 0 && fragments[0].last === total - 1) {
+        this.lineFragments.delete(key);
+        range = { first: line, last: line };
+      } else {
+        this.lineFragments.set(key, fragments);
+      }
+    }
     const versions = this.versions.get(page.inputId) ?? new Map<string, DeliveredReadVersion>();
     this.versions.set(page.inputId, versions);
     const version = versions.get(page.version) ?? { version: page.version, total: page.total, ranges: [],
       ...(page.coverageLimits.length ? { coverageLimits: page.coverageLimits } : {}) };
-    const ranges = [...version.ranges, { first: page.receipt.startLine, last: page.receipt.endLine }].sort((a, b) => a.first - b.first);
-    version.ranges = [];
-    for (const range of ranges) {
-      const previous = version.ranges.at(-1);
-      if (previous && range.first <= previous.last + 1) previous.last = Math.max(previous.last, range.last);
-      else version.ranges.push({ ...range });
-    }
+    if (range) version.ranges = mergeRanges(version.ranges, range);
     versions.set(page.version, version);
     if (this.latestVersion(page.inputId) === page.version) {
-      if (page.receipt.startLine === 1) this.restartRequired.delete(page.inputId);
+      if (range?.first === 1) this.restartRequired.delete(page.inputId);
       this.status.set(page.inputId, version.ranges.length === 1 && version.ranges[0].first === 1
         && version.ranges[0].last === version.total ? 'Read' : 'Partly read');
     }
@@ -188,6 +240,7 @@ export class TaskDocumentReads {
     const inputs = taskDocumentInputs(card).map(grant => ({
       inputId: grant.inputId, label: taskDocumentLabel(card, grant),
       status: this.status.get(grant.inputId) ?? (grant.readAt ? 'Read not confirmed' : 'Read not recorded'),
+      ...(grant.wordView ? { wordView: grant.wordView } : {}),
       versions: [...(this.versions.get(grant.inputId)?.values() ?? [])].map(version => ({
         ...version, ranges: version.ranges.map(range => ({ ...range })),
       })),
@@ -209,7 +262,7 @@ export class TaskDocumentReads {
     return { inputs, citations };
   }
 
-  finish(): void { this.pending.clear(); }
+  finish(): void { this.pending.clear(); this.lineFragments.clear(); }
 }
 
 export function legacyTaskDocumentEvidence(grants: InputGrant[]): TaskDocumentEvidence | undefined {
@@ -222,11 +275,12 @@ export function legacyTaskDocumentEvidence(grants: InputGrant[]): TaskDocumentEv
 
 export function formatTaskDocumentEvidence(evidence: TaskDocumentEvidence, forModel = false): string[] {
   const read = evidence.inputs.filter(input => input.status === 'Read').length;
-  const lines = [`${read} of ${evidence.inputs.length} files read`];
+  const noun = evidence.inputs.some(input => input.wordView) ? 'document inputs' : 'files';
+  const lines = [`${read} of ${evidence.inputs.length} ${noun} read`];
   for (const input of evidence.inputs) {
     lines.push(`${input.label} · ${input.status}`);
     if (input.status === 'Read not confirmed' && forModel) lines.push(TASK_DOCUMENT_UNCONFIRMED);
-    if (input.versions.some(version => version.coverageLimits?.length)) lines.push(TASK_DOCUMENT_COVERAGE);
+    if (input.wordView?.coverageLimits.length || input.versions.some(version => version.coverageLimits?.length)) lines.push(TASK_DOCUMENT_COVERAGE);
   }
   for (const citation of evidence.citations) {
     lines.push(`${citation.label} · lines ${citation.first}–${citation.last} · source version ${citation.version}`);
@@ -253,7 +307,15 @@ export function parseTaskDocumentEvidence(value: TaskDocumentEvidence | undefine
       if (ranges.length) versions.push({ version: version.version, total: version.total, ranges,
         ...(coverageLimits.length ? { coverageLimits } : {}) });
     }
-    inputs.push({ inputId: input.inputId.slice(0, 100), label: labelOf(input.label.slice(0, 256)), status: input.status, versions });
+    const storedView = input.wordView;
+    const wordView = storedView && WORD_REVIEW_VIEWS.includes(storedView.view)
+      && typeof storedView.sourceInputId === 'string' && /^[a-f0-9]{64}$/.test(storedView.sourceVersion)
+      && Array.isArray(storedView.coverageLimits)
+      ? { sourceInputId: storedView.sourceInputId.slice(0, 80), sourceVersion: storedView.sourceVersion, view: storedView.view,
+        coverageLimits: storedView.coverageLimits.slice(0, 16).filter(limit => typeof limit === 'string').map(limit => labelOf(limit.slice(0, 256))),
+        ...(Number.isSafeInteger(storedView.textBytes) && storedView.textBytes! >= 0 ? { textBytes: storedView.textBytes } : {}) } : undefined;
+    inputs.push({ inputId: input.inputId.slice(0, 100), label: labelOf(input.label.slice(0, 256)), status: input.status, versions,
+      ...(wordView ? { wordView } : {}) });
   }
   if (!inputs.length) return undefined;
   const citations = value.citations.slice(0, MAX_PAGES).flatMap(citation => {

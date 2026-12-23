@@ -48,6 +48,11 @@ export function exchangeState(exchange: TaskExchange): TaskExchangeFact {
   return exchange.facts[exchange.facts.length - 1].fact;
 }
 
+export function undeliveredExchangeLine(exchange: { exchangeId: string; kind: unknown; reason: string }): string {
+  const kind = exchange.kind === 'blocker' ? 'Blocker' : 'Question';
+  return `${kind} ${exchange.exchangeId.slice(0, 40)} closed without its answer reaching the teammate: ${exchange.reason.slice(0, 300)}. It cannot be answered any more.`;
+}
+
 /** Owed to the teammate: a question without an answer yet, or an answer not yet delivered. */
 export function exchangeOwed(exchange: TaskExchange): boolean {
   const state = exchangeState(exchange);

@@ -538,6 +538,7 @@ function chatScreen(chat: ChatViewProvider) {
       const lines = page!.elements.get('pmLiveLines') as any;
       // Preserve the existing wording/action assertions while checking the new presentation control separately.
       return !node || node.hidden ? [] : (lines?.children ?? []).map((row: any) => {
+        if (row.dataset.kind === 'reminder-group') return text(row);
         expect(row.children.at(-1)?.textContent).toBe('⧉');
         expect(row.children.at(-2)?.textContent).toBe('Dismiss');
         return row.children.slice(0, -2).map(text).join(' ');
@@ -1793,7 +1794,7 @@ describe('v0.9.102 the PM live strip on screen', () => {
     // turn is registered in this host, so the decision still owed is a reminder until the PM records one.
     const afterReply = await stripNow(h);
     expect(afterReply).toHaveLength(1);
-    expect(afterReply[0]).toMatch(/^Reminder: dev's task .*the PM received it .* and has not recorded a decision on it\./);
+    expect(afterReply[0]).toContain('1 task needs the PM’s attention.');
     expect(await h.team.run('record_task_disposition', { handle: task, disposition: 'accepted' })).toContain('Recorded coordinator acceptance');
     expect(await stripNow(h)).toEqual([]);
   }, 30_000);
@@ -1820,7 +1821,9 @@ describe('v0.9.102 the PM live strip on screen', () => {
     // v0.9.102 (Codex's audit of 2ddf9c46, F1b): no report is owed; the decision the reply did not record still is.
     const again = pmLiveStrip({ held: false, tasks: h.ledger().inspectTaskStatusWhere('pm', pmLiveRelevant(kept)), repliedAt: kept,
       queued: new Set(), starting: 0, waitingForAccess: [] })?.lines ?? [];
-    expect(again.map((line) => line.kind)).toEqual(['reminder']);
+    expect(again).toEqual([expect.objectContaining({ kind: 'reminder-group', items: [
+      expect.objectContaining({ detail: expect.stringMatching(/the PM received it .* and has not recorded a decision on it/) }),
+    ] })]);
     expect(again.map((line) => ('text' in line ? line.text : '')).join(' ')).not.toContain('has not reported');
   }, 30_000);
 

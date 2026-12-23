@@ -37,6 +37,7 @@ import {
 } from './chatHistory';
 import type { TurnOutcomeReceiptV1 } from '../session/turnOutcomeReceipt';
 import { presentPmLiveStrip, samePmLiveStrip, type PmLiveStrip } from '../session/PmLiveStrip';
+import type { ResultRef } from '../backend/DelegationResultProjection';
 import { verbatimReplyBlocks } from './verbatimReply';
 import {
   ChatToolActivity,
@@ -143,6 +144,7 @@ import { Checkpoint } from '../backend/Checkpoints';
 import { ChangedFileSummary, groupChangedFilesByAgent } from './checkpointSummary';
 import { describeNativeSubagent, type TurnPhaseSnapshot, type TurnTiming } from '../session/TurnTiming';
 import { APPROVAL_DOCK_HYSTERESIS_PX, shouldInlineApprovalDock } from './approvalDockLayout';
+import { codexApprovalGroup } from './approvals';
 import { formatLocalInstant } from './localInstant';
 import { parseResponseRetry, type ResponseRetry } from '../backend/ResponseRetry';
 import { parseTurnInterruption, type TurnInterruptionV1 } from '../backend/TurnInterruption';
@@ -289,6 +291,8 @@ export interface ChatReplySuggestionPort {
 export type ChatRepairState = 'no-team' | 'missing-connection' | 'missing-credential';
 
 export interface ChatViewDeps {
+  codexReviewEnabled?: () => boolean;
+  turnOffCodexReview?: () => Promise<void>;
   delegationAttemptCard?: (item: DelegationProgressSummary['items'][number], viewer: string) => AttemptCard;
   recoverDelegationAttempt?: (coordinatorId: string, handle: string, action: 'continue' | 'retry') => Promise<string | undefined>;
   openDelegationFile?: (coordinatorId: string, handle: string, reference: string) => Promise<void>;
@@ -299,6 +303,7 @@ export interface ChatViewDeps {
   openVoiceSettings?: (connectionId?: string) => void;
   voiceNotice?: (kind: 'information' | 'warning', message: string) => void;
   pmTaskAction?: (coordinatorId: string, ref: string) => Promise<void>;
+  readPmReminderResult?: (coordinatorId: string, ref: ResultRef) => Promise<string | undefined>;
   /** The host approval broker shared with native-modal and route approvals; a private one is used when absent. */
   approvalBroker?: ApprovalDecisionBroker;
   /** v0.9.99: where the composer's files wait between Add and Send; a private one when absent. */
@@ -509,6 +514,7 @@ export interface ChatOutcomeRepairEvent {
 }
 
 interface ChatViewMessage extends ChatHistoryMessage {
+  codexReviewAction?: { id: string; label: 'Turn off' };
   /**
    * v0.9.105: the host's typed fact that this turn was stopped (its outcome's delivery), so the timing line reads
    * "Stopped <time>" instead of "Finished <time>". The outcome itself stays on the host.
@@ -532,6 +538,7 @@ interface ChatViewMessage extends ChatHistoryMessage {
 
 interface ChatToolViewActivity extends ChatToolActivity {
   notRunReason?: string;
+  commandStartedInBackground?: true;
   /** Transient render data. It is derived from the bounded receipt and is never duplicated in workspaceState. */
   detailBlocks?: MarkdownBlock[];
   detailTruncatedChars?: number;
@@ -766,6 +773,8 @@ interface ChatViewState {
   approvals: ApprovalSettings;
   managedPolicy?: string[];
   pendingApprovals: ApprovalRequest[];
+  pendingCodexReviewIds?: string[];
+  codexApprovalGroup?: string[];
   /** A bounded approval that expired stays visible as an outcome instead of returning silently to idle. */
   approvalAttention?: ApprovalAttention;
   /** Every timeout is a separate outcome; a second one on the same agent cannot overwrite the first. */
@@ -815,7 +824,7 @@ interface ChatViewState {
 }
 
 /** v0.9.96: what a Workbench page learns about the host's saved copy when it starts. Never sent to the sidebar. */
-type ChatDock = Pick<ChatViewState, 'pendingApprovals' | 'approvalAttention' | 'approvalOutcomes' | 'requestLimitOutcomes' | 'outcomeRepairs'>;
+type ChatDock = Pick<ChatViewState, 'pendingApprovals' | 'codexApprovalGroup' | 'approvalAttention' | 'approvalOutcomes' | 'requestLimitOutcomes' | 'outcomeRepairs'>;
 type ChatLiveness = Pick<ChatViewState, 'runningAgentIds' | 'delegatingCounts' | 'delegatingOut' | 'waitingResultCounts' | 'queuedStart' | 'turnStartedAt' | 'turnPhases'>;
 type ChatProjection = TranscriptSnapshot<ChatViewRow, ChatDock, ChatLiveness, { trimmed: boolean }>;
 type ChatProjectionCommit = TranscriptCommit<ChatViewRow, ChatDock, ChatLiveness, { trimmed: boolean }>;
@@ -1953,9 +1962,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
   }
 
   /** Same card, also returning its broker id so a caller can let other sessions join it. */
-  openApproval(req: Omit<ApprovalRequest, 'id'>, timeoutMs?: number): { approvalId: string; outcome: Promise<ParticipantOutcome> } {
+  openApproval(req: Omit<ApprovalRequest, 'id'>, timeoutMs?: number, signal?: AbortSignal): { approvalId: string; outcome: Promise<ParticipantOutcome> } {
     this.revealApprovalSurface();
-    return this.approvals.open(req, timeoutMs);
+    return this.approvals.open(req, timeoutMs, signal);
   }
 
   /**
@@ -2754,7 +2763,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
    * the bytes the host received decide its size. A file that cannot be taken is left out and named in `notes`, for
    * that file alone; the rest of the message goes. An image too large for one model request goes, and is named too.
    */
-  private admitComposerAttachments(scope: string, inputs: readonly UserAttachmentInput[], parseErrors: readonly string[]): {
+  private admitComposerAttachments(scope: string, inputs: readonly UserAttachmentInput[], parseErrors: readonly string[], pmComposer: boolean): {
     attachments: UserAttachment[];
     notes: string[];
   } {
@@ -2772,7 +2781,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
         continue;
       }
       try {
-        const attachment = userAttachmentFromStagedBytes(input, taken.bytes);
+        const attachment = userAttachmentFromStagedBytes(input, taken.bytes, pmComposer);
         attachments.push(taken.reducedImage ? { ...attachment, reducedImage: taken.reducedImage } : attachment);
         copyBudget -= taken.reducedImage?.size ?? 0;
       } catch (error) {
@@ -2872,6 +2881,29 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
   }
 
   private readonly liveRuntimeDetails = new Map<string, { noticeKey: string; text: string }>();
+  private readonly pendingCodexReviews = new Map<string, { agentId: string; choose: () => void }>();
+
+  offerCodexReviewChoice(agentId: string, choose: () => void): () => void {
+    const id = randomUUID();
+    this.pendingCodexReviews.set(id, { agentId, choose });
+    this.postState();
+    return () => { if (this.pendingCodexReviews.delete(id)) this.postState(); };
+  }
+
+  postCodexReviewReceipt(agentId: string, receipt: import('../backend/CodexReview').CodexReviewReceipt,
+    activity?: import('../backend/CodexReview').CodexReviewActivity): void {
+    const key = 'codex-review:' + receipt.usageUnitId;
+    if (!activity) {
+      this.postRuntimeNoticeOnce(agentId, key, 'Automatic review allowed this command.', {
+        codexReview: { kind: 'receipt', receipt },
+      });
+      return;
+    }
+    const message = this.loadHistory(agentId).find(item => item.noticeKey === key);
+    if (message && this.patchHistoryMessage(agentId, message, {
+      codexReview: { kind: 'receipt', receipt, activityId: activity.callId, exitCode: activity.exitCode },
+    })) this.postState();
+  }
 
   /**
    * v0.9.89: append a host notice exactly once per `noticeKey`, across reloads and state pushes. It never ends
@@ -2882,7 +2914,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     agentId: string,
     noticeKey: string,
     text: string,
-    extra?: Pick<ChatHistoryMessage, 'compactionSummary' | 'handoffConversation'>,
+    extra?: Pick<ChatHistoryMessage, 'compactionSummary' | 'handoffConversation' | 'codexReview'>,
   ): boolean {
     this.syncAgents();
     if (!this.agentIds.has(agentId) || !noticeKey || !text.trim()) return false;
@@ -3300,12 +3332,16 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       // The page already holds this projected text. The clipboard service writes
       // on the VS Code client, not into an embedded webview's clipboard context.
       // Never read the clipboard, open paths, or resolve any additional content.
-      if (!source || this.projectionPages.get(source)?.page !== msg.page || !this.voiceVisible(source)) return;
+      if (!source) return;
       const reply = (ok: boolean) => {
-        if (this.projectionPages.get(source)?.page === msg.page) {
-          this.postToContainer(source, { command: 'copyChatTextResult', page: msg.page, id: msg.id, ok });
-        }
+        this.postToContainer(source, { command: 'copyChatTextResult', page: msg.page, id: msg.id, ok });
       };
+      // A click can arrive after the view loses visibility. Page identity, rather than visibility,
+      // identifies its sender. A replacement page ignores acknowledgements for the previous page.
+      if (this.projectionPages.get(source)?.page !== msg.page) {
+        reply(false);
+        return;
+      }
       void (async () => {
         try {
           await vscode.env.clipboard.writeText(msg.text);
@@ -3441,6 +3477,15 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       this.dismissNotice(msg.agentId, msg.noticeKey);
       return;
     }
+    if (msg.command === 'codexReviewAction') {
+      if (!source || this.projectionPages.get(source)?.page !== msg.page || !this.deps.codexReviewEnabled?.()) return;
+      const choice = this.pendingCodexReviews.get(msg.id);
+      if (choice && choice.agentId === this.selectedAgentId) choice.choose();
+      else if (this.selectedAgentId && this.loadHistory(this.selectedAgentId).some(item => item.noticeKey === msg.id && item.codexReview)) {
+        void this.deps.turnOffCodexReview?.();
+      }
+      return;
+    }
     if (msg.command === 'attachmentPreflight') {
       const facts = this.attachmentStaging.preflight(attachmentScope(source), msg.uploadId);
       this.postToContainer(source, { command: 'attachmentPreflightResult', uploadId: msg.uploadId, facts });
@@ -3574,6 +3619,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     }
     if (msg.command === 'pmLiveShowAll') {
       void this.showAllPmReminders();
+      return;
+    }
+    if (msg.command === 'pmLiveOpenResult') {
+      if (source && this.selectedAgentId) void this.openPmReminderResult(this.selectedAgentId, msg.ref);
       return;
     }
     if (msg.command === 'chatCommand') {
@@ -3832,6 +3881,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       return;
     }
     if (msg.command === 'approvalDecision') {
+      const request = this.approvals.list().find((pending) => pending.id === msg.id);
+      if (request?.codexCommand && (!source || this.projectionPages.get(source)?.page !== msg.page)) return;
       this.approvals.resolve(msg.id, {
         action: msg.action ?? 'deny',
         note: msg.note?.trim() || undefined,
@@ -3962,7 +4013,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
         return;
       }
       // v0.9.99: the files of this message, read from the host's own copies; one that cannot be taken is named.
-      const { attachments, notes } = this.admitComposerAttachments(attachmentScope(source), attachmentInputs, msg.attachmentErrors ?? []);
+      const pmComposer = this.deps.listAgents().some(agent => agent.id === agentId && agent.role === 'pm');
+      const { attachments, notes } = this.admitComposerAttachments(attachmentScope(source), attachmentInputs, msg.attachmentErrors ?? [], pmComposer);
       if (!text && attachments.length === 0) {
         reject('empty', `${notes.join(' ')} Your message had nothing else, so it was not sent.`);
         return;
@@ -4521,6 +4573,27 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     this.postState();
   }
 
+  private async openPmReminderResult(agentId: string, key: string): Promise<void> {
+    const current = () => {
+      if (agentId !== this.selectedAgentId || !this.agentIds.has(agentId)) return undefined;
+      const strip = presentPmLiveStrip(this.pmLive.get(agentId), this.closedNotices(agentId));
+      const group = strip?.lines.find(line => line.kind === 'reminder-group');
+      return group?.items.find(item => item.dismissKey === key)?.savedResult;
+    };
+    const ref = current();
+    if (!ref) return;
+    try {
+      const text = await this.deps.readPmReminderResult?.(agentId, ref);
+      if (!current()) return;
+      if (text !== undefined) {
+        const doc = await vscode.workspace.openTextDocument({ content: text, language: 'plaintext' });
+        if (current()) await vscode.window.showTextDocument(doc, { preview: true });
+        return;
+      }
+    } catch { /* A result can become unavailable after the strip was drawn. */ }
+    if (current()) this.postRuntimeNotice(agentId, 'The saved result is no longer available.');
+  }
+
   setPmLive(strips: ReadonlyMap<string, PmLiveStrip>): void {
     const before = this.selectedAgentId ? this.pmLive.get(this.selectedAgentId) : undefined;
     // A stopped line is a reminder for this episode, not a permanent dismissal
@@ -4871,6 +4944,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       approvals: this.deps.getApprovals(),
       managedPolicy: this.deps.getManagedPolicy?.(),
       pendingApprovals: this.approvals.list(),
+      ...(this.pendingCodexReviews.size > 0 ? { pendingCodexReviewIds: [...this.pendingCodexReviews]
+        .flatMap(([id, entry]) => entry.agentId === this.selectedAgentId ? [id] : []) } : {}),
+      codexApprovalGroup: codexApprovalGroup(this.approvals.list()),
       approvalAttention: this.selectedAgentId ? this.approvalAttentionForAgent(this.selectedAgentId) : undefined,
       approvalOutcomes: this.selectedAgentId ? this.approvalOutcomesForAgent(this.selectedAgentId) : [],
       requestLimitOutcomes: this.requestLimitOutcomesFor(this.selectedAgentId),
@@ -4910,7 +4986,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     const items = presentNotices(this.transcriptItems(agentId), this.closedNotices(agentId));
     const notice = items.find(item => item.notice?.key === noticeKey && !item.notice.hidden)?.notice;
     const strip = this.pmLive.get(agentId);
-    const stripKey = strip?.dismissKeys?.includes(noticeKey) || Object.values(strip?.quietDismissKeys ?? {}).includes(noticeKey);
+    const stripKey = strip?.dismissKeys?.includes(noticeKey) || Object.values(strip?.quietDismissKeys ?? {}).includes(noticeKey)
+      || strip?.lines.some(line => line.kind === 'reminder-group' && line.items.some(item => item.dismissKey === noticeKey));
     if (!notice && !stripKey) return; // Pending approvals have no notice identity.
     const keys = [...new Set([...this.closedNotices(agentId), ...(notice?.keys ?? [noticeKey])])].slice(-DISMISSED_NOTICE_LIMIT);
     this.dismissedNotices.set(agentId, keys);
@@ -5112,10 +5189,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
         dispositions.push({ id: transcriptRowId(row), kind: 'replaced' });
       }
     }
-    const { pendingApprovals, approvalAttention, approvalOutcomes, requestLimitOutcomes, outcomeRepairs,
+    const { pendingApprovals, codexApprovalGroup, approvalAttention, approvalOutcomes, requestLimitOutcomes, outcomeRepairs,
       runningAgentIds, delegatingCounts, delegatingOut, waitingResultCounts, queuedStart, turnStartedAt, turnPhases } = state;
     return buildTranscriptProjection(identity, { orderedRows, dispositions,
-      dock: { pendingApprovals, approvalAttention, approvalOutcomes, requestLimitOutcomes, outcomeRepairs },
+      dock: { pendingApprovals, codexApprovalGroup, approvalAttention, approvalOutcomes, requestLimitOutcomes, outcomeRepairs },
       liveness: { runningAgentIds, delegatingCounts, delegatingOut, waitingResultCounts, queuedStart, turnStartedAt, turnPhases },
       window: { trimmed: !!agentId && this.historyTrimmed(agentId) } }, prior);
   }
@@ -5173,7 +5250,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
   }
 
   private projectionShell(state: ChatViewState): Omit<ChatViewState, keyof ChatDock | keyof ChatLiveness> {
-    const { pendingApprovals: _pending, approvalAttention: _attention, approvalOutcomes: _outcomes, requestLimitOutcomes: _limits,
+    const { pendingApprovals: _pending, codexApprovalGroup: _group, approvalAttention: _attention, approvalOutcomes: _outcomes, requestLimitOutcomes: _limits,
       outcomeRepairs: _repairs, runningAgentIds: _running, delegatingCounts: _delegating, delegatingOut: _out,
       waitingResultCounts: _waiting, queuedStart: _queued, turnStartedAt: _started, turnPhases: _phases, ...shell } = state;
     return shell;
@@ -5385,6 +5462,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
             kind: 'message',
             ...(turnStopped ? { turnStopped: true as const } : {}),
             ...(noticeViewKey ? { noticeViewKey } : {}),
+            ...(!readOnly && m.codexReview && m.noticeKey && this.deps.codexReviewEnabled?.()
+              ? { codexReviewAction: { id: m.noticeKey, label: 'Turn off' as const } } : {}),
             ...(report && report.epoch === m.turnEpoch ? { reportActionId: report.id } : {}),
             ...(repair && repair.epoch === m.turnEpoch ? { gatewayRepair: repair.action } : {}),
             ...(m.interruption && m.turnId && this.interruptionDetails.get(JSON.stringify([agentId, m.turnId]))?.epoch === m.turnEpoch
@@ -5996,6 +6075,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     const recordedReason = card.name === 'view_pdf_pages' && _hostOnly?.status === 'success' ? _hostOnly.notRunReason : undefined;
     const notRunReason = recordedReason && pdfPreviewNotRunDisplay(card.detail, recordedReason);
     const tool: ChatToolViewActivity = { ...rest, ok: notRunReason ? undefined : toolCardOk(card), failureKind: toolCardFailureKind(card),
+      ...(_hostOnly?.status === 'success' && _hostOnly.commandStartedInBackground ? { commandStartedInBackground: true } : {}),
       ...(notRunReason ? { notRunReason, summary: notRunReason } : {}) };
     const filePath = readFilePathFromActivity(card);
     if (!filePath || tool.phase !== 'result' || tool.ok === false) {
@@ -7195,6 +7275,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       line-height: 1.45;
     }
     .pm-live-line { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px; }
+    .pm-live-details { display: grid; flex-basis: 100%; gap: 6px; padding-inline-start: 12px; }
     /* v0.9.103 (slice 3 §4.4): the silent-teammate line's words for assistive tech, without the minutes that tick. */
     .pm-live-said {
       position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0;
@@ -7505,6 +7586,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     .appr-card pre { margin: 0 0 6px; max-height: 180px; overflow: auto; background: var(--vscode-textCodeBlock-background);
       padding: 6px; border-radius: 4px; white-space: pre-wrap; word-break: break-word; }
     .appr-card .appr-cmd { font-family: var(--vscode-editor-font-family, monospace); }
+    .appr-card .appr-sandbox { white-space: pre-line; margin: 2px 0 4px; }
+    .appr-card .appr-summary { margin: 2px 0 4px; }
+    .appr-card .appr-cwd { overflow-wrap: anywhere; }
     .appr-card .appr-warn { font-size: 11px; line-height: 1.35; margin: 2px 0 6px; padding: 5px 7px; border-radius: 4px;
       color: var(--vscode-inputValidation-warningForeground, var(--vscode-foreground));
       background: var(--vscode-inputValidation-warningBackground, transparent);
@@ -8603,10 +8687,19 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     // dispatch time, so the host sends nothing just because a minute passed.
     // v0.9.103 (slice 3 §4.4): #pmLive is a plain wrapper. #pmLiveLines holds every line but the silent-teammate one and
     // is rebuilt on each render, as before; #pmLiveQuiet is its sibling, so no rebuild of the lines re-presents it.
+    const pmReminderExpanded = new Set();
+    let pmReminderAgent;
+    let pmReminderFocus = new Map();
     function renderPmLive() {
       if (!pmLive || !pmLiveLines) return;
+      const agentId = state.selectedAgentId;
+      const focused = pmReminderAgent === agentId
+        ? document.activeElement?.dataset?.pmReminderFocus : undefined;
+      pmReminderAgent = agentId;
+      pmReminderFocus = new Map();
       const strip = state.pmLive;
       const all = strip && Array.isArray(strip.lines) ? strip.lines : [];
+      if (!all.some(line => line?.kind === 'reminder-group')) pmReminderExpanded.delete(agentId);
       const lines = all.filter((line) => line && line.kind !== 'quiet'
         && (state.pmTaskActionsEnabled || line.kind !== 'more' || !line.showTasks));
       const quiet = renderPmQuiet(all.find((line) => line && line.kind === 'quiet'));
@@ -8614,6 +8707,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       const grouped = state.pmTaskActionsEnabled && !lines.some((line) => line.kind === 'more')
         ? lines.find((line) => line.showTasks) : undefined;
       pmLiveLines.replaceChildren(...lines.map((line) => renderPmLiveLine(line, line === grouped, quietRef, strip.dismissKeys?.[all.indexOf(line)])));
+      if (focused) (pmReminderFocus.get(focused) ?? pmReminderFocus.get('details'))?.focus({ preventScroll: true });
       const hidden = lines.length === 0 && !quiet;
       if (pmLive.hidden !== hidden) pmLive.hidden = hidden;
     }
@@ -8746,6 +8840,40 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       button.addEventListener('click', () => vscode.postMessage({ command: 'dismissNotice', agentId, noticeKey }));
       return button;
     }
+    function rememberPmReminderControl(button, key) {
+      button.dataset.pmReminderFocus = key;
+      pmReminderFocus.set(key, button);
+      return button;
+    }
+    function renderPmReminderDetails(items) {
+      const details = document.createElement('div');
+      details.className = 'pm-live-details';
+      for (const item of items) {
+        const row = document.createElement('div');
+        row.className = 'pm-live-line';
+        const text = document.createElement('span');
+        text.textContent = item.label + '. ' + item.detail;
+        row.appendChild(text);
+        const button = (label, title, click) => {
+          const control = document.createElement('button');
+          control.type = 'button';
+          control.textContent = label;
+          control.title = title;
+          control.setAttribute('aria-label', label + ': ' + item.label);
+          control.addEventListener('click', click);
+          row.appendChild(rememberPmReminderControl(control, item.dismissKey + label));
+        };
+        if (item.savedResult) button('Open result', 'Read the saved task result.', () =>
+          vscode.postMessage({ command: 'pmLiveOpenResult', ref: item.dismissKey }));
+        button('Ask the PM', 'Draft a message about this task. Press Send to send it.', () => fillPmPrompt(item.prompt));
+        if (state.pmTaskActionsEnabled && item.action) {
+          row.appendChild(rememberPmReminderControl(pmTaskActionButton(item), item.dismissKey + item.action.label));
+        }
+        row.appendChild(rememberPmReminderControl(pmDismissButton(item.dismissKey), item.dismissKey + 'Dismiss'));
+        details.appendChild(row);
+      }
+      return details;
+    }
     function renderPmLiveLine(line, showTasks, quietRef, dismissKey) {
       const row = document.createElement('div');
       row.className = 'pm-live-line';
@@ -8764,6 +8892,21 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
         return button;
       };
       const prompt = typeof line.prompt === 'string' && line.prompt ? line.prompt : '';
+      if (line.kind === 'reminder-group') {
+        const agentId = state.selectedAgentId;
+        const expanded = pmReminderExpanded.has(agentId);
+        const toggle = addButton(expanded ? 'Hide details' : 'Show details', 'Show or hide the individual tasks.', () => {
+          if (expanded) pmReminderExpanded.delete(agentId);
+          else pmReminderExpanded.add(agentId);
+          renderPmLive();
+        });
+        toggle.setAttribute('aria-expanded', String(expanded));
+        rememberPmReminderControl(toggle, 'details');
+        rememberPmReminderControl(addButton('Ask the PM about all', 'Draft one message about these tasks. Press Send to send it.',
+          () => fill(prompt)), 'ask-all');
+        if (expanded) row.appendChild(renderPmReminderDetails(line.items));
+        return row;
+      }
       if (line.kind === 'continue' && prompt) {
         addButton(line.button === 'Continue rework' ? 'Continue rework' : 'Continue',
           'Put a message asking the PM to continue into the message box. Nothing is sent until you press Send.', () => fill(prompt));
@@ -9002,6 +9145,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       }
       renderCompact();
       renderAgents();
+      if (previousSelectedAgentId !== state.selectedAgentId) renderAttachmentChips();
       renderSessionSummary();
       handoffStatus.hidden = !state.handoffStatus;
       handoffText.textContent = state.handoffStatus || '';
@@ -9200,6 +9344,14 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
         if (req.codexAllowNetwork) {
           single.push({ action: 'allow-network', label: 'Allow network for ' + req.agentName + ' for this session, then run once', cls: '' });
         }
+        if (req.codexSiteRead) {
+          single.push({ action: 'codex-site-read', label: 'Allow reading from this site for this conversation', cls: '',
+            help: 'UnodeAi can read public HTTPS pages on ' + req.codexSiteRead + '. No command runs and no sign-in information is sent.' });
+        }
+        if (req.codexCommandRules) {
+          single.push({ action: 'codex-command-conversation', label: 'Allow for this conversation', cls: '', help: req.codexCommandRules.conversation });
+          if (req.codexCommandRules.project) single.push({ action: 'codex-command-project', label: 'Always allow commands like this', cls: '', help: req.codexCommandRules.project });
+        }
         single.push({ action: 'deny', label: 'Deny', cls: 'danger' });
         return single;
       }
@@ -9319,7 +9471,15 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
 
     function renderApprovals() {
       const pending = state.pendingApprovals || [];
+      const reviews = state.pendingCodexReviewIds || [];
+      const groupIds = state.codexApprovalGroup || [];
       const noteDrafts = captureApprovalNotes();
+      const oldFocus = document.activeElement?.closest?.('[data-codex-group-row]');
+      const focusedId = oldFocus?.getAttribute('data-codex-group-row');
+      const focusedIndex = oldFocus ? [...oldFocus.parentElement.children].indexOf(oldFocus) - 1 : 0;
+      const pressedAction = document.activeElement?.getAttribute?.('data-approval-action');
+      const expandedCommands = new Set([...approvalsEl.querySelectorAll('[data-codex-group-row] details[open]')]
+        .map((details) => details.closest('[data-codex-group-row]').getAttribute('data-codex-group-row')));
       approvalsEl.replaceChildren();
       const selected = (state.agents || []).find((agent) => agent.id === state.selectedAgentId);
       const consentRequired = selected && selected.status === 'consent_required';
@@ -9329,7 +9489,18 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       if (!stillVisible) {
         approvalReservationId = pending[0]?.id || (consentRequired ? 'consent-required' : '');
       }
-      approvalsEl.hidden = pending.length === 0 && !consentRequired;
+      approvalsEl.hidden = pending.length === 0 && !consentRequired && reviews.length === 0;
+      for (const id of reviews) {
+        const row = fuText('div', 'Checking a command. ', 'appr-warn');
+        const button = fuText('button', 'Choose now', 'fu-button fu-secondary');
+        button.type = 'button';
+        button.addEventListener('click', () => {
+          button.disabled = true;
+          vscode.postMessage({ command: 'codexReviewAction', page: initialProjection.page, id });
+        });
+        row.append(button);
+        approvalsEl.append(row);
+      }
 
       // Host egress consent is a distinct, waiting lifecycle state. It is visible in the same transcript
       // context as a tool approval, but it has no duplicate approve control: the host modal owns it.
@@ -9348,6 +9519,24 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       }
 
 
+      const group = groupIds.length > 1 ? document.createElement('section') : undefined;
+      if (group) {
+        group.setAttribute('aria-label', 'Commands waiting for approval (' + groupIds.length + ')');
+        const header = document.createElement('div');
+        header.className = 'appr-title';
+        const count = document.createElement('span');
+        count.textContent = 'Commands waiting for approval (' + groupIds.length + ')';
+        const show = document.createElement('button');
+        show.type = 'button';
+        show.textContent = 'Show commands';
+        show.addEventListener('click', () => {
+          revealApproval(groupIds[0]);
+          approvalTarget(groupIds[0])?.focus({ preventScroll: true });
+        });
+        header.append(count, show);
+        group.appendChild(header);
+      }
+
       for (const req of pending) {
         if (req.kind === 'request-limit') {
           approvalsEl.appendChild(requestLimitCard(req));
@@ -9356,6 +9545,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
         const card = document.createElement('div');
         card.className = 'appr-card';
         card.id = 'approval-' + req.id;
+        const grouped = group && groupIds.includes(req.id);
+        if (grouped) card.setAttribute('data-codex-group-row', req.id);
 
         const title = document.createElement('div');
         title.className = 'appr-title';
@@ -9384,6 +9575,26 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
           card.appendChild(warn);
         }
 
+        const codexCommand = req.kind === 'command' ? req.codexCommand : undefined;
+        if (codexCommand) {
+          card.tabIndex = -1;
+          const crossing = document.createElement('div');
+          crossing.className = 'appr-sandbox';
+          crossing.textContent = codexCommand.crossing;
+          crossing.title = codexCommand.help;
+          card.appendChild(crossing);
+          const summary = document.createElement('div');
+          summary.className = 'appr-summary';
+          summary.textContent = codexCommand.summary;
+          card.appendChild(summary);
+          if (codexCommand.workingDirectory) {
+            const cwd = document.createElement('div');
+            cwd.className = 'appr-cwd';
+            cwd.textContent = 'Working directory: ' + codexCommand.workingDirectory;
+            card.appendChild(cwd);
+          }
+        }
+
         const body = document.createElement('pre');
         if (req.kind === 'write') {
           body.textContent = req.diff || '(no preview)';
@@ -9400,7 +9611,14 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
               ? '\\n\\nAllow for project will save this pattern:\\n' + req.template
               : '');
         }
-        card.appendChild(body);
+        if (grouped) {
+          const details = document.createElement('details');
+          details.open = expandedCommands.has(req.id);
+          const label = document.createElement('summary');
+          label.textContent = 'Raw command';
+          details.append(label, body);
+          card.appendChild(details);
+        } else card.appendChild(body);
 
         const note = document.createElement('input');
         note.type = 'text';
@@ -9416,6 +9634,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
           if (a.cls) btn.className = a.cls;
           btn.textContent = a.label;
           if (a.help) btn.title = a.help;
+          btn.setAttribute('data-approval-action', a.action);
           btn.addEventListener('click', () => {
             const text = a.action === 'deny' ? note.value : '';
             // A decision ends the draft: a state still showing this card must not bring the note back.
@@ -9425,6 +9644,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
               id: req.id,
               action: a.action,
               note: text,
+              ...(codexCommand ? { page: initialProjection.page } : {}),
             });
           });
           actions.appendChild(btn);
@@ -9434,9 +9654,21 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
           approvalNotes.inputs.set(String(req.id), note);
         }
         card.appendChild(actions);
-        approvalsEl.appendChild(card);
+        if (grouped) {
+          if (!group.parentElement) approvalsEl.appendChild(group);
+          group.appendChild(card);
+        } else approvalsEl.appendChild(card);
       }
       restoreApprovalNoteFocus(noteDrafts.focused);
+      if (focusedId && document.hasFocus() && (!noteDrafts.focused || !approvalTarget(focusedId))) {
+        const same = approvalTarget(focusedId);
+        const survivors = groupIds.length ? groupIds : pending.filter((request) => request.codexCommand).map((request) => request.id);
+        const next = same || approvalTarget(survivors[Math.min(Math.max(focusedIndex, 0), survivors.length - 1)]);
+        const button = same && pressedAction
+          ? [...same.querySelectorAll('[data-approval-action]')].find((action) => action.getAttribute('data-approval-action') === pressedAction)
+          : undefined;
+        (button || next || composer)?.focus({ preventScroll: true });
+      }
     }
 
     function approvalTarget(id) {
@@ -11302,7 +11534,7 @@ ${WEBVIEW_TRANSCRIPT_RENDERER_SOURCE}
         const timer = setTimeout(() => {
           clipboardRequests.delete(id);
           reject();
-        }, 15000);
+        }, 3000);
         clipboardRequests.set(id, { resolve, reject, timer });
         try {
           vscode.postMessage({ command: 'copyChatText', page: initialProjection.page, id, text });
@@ -11611,6 +11843,48 @@ ${WEBVIEW_TRANSCRIPT_RENDERER_SOURCE}
         return marker;
       }
       const node = document.createElement('div');
+      if (message.codexReview) {
+        const review = message.codexReview;
+        node.className = 'msg agent';
+        node.append(fuText('span', message.text + ' '));
+        if (review?.kind === 'notice') node.title = review.help;
+        if (message.codexReviewAction) {
+          const action = message.codexReviewAction;
+          const button = fuText('button', action.label, 'fu-button fu-secondary');
+          button.type = 'button';
+          button.addEventListener('click', () => {
+            button.disabled = true;
+            vscode.postMessage({ command: 'codexReviewAction', page: initialProjection.page, id: action.id });
+          });
+          node.append(button);
+        }
+        if (review?.kind === 'receipt') {
+          const details = document.createElement('details');
+          details.append(fuText('summary', 'Details'));
+          const receipt = review.receipt;
+          details.append(fuText('p', receipt.model + ' · ' + receipt.destination + ' · ' + receipt.cost));
+          details.append(fuText('p', 'Reason: Routine command.' + (review.exitCode === undefined
+            ? '' : ' Command exited with code ' + review.exitCode + '.')));
+          if (review.activityId) {
+            const activity = fuText('button', 'Show command activity', 'fu-button fu-secondary');
+            activity.type = 'button';
+            activity.addEventListener('click', () => {
+              const target = [...document.querySelectorAll('[data-codex-activity]')]
+                .find(card => card.dataset.codexActivity === review.activityId);
+              if (target) {
+                const group = target.closest('.tool-group');
+                if (group && !group.classList.contains('expanded')) group.querySelector('.tool-head')?.click();
+                target.scrollIntoView({ block: 'center' });
+                target.focus();
+              }
+              else { activity.textContent = 'Command activity is unavailable'; activity.disabled = true; }
+            });
+            details.append(activity);
+          }
+          node.append(details);
+        }
+        return node;
+      }
       // Only the reply the host marked as ending a turn is its conclusion. Text flushed before each tool call is a
       // finalized message too, but it is a working step: styling every finalized message as an answer is exactly
       // what made the end of a turn unfindable (v0.9.87 field step R4). Rows written before v0.9.88 carry no
@@ -12078,6 +12352,15 @@ ${WEBVIEW_TRANSCRIPT_RENDERER_SOURCE}
           }
           evidence.append(task, copyButton(() => delegationRowMarkdown(item), 'Copy task row'));
           row.appendChild(evidence);
+          if (item.attemptCard?.canAskPm) {
+            const ask = document.createElement('button');
+            ask.type = 'button';
+            ask.textContent = 'Ask the PM';
+            ask.title = 'Draft a message to the PM. Press Send to send it.';
+            ask.addEventListener('click', () => fillPmPrompt('Please check the existing work for task ' + item.id
+              + ', verify any file changes, and tell me what still needs to be done.'));
+            row.appendChild(ask);
+          }
           if (item.attemptCard && (item.attemptCard.canContinue || item.attemptCard.canRetry || item.attemptCard.replacementHandle)) {
             const button = document.createElement('button');
             button.type = 'button';
@@ -12116,26 +12399,48 @@ ${WEBVIEW_TRANSCRIPT_RENDERER_SOURCE}
           scope.title = scope.textContent;
           row.appendChild(scope);
         }
+        const documentCoverage = item.evidencePresentation?.documentCoverage;
+        if (documentCoverage) {
+          const line = document.createElement('span');
+          line.className = 'delegation-scope';
+          line.textContent = documentCoverage.text;
+          line.title = documentCoverage.hover;
+          line.setAttribute('aria-label', documentCoverage.hover);
+          row.appendChild(line);
+          if (details) {
+            const explanation = document.createElement('div');
+            explanation.textContent = documentCoverage.hover;
+            details.appendChild(explanation);
+          }
+        }
         if (item.documentReads?.inputs?.length) {
           const sources = document.createElement('span');
           sources.className = 'delegation-scope';
           const inputDetails = item.evidenceHeadline || item.inputHeadline ? details : undefined;
           const inputs = inputDetails ? [...item.documentReads.inputs].sort((left, right) =>
             Number(left.status === 'Read' || left.status === 'Partly read') - Number(right.status === 'Read' || right.status === 'Partly read')) : item.documentReads.inputs;
-          sources.appendChild(document.createTextNode(inputs.filter(input => input.status === 'Read').length + ' of ' + inputs.length + ' files read'));
+          if (!documentCoverage) {
+            const noun = inputs.some(input => input.wordView) ? 'document inputs' : 'files';
+            sources.appendChild(document.createTextNode(inputs.filter(input => input.status === 'Read').length + ' of ' + inputs.length + ' ' + noun + ' read'));
+          }
           for (const input of inputs) {
             const line = document.createElement('span');
             line.textContent = ' · ' + input.label + ' · ' + input.status;
             if (input.status === 'Read') line.title = ${JSON.stringify(TASK_DOCUMENT_READ_TITLE)};
+            if (input.wordView) {
+              const size = typeof input.wordView.textBytes === 'number' ? humanSize(input.wordView.textBytes) + ' of extracted text.' : 'Size estimate unavailable.';
+              line.title = [line.title, size, 'Source version ' + input.wordView.sourceVersion].filter(Boolean).join(' ');
+            }
             sources.appendChild(line);
           }
-          if (inputs.some(input => input.versions.some(version => version.coverageLimits?.length))) {
+          if (inputs.some(input => input.wordView?.coverageLimits.length || input.versions.some(version => version.coverageLimits?.length))) {
             sources.appendChild(document.createTextNode(' · ' + ${JSON.stringify(TASK_DOCUMENT_COVERAGE)}));
           }
           for (const citation of item.documentReads.citations) {
             const line = document.createElement('span');
             line.textContent = ' · ' + citation.label + ' · lines ' + citation.first + '–' + citation.last;
-            line.title = 'Source version ' + citation.version;
+            const wordView = inputs.find(input => input.inputId === citation.inputId)?.wordView;
+            line.title = (wordView ? 'Rendered text version ' : 'Source version ') + citation.version;
             sources.appendChild(line);
           }
           (inputDetails || row).appendChild(sources);
@@ -12653,6 +12958,7 @@ ${WEBVIEW_TRANSCRIPT_RENDERER_SOURCE}
     function renderTool(tool) {
       if (tool.documentFormatting || tool.documentCard) return renderMarkdownDocumentTool(tool);
       const node = document.createElement('div');
+      if (tool.name === 'command_execution' && tool.callId) { node.dataset.codexActivity = tool.callId; node.tabIndex = -1; }
       const failureKind = tool.ok === false ? (tool.failureKind || 'error') : undefined;
       const blocked = failureKind === 'blocked';
       node.className = 'tool-card ' + (tool.category || 'tool') + (blocked ? ' blocked' : (failureKind ? ' failed' : ''));
@@ -12719,15 +13025,18 @@ ${WEBVIEW_TRANSCRIPT_RENDERER_SOURCE}
       if (tool.detail && tool.detail !== tool.summary) {
         // G-005: command/test output (run cards) opens expanded and is labeled "Output" — no more
         // clicking to see what npm test printed. Other tools keep a collapsed "Details".
-        const isRun = tool.category === 'run';
+        const toolCheckDetail = tool.detail.includes('\\n\\nCheck received ');
+        const isRun = tool.category === 'run' && !toolCheckDetail;
         const isMarkdown = Array.isArray(tool.detailBlocks);
-        body.appendChild(renderToolDetail(
+        const details = renderToolDetail(
           isRun ? 'Output' : (isMarkdown ? 'Markdown preview' : 'Details'),
           tool.detail,
           isRun,
           tool.detailBlocks,
           tool.detailTruncatedChars,
-        ));
+        );
+        if (toolCheckDetail) details.title = 'The tool check did not hear back in time.';
+        body.appendChild(details);
       }
       if (tool.canOpenFile) {
         const actions = document.createElement('div');
@@ -12751,10 +13060,13 @@ ${WEBVIEW_TRANSCRIPT_RENDERER_SOURCE}
 
     function finishedToolLabel(tool) {
       if (tool.notRunReason) return 'Not run';
+      if (tool.commandStartedInBackground) return 'Started in background';
       return tool.ok === false ? toolFailureLabel(tool.failureKind || 'error') : 'Done';
     }
 
     function toolFailureLabel(kind) {
+      if (kind === 'result_unknown') return 'Result unknown';
+      if (kind === 'read_unavailable') return 'Read result unavailable';
       if (kind === 'outcome_unknown') return 'No result';
       if (kind === 'cancelled') return 'Cancelled';
       if (kind === 'blocked') return 'Blocked';
@@ -13199,7 +13511,7 @@ ${WEBVIEW_TRANSCRIPT_RENDERER_SOURCE}
       renderAttachmentWarning();
       attachmentChips.replaceChildren();
       attachmentChips.hidden = pendingAttachments.length === 0;
-      pendingAttachments.forEach((attachment, index) => {
+      pendingAttachments.forEach((attachment) => {
         attachmentChips.appendChild(renderAttachmentChip(attachment, () => {
           forgetAttachmentUpload(attachment);
           pendingAttachments = pendingAttachments.filter((pending) => pending !== attachment);
@@ -13236,6 +13548,42 @@ ${WEBVIEW_TRANSCRIPT_RENDERER_SOURCE}
         size.textContent = humanSize(attachment.size) + (attachment.uploading ? ' · attaching…' : '');
         chip.appendChild(size);
       }
+      if (onRemove && selectedAgent()?.role === 'pm' && /\\.docx$/i.test(attachment.name)) {
+        const details = document.createElement('details');
+        details.open = attachment.wordViewsOpen === true;
+        details.addEventListener('toggle', () => { attachment.wordViewsOpen = details.open; });
+        const summary = document.createElement('summary');
+        summary.textContent = 'Attach full Word text';
+        summary.title = 'Choose which versions the PM may send to a reviewer. Attaching all three uses more context.';
+        details.appendChild(summary);
+        const estimate = document.createElement('div');
+        estimate.textContent = 'Size estimate unavailable.';
+        estimate.hidden = !attachment.wordReviewViews?.length;
+        for (const [view, text, help] of [
+          ['accepted', 'Accepted', 'Text with tracked changes applied.'],
+          ['original', 'Original', 'Text with tracked changes rejected.'],
+          ['markup', 'Markup with authors', 'Shows tracked changes and who made them.'],
+        ]) {
+          const label = document.createElement('label');
+          label.style.display = 'block';
+          label.title = help;
+          const checkbox = document.createElement('input');
+          checkbox.type = 'checkbox';
+          checkbox.checked = attachment.wordReviewViews?.includes(view) === true;
+          checkbox.addEventListener('change', () => {
+            const views = new Set(attachment.wordReviewViews || []);
+            if (checkbox.checked) views.add(view);
+            else views.delete(view);
+            attachment.wordReviewViews = Array.from(views);
+            estimate.hidden = views.size === 0;
+            composerChanged('attachment');
+          });
+          label.append(checkbox, document.createTextNode(' ' + text));
+          details.appendChild(label);
+        }
+        details.appendChild(estimate);
+        chip.appendChild(details);
+      }
       if (onRemove) {
         const remove = document.createElement('button');
         remove.type = 'button';
@@ -13256,6 +13604,7 @@ ${WEBVIEW_TRANSCRIPT_RENDERER_SOURCE}
         kind: a.kind,
         uploadId: a.uploadId,
         thumbnailDataUrl: a.thumbnailDataUrl,
+        ...(selectedAgent()?.role === 'pm' && a.wordReviewViews?.length ? { wordReviewViews: a.wordReviewViews } : {}),
       }));
     }
 
@@ -14595,6 +14944,7 @@ ${WEBVIEW_STREAM_PACING_SOURCE}
         }
       } else if (event.data.command === 'focusApproval') {
         revealApproval(event.data.id);
+        if (state.codexApprovalGroup?.includes(event.data.id)) approvalTarget(event.data.id)?.focus({ preventScroll: true });
       } else if (event.data.command === 'draftBackup') {
         applyDraftBackup(event.data);
       } else if (event.data.command === 'draftDropped') {

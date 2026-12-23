@@ -3,6 +3,26 @@ import { parseTurnOutcomeReceipt, type TurnOutcomeReceiptV1 } from '../session/t
 import type { DelegationCompletionState } from '../types';
 import { parseResponseRetry, type ResponseRetry } from '../backend/ResponseRetry';
 import { parseTurnInterruption, type TurnInterruptionV1 } from '../backend/TurnInterruption';
+import type { CodexReviewReceipt } from '../backend/CodexReview';
+
+export type ChatCodexReview =
+  | { kind: 'notice'; help: string }
+  | { kind: 'receipt'; receipt: CodexReviewReceipt; activityId?: string; exitCode?: number };
+
+function parseCodexReview(value: unknown): ChatCodexReview | undefined {
+  if (!value || typeof value !== 'object') return undefined;
+  const review = value as ChatCodexReview;
+  const shortText = (text: unknown, limit: number): text is string => typeof text === 'string' && text.length <= limit;
+  if (review.kind === 'notice' && shortText(review.help, 600)) return { kind: 'notice', help: review.help };
+  if (review.kind !== 'receipt' || !review.receipt) return undefined;
+  const { model, destination, cost, reason, usageUnitId } = review.receipt;
+  if (!shortText(model, 160) || !shortText(destination, 240) || !shortText(cost, 150)
+    || !['routine', 'uncertain', 'risk'].includes(reason)) return undefined;
+  return { kind: 'receipt', receipt: { model, destination, cost, reason,
+    ...(shortText(usageUnitId, 80) ? { usageUnitId } : {}) },
+    ...(shortText(review.activityId, 128) ? { activityId: review.activityId } : {}),
+    ...(Number.isSafeInteger(review.exitCode) ? { exitCode: review.exitCode } : {}) };
+}
 
 export const CHAT_HISTORY_LIMIT = 50;
 export const CHAT_HISTORY_KEY_PREFIX = 'roam.chat.';
@@ -62,6 +82,7 @@ export interface ChatHistoryMessage {
    * or one interrupted delegation. Restoring or re-sending the same key never shows it twice.
    */
   noticeKey?: string;
+  codexReview?: ChatCodexReview;
   /** Host-observed timing, never model-authored prose. Absent or null means none was recorded; neither renders. */
   turnTiming?: TurnTiming | null;
   /**
@@ -180,6 +201,7 @@ function parseMessage(value: unknown): ChatHistoryMessage | undefined {
     completionState: normalizeCompletionState(candidate.completionState),
     runtimeNotice: candidate.runtimeNotice === true ? true : undefined,
     noticeKey: candidate.noticeKey,
+    codexReview: candidate.codexReview,
     // A missing value stays missing. Older builds wrote `null` for "not recorded"; that is kept as-is and, like
     // a missing value, renders nothing.
     turnTiming: candidate.turnTiming === null ? null : parseTurnTiming(candidate.turnTiming),
@@ -236,6 +258,8 @@ function normalizeMessage(message: ChatHistoryMessage): ChatHistoryMessage {
     completionState: normalizeCompletionState(message.completionState),
     runtimeNotice: message.runtimeNotice === true ? true : undefined,
     ...(message.role === 'agent' && normalizeNoticeKey(message.noticeKey) ? { noticeKey: normalizeNoticeKey(message.noticeKey) } : {}),
+    ...(message.role === 'agent' && message.runtimeNotice && message.codexReview
+      ? { codexReview: parseCodexReview(message.codexReview) } : {}),
     ...(turnTiming !== undefined ? { turnTiming } : {}),
     // Turn metadata belongs to agent replies only; a user message never ends a turn.
     ...(message.role === 'agent' && message.turnFinal === true ? { turnFinal: true as const } : {}),

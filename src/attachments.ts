@@ -5,6 +5,7 @@ import { CONTENT_ASSET_MAX_BYTES, hostReadMemoryBudget, imageMimeFromBytes, isPd
 import { wholeCharacterIndex } from './content/textBoundary';
 import { imageForTransport } from './content/ContentAdmission';
 import { looksLikeAudioContainer } from './media/TranscriptionFormats';
+import { parseWordReviewViews, type WordReviewView } from './office/word/WordReviewViews';
 import { isOfficeAttachmentCandidate } from './content/OfficeAttachmentCandidates';
 
 const AUDIO_ATTACHMENT_MIMES = new Set(['audio/wav', 'audio/x-wav', 'audio/mpeg', 'audio/mp3', 'audio/mp4', 'audio/x-m4a', 'audio/m4a',
@@ -66,6 +67,7 @@ export interface StagedAttachmentReference {
   size: number;
   thumbnailDataUrl?: string;
   uploadId: string;
+  wordReviewViews?: readonly WordReviewView[];
 }
 
 /** One attachment of a send as the chat view names it: its bytes inline, or a staged copy the host holds. */
@@ -141,15 +143,20 @@ export function parseStagedAttachmentReference(raw: unknown): { ok: true; value:
   const uploadId = typeof candidate.uploadId === 'string' && STAGED_UPLOAD_ID.test(candidate.uploadId) ? candidate.uploadId : undefined;
   const size = typeof candidate.size === 'number' && Number.isSafeInteger(candidate.size) && candidate.size >= 0 ? candidate.size : undefined;
   if (!uploadId || size === undefined) return { ok: false, error: 'Skipped an attachment with missing metadata.' };
-  return { ok: true, value: { ...metadata.value, size, uploadId } };
+  const wordReviewViews = /\.docx$/i.test(metadata.value.name) ? parseWordReviewViews(candidate.wordReviewViews) : undefined;
+  return { ok: true, value: { ...metadata.value, size, uploadId, ...(wordReviewViews?.length ? { wordReviewViews } : {}) } };
 }
 
 /**
  * v0.9.99: the attachment a staged file becomes once the host has read its own copy: the bytes the host received,
  * whatever the view reported. Throws only when this process cannot hold the bytes as one value (a resource limit).
  */
-export function userAttachmentFromStagedBytes(reference: StagedAttachmentReference, bytes: Buffer): UserAttachment {
-  return admitAttachmentBytes(reference, bytes, bytes.toString('base64'));
+export function userAttachmentFromStagedBytes(reference: StagedAttachmentReference, bytes: Buffer, pmComposer = false): UserAttachment {
+  const attachment = admitAttachmentBytes(reference, bytes, bytes.toString('base64'));
+  if (pmComposer && attachment.kind === 'file' && /\.docx$/i.test(attachment.name) && reference.wordReviewViews?.length) {
+    attachment.wordReviewViews = reference.wordReviewViews;
+  }
+  return attachment;
 }
 
 function admitAttachmentBytes(metadata: AttachmentMetadata, bytes: Buffer, dataBase64: string): UserAttachment {
@@ -294,8 +301,11 @@ function binaryAttachmentNote(file: UserAttachment): string {
   }
   if (!isOfficeAttachmentCandidate(file.name, file.mime)) return '[Attached file ' + name
     + ': the local readers have no format for these bytes. Its contents were not delivered.]';
+  const wordReview = file.wordReviewViews?.length
+    ? ` Full Word text is available in accepted, original and markup views. Attaching all three uses more context. The person selected ${file.wordReviewViews.join(', ')}. For delegation, use this source as a contentAsset input and list only the selected views in word_views. Size estimate unavailable.`
+    : /\.docx$/i.test(file.name) ? ' For full Word text, the person can select views on a staged attachment in PM chat.' : '';
   return file.contentAssetId
-    ? `[Attached file ${name}: original bytes kept as source_ref ${JSON.stringify(file.contentAssetId)}. Contents have not been shown. Use inspect_office({source_ref}) for Word/PPT or read_workbook({source_ref}) for spreadsheets when those tools are available. If only path readers are available and you have save_attachment, save the original first and read its path. The parser decides the actual format; read all required pages before relying on the content.]`
+    ? `[Attached file ${name}: original bytes kept as source_ref ${JSON.stringify(file.contentAssetId)}. Contents have not been shown. Use inspect_office({source_ref}) for Word/PPT or read_workbook({source_ref}) for spreadsheets when those tools are available. If only path readers are available and you have save_attachment, save the original first and read its path. The parser decides the actual format; read all required pages before relying on the content.${wordReview}]`
     : `[Attached file ${name}: UnodeAi could not keep its original bytes. Its contents were not delivered.]`;
 }
 

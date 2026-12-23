@@ -23,6 +23,17 @@ if (args[0] === '--version') {
   else process.stdout.write('codex-cli 0.165.0\n');
 } else if (args[0] === 'login' && args[1] === 'status') {
   process.stdout.write('Logged in using ChatGPT\n');
+} else if (args[0] === '--no-daemon' && args.includes('exec')) {
+  const review = readControl().scenario.commandReview;
+  if (!review) process.exit(1);
+  let input = '';
+  process.stdin.setEncoding('utf8');
+  process.stdin.on('data', part => { input += part; });
+  process.stdin.on('end', () => {
+    log({ event: 'review', argv: args, message: { input, cwd: process.cwd() } });
+    process.stdout.write(JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: review.result } }) + '\n');
+    process.stdout.write(JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 51, output_tokens: 12 } }) + '\n');
+  });
 } else if (args[0] === 'app-server' && typeof readControl().scenario.startupStderr === 'string') {
   process.stderr.write(readControl().scenario.startupStderr);
   process.exitCode = 1;
@@ -58,12 +69,18 @@ if (args[0] === '--version') {
     const escape = scenario.escapes[escapeIndex];
     const itemId = `item-escape-${escapeIndex + 1}`;
     const id = `escape-${escapeIndex + 1}`;
-    notify('item/started', { threadId: THREAD, turnId: TURN, item: { id: itemId, type: 'commandExecution', command: escape, status: 'inProgress' } });
+    notify('item/started', { threadId: THREAD, turnId: TURN, item: { id: itemId, type: 'commandExecution', command: escape,
+      ...(scenario.commandReview ? { cwd: process.cwd() } : {}), status: 'inProgress' } });
     pendingAnswers.set(id, { itemId, command: escape });
     send({ jsonrpc: '2.0', id, method: 'item/commandExecution/requestApproval', params: {
       threadId: THREAD, turnId: TURN, itemId, startedAtMs: Date.now(), environmentId: 'local',
       command: escape, cwd: process.cwd(), reason: 'The folder is outside the writable workspace.',
       commandActions: [{ type: 'unknown', command: escape }],
+      ...(scenario.commandReview ? {
+        availableDecisions: ['accept', 'decline'],
+        reason: 'Inspect fixture file metadata.',
+        commandActions: [{ type: 'unknown', command: scenario.commandReview.inner }],
+      } : {}),
       // A blocked-network escape carries the host it would reach (App Server 0.165 `networkApprovalContext`).
       ...(scenario.networkContext ? { networkApprovalContext: { host: 'example.com', protocol: 'https' } } : {}),
     } });

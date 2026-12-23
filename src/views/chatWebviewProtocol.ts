@@ -27,6 +27,7 @@ export type ChatWebviewInboundMessage =
   | { command: 'copyChatText'; page: string; id: number; text: string }
   | { command: 'reportLiveError'; page: string; id: string }
   | { command: 'repairLiveError'; page: string; id: string }
+  | { command: 'codexReviewAction'; page: string; id: string }
   | { command: 'firstUseShowSidebar' | 'firstUseShowWorkbench' | 'firstUseOpenSettings' | 'firstUseOpenFolder' | 'firstUseManageTrust' | 'firstUseSetupGuide'; page: string }
   | { command: 'voiceStart'; generation: string; attempt: number; agentId: string }
   | { command: 'voiceVisible'; generation: string; sessionId?: string }
@@ -80,7 +81,7 @@ export type ChatWebviewInboundMessage =
   /** Hides one host-projected reminder group; never an approval or repair answer. */
   | { command: 'dismissNotice'; agentId: string; noticeKey: string }
   | { command: 'setMode'; agentId: string; mode: ChatMode }
-  | { command: 'approvalDecision'; id: string; action?: string; note?: string }
+  | { command: 'approvalDecision'; id: string; action?: string; note?: string; page?: string }
   | { command: 'setApproval'; kind: 'command' | 'write'; value: string }
   | { command: 'setCodexPermissionProfile'; agentId: string; profile: CodexActPermissionProfile }
   | { command: 'setAutonomy'; agentId: string; choice: 'inherit' | 'workspace' | 'review' | 'full-access' }
@@ -145,6 +146,7 @@ export type ChatWebviewInboundMessage =
   | { command: 'pmLiveReview' }
   /** v0.9.102 (the PM strip): Show all beside the open reminders. The host lists the strip it published itself. */
   | { command: 'pmLiveShowAll' }
+  | { command: 'pmLiveOpenResult'; ref: string }
   | { command: 'pmTaskAction'; ref: string }
   | { command: 'composerInsertionApplied'; revision: number }
   /**
@@ -341,6 +343,7 @@ const INBOUND_FIELDS: Record<string, readonly string[]> = {
   copyChatText: ['command', 'page', 'id', 'text'],
   reportLiveError: ['command', 'page', 'id'],
   repairLiveError: ['command', 'page', 'id'],
+  codexReviewAction: ['command', 'page', 'id'],
   firstUseShowSidebar: ['command', 'page'],
   firstUseShowWorkbench: ['command', 'page'],
   firstUseOpenSettings: ['command', 'page'],
@@ -367,7 +370,7 @@ const INBOUND_FIELDS: Record<string, readonly string[]> = {
   openConcurrentAgentSetting: ['command'],
   dismissNotice: ['command', 'agentId', 'noticeKey'],
   setMode: ['command', 'agentId', 'mode'],
-  approvalDecision: ['command', 'id', 'action', 'note'],
+  approvalDecision: ['command', 'id', 'action', 'note', 'page'],
   setApproval: ['command', 'kind', 'value'],
   setCodexPermissionProfile: ['command', 'agentId', 'profile'],
   setAutonomy: ['command', 'agentId', 'choice'],
@@ -393,6 +396,7 @@ const INBOUND_FIELDS: Record<string, readonly string[]> = {
   reviewHandoff: ['command'],
   pmLiveReview: ['command'],
   pmLiveShowAll: ['command'],
+  pmLiveOpenResult: ['command', 'ref'],
   pmTaskAction: ['command', 'ref'],
   composerInsertionApplied: ['command', 'revision'],
   replySuggestionStart: ['command', 'offerId', 'composerRevision'],
@@ -431,9 +435,10 @@ export function parseChatWebviewInboundMessage(value: unknown): ChatWebviewInbou
       return page.ok ? accept({ command, page: page.value }) : page;
     }
     case 'repairLiveError':
+    case 'codexReviewAction':
     case 'reportLiveError': {
       const page = stringField(value.page, 512, 'page');
-      const id = stringField(value.id, 36, 'id');
+      const id = stringField(value.id, command === 'codexReviewAction' ? 128 : 36, 'id');
       if (!page.ok || !id.ok) return firstFailure(page, id);
       return accept({ command, page: page.value, id: id.value });
     }
@@ -576,9 +581,11 @@ export function parseChatWebviewInboundMessage(value: unknown): ChatWebviewInbou
       const id = stringField(value.id, CHAT_WEBVIEW_PROTOCOL_LIMITS.opaqueId, 'id');
       const action = optionalString(value.action, 80, 'action');
       const note = optionalString(value.note, NOTE_MAX, 'note');
-      return id.ok && action.ok && note.ok
-        ? accept({ command, id: id.value, ...(action.value ? { action: action.value } : {}), ...(note.value ? { note: note.value } : {}) })
-        : firstFailure(id, action, note);
+      const page = optionalString(value.page, 512, 'page');
+      return id.ok && action.ok && note.ok && page.ok
+        ? accept({ command, id: id.value, ...(action.value ? { action: action.value } : {}), ...(note.value ? { note: note.value } : {}),
+            ...(page.value ? { page: page.value } : {}) })
+        : firstFailure(id, action, note, page);
     }
     case 'setApproval': {
       const kind = value.kind === 'command' || value.kind === 'write' ? value.kind : undefined;
@@ -692,6 +699,7 @@ export function parseChatWebviewInboundMessage(value: unknown): ChatWebviewInbou
       const action = JOB_OUTCOME_CARD_ACTIONS.find((candidate) => candidate === value.action);
       return action ? accept({ command, outcomeId: outcomeId.value, action }) : reject('action is not a card action');
     }
+    case 'pmLiveOpenResult':
     case 'pmTaskAction': {
       const ref = stringField(value.ref, CHAT_WEBVIEW_PROTOCOL_LIMITS.opaqueId, 'ref');
       return ref.ok ? accept({ command, ref: ref.value }) : ref;

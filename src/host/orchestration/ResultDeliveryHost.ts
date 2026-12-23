@@ -1,14 +1,16 @@
 import { createHash } from 'node:crypto';
 import type { AsyncDelegationResult } from '../../backend/TeamTools';
-import type { ResultScopeEvent } from '../../backend/DelegationResultProjection';
+import type { ResultRef, ResultScopeEvent } from '../../backend/DelegationResultProjection';
 import { DelegationResultMailbox, resultMailboxKey, type ResultCompletionIdentity } from '../../state/DelegationResultMailbox';
-import { DelegationResultBodyStore } from '../../state/DelegationResultBodyStore';
+import { DelegationResultBodyStore, type ResultBodyFileRef } from '../../state/DelegationResultBodyStore';
 import type { PersistenceManager } from '../../state/PersistenceManager';
 import type { RunLedger } from '../../observability/RunLedger';
 import type { Message } from '../../types';
 import { taskTiming } from '../../observability/TaskTiming';
 
 type Via = 'auto-wake' | 'collect-ready' | 'blocking-tool';
+type DeliveryReceipt = { via: Via; observedAt: string };
+type WakeNotice = 'handoff-unconfirmed' | 'handoff-save-failed';
 export interface ResultDeliveryHostPort {
   persistence: PersistenceManager;
   ledger: RunLedger;
@@ -18,11 +20,11 @@ export interface ResultDeliveryHostPort {
   owns(coordinatorId: string, handle: string): boolean;
   /** Existing host conversation journal, not a model-supplied marker. */
   archive(identity: ResultCompletionIdentity, text: string): { conversationId: string; messageId: string };
-  hasDelivery(identity: ResultCompletionIdentity, digest: string): boolean;
+  deliveryReceipt(identity: ResultCompletionIdentity, digest: string): DeliveryReceipt | undefined;
   recordDelivery(identity: ResultCompletionIdentity, digest: string, via: Via): Promise<void>;
   saveLedger(): Promise<void>;
   saveArchive(): Promise<void>;
-  notice(coordinatorId: string, result?: 'unavailable'): boolean | void;
+  notice(coordinatorId: string, result?: 'unavailable' | WakeNotice): boolean | void;
   saveStateChanged?(): void;
   /** One fixed category per source of the recovery reminder, for the log. Never content, a path or a key. */
   logRecoveryWarning?(coordinatorId: string, source: RecoveryWarningSource): void;
@@ -30,7 +32,8 @@ export interface ResultDeliveryHostPort {
 }
 
 export type RecoveryWarningSource = 'closed-result-reclaim' | 'legacy-identity' | 'reservation-refused' | 'settlement-refused'
-  | 'retained-save-failed' | 'prepared-save-failed' | 'prepared-save-pending' | 'storage-queue-error' | 'body-unavailable';
+  | 'retained-save-failed' | 'prepared-save-failed' | 'prepared-save-pending' | 'storage-queue-error' | 'body-unavailable'
+  | 'handoff-marker-write' | 'handoff-marker-read';
 
 /**
  * v0.9.99: how long a delivery's recovery save may stay pending, from the moment its work is created, before the
@@ -53,9 +56,13 @@ export class ResultDeliveryHost {
   private readonly unavailable = new Set<string>();
   private readonly identities = new Map<string, ResultCompletionIdentity>();
   private readonly preparations = new Map<string, Promise<unknown>>();
+  private readonly wakeBodySaves = new Map<string, Promise<ResultBodyFileRef>>();
+  private readonly wakeFailures = new Set<string>();
+  private readonly enforcementHeld = new Set<string>();
+  private readonly pendingWakeNotices = new Map<string, Set<WakeNotice>>();
   /** v0.9.99: one recovery-pending deadline per preparation work, cleared when that work settles or on close. */
   private readonly recoveryDeadlines = new Map<string, ReturnType<typeof setTimeout>>();
-  private readonly saveStates = new Map<string, { settledEventId: string; state: ResultSaveState }>();
+  private readonly saveStates = new Map<string, { settledEventId: string; state: ResultSaveState; reminderFile?: ResultBodyFileRef }>();
   private closed = false;
   private recovery?: Promise<void>;
   /** v0.9.101 S4.1: open() has started the store and it has neither opened nor failed yet. */
@@ -67,16 +74,24 @@ export class ResultDeliveryHost {
     this.mailbox = new DelegationResultMailbox({
       ownsCoordinator: id => { try { port.assertCurrent(); return !this.held.has(id); } catch { return false; } },
       currentCompletion: identity => this.current(identity),
-      currentDelivery: (_context, identity) => this.current(identity),
+      currentDelivery: (_context, identity) => !this.enforcementHeld.has(identity.coordinatorId) && this.current(identity),
       archive: async () => undefined, // Cached Memento state is not a durable body-deletion receipt.
       reportStorageError: () => {},
     });
   }
   private current(identity: ResultCompletionIdentity): boolean {
+    return !this.held.has(identity.coordinatorId) && this.ownsCurrentResult(identity);
+  }
+  private currentForRecord(identity: ResultCompletionIdentity): boolean {
+    return !this.closed && this.ownsCurrentResult(identity, true) && !this.closedByLedger(identity);
+  }
+  private ownsCurrentResult(identity: ResultCompletionIdentity, recordingDelivery = false): boolean {
     try {
       this.port.assertCurrent();
-      const current = this.port.ledger.resultIdentity(identity.coordinatorId, identity.ref.handle);
-      return !this.held.has(identity.coordinatorId) && this.port.owns(identity.coordinatorId, identity.ref.handle)
+      const current = recordingDelivery
+        ? this.port.ledger.resultIdentityForDeliveryRecord(identity.coordinatorId, identity.ref.handle)
+        : this.port.ledger.resultIdentity(identity.coordinatorId, identity.ref.handle);
+      return this.port.owns(identity.coordinatorId, identity.ref.handle)
         && !!current && current.ref.revision === identity.ref.revision && current.attemptId === identity.attemptId
         && current.settledEventId === identity.settledEventId;
     } catch { return false; }
@@ -94,11 +109,13 @@ export class ResultDeliveryHost {
     }
     this.tell(id);
   }
-  private noteSave(identity: ResultCompletionIdentity, state: ResultSaveState): void {
+  private noteSave(identity: ResultCompletionIdentity, state: ResultSaveState, reminderFile?: ResultBodyFileRef): void {
     if (this.closed || !this.current(identity)) return;
     const key = JSON.stringify([identity.coordinatorId, identity.ref.handle]);
+    const previous = this.saveStates.get(key);
     this.saveStates.delete(key);
-    this.saveStates.set(key, { settledEventId: identity.settledEventId, state });
+    this.saveStates.set(key, { settledEventId: identity.settledEventId, state,
+      reminderFile: reminderFile ?? (previous?.settledEventId === identity.settledEventId ? previous.reminderFile : undefined) });
     if (this.saveStates.size > 512) this.saveStates.delete(this.saveStates.keys().next().value!);
     try { this.port.saveStateChanged?.(); } catch { /* Presentation cannot affect persistence. */ }
   }
@@ -106,10 +123,42 @@ export class ResultDeliveryHost {
     const entry = this.saveStates.get(JSON.stringify([coordinatorId, handle]));
     return entry?.settledEventId === settledEventId ? entry.state : undefined;
   }
+
+  private reminderBody(coordinatorId: string, ref: ResultRef) {
+    const identity = this.port.ledger.resultIdentity(coordinatorId, ref.handle);
+    if (this.closed || !this.store || !identity || identity.ref.revision !== ref.revision || !this.ownsCurrentResult(identity)) return undefined;
+    const saved = this.saveStates.get(JSON.stringify([coordinatorId, ref.handle]));
+    if (saved?.settledEventId !== identity.settledEventId || !saved.reminderFile) return undefined;
+    return { identity, file: saved.reminderFile };
+  }
+
+  hasSavedReminderResult(coordinatorId: string, ref: ResultRef): boolean {
+    return !!this.reminderBody(coordinatorId, ref);
+  }
+
+  async readSavedReminderResult(coordinatorId: string, ref: ResultRef): Promise<string | undefined> {
+    const entry = this.reminderBody(coordinatorId, ref);
+    if (!entry || !this.store) return undefined;
+    const text = await this.store.read(entry.file);
+    const current = this.reminderBody(coordinatorId, ref);
+    return current?.file === entry.file && current.identity.attemptId === entry.identity.attemptId ? text : undefined;
+  }
   private tell(id: string): void {
     if (this.warned.has(id)) return;
     if ((this.unavailable.has(id) ? this.port.notice(id, 'unavailable') : this.port.notice(id)) === false) this.pendingNotices.add(id);
     else { this.warned.add(id); this.pendingNotices.delete(id); }
+  }
+  private tellWake(id: string, notice: WakeNotice): void {
+    if (this.port.notice(id, notice) !== false) return;
+    const pending = this.pendingWakeNotices.get(id) ?? new Set<WakeNotice>();
+    pending.add(notice);
+    this.pendingWakeNotices.set(id, pending);
+  }
+  flushWakeNotices(): void {
+    for (const [id, notices] of [...this.pendingWakeNotices]) {
+      this.pendingWakeNotices.delete(id);
+      for (const notice of notices) this.tellWake(id, notice);
+    }
   }
   private enqueue<T>(id: string, action: () => Promise<T>): Promise<T | undefined> {
     const trace = taskTiming('persistence-enqueue');
@@ -139,7 +188,7 @@ export class ResultDeliveryHost {
         assertCurrent: key => {
           this.port.assertCurrent(); const identity = key && this.identities.get(key);
           if (key && (!identity || !this.current(identity))) throw new Error('Result owner changed');
-        }, reservations: () => [...this.reservations] });
+        }, reservations: () => [...new Set([...this.reservations, ...this.wakeBodySaves.keys()])] });
       this.storeOpened();
       for (const archived of this.port.persistence.archivedResultBodies()) {
         try { await this.reclaimClosed(archived); }
@@ -165,10 +214,31 @@ export class ResultDeliveryHost {
         const entry = await this.port.persistence.readResultMailboxEntry(key, this.store, () => this.port.assertCurrent());
         if (!entry?.body || !this.current(entry) || entry.conflict) continue;
         found.add(key);
-        const delivered = this.port.hasDelivery(entry, entry.body.sourceDigest);
+        const delivered = this.port.deliveryReceipt(entry, entry.body.sourceDigest);
         const delegation = this.port.ledger.snapshot().flatMap(run => run.delegations).find(row => row.handle === entry.ref.handle);
+        let handoffStarted = false;
+        try { handoffStarted = await this.store.hasHandoffStarted(entry, entry.body.sourceDigest); }
+        catch {
+          this.port.logRecoveryWarning?.(entry.coordinatorId, 'handoff-marker-read');
+          handoffStarted = true; // A failed exact lookup is insufficient evidence to replay this body.
+        }
+        if (!this.current(entry) || this.closed) continue;
+        const file = { key, bytes: entry.body.bytes, sha256: createHash('sha256').update(entry.body.text).digest('hex') };
+        if (handoffStarted && !delivered) {
+          // Keep custody for exact closure without making the body available to any recovered claimant.
+          this.mailbox.restore(entry);
+          this.noteSave(entry, 'saved', file);
+          this.port.ledger.resultRecovery(entry.coordinatorId, entry.ref.handle, 'delivery-unknown');
+          this.tellWake(entry.coordinatorId, 'handoff-unconfirmed');
+          continue;
+        }
         if (delivered || entry.delivery === 'delivered' || entry.deliveryAttempted || delegation?.delivery?.state === 'delivered'
           || delegation?.resultRecovery === 'delivery-unknown') {
+          if (delivered && handoffStarted) this.mailbox.restore(entry); // Keep custody until exact closure.
+          if (delivered) {
+            this.port.ledger.recordDeliveryDelivered(entry.ref.handle, delivered.via, delivered.observedAt, entry);
+          }
+          if (!delivered) this.noteSave(entry, 'saved', file);
           this.port.ledger.resultRecovery(entry.coordinatorId, entry.ref.handle, delivered ? undefined : 'delivery-unknown');
           continue; // An intent without a recovered marker is unknown; never blindly replay it.
         }
@@ -248,6 +318,7 @@ export class ResultDeliveryHost {
     assertClosed();
     // The host has archived and decided/closed this result. Journal retention and editor process identity
     // are not extra deletion authorities: they made ordinary window reloads permanently exhaust recovery.
+    await this.store.reclaimHandoffStarted(entry, entry.body.sourceDigest, assertClosed);
     await this.store.reclaimArchived(entry.body.file, { assertClosed });
     // An already absent body is also reclaimed (e.g. a crash between unlink and metadata cleanup).
     await this.port.persistence.forgetReclaimedResult(entry.key, assertClosed);
@@ -283,6 +354,7 @@ export class ResultDeliveryHost {
         if (await this.port.persistence.retireArchivedResult(item.key, 'host-archive', current)) {
           this.mailbox.forgetArchived(coordinatorId, item.ref, entry.body.sourceDigest);
           this.rows.delete(item.key);
+          this.wakeFailures.delete(item.key);
           this.preparations.delete(item.key); this.identities.delete(item.key);
           const archived = this.port.persistence.archivedResultBodies().find(row => row.key === item.key);
           if (archived) await this.reclaimClosed(archived);
@@ -301,11 +373,11 @@ export class ResultDeliveryHost {
   recover(coordinatorId: string): AsyncDelegationResult[] {
     return [...this.rows.entries()].filter(([key]) => {
       const row = this.mailbox.index().find(item => item.key === key);
-      return row?.coordinatorId === coordinatorId && !this.held.has(coordinatorId);
+      return row?.coordinatorId === coordinatorId && !this.isHeld(coordinatorId);
     }).map(([, result]) => ({ ...result }));
   }
   canDeliver(coordinatorId: string, handle: string, revision?: number): boolean {
-    if (this.port.ledger.pmTaskFollowUpBlocked(coordinatorId, handle)) return false;
+    if (this.enforcementHeld.has(coordinatorId) || this.port.ledger.pmTaskFollowUpBlocked(coordinatorId, handle)) return false;
     const identity = this.port.ledger.resultIdentity(coordinatorId, handle);
     if (!identity || revision !== undefined && identity.ref.revision !== revision || !this.current(identity)) return false;
     const entry = this.mailbox.lookup(coordinatorId, identity.ref);
@@ -357,8 +429,49 @@ export class ResultDeliveryHost {
     const slot = JSON.stringify([identity.coordinatorId, identity.ref.handle]);
     this.unsaved.delete(slot); this.unsaved.set(slot, { identity, key, attempted: false });
   }
+  /** The wake lane uses the synced body store without waiting on the Memento persistence queue. */
+  async prepareWake(coordinatorId: string, result: AsyncDelegationResult): Promise<boolean> {
+    const { handle, resultRevision } = result;
+    const identity = this.port.ledger.resultIdentity(coordinatorId, handle);
+    if (!identity || resultRevision !== undefined && identity.ref.revision !== resultRevision) return false;
+    const key = resultMailboxKey(coordinatorId, identity.ref);
+    const row = this.rows.get(key);
+    const body = this.mailbox.lookup(coordinatorId, identity.ref)?.body;
+    const eligible = () => !this.closed && this.rows.get(key) === row && this.current(identity)
+      && this.canDeliver(coordinatorId, handle, identity.ref.revision);
+    if (!body || row?.text !== result.text || this.wakeFailures.has(key) || !eligible()) return false;
+    if (this.storeOpening) await this.recovery;
+    if (!eligible()) return false;
+    let file: ResultBodyFileRef;
+    try {
+      if (!this.store) throw new Error('Result storage unavailable');
+      // Keep the body in the same custody as the marker even while archive or mailbox metadata is saving.
+      // The store verifies an already published body and writes it only if it is missing.
+      let saving = this.wakeBodySaves.get(key);
+      if (!saving) {
+        saving = this.store.write(key, body.text).finally(() => this.wakeBodySaves.delete(key));
+        this.wakeBodySaves.set(key, saving);
+      }
+      file = await saving;
+      if (!eligible()) return false;
+      await this.store.writeHandoffStarted(identity, body.sourceDigest);
+    } catch {
+      if (eligible() && !this.wakeFailures.has(key)) {
+        this.wakeFailures.add(key);
+        this.port.logRecoveryWarning?.(coordinatorId, 'handoff-marker-write');
+        this.tellWake(coordinatorId, 'handoff-save-failed');
+      }
+      return false;
+    }
+    if (!eligible()) return false;
+    this.noteSave(identity, 'saved', file);
+    // Recovery uses the durable marker after restart. A live wake stays pending until delivery
+    // so an intervening PM reply leaves its run open.
+    return eligible();
+  }
   /** Await before the synchronous handoff. A crash in the gap becomes delivery-unknown, not a duplicate. */
   async prepare(coordinatorId: string, handle: string, revision?: number): Promise<void> {
+    if (this.enforcementHeld.has(coordinatorId)) return;
     const identity = this.port.ledger.resultIdentity(coordinatorId, handle);
     const entry = identity && this.mailbox.lookup(coordinatorId, identity.ref);
     if (!identity || revision !== undefined && identity.ref.revision !== revision || !entry || entry.delivery !== 'pending'
@@ -407,17 +520,30 @@ export class ResultDeliveryHost {
     const token = this.mailbox.tryClaim(coordinatorId, identity.ref, via, { coordinatorId, sessionId: coordinatorId, requestId: identity.settledEventId });
     if (!token || !this.mailbox.ackDelivery(token)) return;
     this.rows.delete(resultMailboxKey(coordinatorId, identity.ref));
+    // The live handoff is confirmed even when the recovery journal is still saving.
+    if (this.port.ledger.inspectTaskStatus(coordinatorId, [handle])[0]?.result?.recovery === 'delivery-unknown') {
+      this.port.ledger.resultRecovery(coordinatorId, handle, undefined);
+    }
     void this.enqueue(coordinatorId, async () => {
       const entry = this.mailbox.lookup(coordinatorId, identity.ref);
-      if (!entry?.body || !this.current(identity)) return;
+      if (!entry?.body || !this.currentForRecord(identity)) return;
       await this.port.recordDelivery(identity, entry.body.sourceDigest, via);
-      this.port.ledger.resultRecovery(coordinatorId, handle, undefined);
+      if (!this.currentForRecord(identity)) return;
       if (this.store) await this.port.persistence.saveResultMailboxEntry(entry, this.store, () => { if (!this.current(identity)) throw new Error('stale result'); });
-      await this.port.saveLedger();
+      if (this.currentForRecord(identity)) await this.port.saveLedger();
     });
   }
+  holdForEnforcement(coordinatorId: string): void {
+    if (!this.closed) this.enforcementHeld.add(coordinatorId);
+  }
+
+  resumeDirected(coordinatorId: string): void {
+    const released = this.enforcementHeld.delete(coordinatorId);
+    this.scope(coordinatorId, 'explicit-resume', false, released);
+  }
+
   /** `turnStopped`: this Stop ended a running turn of the coordinator, the one Stop the reminder says closes a result with no body. */
-  scope(coordinatorId: string, cause: ResultScopeEvent['cause'], turnStopped = false): void {
+  scope(coordinatorId: string, cause: ResultScopeEvent['cause'], turnStopped = false, offerOnResume = false): void {
     if (this.pendingNotices.has(coordinatorId)) this.tell(coordinatorId);
     if (cause === 'explicit-resume') this.held.delete(coordinatorId); else this.held.add(coordinatorId);
     const items = this.mailbox.index().filter(row => row.coordinatorId === coordinatorId);
@@ -431,13 +557,14 @@ export class ResultDeliveryHost {
         : cause === 'coordinator-stopped' ? 'suspended' : 'closed', recordedAt: new Date().toISOString(), by: 'host-lifecycle' });
     }
     if (items.length || closed) void this.enqueue(coordinatorId, () => this.port.saveLedger());
-    if (resuming) this.port.recoveryReady?.(coordinatorId, this.recover(coordinatorId));
+    if (resuming || offerOnResume) this.port.recoveryReady?.(coordinatorId, this.recover(coordinatorId));
     if (cause !== 'explicit-resume' && cause !== 'coordinator-stopped') {
+      this.enforcementHeld.delete(coordinatorId);
       for (const item of items) this.archiveDecided(coordinatorId, item.ref.handle);
     }
   }
   /** v0.9.99: Stop has stopped or suspended this coordinator until the person resumes it. */
-  isHeld(coordinatorId: string): boolean { return this.held.has(coordinatorId); }
+  isHeld(coordinatorId: string): boolean { return this.held.has(coordinatorId) || this.enforcementHeld.has(coordinatorId); }
   async drain(): Promise<void> { await this.recovery; await this.tail; }
   /** v0.9.99: the owner is going away. Clears every recovery-pending deadline; a late one never warns. */
   close(): void {
@@ -457,4 +584,15 @@ export function resultDeliveryMarkerMatches(message: Message, identity: ResultCo
     && marker?.coordinatorId === identity.coordinatorId && marker.ref?.handle === identity.ref.handle
     && marker.ref.revision === identity.ref.revision && marker.attemptId === identity.attemptId
     && marker.settledEventId === identity.settledEventId && message.payload.metadata?.sourceDigest === digest;
+}
+
+export function recoveredResultDelivery(messages: readonly Message[], identity: ResultCompletionIdentity, digest: string): DeliveryReceipt | undefined {
+  for (const message of messages) {
+    const via = message.payload.metadata?.via;
+    if ((via === 'auto-wake' || via === 'collect-ready' || via === 'blocking-tool')
+      && Number.isFinite(Date.parse(message.timestamp)) && resultDeliveryMarkerMatches(message, identity, digest)) {
+      return { via, observedAt: message.timestamp };
+    }
+  }
+  return undefined;
 }

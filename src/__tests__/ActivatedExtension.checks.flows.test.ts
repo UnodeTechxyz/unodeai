@@ -154,13 +154,19 @@ it('opens with restored agents and labels stale reference prices without a start
   expect(team).toContain('<summary>Status key</summary>');
   // Wait for activation's debounced Spend refresh, including the 60 ms delay at its timer edge.
   await pumpWhile(() => startupSpendRefreshes === 0, screen.pump, { deadlineMs: 5_000 });
+  const staleOffset = Date.parse('2027-02-01T00:00:00Z') - realNow();
+  vi.mocked(Date.now).mockImplementation(() => realNow() + staleOffset);
+  for (const listener of configurationListeners) {
+    listener({ affectsConfiguration: section => section === 'unode.spend' });
+  }
   expect(host.infos.filter(text => /reference prices UnodeAi shows were captured.*are now stale/.test(text))).toEqual([]);
   expect(context.globalState.get('unode.spend.staleReferenceRemindedAt')).toBeUndefined();
-  expect(pickerReference).toHaveBeenCalledWith(expect.any(Object), 'Unode reference 2026-09-27, stale');
+  expect(pickerReference).toHaveBeenCalledWith(expect.any(Object), 'Unode reference 2026-12-22, stale');
   await host.commands.get('unode.openSettings')!('spend');
   const spend = panels.findLast(panel => panel.viewType === 'unodeSettings');
   await vi.waitFor(() => {
-    expect(spend?.webview.html).toMatch(/Unode reference: .*captured 2026-09-27.*<strong>stale<\/strong>/);
+    expect(spend?.webview.html).toContain('Unode reference: 112 models, captured 2026-12-22* — <strong>stale</strong>');
+    expect(spend?.webview.html).toContain('Roam reference: 23 models, captured 2026-12-22 — <strong>stale</strong>');
   }, { timeout: 5_000 });
 
   const quickPick = host.overrides['vscode.window.showQuickPick'];

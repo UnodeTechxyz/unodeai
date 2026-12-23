@@ -3,7 +3,8 @@ import { readFile } from 'node:fs/promises';
 import { WorkspaceTools } from '../WorkspaceTools';
 import { ContentAssetStore } from '../../content/ContentAssetStore';
 import { lookup } from 'dns/promises';
-import { webFetch, VIDEO_UNSUPPORTED_ERROR, WEB_FETCH_MAX_BODY_BYTES, WEB_FETCH_SILENT_CONNECTION_ERROR, WEB_FETCH_STOPPED_ERROR, numericV4ToDotted } from '../webFetch.js';
+import { codexCurlSite } from '../codexSiteRead';
+import { webFetch, webFetchOutcome, VIDEO_UNSUPPORTED_ERROR, WEB_FETCH_MAX_BODY_BYTES, WEB_FETCH_SILENT_CONNECTION_ERROR, WEB_FETCH_STOPPED_ERROR, numericV4ToDotted } from '../webFetch.js';
 
 // Mock DNS so tests never hit the network; default resolves public so example.com is allowed.
 vi.mock('dns/promises', () => ({ lookup: vi.fn() }));
@@ -533,4 +534,39 @@ describe('webFetch', () => {
       expect(result).toBe('Error: Too many redirects');
     });
   });
+});
+
+it('a scoped Codex GET stops at the first redirect', async () => {
+  const transport = vi.fn().mockResolvedValueOnce(mockResponse('', 'text/plain', 302, { location: 'https://example.com/another' }))
+    .mockResolvedValueOnce(mockResponse('second request', 'text/plain'));
+  globalThis.fetch = transport;
+  const result = await webFetchOutcome('https://example.com/page', {
+    scopedGet: { origin: 'https://example.com', current: () => true }, scopedTransport: transport,
+  });
+  expect(result.output).toContain('redirected');
+  expect(transport).toHaveBeenCalledTimes(1);
+  expect(transport).toHaveBeenCalledWith(new URL('https://example.com/page'), '93.184.216.34', expect.any(AbortSignal));
+});
+
+it('a scoped Codex GET rechecks origin and lease before connecting', async () => {
+  const scopedTransport = vi.fn().mockResolvedValue(mockResponse('unexpected', 'text/plain'));
+  globalThis.fetch = scopedTransport;
+  const scope = { origin: 'https://example.com', current: () => true };
+  expect((await webFetchOutcome('https://another.example/page', { scopedGet: scope, scopedTransport })).status).not.toBe('success');
+  expect((await webFetchOutcome('https://example.com/page?secret=x', { scopedGet: scope, scopedTransport })).status).not.toBe('success');
+  let active = true;
+  expect((await webFetchOutcome('https://example.com/page', {
+    scopedGet: { ...scope, current: () => active }, scopedTransport,
+    resolve: async () => { active = false; return ['93.184.216.34']; },
+  })).status).not.toBe('success');
+  expect(scopedTransport).not.toHaveBeenCalled();
+});
+
+it('offers site consent only for an exact anonymous curl GET', () => {
+  expect(codexCurlSite('curl https://example.com/pricing', [], false)?.origin).toBe('https://example.com');
+  for (const command of [
+    'curl -X POST https://example.com/pricing', 'curl -L https://example.com/pricing',
+    'curl https://example.com/pricing?account=1', 'curl https://user@example.com/pricing',
+    'curl https://example.com/pricing; curl https://other.example/pricing', 'curl https://127.0.0.1/page',
+  ]) expect(codexCurlSite(command, [], false)).toBeUndefined();
 });

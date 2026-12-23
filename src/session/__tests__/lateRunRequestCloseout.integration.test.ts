@@ -5,6 +5,8 @@ import { SessionManager } from '../SessionManager';
 import { reviseForLimits, reviseForRunNow, type RequestCloseoutRunSource } from '../RequestCloseoutAccumulator';
 import { MessageBus } from '../../bus/MessageBus';
 import type { AgentBackend, BackendEvent, BackendEventHandler } from '../../backend/AgentBackend';
+import { ClaudeHeadlessBackend } from '../../backend/ClaudeHeadlessBackend';
+import { compileTaskContract } from '../../backend/TaskContract';
 import { arbitrateAccountabilityAnchors, jobOutcomeAccountabilityAnchor, requestSummaryAnchor } from '../../observability/AccountabilityAnchor';
 import { jobOutcomeAnchor } from '../../observability/JobOutcomeAnchor';
 import {
@@ -12,7 +14,7 @@ import {
   requestSummaryState,
   type RequestCloseoutRecordV1, type RequestLimitsObservation,
 } from '../../observability/RequestCloseout';
-import { renderJobOutcomeMarkdown, type JobOutcomeViewV1 } from '../../observability/JobOutcome';
+import { jobOutcomeView, projectJobOutcome, renderJobOutcomeMarkdown, type JobOutcomeViewV1 } from '../../observability/JobOutcome';
 import { renderRunEvidencePack } from '../../observability/RunEvidencePack';
 import { RequestCloseoutStore } from '../../observability/RequestCloseoutStore';
 import { RunLedger } from '../../observability/RunLedger';
@@ -153,6 +155,69 @@ describe('a request closeout written before its run was recorded, session, ledge
   };
   const rows = (record: RequestCloseoutRecordV1, title: string) =>
     projectRequestSummary(record, { usage: noUsage }).sections.find((section) => section.title === title)!.rows;
+
+  it.each([
+    { read: true, text: '3 agents worked on this', tone: 'info', people: 'pm (worked) · generalist (reviewed) · reviewer (reviewed)' },
+    { read: false, text: '2 agents worked on this', tone: 'purple', people: 'generalist (reviewed) · reviewer (reviewed)' },
+  ])('projects smoke R3 participation from joined Claude host results (read=$read)', async ({ read, text, tone, people }) => {
+    const request = ask('pm', 'Reconcile delivery.txt and delegate two reviews.');
+    const cli = new ClaudeHeadlessBackend({ ...makeConfig('pm', 'pm'), workingDirectory: process.cwd() });
+    cli.onEvent(event => backends.get('pm')!.emit(event));
+    // Replay the fixture's joined bridge and stream-json facts in process. The installed PM read before
+    // the first dispatch, and its stored turn receipt uses the opening turn ID as the run correlation.
+    cli['turnOpen'] = true;
+    const { files, team } = cli['bridgeIds'];
+    async function tool(endpoint: string, name: string, status: 'success' | 'failed', joined = true, isReplay = false) {
+      const id = 'toolu_' + name;
+      await cli['handleEvent']({ type: 'assistant', message: { content: [
+        { type: 'tool_use', id, name: `mcp__${endpoint}__${name}`, input: { path: 'delivery.txt' } },
+      ] } });
+      const block = { type: 'tool_result', tool_use_id: id, content: 'R2 synthetic delivery 104: 41, 43, 84.', is_error: status === 'failed' };
+      if (joined) {
+        cli['noteBridgeOutcome']({ name, toolUseId: id, fact: status === 'success'
+          ? { status, observedBy: 'host' }
+          : { status, observedBy: 'host', failureKind: 'read_unavailable' } }, endpoint);
+        cli['gateResultDispositions'].set(block, status === 'success' ? { kind: 'joined' } : { kind: 'read-unavailable' });
+      }
+      await cli['handleEvent']({ type: 'user', isReplay, message: { content: [block] } });
+    }
+    if (read) await tool(files, 'read_file', 'success');
+    await tool(files, 'search_files', 'failed');
+    // Provider success, another MCP endpoint, and a replayed bridge result carry no work for this turn.
+    await tool(files, 'list_dir', 'success', false);
+    await tool('external', 'read_workbook', 'success');
+    await tool(files, 'inspect_office', 'success', true, true);
+    await tool(team, 'dispatch_task', 'success');
+    const contract = compileTaskContract({
+      version: 1, objective: 'Verify the assigned invoice line.', effects: { read_files: [], expected_file_effect: 'none' },
+      inputs: [{
+        input_id: 'delivery', kind: 'workspacePath', path: 'delivery.txt', purpose: 'Source quantities',
+        required: true, freshness: 'current', provenance: { kind: 'workspace', source_refs: [] },
+      }],
+      review: { input_id: 'delivery' },
+      required_capabilities: { version: 1, capabilities: ['read'] }, execution_strategy: 'delegate-required',
+    }, 'pm').contract!;
+    for (const agentId of ['generalist', 'reviewer']) {
+      const handle = 'review-' + agentId;
+      ledger.recordDelegationDispatched({ started: true, coordinatorId: 'pm', handle, agentId, requestedAgent: agentId,
+        instruction: contract.objective, contract, originCorrelationId: request.id, originTurnId: request.id });
+      ledger.recordDelegationEvidence({ handle, agentId, outcome: 'no-applicable-sensor', evidence: {
+        outcome: 'no-applicable-sensor', completionState: 'complete', changedFiles: [], hadToolActions: true,
+        verification: { ran: false, passed: false }, unrecordedWrites: false,
+      } });
+    }
+    reply('pm', 'Reconciled against delivery.txt.');
+    const [run] = new RunLedger(ledger.snapshot()).snapshot();
+    expect(run.correlationIds).toContain(request.id);
+    const [turn] = run.turns;
+    expect(turn).toMatchObject({ state: 'recorded', agentId: 'pm', runId: run.id, turnId: request.id, correlationId: request.id });
+    const view = jobOutcomeView(projectJobOutcome(run.id, run, noUsage));
+    expect(view.headline, 'R3 participation outcome').toContainEqual({
+      text, tone, title: people + '\nThis counts who took part. It is not a check.',
+    });
+    if (read) expect(turn).toHaveProperty('work.categories', ['read']);
+    else expect(turn).not.toHaveProperty('work');
+  });
 
   it('carries agent-scope cancel_task through the real session receipt to the current request closeout', async () => {
     const request = ask('pm', 'review this');

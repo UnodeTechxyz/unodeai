@@ -6,7 +6,11 @@ import { randomUUID } from 'node:crypto';
 import type { WordView } from './word/WordRevisionViews';
 
 /** Paragraph records keep every revision view; a page carries only the requested one, in the text field. */
-export function projectOfficeRecord(item: OfficeRecord, view: WordView): OfficeRecord {
+export function projectOfficeRecord(item: OfficeRecord, view: WordView, wordText = false): OfficeRecord {
+  if (item.kind === 'paragraph' && wordText && view === 'markup' && item.record.word_text_markup) {
+    const { word_text_markup, ...rest } = item.record;
+    return { ...item, record: { ...rest, ...word_text_markup as { text: string; revisions: unknown[] }, view } };
+  }
   if (item.kind !== 'paragraph' || !item.record.views || typeof item.record.views !== 'object') return item;
   const { views, ...rest } = item.record as Record<string, unknown> & { views: Record<string, unknown> };
   return { ...item, record: { ...rest, text: view === 'current' ? rest.text : views[view], view,

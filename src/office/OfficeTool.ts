@@ -1,10 +1,14 @@
+import type { WordView } from './word/WordRevisionViews';
+
+export interface OfficeInspectionSelection { format?: 'structure' | 'text'; view?: WordView; storyRef?: string }
+
 export const INSPECT_OFFICE_TOOL = 'inspect_office';
 export const INSPECT_OFFICE_SPEC = { type: 'function' as const, returnsExternalContent: true as const, function: {
   name: INSPECT_OFFICE_TOOL,
   description: 'Passively inspect an authorized DOCX/PPTX or OOXML template without editing it, launching Office, running macros or fetching external links. '
     + 'Returns byte-bound snapshot selectors, actual presentation slide order, explicit text runs, shapes and package relationship metadata. '
     + 'The returned snapshot_ref is the exact opaque value for render_office and edit_office. Call inspect_office with path or source_ref; do not pass snapshot_ref to inspect_office. Never construct a reference from a SHA-256 or a workbook reference. '
-    + 'Read next_cursor until null. Large records use JSON-UTF8 fragments; assemble them before interpretation. '
+    + 'For Word clauses, use format text. It pages the body and then stored headers and footers. Read next_cursor until null, keeping the original selection. Large text paragraphs continue at UTF-8 text offsets. Structure pages use JSON-UTF8 fragments. Delivery records describe what the host handed over. '
     + 'A PPT chart object reports chart_kind (plot type, or combo) and its stored title with title_source: rich, reference (cached cell text), automatic, deleted or absent. '
     + 'Tables expose stored row/cell ordinals, raw merge properties and nested-table references, not resolved native grid positions. Object text remains flat; use cell records to distinguish table cells. '
     + 'Word main-body bookmark records (B#) report stored marker-span text, pairing, names and original paragraph_refs; column bookmark semantics are not resolved. Content-control records (C#) report stored text, paragraph_refs, alias/tag/control ID/type/lock, showing-placeholder state and stored dataBinding metadata when present. Bindings are not evaluated or refreshed, and no XML XPath is executed. B#/C# support edit_office replace_text; ordinary C# supports set_control_text including empty controls and clearing the placeholder flag; simple paired same-container B# supports set_bookmark_text including empty spans. Bound data/native form state is not updated; unpaired/column bookmark targets are unsupported. paragraph_refs identify containing paragraphs; paragraph edits are not constrained to the region. Declared header/footer parts expose the same stored paragraph/table/cell/bookmark/control/picture records with part-prefixed selectors P#-D#, P#-T#-R#-C#, P#-B#, P#-C# and P#-I#. Main summary counts remain main-body counts; header_footer_parts is separate. These selectors support the same typed edits in their own part. A shared part changes for every section referencing it; section inheritance, first/even-page choice, native fields and collaboration state are not resolved. '
@@ -13,6 +17,8 @@ export const INSPECT_OFFICE_SPEC = { type: 'function' as const, returnsExternalC
     path: { type: 'string', description: 'Current authorized Office file path. Use the same path for continuation.' },
     source_ref: { type: 'string', description: 'Original-byte user attachment id in this agent’s current scope. Supply exactly one of path/source_ref and keep it for continuation.' },
     cursor: { type: 'string', description: 'Opaque next_cursor from this agent’s current request; omit to start a new byte-bound snapshot.' },
+    format: { type: 'string', enum: ['structure', 'text'], description: 'Use text for Word paragraphs with minimal metadata. Structure is the default and supplies the full inventory. PPTX uses the structure path.' },
+    story_ref: { type: 'string', description: 'Optional Word text selection. Use body or a returned header/footer story ref to read only that story. Omit to walk all supported stories in sequence.' },
     view: { type: 'string', enum: ['current', 'original', 'markup'], description: 'Word only: text view of paragraph records. Default current (all revisions accepted). A continuation keeps its first view.' },
   } },
 } };

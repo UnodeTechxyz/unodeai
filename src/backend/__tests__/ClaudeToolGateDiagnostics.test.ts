@@ -52,8 +52,8 @@ it('logs a failed host decision by its error class only, and still fails the hoo
   (backend as unknown as { handlePreToolUse: () => Promise<never> }).handlePreToolUse = async () => { throw new TypeError('SECRET-MARKER C:\\private\\path'); };
   const route = gate.jsonEndpoints.find(endpoint => endpoint.path === '/gate')!;
   const written: string[] = [];
-  const response = { writableEnded: false, destroyed: false, writeHead() { return this; }, flushHeaders() { /* none */ },
-    write(chunk: string) { written.push(chunk); return true; }, end() { this.writableEnded = true; } };
+  const response = Object.assign(new EventEmitter(), { writableEnded: false, destroyed: false, writeHead() { return this; }, flushHeaders() { /* none */ },
+    write(chunk: string) { written.push(chunk); return true; }, end() { this.writableEnded = true; } });
   await expect(route.streamHandler!({ tool_name: 'Write', tool_input: { file_path: 'x' } }, response as never)).rejects.toThrow(TypeError);
   expect(written[0]).toBe('{"type":"ack"}\n');
   const logged = events.filter(event => event.kind === 'log').map(event => event.line ?? '');
@@ -75,7 +75,7 @@ it('logs how long the host was too busy to send heartbeats while it decided, and
   backend.onEvent(event => events.push(event as { kind: string; line?: string }));
   await backend.start({} as NodeJS.ProcessEnv, { pin: 'take' });
   const route = gate.jsonEndpoints.find(endpoint => endpoint.path === '/gate')!;
-  const response = () => ({ writableEnded: false, destroyed: false, writeHead() { return this; }, flushHeaders() { /* none */ },
+  const response = () => Object.assign(new EventEmitter(), { writableEnded: false, destroyed: false, writeHead() { return this; }, flushHeaders() { /* none */ },
     write() { return true; }, end() { this.writableEnded = true; } });
   const busyLines = () => events.filter(event => event.kind === 'log' && /was busy for/.test(event.line ?? ''));
   // Blocks the event loop for 2.6 s, as a synchronous step in a decision would.

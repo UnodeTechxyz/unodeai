@@ -169,6 +169,7 @@ import { RootScopedWorkspaceState } from '../state/RootScopedWorkspaceState';
 import { AgentConfigBuilder } from '../roles/RoleConfig';
 import { bootWebviewScript, type WebviewBootResult } from '../views/__tests__/support/webviewBoot';
 import { TeamTools, PUBLICATION_STEER_PENDING_ERROR } from '../backend/TeamTools';
+import { ResultDeliveryHost } from '../host/orchestration/ResultDeliveryHost';
 import { STEER_QUEUED_NOTICE } from '../session/SessionManager';
 import { unreadSteerNotice } from '../backend/AgentBackend';
 import { OFFER_ENDED_NOTICE, continueMessageText } from '../host/unrequestedTurnOffer';
@@ -347,7 +348,7 @@ fs.cpSync(path.join(process.cwd(), 'skills'), path.join(extensionRoot, 'skills')
 const context = {
   subscriptions: [] as { dispose(): void }[], globalState: memento(), workspaceState: memento(),
   extensionUri: { fsPath: extensionRoot }, extensionPath: process.cwd(), globalStorageUri: { fsPath: path.join(base, '.global') },
-  storageUri: { fsPath: path.join(base, '.storage') }, logUri: { fsPath: path.join(base, '.log') }, extensionMode: 3, extension: { packageJSON: {} },
+  storageUri: { fsPath: path.join(base, '.storage'), scheme: 'file' }, logUri: { fsPath: path.join(base, '.log') }, extensionMode: 3, extension: { packageJSON: {} },
   secrets: { get: async () => undefined, store: async () => {}, delete: async () => {}, onDidChange: () => ({ dispose() {} }) },
   asAbsolutePath: (value: string) => value, environmentVariableCollection: { replace() {}, clear() {} },
 };
@@ -513,6 +514,9 @@ beforeAll(async () => {
     claudeAgent('senior-dev', 'trust-teammate', 'Claude teammate'),
     claudeAgent('senior-dev', 'docx-worker', 'Document worker'),
     claudeAgent('senior-dev', 'docx-older', 'Existing document worker'),
+    claudeAgent('senior-dev', 'read-gap-worker', 'Read gap worker'),
+    claudeAgent('senior-dev', 'held-worker', 'Independent fixture worker'),
+    claudeAgent('senior-dev', 'joined-worker', 'Correlated fixture worker'),
   ]);
   const extension = await import('../extension');
   await extension.activate(context as never);
@@ -896,6 +900,7 @@ it.each([
 
     const file = path.join(workspace, `${id}.txt`);
     const instruction = `Write ${path.basename(file)} in the trusted workspace.`;
+    let delegatedWrite: { pm: Cli; handle: string } | undefined;
     if (sender === 'PM assignment') {
       await screen.select('pm');
       const count = cliOf('pm') ? userPackets(cliOf('pm')!).length : 0;
@@ -913,6 +918,9 @@ it.each([
         },
       });
       expect(dispatched.isError, dispatched.text).toBe(false);
+      const handle = dispatched.text.match(/Handle: ([^\s.]+)/)?.[1];
+      expect(handle, dispatched.text).toBeDefined();
+      delegatedWrite = { pm, handle: handle! };
       cliResult(pm, 'The write is delegated.', 0);
     } else {
       await screen.send(instruction);
@@ -935,6 +943,16 @@ it.each([
     expect(userPackets(trusted)).toHaveLength(1);
     cliResult(trusted, 'Trusted Claude reply.', 0);
     await until(() => replies(id).includes('Trusted Claude reply.'), 'the trusted Claude reply arrives');
+    if (delegatedWrite) {
+      const { pm, handle } = delegatedWrite;
+      const resultWake = () => userPackets(pm).find(packet => textOf(packet.message?.content).includes('Trusted Claude reply.'));
+      await until(() => !!resultWake(), 'the PM receives the trusted write result');
+      acknowledge(pm, resultWake()!);
+      const disposition = await bridgeTool(pm, 'unode_team_bridge', 'record_task_disposition', { handle, disposition: 'accepted' });
+      expect(disposition.isError, disposition.text).toBe(false);
+      cliResult(pm, 'The trusted write is accepted.', 0);
+      await until(() => replies('pm').includes('The trusted write is accepted.'), 'the PM finishes the trusted write result turn');
+    }
   } finally {
     host.overrides[trustKey] = true;
   }
@@ -1127,3 +1145,150 @@ it.each([false, true])('D2 joins Word reads on a Claude worker (existing convers
   cliResult(pm, `Comparison received from ${workerId}.`, 0);
   await until(() => replies('pm').some(text => text.startsWith(`Comparison received from ${workerId}.`)), 'the coordinator finishes its result turn', 10_000);
 });
+
+it('keeps the PM and running and queued work live after two hosted read gaps', async () => {
+  await screen.select('pm');
+  const marker = 'Check the team while two fixture tasks are waiting.';
+  await screen.send(marker);
+  const pmTurn = () => cliOf('pm') && userPackets(cliOf('pm')!).find(packet => textOf(packet.message?.content).includes(marker));
+  await until(() => !!pmTurn(), 'the PM receives the read-gap request');
+  const pm = cliOf('pm')!;
+  acknowledge(pm, pmTurn()!);
+  const workerId = 'read-gap-worker';
+  const launchTask = (instruction: string) => bridgeTool(pm, 'unode_team_bridge', 'dispatch_task', {
+    agent: workerId, instruction, contract: {
+      version: 2, objective: instruction, expected_deliverable: 'A short factual reply.',
+      effects: { read_files: [], expected_file_effect: 'none' }, inputs: [], outputs: [],
+      constraints: [], dependencies: [], required_capabilities: { version: 1, capabilities: ['read'] },
+      execution_strategy: 'delegate-required',
+    },
+  });
+  const running = await launchTask('Report the morning figure.');
+  expect(running.isError, running.text).toBe(false);
+  await until(() => !!cliOf(workerId) && userPackets(cliOf(workerId)!).length === 1, 'the first worker is running');
+  const worker = cliOf(workerId)!;
+  const queued = await launchTask('Report the afternoon figure.');
+  expect(queued.isError, queued.text).toBe(false);
+  const before = await bridgeTool(pm, 'unode_team_bridge', 'inspect_task_status', {});
+  expect(before.text).toMatch(/state: queued/);
+  const serverId = Object.keys(fixtureMcpConfig(pm).mcpServers).find(id => id.startsWith('unode_team_bridge'))!;
+  const name = `mcp__${serverId}__list_agents`;
+  const cardCount = () => ((chatProvider as any).toolActivities.get('pm') ?? []).filter((card: any) =>
+    card.outcome?.failureKind === 'read_unavailable').length;
+  const originalCount = cardCount();
+  for (let index = 0; index < 2; index++) {
+    const id = `toolu_read_gap_${index}`;
+    send(pm, { type: 'assistant', parent_tool_use_id: null, message: { content: [
+      { type: 'tool_use', id, name, input: {}, caller: { type: 'direct' } },
+    ] } });
+    const read = await callBridge(pm, 'unode_team_bridge', 'list_agents', {}, id);
+    expect(read.isError).toBe(false);
+    send(pm, { type: 'user', parent_tool_use_id: null, message: { content: [
+      { type: 'tool_result', tool_use_id: id, content: [{ type: 'text', text: read.text }] },
+    ] } });
+  }
+  await until(() => cardCount() === originalCount + 2, 'both gaps appear as local read failures');
+  const after = await bridgeTool(pm, 'unode_team_bridge', 'inspect_task_status', {});
+  expect(after.text).toMatch(/state: queued/);
+  expect(pm.closed).toBe(false);
+  expect(worker.closed).toBe(false);
+  expect(userPackets(worker)).toHaveLength(1);
+  cliResult(pm, 'The team is still working.', 0);
+  await until(() => replies('pm').includes('The team is still working.'), 'the original PM turn ends normally');
+  cliResult(worker, 'The morning figure is 4.', 0);
+  await until(() => userPackets(worker).length === 2, 'the queued work starts after the running task ends');
+  cliResult(worker, 'The afternoon figure is 5.', 0);
+}, 45_000);
+
+it('an enforcement Stop preserves independent running and queued work through one directed rebind', async () => {
+  await host.commands.get('unode.stopAllAgents')!();
+  await until(() => clis.every(cli => cli.closed), 'earlier fixture processes close', 10_000);
+  const binds = vi.spyOn(TeamTools.prototype, 'bindCoordinatorLaunch');
+  const retained = vi.spyOn(ResultDeliveryHost.prototype, 'retain');
+  try {
+    await screen.select('pm');
+    await screen.send('Check three independent fixture assignments.');
+    await until(() => !!cliOf('pm'), 'the PM receives its request', 10_000);
+    const pm = cliOf('pm')!;
+    cliInit(pm);
+    acknowledge(pm, userPackets(pm)[0]);
+    const args = (agent: string, instruction: string) => ({
+      agent, instruction, contract: {
+        version: 2, objective: instruction, expected_deliverable: 'A short factual reply.',
+        effects: { read_files: [], expected_file_effect: 'none' }, inputs: [], outputs: [],
+        constraints: [], dependencies: [], required_capabilities: { version: 1, capabilities: ['read'] },
+        execution_strategy: 'delegate-required',
+      },
+    });
+    const first = await bridgeTool(pm, 'unode_team_bridge', 'dispatch_task', args('held-worker', 'Take the first measurement.'));
+    expect(first.isError, first.text).toBe(false);
+    const firstHandle = /Handle: ([0-9a-f-]+)/i.exec(first.text)![1];
+    await until(() => !!cliOf('held-worker'), 'the independent worker starts', 10_000);
+    const worker = cliOf('held-worker')!;
+    const queued = await bridgeTool(pm, 'unode_team_bridge', 'dispatch_task', args('held-worker', 'Take the next measurement.'));
+    expect(queued.isError, queued.text).toBe(false);
+    const queueHandle = /Handle: ([0-9a-f-]+)/i.exec(queued.text)![1];
+    expect((await bridgeTool(pm, 'unode_team_bridge', 'inspect_task_status', { handles: [queueHandle] })).text).toMatch(/state: queued/);
+
+    const id = 'toolu_b36_correlated';
+    const serverId = Object.keys(fixtureMcpConfig(pm).mcpServers).find(key => key.startsWith('unode_team_bridge'))!;
+    const name = `mcp__${serverId}__dispatch_task`;
+    const offending = args('joined-worker', 'Take the third measurement.');
+    send(pm, { type: 'assistant', parent_tool_use_id: null, message: { content: [
+      { type: 'tool_use', id, name, input: offending, caller: { type: 'direct' } },
+    ] } });
+    await beforeTool(pm, id, name, offending, 10_000);
+    const crossed = await callBridge(pm, 'unode_team_bridge', 'dispatch_task', offending, id, 10_000);
+    expect(crossed.isError, crossed.text).toBe(false);
+    await until(() => !!cliOf('joined-worker'), 'the offending worker is admitted', 10_000);
+    const excluded = cliOf('joined-worker')!;
+    // Same current tool-use ID and host admission, but a malformed terminal packet.
+    send(pm, { type: 'user', parent_tool_use_id: null, message: { content: [
+      { type: 'tool_result', tool_use_id: id, is_error: 'broken', content: crossed.text },
+    ] } });
+    await until(() => pm.closed && excluded.closed, 'only the PM and correlated worker stop', 10_000);
+    expect(worker.closed).toBe(false);
+    expect(notices('pm').join('\n')).toContain('Teammates can finish work already assigned.');
+
+    cliResult(worker, 'Independent measurement was 24.', 0);
+    await until(() => userPackets(worker).length === 2, 'the accepted queue progresses without the PM', 10_000);
+    cliResult(worker, 'Queued measurement was 36.', 0);
+    await until(() => [firstHandle, queueHandle].every(handle => retained.mock.calls.some(([owner, row]) =>
+      owner === 'pm' && row.handle === handle)), 'both independent bodies enter host custody', 10_000);
+    expect(cliOf('pm')).toBeUndefined();
+    expect(binds.mock.calls).toHaveLength(1);
+
+    await screen.send('Review both saved measurements.');
+    await until(() => !!cliOf('pm'), 'directed Send starts a replacement PM', 10_000);
+    const replacement = cliOf('pm')!;
+    expect(replacement).not.toBe(pm);
+    expect(replacement.argv).toEqual(expect.arrayContaining(['--resume', pm.sessionId]));
+    cliInit(replacement);
+    acknowledge(replacement, userPackets(replacement)[0]);
+    expect(binds.mock.calls).toHaveLength(2);
+    expect(binds.mock.contexts[1]).toBe(binds.mock.contexts[0]);
+    cliResult(replacement, 'I will review the saved measurements.', 0);
+    const measurementsIn = (packet: Packet) => textOf(packet.message?.content)
+      .match(/Independent measurement was 24\.|Queued measurement was 36\./g) ?? [];
+    const offered = () => userPackets(replacement).slice(1);
+    const measurements: string[] = [];
+    let completedWakes = 0;
+    // Finish each automatic turn before waiting for the next result, including review reminders.
+    do {
+      await until(() => offered().length > completedWakes, 'the replacement receives a saved-result wake', 10_000);
+      const wake = offered()[completedWakes++];
+      measurements.push(...measurementsIn(wake));
+      acknowledge(replacement, wake);
+      const reply = `I reviewed saved measurements in wake ${completedWakes}.`;
+      cliResult(replacement, reply, 0);
+      await until(() => replies('pm').some(text => text.startsWith(reply)), 'the replacement finishes the wake turn', 10_000);
+    } while (measurements.length < 2 || offered().length > completedWakes);
+    expect(measurements.sort()).toEqual(['Independent measurement was 24.', 'Queued measurement was 36.']);
+    expect(offered()).toHaveLength(completedWakes);
+    expect(userPackets(worker)).toHaveLength(2);
+  } finally {
+    binds.mockRestore();
+    retained.mockRestore();
+    await host.commands.get('unode.stopAllAgents')!();
+  }
+}, 45_000);

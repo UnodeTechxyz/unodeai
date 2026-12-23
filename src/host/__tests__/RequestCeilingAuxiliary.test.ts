@@ -124,6 +124,29 @@ describe('RequestCeilingGate.tryReserveAuxiliary', () => {
     expect(second).toEqual({ ok: false, reason: 'limit-reached' });
   });
 
+  it('reserves the bounded review token estimate until settlement and skips an unbounded CLI under a token limit', () => {
+    const h = harness({ tokens: 100 });
+    h.gate.begin('root');
+    const pin = h.gate.pinAuxiliaryParent('root');
+    try {
+      expect(h.gate.tryReserveAuxiliary(pin, 'cli-review', Infinity)).toEqual({ ok: false, reason: 'limit-reached' });
+      const first = h.gate.tryReserveAuxiliary(pin, 'first-review', 60);
+      if (!first.ok) throw new Error('expected the first reviewer to fit');
+      h.meter.beginUsageUnit({ usageUnitId: 'first-review', requestId: 'root', agentId: first.reservation.meterAgentId }, 'request');
+      expect(first.reservation.confirmBeforeSend()).toBe(true);
+      h.meter.noteModelRequest('first-review');
+      expect(h.gate.tryReserveAuxiliary(pin, 'second-review', 41)).toEqual({ ok: false, reason: 'limit-reached' });
+      h.meter.settleUsageUnit('first-review', { inputTokens: 25, outputTokens: 5 });
+      first.reservation.end();
+      const second = h.gate.tryReserveAuxiliary(pin, 'second-review', 70);
+      if (!second.ok) throw new Error('expected the remaining tokens to be available');
+      second.reservation.release();
+      expect(h.decisionsAsked()).toBe(0);
+    } finally {
+      pin.release();
+    }
+  });
+
   it('adds no limit to a request that has none, and still gives a separate unit key', () => {
     const h = harness({});
     h.gate.begin('r1');

@@ -358,7 +358,7 @@ export class RequestCeilingGate {
   }
 
   /** Reserve one auxiliary provider request under the parent `pin` (see above). Atomic; never asks the person. */
-  tryReserveAuxiliary(pin: AuxiliaryParentPin, usageUnitId: string): AuxiliaryReservationResult {
+  tryReserveAuxiliary(pin: AuxiliaryParentPin, usageUnitId: string, tokenEstimate?: number): AuxiliaryReservationResult {
     if (this.disposed) return { ok: false, reason: 'disposed' };
     const { requestId } = pin;
     const meterAgentId = `aux:${usageUnitId}`;
@@ -379,11 +379,12 @@ export class RequestCeilingGate {
         },
       };
     }
-    const refusal = this.auxiliaryRefusal(tracked, 0);
+    const refusal = this.auxiliaryRefusal(tracked, 0, tokenEstimate);
     if (refusal) return { ok: false, reason: refusal };
     // Atomic with the check above: reserved in the same synchronous step, so a caller asking next sees it.
     this.reserve(tracked, meterAgentId);
     tracked.auxiliary.add(usageUnitId);
+    if (tokenEstimate !== undefined) this.auxiliaryTokenReservations.set(meterAgentId, { tracked, tokens: tokenEstimate });
     let reserved = true;
     let ended = false;
     const giveBack = (): void => {
@@ -396,6 +397,7 @@ export class RequestCeilingGate {
       if (ended) return;
       ended = true;
       tracked.auxiliary.delete(usageUnitId);
+      this.auxiliaryTokenReservations.delete(meterAgentId);
     };
     return {
       ok: true,
@@ -407,7 +409,7 @@ export class RequestCeilingGate {
           if (!reserved || ended) return false;
           // Checked against the shared meter as it is now, not the snapshot of the reservation. This request's own
           // reservation is already in the provider-request total, so it is set aside for the check.
-          const refused = this.disposed ? 'disposed' : this.auxiliaryRefusal(tracked, 1);
+          const refused = this.disposed ? 'disposed' : this.auxiliaryRefusal(tracked, 1, tokenEstimate, meterAgentId);
           if (refused) {
             end();
             return false;
@@ -426,7 +428,9 @@ export class RequestCeilingGate {
    * Why an auxiliary request may not use the tranche now, or undefined when it may. `ownReserved` is the number of
    * provider requests this auxiliary request has already reserved, set aside from the provider-request total.
    */
-  private auxiliaryRefusal(tracked: TrackedRequest, ownReserved: number): AuxiliaryRefusal | undefined {
+  private readonly auxiliaryTokenReservations = new Map<string, { tracked: TrackedRequest; tokens: number }>();
+
+  private auxiliaryRefusal(tracked: TrackedRequest, ownReserved: number, tokenEstimate?: number, ownTokenReservation?: string): AuxiliaryRefusal | undefined {
     if (tracked.state === 'stopped') return 'stopped';
     if (tracked.state === 'awaiting-decision' || tracked.decision) return 'awaiting-decision';
     // A token limit over a total with unknown parts cannot prove there is room left.
@@ -436,6 +440,11 @@ export class RequestCeilingGate {
       if (allowance === undefined) continue;
       const observed = this.observed(tracked, limit) - (limit === 'providerTurns' ? ownReserved : 0);
       if (observed >= allowance) return 'limit-reached';
+      if (limit === 'tokens' && tokenEstimate !== undefined) {
+        const reserved = [...this.auxiliaryTokenReservations].reduce((sum, [id, entry]) =>
+          id !== ownTokenReservation && entry.tracked === tracked ? sum + entry.tokens : sum, 0);
+        if (observed + reserved + tokenEstimate > allowance) return 'limit-reached';
+      }
     }
     return undefined;
   }

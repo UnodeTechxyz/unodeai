@@ -123,6 +123,15 @@ describe('the one automatic review turn for a result without a decision', () => 
   });
   afterEach(() => { manager?.dispose(); vi.useRealTimers(); });
 
+  it('uses the new host start as the report cutoff when no PM reply was saved', async () => {
+    ledger = ledgerWithDeliveredResult(new Date(AS_OF.getTime() - 5_000).toISOString());
+    await startTeam();
+    expect(manager.coordinatorLiveFacts('pm')?.repliedAt).toBe(AS_OF.toISOString());
+    expect(strip()).toEqual([expect.objectContaining({
+      kind: 'reminder-group', items: [expect.objectContaining({ detail: expect.stringContaining('has not recorded a decision on it') })],
+    })]);
+  });
+
   it('schedules it at the close, runs it once, marks it consumed at admission, and never runs it again', async () => {
     ledger = ledgerWithDeliveredResult('2026-10-27T08:00:05.000Z');
     await startTeam();
@@ -130,9 +139,9 @@ describe('the one automatic review turn for a result without a decision', () => 
     bus.send('user', 'pm', 'ask.question', { instruction: 'Where are we?', mode: 'act' });
     await finishPmTurn();
 
-    // The reply carries no status; the PM replied after it received the result, so the strip owes nothing.
+    // The reply settles the report. The compact reminder stays while the PM reviews the undecided result.
     expect((lastPmReply().payload.metadata as { pmStatus?: unknown }).pmStatus).toBeUndefined();
-    expect(strip()).toBeUndefined();
+    expect(strip()).toEqual([expect.objectContaining({ kind: 'reminder-group', prompt: expect.stringContaining('handle h-result-0001') })]);
     // The turn started at once, with the ladder and the handle, and was consumed before any model output.
     expect(reviewTurns()).toHaveLength(1);
     expect(pm().turns.at(-1)).toContain('Delegated results still have no recorded decision: dev (h-result) rev 1.');
@@ -180,7 +189,7 @@ describe('the one automatic review turn for a result without a decision', () => 
     // v0.9.102 (Codex's audit of 2ddf9c46, F1b): no automatic turn, and the PM's reply recorded no decision on the result:
     // its decision is still owed, a reminder beside Stop.
     expect(strip()).toEqual([{ kind: 'stopped', text: 'Stopped. The PM does not continue until you send a message.' },
-      expect.objectContaining({ kind: 'reminder', text: expect.stringContaining('and has not recorded a decision on it') })]);
+      expect.objectContaining({ kind: 'reminder-group', items: [expect.objectContaining({ detail: expect.stringContaining('and has not recorded a decision on it') })] })]);
   });
 
   it('starts none for a result delivered before this window opened', async () => {
@@ -191,7 +200,7 @@ describe('the one automatic review turn for a result without a decision', () => 
     expect(reviewTurns()).toHaveLength(0);
     // The PM has replied since it received the result: no report is owed to the person. v0.9.102 (Codex's audit of
     // 2ddf9c46, F1b): its decision still is, and no automatic turn will record it: a reminder with Ask the PM.
-    expect(strip()).toEqual([expect.objectContaining({ kind: 'reminder', text: expect.stringContaining('and has not recorded a decision on it') })]);
+    expect(strip()).toEqual([expect.objectContaining({ kind: 'reminder-group', items: [expect.objectContaining({ detail: expect.stringContaining('and has not recorded a decision on it') })] })]);
   });
 
   it('after a reload, runs a scheduled turn that was never admitted exactly once', async () => {
@@ -501,10 +510,33 @@ describe('v0.9.102 the PM live strip, through the real session and run ledger', 
     vi.setSystemTime(new Date(at(20)));
     await answer('The first is fine.');
     expect(pm().turns.at(-1)).toContain('Second result.');
-    expect(strip()).toEqual([{ kind: 'finished', text: 'Dev finished. The PM is reviewing it now.' }]);
+    expect(strip()).toEqual([
+      { kind: 'finished', text: 'Dev finished. The PM is reviewing it now.' },
+      expect.objectContaining({ kind: 'reminder-group', prompt: expect.stringContaining('handle h-result-0001') }),
+    ]);
+
+    // The wake and the previous reply share a timestamp. A decision in the wake still leaves the report owed.
+    vi.setSystemTime(new Date(at(25)));
+    ledger.recordDisposition({ handle: 'h-result-0002', agentId: 'dev', disposition: 'accepted',
+      recordedAt: at(25), outcome: 'tool-activity-recorded' });
+    expect(ledger.inspectTaskStatusWhere('pm', (task) => task.handle === 'h-result-0002')).toEqual([
+      expect.objectContaining({
+        delivery: { state: 'delivered', observedAt: replies.get('pm'), via: 'auto-wake' },
+        result: expect.objectContaining({ state: 'decided' }),
+      }),
+    ]);
+    expect(strip()).toEqual([
+      { kind: 'finished', text: 'Dev finished. The PM is reviewing it now.' },
+      expect.objectContaining({ kind: 'reminder-group', prompt: expect.stringContaining('handle h-result-0001') }),
+    ]);
+
     vi.setSystemTime(new Date(at(30)));
     await answer('The second is fine too.');
-    expect(strip()).toBeUndefined();
+    expect(strip()).toEqual([
+      expect.objectContaining({ kind: 'reminder-group', items: [
+        expect.objectContaining({ prompt: expect.stringContaining('handle h-result-0001') }),
+      ] }),
+    ]);
   });
 
   it('running work says when results come back; under Stop there is no promise; accepted work not yet started is counted', async () => {

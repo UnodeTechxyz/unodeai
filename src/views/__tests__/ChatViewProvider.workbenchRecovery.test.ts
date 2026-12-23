@@ -1097,6 +1097,7 @@ function loadRosterGate(state: Record<string, unknown>) {
   return loadRosterGatePart({ context: { extensionMode: 1 }, vscode: { ExtensionMode: { Test: 3 } },
     rosterPersistence: 'loading', sessionManager: { getAll: () => [] },
     teamViewProvider: { rosterSettled: vi.fn() },
+    resultDeliveryHost: { flushWakeNotices: vi.fn() },
     // The background default-setting reconciliation is outside this roster/draft-flow harness.
     reconcileAutonomyDefaultInBackground: vi.fn(), reviewLegacyCommandTools: vi.fn(), ...state });
 }
@@ -1213,16 +1214,18 @@ describe('the draft copy after Codex\'s re-audit of 3f83edc (v0.9.96)', () => {
   });
 
   it('RR1: activation opens the draft gate only for a roster that loaded, and keeps it closed after a refusal or a failure', async () => {
-    const outcomes: Array<[string, () => Promise<boolean>, string[]]> = [
-      ['loaded', async () => true, ['rosterLoaded']],
-      ['refused', async () => false, ['rosterNotLoaded']],
+    const outcomes: Array<[string, () => Promise<boolean>, string]> = [
+      ['loaded', async () => true, 'rosterLoaded'],
+      ['refused', async () => false, 'rosterNotLoaded'],
     ];
     for (const [name, restoreRoster, expected] of outcomes) {
       const calls: string[] = [];
       const chatViewProvider = { rosterLoaded: () => calls.push('rosterLoaded'), rosterNotLoaded: () => calls.push('rosterNotLoaded') };
       const reviewLegacyCommandTools = vi.fn();
-      await loadRosterGate({ restoreRoster, chatViewProvider, reviewLegacyCommandTools })();
-      expect(calls, name).toEqual(expected);
+      const teamViewProvider = { rosterSettled: () => calls.push('rosterSettled') };
+      const resultDeliveryHost = { flushWakeNotices: () => calls.push('flushWakeNotices') };
+      await loadRosterGate({ restoreRoster, chatViewProvider, teamViewProvider, resultDeliveryHost, reviewLegacyCommandTools })();
+      expect(calls, name).toEqual([expected, 'rosterSettled', 'flushWakeNotices']);
       expect(reviewLegacyCommandTools).not.toHaveBeenCalled();
     }
     const calls: string[] = [];

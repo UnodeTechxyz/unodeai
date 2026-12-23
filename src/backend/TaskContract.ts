@@ -10,8 +10,12 @@ import * as path from 'path';
 import { readFileSync, realpathSync, statSync } from 'fs';
 import { createHash } from 'crypto';
 import { v4 as uuidv4 } from 'uuid';
-import { isTaskDocumentName, TaskDocumentReads, taskDocumentGuidance, taskDocumentInputs, type TaskDocumentEvidence } from './TaskDocumentRead';
-import { attemptHolder, extractWorkspaceDocument, hostReadMemoryBudget, userRequestHolder, type ContentAssetStore } from '../content/ContentAssetStore';
+import { isTaskDocumentName, TaskDocumentReads, taskDocumentGuidance, taskDocumentInputs, taskDocumentTextKey,
+  type ReviewDocumentDelivery, type TaskDocumentEvidence } from './TaskDocumentRead';
+import { attemptHolder, CONTENT_ASSET_MAX_BYTES, CONTENT_ASSET_ZIP_EXPANSION_FLOOR_BYTES, CONTENT_ASSET_ZIP_MAX_EXPANSION_RATIO,
+  extractWorkspaceDocument, hostReadMemoryBudget, userRequestHolder, type ContentAssetStore } from '../content/ContentAssetStore';
+import { extractWordReviewCopies } from '../office/word/WordReviewCopies';
+import { parseWordReviewViews, WORD_REVIEW_LABELS, type WordReviewView } from '../office/word/WordReviewViews';
 import { sniffContent } from '../contentSniff';
 import type { DelegationTaskScope } from '../types';
 import type { EffectiveExecutionIdentity } from '../session/EffectiveExecutionIdentity';
@@ -130,6 +134,7 @@ export interface ContentAssetContractInput extends ContractInputBase {
   kind: 'contentAsset';
   assetId: string;
   freshness: 'attempt-start';
+  wordViews?: readonly WordReviewView[];
 }
 
 export interface WorkspacePathContractInput extends ContractInputBase {
@@ -258,6 +263,7 @@ export interface CandidateContractAgent {
   verificationSensors?: readonly VerificationSensorKind[];
   /** The coordinator may delegate only assets it received for this turn (or artifacts it owns). */
   authorizedContentAssetIds: readonly string[];
+  attachmentWordViews?: Readonly<Record<string, readonly WordReviewView[]>>;
   liveContentAssetIds: readonly string[];
   readyArtifacts: readonly ReadyTaskArtifact[];
   /**
@@ -333,6 +339,15 @@ export interface InputGrant {
   readAt?: string;
   /** v0.9.97: the granted artifact is partial work made from saved batches; its final check is shown with it. */
   partialWork?: ReadyTaskArtifact['partialWork'];
+  wordView?: TaskWordView;
+}
+
+export interface TaskWordView {
+  sourceInputId: string;
+  sourceVersion: string;
+  view: WordReviewView;
+  coverageLimits: readonly string[];
+  textBytes?: number;
 }
 
 /** Settlement-only host fact. It compares a contract's required inputs with the resolver's own receipts. */
@@ -440,11 +455,22 @@ interface LiveTaskAttempt {
   draftCustodian?: DocumentDraftCustodian;
 }
 
+function wordViewInputId(sourceInputId: string, view: WordReviewView): string {
+  return `${sourceInputId}#word-${view}`;
+}
+
+function requiredReadInputIds(card: TaskAttemptCard): Set<string> {
+  return new Set(card.contract.inputs.filter(input => input.required).flatMap(input =>
+    input.kind === 'contentAsset' && input.wordViews?.length
+      ? input.wordViews.map(view => wordViewInputId(input.inputId, view)) : [input.inputId]));
+}
+
 interface TaskDocumentSnapshot {
   assetId: string;
   version: string;
   coverageLimits: string[];
   bodyCoverageLimits?: string[];
+  wordView?: TaskWordView;
 }
 
 /**
@@ -561,6 +587,8 @@ function compileContract(
   if (declaredEffects.error) return { error: declaredEffects.error };
   const inputs = parseInputs(raw.inputs, workspaceRoot, outside);
   if (inputs.error) return { error: inputs.error };
+  const derivedCount = inputs.inputs!.reduce((count, input) => count + (input.kind === 'contentAsset' ? input.wordViews?.length ?? 0 : 0), 0);
+  if (inputs.inputs!.length + derivedCount > 100) return { error: 'Use at most 100 task inputs including the selected Word views.' };
   const effects = withOutsideInputReads(declaredEffects.effects!, inputs.inputs!, workspaceRoot);
   if (effects.error) return { error: effects.error };
   const outputs = withOutputs ? parseOutputs(raw.outputs === undefined ? [] : raw.outputs, workspaceRoot, probeOutputTarget, outside) : {};
@@ -696,6 +724,10 @@ export function preflightInputGrants(
   const artifacts = new Map(candidateAgent.readyArtifacts.map((artifact) => [artifact.artifactId, artifact]));
   for (const input of contract.inputs) {
     if (input.kind === 'contentAsset') {
+      if (input.wordViews?.some(view => !candidateAgent.attachmentWordViews?.[input.assetId]?.includes(view))) {
+        failures.push({ filter: 'input-grant', inputId: input.inputId, reason: 'The person did not select those Word views on this attachment.' });
+        continue;
+      }
       if (!authorizedAssets.has(input.assetId)) {
         if (input.required) failures.push({ filter: 'input-grant', inputId: input.inputId, reason: `required input "${input.inputId}" is not authorised for delegation` });
         continue;
@@ -882,6 +914,8 @@ export class TaskInputResolver {
     const unreadableOptionalInputs: string[] = [];
     const documentAssetLabels: Record<string, string> = Object.create(null);
     const documentSnapshots = new Map<string, TaskDocumentSnapshot>();
+    const wordSnapshots = new Map<string, Map<WordReviewView, TaskDocumentSnapshot>>();
+    let wordBudget = CONTENT_ASSET_MAX_BYTES;
     for (const decision of preflight.decisions) {
       const input = contract.inputs.find((candidateInput) => candidateInput.inputId === decision.inputId)!;
       let resolvedContentAssetId = decision.resolvedContentAssetId;
@@ -939,7 +973,7 @@ export class TaskInputResolver {
       if (attachmentName && isTaskDocumentName(attachmentName)) {
         documentAssetLabels[input.inputId] = path.basename(attachmentName);
       }
-      grants.push({
+      const grant: InputGrant = {
         attemptId,
         agentId: candidate.agentId,
         inputId: input.inputId,
@@ -948,7 +982,27 @@ export class TaskInputResolver {
         ...(resolvedContentAssetId ? { resolvedContentAssetId } : {}),
         suppliedAt: now,
         ...(decision.partialWork ? { partialWork: { ...decision.partialWork } } : {}),
-      });
+      };
+      grants.push(grant);
+      if (input.kind !== 'contentAsset' || !input.wordViews?.length) continue;
+      if (!attachmentName || !isTaskDocumentName(attachmentName)) return abort('Select Word views on a staged DOCX attachment.');
+      let snapshots = wordSnapshots.get(input.assetId);
+      if (!snapshots) {
+        const views = [...new Set(contract.inputs.flatMap(item =>
+          item.kind === 'contentAsset' && item.assetId === input.assetId ? item.wordViews ?? [] : []))];
+        snapshots = await this.prepareWordSnapshots(input.assetId, views, wordBudget, createdSnapshots);
+        if (!snapshots.size) return abort('The Word attachment is unavailable. Attach it again to choose views.');
+        wordSnapshots.set(input.assetId, snapshots);
+        wordBudget -= [...snapshots.values()].reduce((bytes, snapshot) => bytes + (snapshot.wordView?.textBytes ?? 0), 0);
+      }
+      for (const view of input.wordViews) {
+        const snapshot = snapshots.get(view)!;
+        const inputId = wordViewInputId(input.inputId, view);
+        const wordView = { ...snapshot.wordView!, sourceInputId: input.inputId };
+        documentSnapshots.set(inputId, { ...snapshot, wordView });
+        documentAssetLabels[inputId] = `${path.basename(attachmentName)} (${WORD_REVIEW_LABELS[view]})`;
+        grants.push({ ...grant, inputId, wordView });
+      }
     }
     const missingBriefGrant = contract.coordinatorBrief?.basisRefs.find((inputId) =>
       !grants.some((grant) => grant.inputId === inputId),
@@ -996,6 +1050,33 @@ export class TaskInputResolver {
       documentSnapshots,
     });
     return { card };
+  }
+
+  private async prepareWordSnapshots(assetId: string, views: readonly WordReviewView[], budget: number,
+    createdSnapshots: string[]): Promise<Map<WordReviewView, TaskDocumentSnapshot>> {
+    const snapshots = new Map<WordReviewView, TaskDocumentSnapshot>();
+    const identity = this.contentAssets.userAttachmentIdentity(assetId);
+    if (!identity) return snapshots;
+    const current = () => this.contentAssets.userAttachmentIdentity(assetId)?.sha256 === identity.sha256;
+    const source = identity.bytes <= hostReadMemoryBudget() && await this.contentAssets.readUserAttachment(assetId);
+    if (source && (source.status !== 'ready' || source.sha256 !== identity.sha256)) return snapshots;
+    const copies = source && source.status === 'ready' && budget > 0
+      ? await extractWordReviewCopies(source.bytes, identity.sha256, views, Math.floor(budget / views.length),
+        CONTENT_ASSET_ZIP_MAX_EXPANSION_RATIO, CONTENT_ASSET_ZIP_EXPANSION_FLOOR_BYTES, current).catch(() => undefined)
+      : undefined;
+    if (!current()) return snapshots;
+    for (const view of views) {
+      const copy = copies?.get(view);
+      const text = copy?.text ?? '';
+      const coverageLimits = copy?.coverageLimits ?? ['The selected Word text could not be extracted.'];
+      const stored = await this.contentAssets.storeText(text, 'turn-supplied');
+      createdSnapshots.push(stored.assetId);
+      this.contractManagedContentAssets.add(stored.assetId);
+      snapshots.set(view, { assetId: stored.assetId, version: taskDocumentTextKey(text), coverageLimits,
+        wordView: { sourceInputId: '', sourceVersion: identity.sha256, view, coverageLimits,
+          ...(copy ? { textBytes: stored.byteLength } : {}) } });
+    }
+    return current() ? snapshots : new Map();
   }
 
   /**
@@ -1331,10 +1412,41 @@ export class TaskInputResolver {
       ? (attempt.documentReads ?? new TaskDocumentReads()).evidence(attempt.card, reply) : undefined;
   }
 
+  reviewDocumentDelivery(attemptId: string): ReviewDocumentDelivery | undefined {
+    const attempt = this.attempts.get(attemptId);
+    if (!attempt || attempt.state !== 'live') return undefined;
+    const requiredIds = requiredReadInputIds(attempt.card);
+    const required = taskDocumentInputs(attempt.card).filter(grant => requiredIds.has(grant.inputId));
+    if (!required.length) return undefined;
+    const evidence = this.taskDocumentEvidence(attemptId, '');
+    let delivered = 0;
+    for (const grant of required) {
+      const input = evidence?.inputs.find(entry => entry.inputId === grant.inputId);
+      if (!input) return { attemptId, required: required.length };
+      if (input.status !== 'Read') continue;
+      const snapshot = grant.wordView && this.taskDocumentSnapshot(attemptId, attempt.card.agentId, grant.inputId);
+      if (grant.wordView && !snapshot) continue;
+      const digest = snapshot ? snapshot.version
+        : attempt.reviewTarget?.inputId === grant.inputId ? attempt.reviewTarget.contentDigest
+        : attempt.sourceDigests.get(grant.inputId)?.sha256
+          ?? (grant.resolvedContentAssetId ? this.contentAssets.userAttachmentIdentity(grant.resolvedContentAssetId)?.sha256 : undefined);
+      if (!digest) return { attemptId, required: required.length };
+      const matching = input.versions.find(version => version.version === digest);
+      if (matching && !matching.coverageLimits?.length
+        && matching.ranges.length === 1 && matching.ranges[0].first === 1 && matching.ranges[0].last === matching.total) delivered++;
+    }
+    return { attemptId, required: required.length, delivered };
+  }
+
   taskDocumentSnapshot(attemptId: string, agentId: string, inputId: string): TaskDocumentSnapshot | undefined {
     const attempt = this.attempts.get(attemptId);
     if (!attempt || !this.isAttemptLive(attemptId, agentId)) return undefined;
-    return attempt.documentSnapshots.get(inputId);
+    const snapshot = attempt.documentSnapshots.get(inputId);
+    if (snapshot?.wordView) {
+      const source = attempt.card.grants.find(grant => grant.inputId === snapshot.wordView!.sourceInputId)?.resolvedContentAssetId;
+      if (!source || this.contentAssets.userAttachmentIdentity(source)?.sha256 !== snapshot.wordView.sourceVersion) return undefined;
+    }
+    return snapshot;
   }
 
   taskDocumentGrant(attemptId: string, agentId: string, inputId: unknown): InputGrant | undefined {
@@ -1537,9 +1649,7 @@ export class TaskInputResolver {
     const attempt = this.attempts.get(attemptId);
     if (!attempt) return undefined;
     const documentInputs = this.taskDocumentEvidence(attemptId, '')?.inputs;
-    const requiredIds = new Set(attempt.card.contract.inputs
-      .filter((input) => input.required)
-      .map((input) => input.inputId));
+    const requiredIds = requiredReadInputIds(attempt.card);
     let requiredInputReadNotObservedCount = 0;
     for (const inputId of requiredIds) {
       const grant = attempt.card.grants.find((candidate) => candidate.inputId === inputId);
@@ -1854,7 +1964,7 @@ export function formatTaskAttemptCard(card: TaskAttemptCard): string {
     `${card.requestedScopeNotEnforced ? 'Requested write scope (intent only)' : 'Write scope'}: ${writeScope}`,
     ...(card.requestedScopeNotEnforced ? [REQUESTED_SCOPE_NOT_ENFORCED] : []),
     `Expected file effect: ${contract.effects.expectedFileEffect}`,
-    `Marked ${reviewedInput(contract)?.kind === 'workspacePath' ? 'workspace file' : 'artifact'} review input: ${contract.review?.inputId ?? 'none'}`,
+    `Marked ${reviewedInput(contract)?.kind === 'workspacePath' ? 'workspace file' : reviewedInput(contract)?.kind === 'contentAsset' ? 'Word attachment' : 'artifact'} review input: ${contract.review?.inputId ?? 'none'}`,
     ...(card.reviewPolicyNotice ? [`Host review policy: ${card.reviewPolicyNotice}`] : []),
     `Baseline workspace authority: ${card.baselineWorkspaceAuthority === 'independent-agent-authority'
       ? 'still exists independently; contract inputs do not widen it'
@@ -2026,7 +2136,7 @@ function parseInputs(value: unknown, workspaceRoot: string | undefined, outside:
     const kindField = rawKind === 'contentAsset' ? 'asset_id' : rawKind === 'workspacePath' ? 'path' : rawKind === 'upstreamArtifact' ? 'artifact_id' : undefined;
     if (!kindField) return { error: `contract.inputs[${index}].kind is unsupported.` };
     const kind = rawKind as ContractInput['kind'];
-    const extra = Object.keys(raw).find((key) => !common.includes(key) && key !== kindField);
+    const extra = Object.keys(raw).find((key) => !common.includes(key) && key !== kindField && !(kind === 'contentAsset' && key === 'word_views'));
     if (extra) return { error: `contract.inputs[${index}] contains unsupported field "${extra}".` };
     const inputId = typeof raw.input_id === 'string' ? raw.input_id.trim() : '';
     if (!INPUT_ID.test(inputId)) return { error: `contract.inputs[${index}].input_id is invalid.` };
@@ -2041,7 +2151,9 @@ function parseInputs(value: unknown, workspaceRoot: string | undefined, outside:
     if (kind === 'contentAsset') {
       if (typeof raw.asset_id !== 'string' || !CONTENT_ASSET_ID.test(raw.asset_id)) return { error: `contract.inputs[${index}].asset_id is invalid.` };
       if (raw.freshness !== 'attempt-start') return { error: `contentAsset input "${inputId}" freshness must be attempt-start.` };
-      inputs.push({ ...base, kind, assetId: raw.asset_id, freshness: 'attempt-start' });
+      const views = raw.word_views === undefined ? [] : parseWordReviewViews(raw.word_views);
+      if (!views) return { error: 'Choose accepted, original or markup once each in word_views.' };
+      inputs.push({ ...base, kind, assetId: raw.asset_id, freshness: 'attempt-start', ...(views.length ? { wordViews: views } : {}) });
     } else if (kind === 'workspacePath') {
       // v0.9.101 (A1): by the rules of read_files. A path outside the workspace is named by its absolute spelling; a
       // relative path that climbs out, or any other malformed path, is still refused. Nothing is read or resolved.
@@ -2130,7 +2242,7 @@ function parseReview(
   const inputId = value.input_id.trim();
   const input = inputs.find((candidate) => candidate.inputId === inputId);
   if (!INPUT_ID.test(inputId) || !input || !input.required || !isReviewableInput(input)) {
-    return { error: 'contract.review.input_id must name one required upstreamArtifact or current workspacePath input in this contract.' };
+    return { error: 'contract.review.input_id must name a required upstream artifact, current workspace path or Word attachment with selected views.' };
   }
   const recheck = parseFindingRefList(value.recheck, 'contract.review.recheck');
   if (recheck.error) return { error: recheck.error };
@@ -2150,12 +2262,12 @@ function parseFindingRefList(value: unknown, field: string): { values?: string[]
 }
 
 /**
- * What a marked review may be a review of: an upstream artifact, or a workspace file read where it stands. A
- * dispatch snapshot and a content asset reach the reviewer through the extracted-content tools, which issue no read
- * receipt, so a review of one could never back a finding with a citation.
+ * Marked reviews can cite current workspace files, upstream artifacts, and selected Word attachment views.
+ * The ordinary extracted-content route for other attachments and dispatch snapshots issues no review receipt.
  */
 function isReviewableInput(input: ContractInput): boolean {
-  return input.kind === 'upstreamArtifact' || (input.kind === 'workspacePath' && input.freshness === 'current');
+  return input.kind === 'upstreamArtifact' || (input.kind === 'workspacePath' && input.freshness === 'current')
+    || (input.kind === 'contentAsset' && !!input.wordViews?.length);
 }
 
 /** The declared input a marked review is a review of. */

@@ -9,6 +9,8 @@ import { COORDINATOR_READ_FILE_SPEC } from '../CodexBackend';
 import { OpenAICompatBackend, type FetchFn } from '../OpenAICompatBackend';
 import type { BackendEvent } from '../AgentBackend';
 import type { AgentConfig } from '../../types';
+import JSZip from 'jszip';
+import { writeTaskDocx } from '../../__tests__/support/taskDocumentFixture';
 
 /**
  * v0.9.99: read_file pages inside a line. A line longer than the route can carry arrives in bounded parts; each part
@@ -21,6 +23,54 @@ afterEach(async () => { await fs.rm(dir, { recursive: true, force: true }); });
 
 const CONTINUE_CALL = /call read_file\(\{ path: "([^"]*)", offset: (\d+), char_offset: (\d+) \}\)/;
 const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+
+describe('read_file binary extraction guidance', () => {
+  it('keeps binary-derived pages and whole extractions out of exact file delivery credit', async () => {
+    const file = path.join(dir, 'brief.docx');
+    await writeTaskDocx(file, 'First clause', true);
+    const tools = new WorkspaceTools(dir, new Set(['read']));
+    const budget: Budget = { unit: 'chars', limit: 4_000, delivery: 'delivered' };
+
+    const first = await receiptRead(tools, { path: 'brief.docx', limit: 2 }, budget);
+    expect(first.read.result.status, first.read.text).toBe('success');
+    expect.soft(first.registered).toEqual([]);
+    expect.soft(first.read.text).toContain('More text is available. Continue with the returned offset.');
+    expect.soft(first.read.text).toContain('offset=2');
+    expect.soft(first.read.text).toContain("For tracked changes, use inspect_office with format 'text' and view 'markup'.");
+    expect.soft(first.read.text).toContain('Headers, footers, footnotes and endnotes are not included');
+
+    await writeTaskDocx(file, 'Updated clause', true);
+    const tail = await receiptRead(tools, { path: 'brief.docx', offset: 2 }, budget);
+    expect(tail.read.result.status, tail.read.text).toBe('success');
+    expect.soft(tail.read.text).toContain('This is the end of the extracted text.');
+    expect.soft(tail.registered).toEqual([]);
+
+    const whole = await receiptRead(tools, { path: 'brief.docx' }, budget);
+    expect.soft(whole.read.text).toContain('Updated clause');
+    expect.soft(whole.registered).toEqual([]);
+    expect.soft(whole.read.historicalRead?.truncated).toBe(true);
+    const numbered = await tools.run('read_file', { path: 'brief.docx', line_numbers: true });
+    expect.soft(numbered.readReceipt?.coverage).toBe('partial');
+  });
+
+  it('directs an XLSX to the workbook reader without decoding cells as text', async () => {
+    const zip = new JSZip();
+    zip.file('xl/workbook.xml', '<workbook/>');
+    zip.file('xl/worksheets/sheet1.xml', '<worksheet>PRIVATE_CELL</worksheet>');
+    const bytes = await zip.generateAsync({ type: 'nodebuffer' });
+    await fs.writeFile(path.join(dir, 'book.xlsx'), bytes);
+    await fs.writeFile(path.join(dir, 'archive.zip'), bytes);
+    const tools = new WorkspaceTools(dir, new Set(['read']));
+    const hint = 'Use read_workbook to list sheets and read their cells.';
+
+    const workbook = await tools.run('read_file', { path: 'book.xlsx' });
+    expect(workbook.status).toBe('failed');
+    expect.soft(workbook.output).toContain(hint);
+    expect(workbook.output).not.toContain('PRIVATE_CELL');
+    const archive = await tools.run('read_file', { path: 'archive.zip' });
+    expect(archive.output).not.toContain(hint);
+  });
+});
 
 type Budget = { unit: 'bytes' | 'chars'; limit: number; delivery: 'delivered' | 'pending-observation' | 'end-check' };
 

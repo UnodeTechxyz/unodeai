@@ -176,6 +176,7 @@ function setScenario(scenario: { escapes: string[]; sandboxAttemptBetween: boole
   sandboxAttemptCommand?: string; sandboxAttemptOutput?: string; networkContext?: boolean; escapeBeforeTurnReply?: boolean;
   finishOnEarlySteer?: boolean; startupStderr?: string; unknownConfigField?: boolean; effectiveConfig?: Record<string, unknown>;
   computerUse?: { app: string; persist: string[] }; readFile?: { path: string };
+  commandReview?: { inner: string; result: string };
   taskDocument?: { marker: string; assignment: string; comparison: string; older: boolean; files: string[]; dispatch: Record<string, unknown> } }) {
   fs.writeFileSync(host.control, JSON.stringify({ log: logFile, scenario }));
 }
@@ -216,6 +217,13 @@ function chatScreen(provider: { resolveWebviewView(view: unknown, ...rest: unkno
   return {
     pump,
     transcript: () => text(page!.elements.get('transcript')),
+    pressTranscript: async (label: string) => {
+      await pump();
+      const button = descendants(page!.elements.get('transcript')).find(node => node.textContent === label);
+      expect(button, `the transcript's ${label} button`).toBeDefined();
+      page!.dispatchElementEvent(button, 'click');
+      await pump();
+    },
     /** The approval cards on the page: their warning, their command body, their buttons. */
     cards: () => cards().map((card: any) => ({
       card,
@@ -267,7 +275,7 @@ fs.mkdirSync(workspace, { recursive: true });
 const context = {
   subscriptions: [] as { dispose(): void }[], globalState: memento(), workspaceState: memento(),
   extensionUri: { fsPath: process.cwd() }, extensionPath: process.cwd(), globalStorageUri: { fsPath: path.join(base, '.global') },
-  storageUri: { fsPath: path.join(base, '.storage') }, logUri: { fsPath: path.join(base, '.log') }, extensionMode: 3, extension: { packageJSON: {} },
+  storageUri: { fsPath: path.join(base, '.storage'), scheme: 'file' }, logUri: { fsPath: path.join(base, '.log') }, extensionMode: 3, extension: { packageJSON: {} },
   secrets: { get: async () => undefined, store: async () => {}, delete: async () => {}, onDidChange: () => ({ dispose() {} }) },
   asAbsolutePath: (value: string) => value, environmentVariableCollection: { replace() {}, clear() {} },
 };
@@ -333,10 +341,12 @@ beforeAll(async () => {
     { ...codexSolo('doc-codex', 'Document worker'), role: 'senior-dev' },
     { ...codexSolo('doc-codex-older', 'Existing document worker'), role: 'senior-dev' },
     codexSolo('solo', 'Solo'),
+    codexSolo('review-demo', 'Automatic review fixture'),
     codexSolo('asker', 'Asker', 'ask-for-approval'),
     // One fresh agent per later flow, so each starts with no grant, no network and its own App Server.
     codexSolo('granter', 'Granter'),
     codexSolo('networker', 'Networker'),
+    codexSolo('site-reader', 'Site reader'),
     codexSolo('keeper', 'Keeper'),
     codexSolo('crew-a', 'CrewA'),
     codexSolo('crew-b', 'CrewB'),
@@ -485,6 +495,67 @@ describe('Codex App Server startup through activate()', () => {
 
 });
 
+it('reviews automatically through the granted tools-off Codex CLI, shows notice once, and turns off from chat', async () => {
+  fs.writeFileSync(path.join(workspace, 'review.txt'), 'fixture');
+  const inner = process.platform === 'win32'
+    ? 'Microsoft.PowerShell.Management\\Get-Item -LiteralPath FileSystem::review.txt' : '/usr/bin/stat -- review.txt';
+  const shell = path.join(process.env.SystemRoot ?? '', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  const command = process.platform === 'win32'
+    ? '"' + shell + '" -NoProfile -Command ' + "'" + inner + "'" : "/bin/sh -c '" + inner + "'";
+  const before = fakeLog().length;
+  const reviews = () => fakeLog().slice(before).filter(entry => entry.event === 'review');
+  const notice = 'Commands are checked by Codex CLI before they run.';
+  const receipts = () => chatProvider.loadHistory('review-demo').flatMap((entry: any) =>
+    entry.codexReview?.kind === 'receipt' ? [entry.codexReview] : []);
+  try {
+    await screen.select('review-demo');
+    for (const [reply, result] of [
+      ['The reviewer asked.', '{"decision":"ask","reason":"uncertain"}'],
+      ['The reviewer allowed.', '{"decision":"allow","reason":"routine"}'],
+    ]) {
+      setScenario({ escapes: [command, command], sandboxAttemptBetween: false, reply, commandReview: { inner, result } });
+      await screen.send('Inspect review.txt in the project.');
+      if (result.includes('"ask"')) {
+        await until(() => screen.cards().length === 1);
+        await screen.press('Allow once');
+      }
+      await until(() => historyText('review-demo').includes(reply));
+    }
+    expect(reviews()).toHaveLength(2);
+    expect(reviews()[0].argv).toEqual(expect.arrayContaining(['--ephemeral', '--ignore-user-config', 'shell_tool', 'unified_exec']));
+    expect(reviews()[0].message.cwd).not.toBe(workspace);
+    expect(JSON.parse(reviews()[0].message.input.split('\n\n').at(-1))).toEqual({
+      command, cwd: workspace, reason: 'Inspect fixture file metadata.',
+    });
+    expect(history('review-demo').filter(entry => entry.text === notice)).toHaveLength(1);
+    expect(receipts()).toEqual([expect.objectContaining({
+      exitCode: 0, receipt: expect.objectContaining({ model: 'Codex CLI', destination: 'https://api.openai.com', reason: 'routine' }),
+    })]);
+    const activity = chatProvider.loadTools('review-demo').find((item: { callId?: string }) => item.callId === receipts()[0].activityId);
+    expect(JSON.parse(activity?.input ?? 'null')).toEqual({ command, cwd: workspace });
+    expect(JSON.stringify(receipts())).not.toContain(command);
+    expect(JSON.stringify(receipts())).not.toContain(workspace);
+    expect(fakeLog().slice(before).filter(entry => entry.event === 'answer').map(entry => entry.decision))
+      .toEqual(['decline', 'accept', 'decline', 'accept']);
+    await screen.pressTranscript('Turn off');
+    setScenario({ escapes: [command, command], sandboxAttemptBetween: false, reply: 'A card after turning off.',
+      commandReview: { inner, result: '{"decision":"allow","reason":"routine"}' } });
+    await screen.send('Check review.txt again.');
+    await until(() => screen.cards().length === 1);
+    expect(reviews()).toHaveLength(2);
+    await screen.press('Deny');
+    await until(() => historyText('review-demo').includes('A card after turning off.'));
+    await host.commands.get('unode.showSecurity')!();
+    const security = host.panels.get('unode.security')!;
+    await vi.waitFor(() => expect(security.webview.html).toContain('Automatic review is off'));
+    security.receive?.({ command: 'setCodexReviewEnabled', enabled: true });
+    await vi.waitFor(() => expect(security.webview.html).toContain('Automatic review is on'));
+  } finally {
+    setScenario({ escapes: [], sandboxAttemptBetween: false, reply: '' });
+    await host.commands.get('unode.stopAllAgents')!();
+  }
+});
+
 describe.runIf(process.platform === 'win32')('v0.9.102 Codex sandbox crossings through activate(): sandbox first, then the person', () => {
   it('ends Workbench working time on a pre-ready exit and sends only the retry', async () => {
     const agentId = 'startup-liveness';
@@ -572,11 +643,15 @@ describe.runIf(process.platform === 'win32')('v0.9.102 Codex sandbox crossings t
     const [card] = screen.cards();
     expect(card.body.startsWith(command)).toBe(true);
     expect(card.warning).toBe(CODEX_COMMAND_CARD_WARNING);
+    expect(card.text).toContain('Codex asked to run outside its sandbox.');
+    const summary = card.text.indexOf('UnodeAi couldn’t verify what this command does.');
+    expect(summary).toBeGreaterThanOrEqual(0);
+    expect(card.text.indexOf(command)).toBeGreaterThan(summary);
     // The command's target is inside the inline -Command script, so the folder comes from what the person's own message
     // named: exactly that physical folder, and never the program's own folder (C:\Windows\System32\...).
     expect(card.buttons).toEqual(['Allow once', `Grant ${outside} Read + Write to your team for this session, then run once`, 'Deny']);
     expect(card.buttons.join(' ')).not.toMatch(/System32/i);
-    expect(fakeLog().filter((entry) => entry.event === 'answer' && entry.id === 'escape-2')).toEqual([]);
+    expect(fakeLog().slice(before).filter((entry) => entry.event === 'answer' && entry.id === 'escape-2')).toEqual([]);
 
     await screen.press('Deny');
     await until(() => historyText('solo').includes('The folder is not writable'));
@@ -1122,4 +1197,20 @@ it.each([
   expect(JSON.stringify(report?.message.params.input)).toContain('a.docx · lines 1–1 · source version');
   expect(JSON.stringify(report?.message.params.input)).toContain('b.docx · lines 1–1 · source version');
   expect(docxInputs.map(file => fs.readFileSync(path.join(workspace, file)))).toEqual(bytes);
+});
+
+it('allows reading from the named site through the real approval broker and declines raw curl', async () => {
+  await screen.select('site-reader');
+  const before = fakeLog().length;
+  setScenario({ escapes: ['curl https://example.com/pricing'], sandboxAttemptBetween: false, networkContext: true, reply: 'No raw command ran.' });
+  await screen.send('Read the example pricing page.');
+  const label = 'Allow reading from this site for this conversation';
+  await until(() => screen.cards().some((card) => card.buttons.includes(label)));
+  await screen.press(label);
+  await until(() => fakeLog().slice(before).some((entry) => entry.event === 'answer' && entry.id === 'escape-1'));
+  expect(fakeLog().slice(before).filter((entry) => entry.event === 'answer').map((entry) => [entry.id, entry.decision]))
+    .toEqual([['escape-1', 'decline']]);
+  await until(() => historyText('site-reader').includes('Allowed to read example.com in this conversation. No command ran.'));
+  expect(await securityPage()).toContain('https://example.com');
+  await until(() => historyText('site-reader').includes('No raw command ran.'));
 });

@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { RunLedger } from '../observability/RunLedger';
+import type { ResultRef } from '../backend/DelegationResultProjection';
 import type { PmTaskClosure, PmTaskTarget } from '../observability/PmTaskClosure';
 import { pmLiveRunningHandles, pmLiveStrip, type PmLiveTaskAction, type PmAttemptActivity, type PmLiveFacts, type PmLiveStrip, type PmTaskExchanges } from '../session/PmLiveStrip';
 import type { NeedSnapshot } from './AccessTable';
@@ -150,6 +151,7 @@ export function connectPmLive(ports: {
   runLedger: { onDidChange(listener: () => void): () => void };
   publish: (strips: ReadonlyMap<string, PmLiveStrip>) => void;
   taskLedger?: Pick<RunLedger, 'pmTaskTarget' | 'matchesPmTaskTarget'>;
+  savedReminderResult?: (coordinatorId: string, ref: ResultRef) => boolean;
 }): { schedule: () => void; dispose: () => void; act: (coordinatorId: string, ref: string) => Promise<PmTaskClosure | undefined> } {
   type Action = { ref: string; target: PmTaskTarget; kind: PmTaskClosure['kind']; pending?: Promise<PmTaskClosure | undefined> };
   const references = new Map<string, Action>();
@@ -161,7 +163,10 @@ export function connectPmLive(ports: {
   };
   const publisher = pmLivePublisher({
     coordinatorIds: () => ports.sessionManager.coordinatorIds(),
-    facts: (coordinatorId) => ports.sessionManager.coordinatorLiveFacts(coordinatorId),
+    facts: (coordinatorId) => {
+      const facts = ports.sessionManager.coordinatorLiveFacts(coordinatorId);
+      return facts && { ...facts, savedReminderResult: (ref) => ports.savedReminderResult?.(coordinatorId, ref) === true };
+    },
     waitingForAccess: (coordinatorId) => ports.accessTable.waitingNeedsOf(coordinatorId)
       .map((need) => ({ label: need.label, path: need.path, access: need.needed })),
     ...(ports.sessionManager.liveAttemptActivity

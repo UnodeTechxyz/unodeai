@@ -7,6 +7,30 @@ import { RunLedger } from '../../observability/RunLedger';
 import { renderRunEvidencePack } from '../../observability/RunEvidencePack';
 import { renderPortableRunEvidence } from '../../observability/PortableRunEvidence';
 
+it('credits a Word text paragraph only after confirmed fragments cover all its text bytes in one projection', () => {
+  const registry = new WorkbookDeliveryRegistry();
+  const holder = {};
+  const sourceSha256 = 'a'.repeat(64);
+  const record = (text: string, start: number, options: { snapshot?: string; view?: 'current' | 'original'; story?: string; hash?: string; reject?: boolean } = {}) => {
+    const { snapshot = 'snapshot', view = 'original', story = 'body', hash = sourceSha256, reject } = options;
+    const id = 'office-delivery-' + randomUUID();
+    const page = { delivery_ref: id, prepared_fragments: [{ kind: 'paragraph-fragment', id: 'D1', encoding: 'text-utf8', text,
+      start_byte: start, end_byte: start + Buffer.byteLength(text), total_bytes: 5 }] };
+    const fragments = workbookDeliveryFragments(page, 'word-text');
+    expect(fragments).toEqual({ fragments: [{ unit: 'paragraph:D1', start, end: start + Buffer.byteLength(text), total: 5 }], unknown: false });
+    const payload = JSON.stringify(page);
+    registry.prepare(holder, { sourceVersion: snapshot, sourceSha256: hash, selection: JSON.stringify(['office', 'docx', 'text', view, story]) }, payload, fragments.fragments, id);
+    registry.recordText(holder, reject ? payload.replace(text, 'cut') : payload, 'http', 'payload-submitted');
+    return registry.fact(holder, id)!;
+  };
+  expect(record('"', 4).submitted_units).toEqual([]);
+  for (const options of [{ snapshot: 'other' }, { hash: 'b'.repeat(64) }, { view: 'current' as const }, { story: 'P2' }]) {
+    expect(record('😀', 0, options).submitted_units).toEqual([]);
+  }
+  expect(record('😀', 0, { reject: true })).toMatchObject({ state: 'unknown', submitted_units: [] });
+  expect(record('😀', 0)).toMatchObject({ state: 'payload-submitted', submitted_units: ['paragraph:D1'], observed_units: [] });
+});
+
 describe('Office object delivery custody', () => {
   function fixture() {
     const registry = new WorkbookDeliveryRegistry(); const holder = {};

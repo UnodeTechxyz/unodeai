@@ -20,6 +20,42 @@ describe('result store capacity through the real host (v0.9.105 S8: 16 slots)', 
     expect(actual.RESULT_MAILBOX_LIMITS.slots).toBe(256);
   });
 
+  it('keeps a verified saved body out of missing-body recovery when live reservations fill the mailbox', async () => {
+    const h = await setup();
+    h.dispatch();
+    await h.settle();
+    // The mailbox class uses its module's actual limits even when importers use the test's reduced slot cap.
+    const { RESULT_MAILBOX_LIMITS: limits } = await vi.importActual<typeof import('../../../state/DelegationResultMailbox')>(
+      '../../../state/DelegationResultMailbox');
+    const reservations = Math.min(limits.slots, Math.floor(limits.totalBytes / limits.bodyBytes));
+
+    const checked = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const checkHandoff = DelegationResultBodyStore.prototype.hasHandoffStarted;
+    vi.spyOn(DelegationResultBodyStore.prototype, 'hasHandoffStarted').mockImplementationOnce(async function (
+      this: DelegationResultBodyStore, ...args: Parameters<typeof checkHandoff>
+    ) {
+      checked.resolve();
+      await release.promise;
+      return checkHandoff.apply(this, args);
+    });
+    const reloading = h.reload();
+    try {
+      await checked.promise;
+      for (let i = 0; i < reservations; i++) h.dispatch(`live-${i}`);
+      expect(h.logRecoveryWarning).not.toHaveBeenCalled();
+    } finally {
+      release.resolve();
+      await reloading;
+    }
+    expect(h.host().recover('pm')).toEqual([]);
+    expect(h.ledger().inspectTaskStatus('pm', ['h'])[0].result?.state).toBe('ready');
+    expect(h.notice).not.toHaveBeenCalled();
+
+    await h.reload();
+    expect(h.host().recover('pm')).toEqual([expect.objectContaining({ handle: 'h', text: 'worker answer' })]);
+  });
+
   it('reopens a full store of cleanup-pending files, reclaims them, and actually stores the next result', async () => {
     const h = await setup();
     const busy = vi.spyOn(DelegationResultBodyStore.prototype, 'reclaimArchived').mockRejectedValue(new Error('busy'));

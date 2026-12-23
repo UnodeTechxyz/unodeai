@@ -70,6 +70,25 @@ afterEach(() => {
 });
 
 describe('Settings automatic refresh controls', () => {
+  it.each([true, false])('shows the estimate next to the flagged Unode date only (%s)', async estimatedLongContextCache => {
+    SettingsPanel.createOrShow({} as any, {
+      bridge: { getSnapshot: async () => ({ providers: [], mcpServers: [] }) } as any,
+      promptAndStoreSecret: async () => false,
+      openTeamFile: () => {},
+      getSpendSettings: () => ({ targets: { agents: {} }, agents: [], catalogs: [
+        { provider: 'unode', capturedAt: '2026-12-22T00:00:00Z', stale: true, models: 1, estimatedLongContextCache },
+        { provider: 'roam', capturedAt: '2026-12-21T00:00:00Z', stale: false, models: 1 },
+      ], repository: { state: 'none' }, diagnostics: [], suggestedTimeZone: 'UTC', referenceMode: 'roam',
+      priceSources: [], dollarCoverage: [] }),
+    });
+    await vi.waitFor(() => expect(state.panel.webview.html).toContain('Roam reference: 1 models'));
+    const html = state.panel.webview.html;
+    expect(html).toContain(`Unode reference: 1 models, captured 2026-12-22${estimatedLongContextCache ? '*' : ''} —`);
+    expect(html).toContain('Roam reference: 1 models, captured 2026-12-21</li>');
+    if (estimatedLongContextCache) expect(html).toMatch(/<\/ul>\s*<p class="meta">\* For very long input/);
+    else expect(html).not.toContain('For very long input');
+  });
+
   it('shows only scheduled providers plus a separate global-source toggle', async () => {
     SettingsPanel.createOrShow({} as any, {
       bridge: { getSnapshot: async () => ({ providers: [provider('roam'), provider('openai')], mcpServers: [] }) } as any,

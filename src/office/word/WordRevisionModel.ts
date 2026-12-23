@@ -13,6 +13,7 @@ export interface WordNode { local: string; start: number; openEnd: number; end: 
 export interface WordRevisionItem {
   node: WordNode; kind: WordRevisionKind; scope: WordRevisionScope; author: string; date: string; wordId?: string;
   paragraph?: number; parentItem?: WordRevisionItem; children: WordRevisionItem[]; group?: WordRevisionGroup; hasMarker: boolean; row?: WordRow;
+  propertyOwner?: WordNode;
   /** For a run property change: the stored text of that run. */ runText?: string;
   /** Text inside this container, including nested revisions. */ text: string;
 }
@@ -21,7 +22,7 @@ export interface WordRevisionGroup {
   text: string; nestedIn?: WordRevisionGroup; decidable: boolean; structure?: 'table-row' | 'paragraph-mark';
 }
 export interface WordRow { node: WordNode; table: { rows: number }; paragraphs: WordParagraph[]; hasTable: boolean; hasMarker: boolean; item?: WordRevisionItem }
-export type WordMarkupToken = string | { comment: string };
+export type WordMarkupToken = string | { comment: string } | { revision: WordRevisionItem; opening: string; mark?: true };
 export interface WordParagraph {
   ordinal: number; node: WordNode; current: string; original: string; markup: WordMarkupToken[];
   /** Only with keepPieces: each text unit with its revision containers, for per-request projections. */ pieces?: Array<{ text: string; stack: WordRevisionItem[]; delText: boolean }>;
@@ -42,6 +43,8 @@ export const wordTagAttribute = (tag: SaxesTagNS, local: string) => {
 const containers: Record<string, WordRevisionKind> = { ins: 'insert', del: 'delete', moveFrom: 'move-from', moveTo: 'move-to' };
 const otherChanges = new Set(['sectPrChange', 'tblPrChange', 'tblPrExChange', 'trPrChange', 'tcPrChange', 'tblGridChange', 'numberingChange', 'cellIns', 'cellDel', 'cellMerge',
   'customXmlInsRangeStart', 'customXmlDelRangeStart', 'customXmlMoveFromRangeStart', 'customXmlMoveToRangeStart']);
+const tableChanges = new Map(Object.entries({ tblPrChange: 'tbl', tblGridChange: 'tbl', tblPrExChange: 'tr', trPrChange: 'tr',
+  tcPrChange: 'tc', cellIns: 'tc', cellDel: 'tc', cellMerge: 'tc' }));
 /** Markers whose partner may lie outside a removed element; their presence makes a structural decision unsafe. */
 const pairedMarkers = new Set(['bookmarkStart', 'bookmarkEnd', 'commentRangeStart', 'commentRangeEnd', 'commentReference', 'moveFromRangeStart', 'moveFromRangeEnd',
   'moveToRangeStart', 'moveToRangeEnd', 'fldChar', 'permStart', 'permEnd']);
@@ -132,7 +135,7 @@ export function wordStoryModelFromXml(xml: string, story: 'main' | 'header' | 'f
       if (paragraph && !isW(parent?.tag, 'rPr') && !isW(parent?.tag, 'numPr')) {
         const made = item(frame, containers[local], 'inline', paragraph, frame.stack.at(-1)); paragraph.revised = true;
         if (directChild) paragraph.inline.push(made);
-        if (retain) paragraph.markup.push(`[${symbol[made.kind]}${escapeMarkupAuthor(made.author)}: `);
+        if (retain) paragraph.markup.push({ revision: made, opening: symbol[made.kind]! });
         frame.item = made; frame.stack = [...frame.stack, made]; return;
       }
       if (directChild) paragraph!.foreign = true;
@@ -143,7 +146,17 @@ export function wordStoryModelFromXml(xml: string, story: 'main' | 'header' | 'f
       const run = parent?.parent; if (local === 'rPrChange' && isW(parent?.tag, 'rPr') && run && isW(run.tag, 'r')) { made.runText = ''; run.format = made; }
       return;
     }
-    if (otherChanges.has(local)) { item(frame, 'other', 'other', paragraph); if (paragraph) paragraph.revised = true; return; }
+    if (otherChanges.has(local)) {
+      const made = item(frame, 'other', 'other', paragraph);
+      const owner = tableChanges.get(local);
+      if (owner) {
+        for (let ancestor = parent; ancestor; ancestor = ancestor.parent) {
+          if (isW(ancestor.tag, owner)) { made.propertyOwner = ancestor.node; break; }
+        }
+      }
+      if (paragraph) paragraph.revised = true;
+      return;
+    }
     if (paragraph && isW(parent?.tag, 'r')) {
       if (local === 't' || local === 'delText') { frame.text = local; return; }
       if (local === 'tab' || local === 'br' || local === 'cr') { piece(paragraph, local === 'tab' ? '\t' : '\n', local, frame.stack, parent!); return; }
@@ -183,7 +196,7 @@ export function wordStoryModelFromXml(xml: string, story: 'main' | 'header' | 'f
     const paragraph = frame.ownParagraph;
     if (paragraph) {
       paragraph.hasMarker = frame.hasMarker;
-      if (paragraph.mark) { paragraph.revised = true; if (retain) paragraph.markup.push(`[${symbol[paragraph.mark.kind] ?? '~'}${escapeMarkupAuthor(paragraph.mark.author)}: ¶]`); }
+      if (paragraph.mark) { paragraph.revised = true; if (retain) paragraph.markup.push({ revision: paragraph.mark, opening: symbol[paragraph.mark.kind] ?? '~', mark: true }); }
       if (retain) unit(paragraph.mark, '\n', paragraph); else unit(paragraph.mark, '', undefined);
     }
   });

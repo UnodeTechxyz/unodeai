@@ -79,6 +79,7 @@ import { parseTodos } from '../backend/Todos';
 import type { BackendStopOutcome, TurnContext, TurnResponseOutcome, TurnResult, TurnVerbatim } from '../backend/AgentBackend';
 import type { PreparedRecoveryNotice, RecoveryNoticePort } from '../history/RecoveryNotice';
 import type { CoordinatorTaskStatus, DelegationExecutionObservation, CoordinatorCancellationProvenance } from '../backend/TeamTools';
+import type { InterruptedWork } from '../backend/InterruptedWork';
 
 import {
   coordinatorTaskNeedsAttention, renderCoordinatorTurnSnapshot, userMentionedPaths, type CoordinatorTurnSnapshotInput,
@@ -118,7 +119,7 @@ import {
 } from './EffectiveExecutionIdentity';
 import { TASK_SCOPE_GUIDANCE, type TaskAttemptCard } from '../backend/TaskContract';
 import { parseTaskMessageClaim, taskMessageKindLabel, type TaskMessageClaim } from '../backend/TaskMessage';
-import { TaskExchanges, exchangeState, type ExchangeUndeliveredCause, type TaskExchange } from './TaskExchanges';
+import { TaskExchanges, exchangeState, undeliveredExchangeLine, type ExchangeUndeliveredCause, type TaskExchange } from './TaskExchanges';
 import type { ReviewPolicyPreflightDecision } from '../policy/ReviewPolicyPreflight';
 import { isCoordinator, isDispatchCandidate, resolveCoordinatorId } from './CoordinatorIdentity';
 import { isClaudeBridgeServerId } from '../mcp/ClaudeMcpConfig';
@@ -164,6 +165,7 @@ export type SessionToolEvent =
   | (SessionToolEventBase & {
     phase: 'result'; outcome: ToolResultFact; summary?: string; detail?: string; diff?: string;
     retainedOutput?: string;
+    toolCheck?: { attemptId: string; timing: import('../observability/ClaudeToolCheck').ClaudeToolCheck };
     documentWrite?: import('../content/document/DocumentWrite').DocumentWriteFact;
     /** v0.9.92: how long people took to decide while the call was open; absent when nobody did. */
     humanWaitMs?: number;
@@ -457,7 +459,8 @@ interface QueuedAsyncDelegationWake {
   isReady: () => boolean;
   /** Consumes the TeamTools pending entry only after this manager started the PM turn. */
   consume: () => boolean;
-  prepare?: () => Promise<void>;
+  prepare?: () => Promise<boolean | void>;
+  preparation?: { ready?: boolean };
   /**
    * v0.9.103: a teammate's message bound to its task is queued under its own host event id, beside its task's result,
    * and keeps the request of its attempt's saved binding. A result is queued under its handle and reads its request
@@ -724,6 +727,7 @@ export interface SessionManagerDeps {
    * dead session's backend is released, so no card for it stays clickable and nothing is granted late.
    */
   leaveApprovals?: (sessionId: string) => void;
+  endDetachedCoordinator?: (sessionId: string, cause: 'user' | 'host', reason: string) => void;
   /**
    * Reset the agent's command lane after its session stopped for a restart or a removal: a queued command is
    * withdrawn, a running one is stopped with its process tree, the agent terminal is closed, and a lane closed by
@@ -1165,6 +1169,7 @@ export class SessionManager {
   private requestOriginTurns = new Map<string, string>();
   /** v0.9.91: the tool observations of each session's in-flight backend turn, for its outcome receipt. */
   private readonly turnWork = new Map<string, RunTurnWork>();
+  private readonly delegatedFileChanges = new WeakMap<Message, Set<string>>();
   private readonly turnOutcomes = new Map<string, TurnOutcomeAccumulator>();
   /** v0.9.97: the manifest of a sent turn that waits for its backend to say which attachments its payload carried. */
   private readonly pendingInputDeliveries = new Map<string, PendingInputDelivery>();
@@ -1834,6 +1839,7 @@ export class SessionManager {
   }
 
   async stop(sessionId: string, forceTimeoutMs = SESSION_STOP_TIMEOUT_MS, cause: 'user' | 'host' = 'user', coordinatorStop?: CoordinatorToolStop): Promise<void> {
+    this.deps.endDetachedCoordinator?.(sessionId, cause, PERSON_STOP_DELEGATION_REASON);
     this.cancelBackendReplacement(sessionId, true);
     const wasQueued = this.sessions.get(sessionId)?.pendingStart;
     this.cancelPendingStart(sessionId);
@@ -3236,6 +3242,10 @@ export class SessionManager {
    * still counts for it. Outside a request there is no closeout to take it.
    */
   noteFileEffect(requestId: string | undefined, effect: ObservedFileEffect, origin?: { agentId: string; turnId: string }): void {
+    if (origin && effect.path && effect.grade !== 'effect-uncertain') {
+      const assignment = this.pendingOrigin.get(origin.agentId);
+      if (assignment?.id === origin.turnId) this.delegatedFileChanges.get(assignment)?.add(effect.path);
+    }
     // v0.9.106: whose change it is: the agent the request belongs to, or a teammate working for it.
     if (origin && effect.operation === 'write' && effect.grade !== 'effect-uncertain') {
       const work = this.activeTurnWork(origin.agentId, origin.turnId);
@@ -3255,6 +3265,16 @@ export class SessionManager {
         if (accumulator.identity.requestId === requestId) accumulator.activityCoverageLimited();
       }
     }
+  }
+
+  private interruptedWorkMetadata(origin: Message | undefined, execution: InterruptedWork['execution']) {
+    const attemptId = origin?.payload.taskAttempt?.attemptId;
+    const changes = origin && this.delegatedFileChanges.get(origin);
+    return origin && attemptId && changes ? {
+      turnId: origin.id,
+      delegationAttemptId: attemptId,
+      interruptedWork: { execution, changedFiles: [...changes] } satisfies InterruptedWork,
+    } : undefined;
   }
 
   /**
@@ -3694,6 +3714,10 @@ export class SessionManager {
     // tool call it still makes while that process is being stopped is refused. A process outliving its stop must find
     // no grant to use and nothing it may publish.
     const stoppedOrigin = this.pendingOrigin.get(sessionId);
+    // A person's Stop cancels. A host stop records what this attempt had done before revoking it.
+    const personStop = cause === 'user' || reason === REQUEST_LIMIT_STOP;
+    const stopDisposition: DelegationStopDisposition = disposition ?? (personStop ? 'cancel' : 'interrupt');
+    const stoppedWork = stopDisposition === 'interrupt' ? this.interruptedWorkMetadata(stoppedOrigin, 'unconfirmed') : undefined;
     if (isCoordinator(info.config, this.coordinatorId())) {
       const stoppedRequest = this.turnRequestIds.get(sessionId);
       for (const [workerId, controller] of this.postTurnWork) {
@@ -3715,8 +3739,6 @@ export class SessionManager {
     // v0.9.103 (F1): the person's Stop (and Stop at the request limit, which is the person's decision) cancels this agent's
     // delegations before anything is stopped: a Claude coordinator's abort does nothing, and its bridge closes only with
     // its launch, which is the host's stop and interrupts. A stop the host makes cancels nothing here.
-    const personStop = cause === 'user' || reason === REQUEST_LIMIT_STOP;
-    const stopDisposition: DelegationStopDisposition = disposition ?? (personStop ? 'cancel' : 'interrupt');
     if (personStop) {
       try { backend?.cancelDelegations?.(PERSON_STOP_DELEGATION_REASON); } catch { /* The stop goes on; the close interrupts what is left. */ }
     }
@@ -3734,7 +3756,7 @@ export class SessionManager {
     // while the backend is still this session's: once detached, its own notices reach only the spend sink.
     let unread: string[] = [];
     try { unread = backend?.unreadSteers?.() ?? []; } catch { unread = []; }
-    this.cancelActiveTurn(sessionId, reason, stopDisposition, coordinatorStop);
+    this.cancelActiveTurn(sessionId, reason, stopDisposition, coordinatorStop, stoppedWork);
     for (const text of unread) this.fire('session.runtimeNotice', sessionId, 'message', { text: unreadSteerNotice(text) });
     // The turn has its terminal outcome. Its stored record stops saying that a request is with the backend.
     this.closeTurnRecord(sessionId);
@@ -3864,6 +3886,17 @@ export class SessionManager {
     return { state: 'not-running' };
   }
 
+  /** Read before the coordinator revokes an attempt. Stopping its worker is a separate operation. */
+  interruptedWorkAtStop(sessionId: string, handle: string, attemptId: string, turnId: string): InterruptedWork | undefined {
+    const active = this.pendingOrigin.get(sessionId);
+    const checkpoint = this.waitingCheckpoints.get(attemptId);
+    const waiting = checkpoint?.sessionId === sessionId && checkpoint.handle === handle ? checkpoint.assignment : undefined;
+    const origin = active?.id === turnId ? active : waiting;
+    if (!origin || origin.id !== turnId || origin.payload.taskAttempt?.attemptId !== attemptId
+      || (origin.correlationId ?? origin.id) !== handle) return undefined;
+    return this.interruptedWorkMetadata(origin, origin === waiting ? 'observed-end' : 'unconfirmed')?.interruptedWork;
+  }
+
   canRecoverDelegationExecution(sessionId: string, handle: string): boolean {
     const execution = this.delegationExecution(sessionId, handle).state;
     return execution === 'stopped' || execution === 'not-running';
@@ -3941,9 +3974,10 @@ export class SessionManager {
       // A lifecycle race can leave the turn origin present while its status is already terminal. The
       // correlation is still exact, so settle it rather than waiting for a backend event that cannot arrive.
       if (this.pendingOrigin.get(sessionId) === origin) {
+        const work = disposition === 'interrupt' ? this.interruptedWorkMetadata(origin, 'unconfirmed') : undefined;
         const attemptId = origin.payload.taskAttempt?.attemptId;
         if (attemptId) this.deps.endTaskAttempt?.(attemptId);
-        this.cancelActiveTurn(sessionId, reason, disposition);
+        this.cancelActiveTurn(sessionId, reason, disposition, undefined, work);
       }
       return true;
     }
@@ -4282,7 +4316,7 @@ export class SessionManager {
     result: AsyncDelegationWakeResult,
     isReady: () => boolean,
     consume: () => boolean,
-    prepare?: () => Promise<void>,
+    prepare?: () => Promise<boolean | void>,
   ): boolean {
     // Accept the entry even when the coordinator is BUSY. It used to be refused here, which made the
     // wake a single instantaneous attempt: a teammate that happened to finish mid-turn had its result
@@ -4394,7 +4428,7 @@ export class SessionManager {
     if (turns.size) this.startingDispatches.set(sessionId, turns); else this.startingDispatches.delete(sessionId);
   }
 
-  /** The coordinator backend owns the live wait. Without it, only the ledger can close the task. */
+  /** Close the task through its live owner or the host's offline path. */
   async closePmTask(target: PmTaskTarget, kind: PmTaskClosure['kind']): Promise<PmTaskClosure | undefined> {
     const info = this.sessions.get(target.coordinatorId);
     if (!info || !isCoordinator(info.config, this.coordinatorAgentId)) return undefined;
@@ -4681,7 +4715,7 @@ export class SessionManager {
     if (!this.isIdle(sessionId) || !this.backends.has(sessionId)) {
       return;
     }
-    const allResults = this.liveWakes(sessionId);
+    let allResults = this.liveWakes(sessionId);
     if (!allResults.length) {
       if (!this.sendGrantContinuation(sessionId)) this.sendReviewContinuation(sessionId);
       return;
@@ -4690,22 +4724,21 @@ export class SessionManager {
     // rather than merging unrelated results into one completion that no evidence ledger can attribute.
     const retry = () => this.flushAsyncDelegationWake(sessionId);
     if (this.refreshIdleTeamFileAuthority(sessionId, retry)) return;
-    const runId = allResults[0].result.runId;
-    // v0.9.103 (§5.2): and one request at a time. Ready events of another request wait for a turn of their own.
-    const wakeRequest = this.wakeRequestOf(allResults[0]);
-    const results = (runId
-      ? allResults.filter((entry) => entry.result.runId === runId)
-      : allResults.filter((entry) => !entry.result.runId))
-      .filter((entry) => this.wakeRequestOf(entry) === wakeRequest);
     const backend = this.backends.get(sessionId);
-    const lostWake = (): boolean => {
+    const batchOf = (entries: QueuedAsyncDelegationWake[]) => {
+      const runId = entries[0].result.runId;
+      const request = this.wakeRequestOf(entries[0]);
+      return entries.filter(entry => (runId ? entry.result.runId === runId : !entry.result.runId)
+        && this.wakeRequestOf(entry) === request);
+    };
+    const lostWake = (batch: QueuedAsyncDelegationWake[]): boolean => {
       if (this.asyncDelegationWakes.get(sessionId) !== queued || this.backends.get(sessionId) !== backend
         || !this.isIdle(sessionId)) return true;
-      const remaining = results.filter((entry) => this.pmWakeAdmissible(sessionId, entry.result.handle));
+      const remaining = batch.filter((entry) => this.pmWakeAdmissible(sessionId, entry.result.handle));
       if (remaining.some((entry) => !entry.isReady() || queued.get(wakeKey(entry)) !== entry)) return true;
-      if (remaining.length === results.length) return false;
+      if (remaining.length === batch.length) return false;
       // An explicit closure can split this batch. The next flush excludes the closed or held parts.
-      for (const entry of results) {
+      for (const entry of batch) {
         const key = wakeKey(entry);
         if (queued.get(key) === entry && this.deps.pmTaskClosure?.(sessionId, entry.result.handle)?.followUpClosed) queued.delete(key);
       }
@@ -4713,18 +4746,49 @@ export class SessionManager {
       if (remaining.length) this.scheduleAsyncDelegationWake(sessionId);
       return true;
     };
-    if (results.some(entry => entry.prepare)) {
-      // Hold this flush while storage intent is ordered, not while the PM works. Storage failures
-      // are handled by the host as reminders; they must not cancel the actual task.
+    const newPreparations: Promise<void>[] = [];
+    let budgetEnded = false;
+    for (const entry of allResults) {
+      if (!entry.prepare || entry.preparation) continue;
+      const preparation: NonNullable<QueuedAsyncDelegationWake['preparation']> = {};
+      entry.preparation = preparation;
+      newPreparations.push(Promise.resolve().then(entry.prepare).then(
+        ready => { preparation.ready = ready !== false; },
+        () => { preparation.ready = false; },
+      ).then(() => {
+        if (budgetEnded && queued.get(wakeKey(entry)) === entry) this.scheduleAsyncDelegationWake(sessionId);
+      }));
+    }
+    if (newPreparations.length) {
       this.asyncDelegationWakeFlushes.add(sessionId);
-      try { await Promise.all(results.map(entry => entry.prepare?.())); }
-      catch { /* Optional recovery is not task admission. */ }
-      finally { this.asyncDelegationWakeFlushes.delete(sessionId); }
-      if (lostWake()) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([Promise.all(newPreparations), new Promise<void>(resolve => { timer = setTimeout(resolve, 500); })]);
+      } finally {
+        budgetEnded = true;
+        clearTimeout(timer);
+        this.asyncDelegationWakeFlushes.delete(sessionId);
+      }
+      if (lostWake(batchOf(allResults))) {
         this.resumeOwedContinuation(sessionId);
         return;
       }
     }
+    for (const [key, entry] of queued) {
+      if (entry.preparation?.ready === false) queued.delete(key);
+    }
+    if (!queued.size) this.asyncDelegationWakes.delete(sessionId);
+    const liveResults = this.liveWakes(sessionId);
+    allResults = liveResults.filter(entry => !entry.prepare || entry.preparation?.ready === true);
+    if (!allResults.length) {
+      if (liveResults.some(entry => entry.prepare && !entry.preparation)) this.scheduleAsyncDelegationWake(sessionId);
+      if (!this.sendGrantContinuation(sessionId)) this.sendReviewContinuation(sessionId);
+      return;
+    }
+    const runId = allResults[0].result.runId;
+    // v0.9.103 (§5.2): and one request at a time. Ready events of another request wait for a turn of their own.
+    const wakeRequest = this.wakeRequestOf(allResults[0]);
+    const results = batchOf(allResults);
     if (this.refreshIdleTeamFileAuthority(sessionId, retry)) return;
     const sections = results.map(({ result }) => `=== ${result.ref} (${result.handle}) ===\n${restoredResultNote(result.restoredProvenance)}${result.text}`);
     // v0.9.103: a teammate's message on its task rides with its request's results, each with its own event id.
@@ -4743,7 +4807,10 @@ export class SessionManager {
       this.asyncDelegationWakeFlushes.add(sessionId);
       try { reviewRefs = await this.consumeReviewDurably(info, reviewRefs); }
       finally { this.asyncDelegationWakeFlushes.delete(sessionId); }
-      if (lostWake()) {
+      if (this.liveWakes(sessionId).some(entry => !results.includes(entry) && entry.preparation?.ready)) {
+        this.scheduleAsyncDelegationWake(sessionId);
+      }
+      if (lostWake(results)) {
         for (const ref of reviewRefs) this.releaseReview(info, ref);
         this.resumeOwedContinuation(sessionId);
         return;
@@ -4863,7 +4930,8 @@ export class SessionManager {
       // The request id travels the same way: bound at dispatch, so queued and async work inherit it. v0.9.103 (audit
       // I1): a message on a handle the host saved a binding for (a rework or a rejection of a delegation) belongs to
       // that handle's request; it never takes, nor rewrites, the request the sender is serving now.
-      const saved = msg.type === 'agent.message' && msg.correlationId ? this.correlationRequests.get(msg.correlationId) : undefined;
+      const saved = (msg.type === 'agent.message' || msg.type === 'task.assign') && msg.correlationId
+        ? this.correlationRequests.get(msg.correlationId) : undefined;
       const requestId = saved ?? this.turnRequestIds.get(msg.from);
       if (requestId) {
         this.pendingMsgRequest.set(msg.id, requestId);
@@ -4959,14 +5027,18 @@ export class SessionManager {
       result: {
         handle: claim.handle,
         ref: msg.from,
-        text: `Message from ${sender} on this task — ${taskMessageKindLabel(claim.kind)}; event ${claim.eventId}`
+        get text() {
+          const closed = exchange?.closed;
+          return `Message from ${sender} on this task — ${taskMessageKindLabel(claim.kind)}; event ${claim.eventId}`
           + `${exchange ? `; exchange ${exchange.exchangeId}` : ''}:\n${text}`
-          + (exchange ? `\nAnswer it with reply_to_task: handle "${claim.handle}", exchange_id "${exchange.exchangeId}".` : '')
+          + (exchange && closed?.delivered === false ? `\n\n[exchanges] ${undeliveredExchangeLine({ ...exchange, reason: closed.reason })}`
+            : exchange && !closed ? `\nAnswer it with reply_to_task: handle "${claim.handle}", exchange_id "${exchange.exchangeId}".` : '')
           // Audit I1: a rework turn's question has no answer route into that turn; the result is where the answer goes.
           + (claim.kind !== 'note' && !claim.attemptId
             ? `\nAsked in a rework turn: no answer can go into it. When ${sender}'s result says what it needs, send the task back `
               + `with the answer: record_task_disposition needs-rework on handle "${claim.handle}".`
-            : ''),
+            : '');
+        },
         ...(runId ? { runId } : {}),
         reason: 'task-message',
       },
@@ -5191,6 +5263,8 @@ export class SessionManager {
           metadata: { ...workflowDispatchMetadata(checkpoint.assignment),
             taskContinuation: { attemptId: checkpoint.attemptId, exchangeIds: answers.map((exchange) => exchange.exchangeId) } } },
       } as Message;
+      const changes = this.delegatedFileChanges.get(checkpoint.assignment);
+      if (changes) this.delegatedFileChanges.set(continuation, changes);
       if (checkpoint.requestId) this.pendingMsgRequest.set(continuation.id, checkpoint.requestId);
       if (checkpoint.taskId) this.pendingMsgTask.set(continuation.id, checkpoint.taskId);
       this.deliverTurn(sessionId, continuation);
@@ -5250,6 +5324,7 @@ export class SessionManager {
       }, 'normal', checkpoint.handle);
       return;
     }
+    const work = this.interruptedWorkMetadata(checkpoint.assignment, 'observed-end');
     this.deps.onTaskAttemptTerminal?.(checkpoint.attemptId);
     const teammate = this.sessions.get(checkpoint.sessionId)?.config.name ?? checkpoint.sessionId;
     this.bus.send(checkpoint.sessionId, to, 'system.error', {
@@ -5261,6 +5336,7 @@ export class SessionManager {
         isError: true,
         interrupted: true,
         interruptionReason,
+        ...work,
         ...workflowDispatchMetadata(checkpoint.assignment),
         lastObservedAt: checkpoint.since,
         detectedAt: new Date().toISOString(),
@@ -5338,6 +5414,12 @@ export class SessionManager {
       this.fire('session.output', '', 'message', { stream: 'stderr', content: `Spend tracking skipped an event: ${err instanceof Error ? err.message : String(err)}` });
       return undefined;
     }
+  }
+
+  bindQueuedDelegationRequest(coordinatorId: string, handle: string): string | undefined {
+    const requestId = this.turnRequestIds.get(coordinatorId);
+    if (requestId) this.rememberCorrelationRequest(handle, requestId);
+    return requestId;
   }
 
   private rememberCorrelationRequest(handle: string, requestId: string): void {
@@ -5741,6 +5823,7 @@ export class SessionManager {
      */
     disposition: DelegationStopDisposition = 'cancel',
     coordinatorStop?: CoordinatorToolStop,
+    work?: ReturnType<SessionManager['interruptedWorkMetadata']>,
   ): void {
     const origin = this.pendingOrigin.get(sessionId);
     const info = this.sessions.get(sessionId);
@@ -5797,6 +5880,7 @@ export class SessionManager {
           instruction: provenance && coordinatorStop ? coordinatorStop.reason : reason,
           metadata: {
             ...(disposition === 'interrupt' && delegated && !provenance ? hostStoppedReceipt(origin.timestamp) : { isError: true, cancelled: true }),
+            ...(delegated && !provenance ? work : undefined),
             ...(provenance ? { cancellationProvenance: provenance } : {}),
             ...workflowDispatchMetadata(origin),
             turnEpoch: this.currentTurnEpoch(sessionId),
@@ -6524,6 +6608,13 @@ export class SessionManager {
     const tellsRecovery = msg.from === 'user' && !continuesRequest && this.deps.recoveryNotices !== undefined;
     let recoveryNotice: PreparedRecoveryNotice | undefined;
     const sendTurn = (): void => {
+      const attemptId = msg.payload.taskAttempt?.attemptId;
+      if (admission && attemptId && !this.delegatedFileChanges.has(msg)) this.delegatedFileChanges.set(msg, new Set());
+      if (admission && attemptId && msg.payload.metadata?.taskContinuation !== undefined) {
+        this.bus.send(sessionId, msg.from, 'task.status', {
+          metadata: { admittedContinuation: true, turnId: msg.id, delegationAttemptId: attemptId },
+        }, 'normal', msg.correlationId ?? msg.id);
+      }
       // v0.9.90: admission is published only once any compaction gating this turn has finished. v0.9.103 slice 2: a
       // continuation of an attempt admitted before is checked again but is no second admission.
       if (admission && msg.payload.metadata?.taskContinuation === undefined) {
@@ -6532,7 +6623,7 @@ export class SessionManager {
           msg.from,
           'task.admitted',
           { ...(admission.code === 'allowed-author-unknown' ? { instruction: admission.reason } : {}),
-            metadata: { policyId: admission.policyId, policyDecision: admission.code } },
+            metadata: { policyId: admission.policyId, policyDecision: admission.code, turnId: msg.id, delegationAttemptId: attemptId } },
           'normal',
           msg.correlationId ?? msg.id,
         );
@@ -7390,6 +7481,7 @@ export class SessionManager {
         const humanWaitMs = observation === null ? undefined : this.turnTiming.callHumanWaitMs(info.id, evt.callId, observation);
         if (observation !== null && this.turnTiming.toolFinished(info.id, evt.callId, this.refusedFirstAction(info.id, evt.name), observation)) this.publishTurnPhase(info.id);
         this.workerTaskProgress.noteToolResult(info.id, evt.name, toolFactSucceeded(evt.outcome));
+        const attempt = this.pendingOrigin.get(info.id)?.payload.taskAttempt;
         this.fire('session.tool', info.id, 'message', {
           phase: 'result',
           callId: evt.callId,
@@ -7398,6 +7490,8 @@ export class SessionManager {
           outcome: evt.outcome,
           summary: evt.summary,
           detail: evt.detail,
+          ...(evt.toolCheck && attempt && observation && this.activeTurnEpochs.has(info.id)
+            ? { toolCheck: { attemptId: attempt.attemptId, timing: evt.toolCheck } } : {}),
           ...(evt.documentWrite && evt.outcome.observedBy === 'host' ? { documentWrite: evt.documentWrite } : {}),
           ...(evt.retainedOutput !== undefined ? { retainedOutput: evt.retainedOutput } : {}),
           diff: evt.diff,
@@ -7704,6 +7798,11 @@ export class SessionManager {
           : unfinishedActivity && origin && origin.from !== 'user' && origin.to !== '*'
             ? 'task.partial'
           : 'task.complete';
+        // A failure or an empty final reply ends an admitted turn without a delivered result.
+        // A structured partial reply, including a safety stop, uses the existing result lane.
+        const work = !exchangeEnd.waiting && (replyType === 'system.error' || (replyType === 'task.complete'
+          && (evt.result.responseOutcome?.kind === 'empty-reply' || !evt.result.text.trim())))
+          ? this.interruptedWorkMetadata(origin, 'observed-end') : undefined;
         // A waiting checkpoint is not the attempt's terminal outcome (G3).
         if (origin?.payload.taskAttempt && !exchangeEnd.waiting) {
           this.deps.onTaskAttemptTerminal?.(origin.payload.taskAttempt.attemptId);
@@ -7731,6 +7830,7 @@ export class SessionManager {
           ...(timing ? { turnTiming: timing } : {}),
           ...(origin ? { turnId: origin.id } : {}),
           ...(origin?.payload.taskAttempt ? { delegationAttemptId: origin.payload.taskAttempt.attemptId } : {}),
+          ...(work ? { interrupted: true, interruptionReason: 'worker-ended', ...work } : {}),
           // Host-published exact content in the reply text (v0.9.88 §5.5); the chat renders it verbatim.
           ...(verbatimWithin(evt.result.verbatim, evt.result.text) ? { verbatim: evt.result.verbatim } : {}),
           // v0.9.90 §7: the backend's typed delivery outcome; consumers read this, never `text.trim()`.
@@ -7777,7 +7877,7 @@ export class SessionManager {
           this.bus.send(
             info.id,
             origin?.from ?? '*',
-            replyType,
+            work ? 'system.error' : replyType,
             { instruction: terminalText, metadata: terminalMetadata },
             'normal',
             origin?.correlationId ?? origin?.id,
@@ -7874,6 +7974,7 @@ export class SessionManager {
           : undefined;
         this.turnOutcomes.delete(info.id);
         if (interruptedOrigin) {
+          const work = this.interruptedWorkMetadata(interruptedOrigin, exitUnconfirmed ? 'unconfirmed' : 'observed-end');
           const detectedAt = new Date().toISOString();
           const timing = this.finishTurnTiming(info.id);
           const turnActivity = this.finishTurnActivity(info.id, interruptedOrigin, true);
@@ -7926,6 +8027,7 @@ export class SessionManager {
                 detectedAt,
                 turnEpoch: epoch,
                 turnId: interruptedOrigin.id,
+                ...work,
                 ...(turnTrigger ? { turnTrigger } : {}),
                 ...(timing ? { turnTiming: timing } : {}),
                 ...(lostTurnOutcome ? { turnOutcome: lostTurnOutcome } : {}),
@@ -7971,7 +8073,7 @@ export class SessionManager {
         this.fire('session.stopped', info.id, 'stop', { exitCode: evt.code });
 
         // Basic crash recovery: bounded backoff if configured. Unconfirmed exits are recorded, not a restart lock.
-        if (wasUnexpected && info.config.autoRestart && info.restartCount < 5) {
+        if (wasUnexpected && evt.stopReason !== 'pm-enforcement' && info.config.autoRestart && info.restartCount < 5) {
           info.restartCount++;
           setTimeout(() => {
             this.start(info.id, { onDemand: true, pin: 'reuse' }).catch(() => undefined);

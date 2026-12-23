@@ -311,7 +311,7 @@ describe('first-run reference choice', () => {
       ['deepseek-v4.1-flash', [TOKEN_ONLY, UNODE, ROAM]], // a row in both references
       [GATEWAY_ID, [TOKEN_ONLY, UNODE, ROAM]], // the alias both references declare for that row
       ['DEEPSEEK/DeepSeek-V4.1-Flash', [TOKEN_ONLY, UNODE, ROAM]], // the same alias in another case, as the lookup reads it
-      ['deepseek-v3.2', [TOKEN_ONLY, UNODE]], // a row in the Unode reference only
+      ['deepseek-v4-flash', [TOKEN_ONLY, UNODE]], // a row in the Unode reference only
     ];
     for (const [modelId, buttons] of cases) {
       const { spend, offer, dialogs } = await host(undefined);
@@ -329,7 +329,7 @@ describe('first-run reference choice', () => {
   it('asks nothing when no reference can price the model, and keeps the weekly offer for one that can', async () => {
     // The mocked answer would record a mode if any of these opened the dialog.
     const { offer, dialogs, writes, state, logs } = await host(UNODE);
-    const unpriced = ['deepseek/deepseek-v4-pro', `openrouter/${GATEWAY_ID}`, 'deepseek-v4.1', 'm1'];
+    const unpriced = ['deepseek/deepseek-v4-pro', `openrouter/${GATEWAY_ID}`, 'deepseek-v4.1', 'deepseek-v3.2', 'm1'];
     for (const modelId of unpriced) await offer({ connectionName: 'OpenRouter', modelId });
     expect(dialogs()).toEqual([]);
     expect(writes).toEqual([]);
@@ -342,18 +342,18 @@ describe('first-run reference choice', () => {
 
   it('leaves out the button of a stale catalog that lacks the row, and keeps the one of a stale catalog that has it', async () => {
     vi.useFakeTimers({ toFake: ['Date'] });
-    vi.setSystemTime(new Date('2026-12-01T00:00:00.000Z'));
+    vi.setSystemTime(new Date('2027-02-01T00:00:00.000Z'));
     const { spend, offer, dialogs } = await host(undefined);
     // Unode's current capture is a refreshed one that does not list the model. Both captures are stale by now.
     const listing: PriceFetch = async () => ({ ok: true, status: 200, text: async () => JSON.stringify(pricingBody({ 'claude-opus-5': 1 })) });
-    await spend.references.refresh('unode', 'https://www.unodetech.xyz/api/pricing', listing, () => Date.parse('2026-10-01T00:00:00.000Z'));
+    await spend.references.refresh('unode', 'https://www.unodetech.xyz/api/pricing', listing, () => Date.parse('2026-12-23T00:00:00.000Z'));
     const catalogs = spend.references.catalogs();
-    expect(catalogs.unode?.capturedAt).toBe('2026-10-01T00:00:00.000Z');
+    expect(catalogs.unode?.capturedAt).toBe('2026-12-23T00:00:00.000Z');
     expect([catalogIsStale(catalogs.unode!, Date.now()), catalogIsStale(catalogs.roam!, Date.now())]).toEqual([true, true]);
     await offer({ connectionName: 'OpenRouter', modelId: GATEWAY_ID });
     const [dialog] = dialogs();
     expect(dialog.buttons).toEqual([TOKEN_ONLY, ROAM]);
-    expect(dialog.detail).toContain(' The Roam reference was captured 2026-09-27. The Unode reference has no price for this model, so it is not offered. ');
+    expect(dialog.detail).toContain(' The Roam reference was captured 2026-12-22. The Unode reference has no price for this model, so it is not offered. ');
     // Token reminders only shows the Unode figure, and here there is none to show.
     expect(dialog.detail).toContain(' Token reminders only never uses an estimate for a dollar reminder. ');
     expect(dialog.detail).not.toContain('still shows the dated Unode estimate');
@@ -363,7 +363,7 @@ describe('first-run reference choice', () => {
     const { spend, storage, offer, dialogs } = await host(undefined);
     // An earlier version wrote this capture: it has the row, and no alias. It is newer than the bundled one.
     const earlier = catalogFromNewApiPricing(pricingBody({ 'deepseek-v4.1-flash': 1 }), {
-      provider: 'unode', capturedAt: '2026-10-02T00:00:00.000Z', sourceUrl: 'https://www.unodetech.xyz/api/pricing',
+      provider: 'unode', capturedAt: '2026-12-23T00:00:00.000Z', sourceUrl: 'https://www.unodetech.xyz/api/pricing',
     });
     const dir = path.join(storage, 'pricing', 'v1', 'unode');
     await fsp.mkdir(dir, { recursive: true });
@@ -373,7 +373,7 @@ describe('first-run reference choice', () => {
     expect(spend.references.catalogs().unode).toMatchObject({ catalogId: earlier.catalogId, capturedAt: earlier.capturedAt });
     await offer({ connectionName: 'OpenRouter', modelId: GATEWAY_ID });
     expect(dialogs().map((dialog) => dialog.buttons)).toEqual([[TOKEN_ONLY, UNODE, ROAM]]);
-    expect(dialogs()[0].detail).toContain(' The Unode reference was captured 2026-10-02, the Roam reference 2026-09-27. ');
+    expect(dialogs()[0].detail).toContain(' The Unode reference was captured 2026-12-23, the Roam reference 2026-12-22. ');
   });
 
   it('says the turn that just ended stays unpriced and the choice is for later turns', async () => {
@@ -384,7 +384,7 @@ describe('first-run reference choice', () => {
       + 'May dollar reminders use a dated estimate for later turns?');
     expect(dialog.detail).toBe('Your choice applies to turns that start after it. The turn that just ended stays unpriced for dollar reminders, '
       + 'and so does any turn already running: a turn keeps the price it started with. '
-      + 'Tokens are always counted. The Unode reference was captured 2026-09-27, the Roam reference 2026-09-27. '
+      + 'Tokens are always counted. The Unode reference was captured 2026-12-22, the Roam reference 2026-12-22. '
       + 'A reference is an estimate, not your bill. Token reminders only still shows the dated Unode estimate but never uses it for a dollar reminder. '
       + 'If this key pays a discounted rate, set its coefficient (unode.priceMultiplier) or group (unode.priceGroup) instead; an account price always wins. '
       + 'Change this any time in Settings → Spend.');

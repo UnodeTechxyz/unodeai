@@ -3,7 +3,7 @@ import type { CoordinatorTaskStatus } from '../../backend/TeamTools';
 import type { DelegationResultProjection } from '../../backend/DelegationResultProjection';
 import type { PmStripTaskFacts } from '../../observability/RunLedger';
 import type { PmTaskClosure } from '../../observability/PmTaskClosure';
-import { nativeSubagentForTask, presentPmLiveStrip, pmLiveRelevant, pmLiveReminderLines, pmLiveStrip, pmStripItem, PM_REPORTS_HERE, type PmAttemptActivity, type PmLiveFacts, type PmLiveLine } from '../PmLiveStrip';
+import { nativeSubagentForTask, presentPmLiveStrip, pmLiveRelevant, pmLiveStrip, pmStripItem, PM_REPORTS_HERE, type PmAttemptActivity, type PmLiveFacts, type PmLiveLine } from '../PmLiveStrip';
 
 /*
  * v0.9.102 (the Owner, 2026-11-13: every leftover item can be resolved; design draft 5 §3–§8, Codex design PASS): each
@@ -48,7 +48,8 @@ const facts = (tasks: CoordinatorTaskStatus[], stripFacts?: Map<string, PmStripT
   held: false, tasks, repliedAt: REPLIED, queued: new Set(), starting: 0, waitingForAccess: [], ...(stripFacts ? { stripFacts } : {}), ...fields });
 const lines = (tasks: CoordinatorTaskStatus[], stripFacts?: Map<string, PmStripTaskFacts>, fields: Partial<PmLiveFacts> = {}): PmLiveLine[] =>
   pmLiveStrip(facts(tasks, stripFacts, fields))?.lines ?? [];
-const text = (line: PmLiveLine | undefined): string => (line && 'text' in line ? line.text : '');
+const text = (line: PmLiveLine | undefined): string => line?.kind === 'reminder-group'
+  ? line.items.map(item => item.detail).join(' ') : (line && 'text' in line ? line.text : '');
 
 describe('every reachable class is live status, one obligation with its valid action, or nothing (design §3, §9.1)', () => {
   const suspended = { state: 'suspended' as const, cause: 'coordinator-stopped' as const, recordedAt: AFTER, by: 'host-lifecycle' as const };
@@ -64,7 +65,7 @@ describe('every reachable class is live status, one obligation with its valid ac
     ['failed', settled(result('failed')), NOT_HERE, { kind: 'finished' }],
     ['decided', settled(result('decided', { blocksComplete: false, nextAction: 'none' })), NOT_HERE, { kind: 'finished' }],
     ['saved text not here', settled(result('unknown', { recovery: 'body-unavailable', nextAction: 'inspect' })), NOT_HERE, { kind: 'reminder', cause: 'result' }],
-    ['hand-over not known', settled(result('unknown', { recovery: 'delivery-unknown', nextAction: 'inspect' })), NOT_HERE, { kind: 'reminder', cause: 'result' }],
+    ['hand-over not known', settled(result('unknown', { recovery: 'delivery-unknown', nextAction: 'inspect' })), NOT_HERE, { kind: 'reminder', cause: 'receipt' }],
     ['copies conflict', settled(result('unknown', { conflict: true, nextAction: 'inspect' })), NOT_HERE, { kind: 'reminder', cause: 'unresolved' }],
     ['decision scope unknown', settled(result('unknown', { recovery: 'decision-scope-unknown', nextAction: 'inspect' })), NOT_HERE, { kind: 'reminder', cause: 'unresolved' }],
     ['unknown result of an attempt not known to have ended', settled(result('unknown', { recovery: 'body-unavailable', execution: 'unknown' })), HERE, { kind: 'reminder', cause: 'doubt' }],
@@ -75,8 +76,8 @@ describe('every reachable class is live status, one obligation with its valid ac
     ['interrupted at a reload', interrupted('host-restarted'), NOT_HERE, { kind: 'reminder', cause: 'interrupted' }],
     ['interrupted, a rework asked before', interrupted('worker-lost', { disposition: { value: 'needs-rework' } }), NOT_HERE, { kind: 'reminder', cause: 'interrupted' }],
     ['interrupted, abandoned', interrupted('host-restarted', { disposition: { value: 'abandoned' } }), NOT_HERE, undefined],
-    ['interrupted, superseded', interrupted('host-restarted', { disposition: { value: 'superseded', replacementHandle: 'n' } }), NOT_HERE, undefined],
-    ['interrupted, its request closed', interrupted('host-restarted'), { ...NOT_HERE, runOpen: false }, undefined],
+    ['interrupted, superseded', interrupted('host-restarted', { disposition: { value: 'superseded', replacementHandle: 'n', replacementAdmitted: true } }), NOT_HERE, undefined],
+    ['interrupted, its request closed', interrupted('host-restarted'), { ...NOT_HERE, runOpen: false }, { kind: 'reminder', cause: 'interrupted' }],
     ['active, no result, started here', active(), HERE, { kind: 'running' }],
     ['active, no result, another window\'s', active(), ELSEWHERE, { kind: 'elsewhere' }],
     ['active, execution not known', active({ execution: { state: 'unknown' } }), HERE, { kind: 'reminder', cause: 'doubt' }],
@@ -91,7 +92,7 @@ describe('every reachable class is live status, one obligation with its valid ac
       if (task.result?.blocksComplete && !['running', 'elsewhere'].includes(expected?.kind ?? '')) expect(expected).toBeDefined();
       const shown = lines([task], new Map([['h', where]]), { repliedAt: '2026-01-01T00:00:00.000Z' });
       if (expected?.kind === 'reminder') {
-        expect(shown).toEqual([expect.objectContaining({ kind: 'reminder', prompt: expect.stringContaining('handle h') })]);
+        expect(shown).toEqual([expect.objectContaining({ kind: 'reminder-group', prompt: expect.stringContaining('handle h') })]);
       }
       if (expected === undefined) expect(shown).toEqual([]);
     });
@@ -102,28 +103,26 @@ describe('every reachable class is live status, one obligation with its valid ac
     expect(keep(interrupted('host-restarted'))).toBe(true);
     expect(keep(interrupted('host-restarted', { disposition: { value: 'needs-rework' } }))).toBe(true);
     expect(keep(interrupted('host-restarted', { disposition: { value: 'abandoned' } }))).toBe(false);
-    expect(keep(interrupted('host-restarted', { disposition: { value: 'superseded', replacementHandle: 'n' } }))).toBe(false);
+    expect(keep(interrupted('host-restarted', { disposition: { value: 'superseded', replacementHandle: 'n', replacementAdmitted: true } }))).toBe(false);
   });
 });
 
 describe('the reminder says what is known, from its facts only (design §5, D3)', () => {
   it('a result the PM received says so, with when; never that it was not received', () => {
     const task = settled(result('unknown', { recovery: 'body-unavailable', delivery: 'delivered' }), { delivery: { state: 'delivered', observedAt: AFTER, via: 'auto-wake' } });
-    expect(text(lines([task])[0])).toBe(`Reminder: Contract Analyst's task (finished ${local(FINISHED_AT)}): its saved result text is not available in this `
-      + `window, and the PM received it ${local(AFTER)}. To clear this, press Ask the PM, then Send: the PM inspects it and records what to do with it.`);
+    expect(text(lines([task])[0])).toBe(`finished ${local(FINISHED_AT)}: its saved result text is not available in this window, and the PM received it ${local(AFTER)}`);
   });
 
   it('a stored "delivered" beside a hand-over UnodeAi cannot confirm says only the uncertain fact', () => {
     const task = settled(result('unknown', { recovery: 'delivery-unknown', delivery: 'delivered' }), { delivery: { state: 'delivered', observedAt: AFTER } });
     const said = text(lines([task])[0]);
-    expect(said).toContain('UnodeAi cannot tell whether the PM received it.');
+    expect(said).toContain('The PM’s receipt is unconfirmed.');
     expect(said).not.toContain('the PM received it ');
   });
 
   it('an interruption is said by its recorded reason only', () => {
-    expect(text(lines([interrupted('host-restarted')])[0])).toBe(`Reminder: Contract Analyst's task (interrupted ${local(FINISHED_AT)}): it was interrupted `
-      + 'when its window closed or reloaded. To clear this, press Ask the PM, then Send: the PM inspects it and records what to do with it.');
-    expect(text(lines([interrupted('worker-lost')])[0])).toContain('its teammate\'s session ended before it finished.');
+    expect(text(lines([interrupted('host-restarted')])[0])).toBe(`interrupted ${local(FINISHED_AT)}: it was interrupted when its window closed or reloaded`);
+    expect(text(lines([interrupted('worker-lost')])[0])).toContain("its teammate's session ended before it finished");
     expect(text(lines([interrupted('worker-lost')])[0])).not.toMatch(/window closed|reload|restart/);
   });
 
@@ -134,7 +133,7 @@ describe('the reminder says what is known, from its facts only (design §5, D3)'
 
   it('a running task this window did not start and nothing else owns is not said to be running', () => {
     const said = lines([active()], new Map([['h', NOT_HERE]]));
-    expect(said).toEqual([expect.objectContaining({ kind: 'reminder', text: expect.stringContaining('this window did not start it and cannot observe it') })]);
+    expect(said).toEqual([expect.objectContaining({ kind: 'reminder-group', items: [expect.objectContaining({ detail: expect.stringContaining('this window did not start it and cannot observe it') })] })]);
     expect(said.some((line) => line.kind === 'running')).toBe(false);
   });
 
@@ -156,7 +155,7 @@ describe('recorded facts come first (F1), and the Owner\'s screen (design §7, �
       .map((line) => line.kind)).toEqual(['running', 'promise']);
   });
 
-  it('Running plus two older tasks of the same teammate: Running, the promise and two dated, named reminders; no undated doubt', () => {
+  it('Running plus two older tasks of the same teammate: Running, the promise and one reminder group with two dated, named details; no undated doubt', () => {
     const now = active({ handle: 'now' });
     const older = (handle: string, label: string) => settled(result('unknown', { handle, recovery: 'body-unavailable' }), { handle });
     const shown = lines([now, older('old-1', 'a'), older('old-2', 'b')], new Map([
@@ -164,9 +163,12 @@ describe('recorded facts come first (F1), and the Owner\'s screen (design §7, �
       ['old-1', { ...NOT_HERE, label: 'Review the MetaBlox B300 v2.2 contract' }],
       ['old-2', { ...NOT_HERE, label: 'Compare the B300 and B200 contracts' }],
     ]));
-    expect(shown.map((line) => line.kind)).toEqual(['running', 'promise', 'reminder', 'reminder']);
+    expect(shown.map((line) => line.kind)).toEqual(['running', 'promise', 'reminder-group']);
     expect(shown[1]).toEqual({ kind: 'promise', text: PM_REPORTS_HERE });
-    expect(text(shown[2])).toMatch(new RegExp(`^Reminder: Contract Analyst's task "(Review the MetaBlox B300 v2\\.2 contract|Compare the B300 and B200 contracts)" \\(finished ${local(FINISHED_AT)}\\): `));
+    expect(shown[2]).toMatchObject({ items: [
+      expect.objectContaining({ label: expect.stringContaining('Review the MetaBlox B300 v2.2 contract'), detail: expect.stringContaining(local(FINISHED_AT)) }),
+      expect.objectContaining({ label: expect.stringContaining('Compare the B300 and B200 contracts'), detail: expect.stringContaining(local(FINISHED_AT)) }),
+    ] });
     expect(shown.map(text).join(' ')).not.toContain('cannot confirm');
   });
 });
@@ -198,85 +200,35 @@ describe('the decision owed and the report owed close only by their own facts (d
     expect(pmLiveRelevant(REPLIED)(unknownHandOver)).toBe(false);
   });
 
-  it('F1b: a result the PM replied about without a decision keeps its decision owed: a reminder, not while the PM is in a turn', () => {
+  it('F1b: a result the PM replied about without a decision keeps its decision owed: a reminder while the PM is idle or in a turn', () => {
     const replied = '2026-11-12T10:05:00.000Z';
     const task = settled(result('awaiting-decision', { delivery: 'delivered', reviewContinuation: 'consumed' }), delivered);
     const shown = lines([task], undefined, { repliedAt: replied });
-    expect(shown).toEqual([expect.objectContaining({ kind: 'reminder',
-      text: `Reminder: Contract Analyst's task (finished ${local(FINISHED_AT)}): the PM received it ${local(AFTER)} and has not recorded a decision `
-        + 'on it. To clear this, press Ask the PM, then Send: the PM inspects it and records what to do with it.',
+    expect(shown).toEqual([expect.objectContaining({ kind: 'reminder-group',
+      items: [expect.objectContaining({ detail: expect.stringContaining('has not recorded a decision on it') })],
       prompt: expect.stringContaining('record your decision with record_task_disposition: accepted, rejected or deferred with your reason, needs-rework or needs-human, or superseded') })]);
-    // In a turn the PM may record it now; an automatic review still to come is said instead.
-    expect(lines([task], undefined, { repliedAt: replied, turn: { startedAt: '2026-11-12T10:06:00.000Z' } })).toEqual([]);
+    expect(lines([task], undefined, { repliedAt: replied, turn: { startedAt: '2026-11-12T10:06:00.000Z' } })).toEqual(shown);
     expect(lines([settled(result('awaiting-decision', { delivery: 'delivered', reviewContinuation: 'scheduled' }), delivered)], undefined, { repliedAt: replied }))
       .toEqual([{ kind: 'finished', text: 'Contract Analyst finished. The PM gets one automatic turn to review it.' }]);
     // Under Stop the reminder stays; a recorded decision ends it.
-    expect(lines([task], undefined, { repliedAt: replied, held: true }).map((line) => line.kind)).toEqual(['stopped', 'reminder']);
+    expect(lines([task], undefined, { repliedAt: replied, held: true }).map((line) => line.kind)).toEqual(['stopped', 'reminder-group']);
     expect(lines([settled(result('decided', { delivery: 'delivered', blocksComplete: false, nextAction: 'none' }), delivered)], undefined, { repliedAt: replied })).toEqual([]);
   });
 });
 
-describe('more than two open reminders: two named, then one line with Show all and Ask the PM about all (design §8)', () => {
-  it('names the two newest, counts the rest, and lists each with its own message', () => {
-    const at = (day: number) => `2026-11-0${day}T08:00:00.000Z`;
-    const tasks = [1, 2, 3, 4].map((day) => settled(result('unknown', { handle: `t${day}`, recovery: 'body-unavailable' }), { handle: `t${day}`, terminalAt: at(day) }));
-    const shown = lines(tasks);
-    expect(shown.map((line) => line.kind)).toEqual(['reminder', 'reminder', 'more']);
-    expect(shown.slice(0, 2).map((line) => (line as { prompt: string }).prompt.match(/handle (t\d)/)?.[1])).toEqual(['t4', 't3']);
-    const more = shown[2] as Extract<PmLiveLine, { kind: 'more' }>;
-    // v0.9.103 (slice 3 §3): the overflow counts reminders and updates apart; it no longer says each needs a decision.
-    expect(more.text).toBe('2 more reminders.');
-    expect(more.items.map((item) => item.prompt?.match(/handle (t\d)/)?.[1])).toEqual(['t4', 't3', 't2', 't1']);
-    expect(more.items[0]).toMatchObject({ label: 'Contract Analyst\'s task', detail: `finished ${local(at(4))}: its saved result text is not available in this window, and it has not been handed to the PM yet` });
-    expect(more.prompt!.split('\n')).toHaveLength(5);
-    expect(more.prompt).toMatch(/^Please look at these 4 tasks and settle each one:\n- Contract Analyst's task \(handle t4, /);
-  });
+it('lists every reminder in one group, newest first, with a dated detail and its exact handle', () => {
+  const at = (day: number) => `2026-11-0${day}T08:00:00.000Z`;
+  const tasks = [1, 2, 3, 4].map(day => settled(result('unknown', { recovery: 'body-unavailable' }),
+    { handle: `t${day}`, terminalAt: at(day) }));
+  const shown = lines(tasks);
+  expect(shown.map(line => line.kind)).toEqual(['reminder-group']);
+  const [group] = shown;
+  if (group.kind !== 'reminder-group') throw new Error('Missing group');
+  expect(group.items.map(item => item.prompt.match(/handle (t\d)/)?.[1])).toEqual(['t4', 't3', 't2', 't1']);
+  expect(group.items[0].detail).toBe(`finished ${local(at(4))}: its saved result text is not available in this window, and UnodeAi has no recorded handoff`);
+  expect(group.prompt.split('\n')).toHaveLength(5);
 });
 
-/*
- * v0.9.103 (slice 3 §3): an update is informational: no button, no prompt, no decision claimed. In the overflow it comes
- * after the reminders, is counted apart, and the one Ask the PM about all names the reminders only. Slice 2's exchange
- * items are its first producers; these entries stand in for them.
- */
-describe('informational items on the strip and in its overflow (slice 3 §3)', () => {
-  const reminder = (n: number) => ({ text: `Reminder ${n}.`, label: `Task ${n}`, detail: `detail ${n}`, body: `task ${n} (handle h${n})` });
-  const update = (n: number) => ({ text: `Update ${n}.`, label: `Task u${n}`, detail: `update ${n}` });
-
-  it('names an update as text only, after the reminders', () => {
-    expect(pmLiveReminderLines([update(1), reminder(1)])).toEqual([
-      { kind: 'reminder', text: 'Reminder 1.', prompt: 'Please look at task 1 (handle h1)' },
-      { kind: 'info', text: 'Update 1.' },
-    ]);
-  });
-
-  it('counts hidden reminders and updates apart; Show all lists updates without a prompt; the aggregate names reminders only', () => {
-    const shown = pmLiveReminderLines([update(1), reminder(1), reminder(2), reminder(3), reminder(4), update(2)]);
-    expect(shown.map((line) => line.kind)).toEqual(['reminder', 'reminder', 'more']);
-    const more = shown[2] as Extract<PmLiveLine, { kind: 'more' }>;
-    expect(more.text).toBe('2 more reminders and 2 updates.');
-    expect(more.items.map((item) => [item.label, item.prompt])).toEqual([
-      ['Task 1', 'Please look at task 1 (handle h1)'], ['Task 2', 'Please look at task 2 (handle h2)'],
-      ['Task 3', 'Please look at task 3 (handle h3)'], ['Task 4', 'Please look at task 4 (handle h4)'],
-      ['Task u1', undefined], ['Task u2', undefined],
-    ]);
-    expect(more.items.slice(4).every((item) => !('prompt' in item))).toBe(true);
-    expect(more.prompt).toBe('Please look at these 4 tasks and settle each one:\n- task 1 (handle h1)\n- task 2 (handle h2)\n- task 3 (handle h3)\n- task 4 (handle h4)');
-  });
-
-  it('with only updates hidden, the overflow has no aggregate message', () => {
-    const shown = pmLiveReminderLines([reminder(1), reminder(2), update(1)]);
-    const more = shown[2] as Extract<PmLiveLine, { kind: 'more' }>;
-    expect(more.text).toBe('1 more update.');
-    expect(more).not.toHaveProperty('prompt');
-    expect(more.items.map((item) => item.label)).toEqual(['Task 1', 'Task 2', 'Task u1']);
-  });
-});
-
-/*
- * v0.9.103 slice 3 part B (design §3, §4.2, §6): a live task's exchanges with its PM, from slice 2's facts of its current
- * attempt. The status and the count are independent items; a teammate waiting at a checkpoint is not running; a task
- * that awaits an exchange has no silent-teammate line, and another task's exchange does not hide one.
- */
 describe('exchange items, the waiting teammate and the silent line, slice 3 part B', () => {
   const at = '2026-11-12T10:00:00.000Z';
   const task = (handle: string, agentId: string) => active({ handle, agentId, requestedAgent: agentId });
@@ -298,14 +250,14 @@ describe('exchange items, the waiting teammate and the silent line, slice 3 part
     const one = strip([task('h-dev', 'dev')], { exchanges: exchanges([['h-dev', { owed: owed('question-open'), waiting: true }]]) });
     expect(one).toEqual([
       { kind: 'promise', text: PM_REPORTS_HERE },
-      { kind: 'reminder', text: 'Dev asked the PM a question on Dev\'s task. To answer, press Ask the PM, then Send.',
-        prompt: 'Please look at Dev\'s task (handle h-dev): Dev asked a question (exchange-00000000). Answer it with reply_to_task.' },
+      expect.objectContaining({ kind: 'reminder-group',
+        prompt: expect.stringContaining("Dev's task (handle h-dev): Dev asked a question (exchange-00000000). Answer it with reply_to_task.") }),
     ]);
     const two = strip([task('h-dev', 'dev')], { exchanges: exchanges([['h-dev', { owed: owed('question-open', 'question-open'), waiting: true }]]) });
-    expect(text(two[1])).toBe('Dev asked the PM 2 questions on Dev\'s task. To answer, press Ask the PM, then Send.');
+    expect(text(two[1])).toContain('Dev asked the PM 2 questions');
     // An open question wins over a queued answer on the same attempt.
     const both = strip([task('h-dev', 'dev')], { exchanges: exchanges([['h-dev', { owed: owed('answer-queued', 'question-open') }]]) });
-    expect(both.map((line) => line.kind)).toEqual(['running', 'promise', 'reminder']);
+    expect(both.map((line) => line.kind)).toEqual(['running', 'promise', 'reminder-group']);
     const queued = strip([task('h-dev', 'dev')], { exchanges: exchanges([['h-dev', { owed: owed('answer-queued'), waiting: true }]]) });
     expect(queued).toEqual([{ kind: 'promise', text: PM_REPORTS_HERE },
       { kind: 'info', text: 'Dev is waiting for the PM\'s answer to be delivered (Dev\'s task).' }]);
@@ -318,16 +270,14 @@ describe('exchange items, the waiting teammate and the silent line, slice 3 part
       exchanges: exchanges([['h-dev', { owed: owed('question-open'), waiting: true }], ['h-qa', { owed: owed('question-open') }]]),
     });
     expect(shown[0]).toEqual({ kind: 'running', tasks: [{ agent: 'QA', since: AFTER }] });
-    expect(shown.filter((line) => line.kind === 'reminder').map(text)).toEqual([
-      'Dev asked the PM a question on Dev\'s task. To answer, press Ask the PM, then Send.',
-      'QA asked the PM a question on QA\'s task. To answer, press Ask the PM, then Send.',
-    ]);
+    expect(text(shown[2])).toContain('Dev asked the PM a question');
+    expect(text(shown[2])).toContain('QA asked the PM a question');
   });
 
   it('from three exchanges the count is an update of its own, beside an open question', () => {
     const three = strip([task('h-dev', 'dev')], { exchanges: exchanges([['h-dev', { owed: owed('question-open'), exchangeCount: 3 }]]) });
     expect(three.slice(2)).toEqual([
-      { kind: 'reminder', text: 'Dev asked the PM a question on Dev\'s task. To answer, press Ask the PM, then Send.', prompt: expect.stringContaining('reply_to_task') },
+      expect.objectContaining({ kind: 'reminder-group', prompt: expect.stringContaining('reply_to_task') }),
       { kind: 'info', text: 'Dev and the PM have exchanged 3 questions on Dev\'s task.' },
     ]);
     const two = strip([task('h-dev', 'dev')], { exchanges: exchanges([['h-dev', { exchangeCount: 2 }]]) });
@@ -342,24 +292,26 @@ describe('exchange items, the waiting teammate and the silent line, slice 3 part
     const activity = new Map([silent('h-dev'), silent('h-qa')]);
     const other = strip(tasks, { activity, exchanges: exchanges([['h-qa', { owed: owed('question-open') }]]) });
     expect(quietOf(other)).toEqual(['h-dev']);
-    expect(other.some((line) => line.kind === 'reminder' && line.text.startsWith('QA asked the PM'))).toBe(true);
+    expect(other.some((line) => line.kind === 'reminder-group' && text(line).startsWith('QA asked the PM'))).toBe(true);
     expect(quietOf(strip(tasks, { activity }))).toEqual(['h-dev', 'h-qa']);
     // A queued answer and a waiting checkpoint each hide the task's own line too.
     expect(quietOf(strip(tasks, { activity, exchanges: exchanges([['h-dev', { owed: owed('answer-queued') }], ['h-qa', { waiting: true }]]) }))).toBeUndefined();
   });
 
   it('the overflow keeps updates after reminders, without a prompt, and asks the PM only about the reminders', () => {
-    const tasks = ['a', 'b', 'c'].map((id) => task(`h-${id}`, id));
+    const tasks = ['a', 'b', 'c', 'd'].map((id) => task(`h-${id}`, id));
     const shown = strip(tasks, { exchanges: exchanges([
       ['h-a', { owed: owed('question-open'), exchangeCount: 3 }], ['h-b', { owed: owed('answer-queued') }], ['h-c', { owed: owed('question-open') }],
+      ['h-d', { exchangeCount: 3 }],
     ]) });
-    const more = shown.find((line) => line.kind === 'more') as Extract<PmLiveLine, { kind: 'more' }>;
-    expect(shown.filter((line) => line.kind === 'reminder')).toHaveLength(2);
-    expect(more.text).toBe('2 more updates.');
-    expect(more.items.map((item) => [item.label, !!item.prompt])).toEqual([
-      ['a\'s task', true], ['c\'s task', true], ['a\'s task', false], ['b\'s task', false],
-    ]);
-    expect(more).not.toHaveProperty('prompt');
+    const group = shown.find(line => line.kind === 'reminder-group');
+    expect(group?.items.map(item => item.label)).toEqual(["a's task", "c's task"]);
+    expect(group?.prompt).not.toContain('handle h-b');
+    expect(shown.filter(line => line.kind === 'info')).toHaveLength(2);
+    expect(shown.find(line => line.kind === 'more')).toMatchObject({ text: '1 more update.', items: [
+      expect.objectContaining({ label: "a's task" }), expect.objectContaining({ label: "b's task" }),
+      expect.objectContaining({ label: "d's task" }),
+    ] });
   });
 });
 
@@ -445,5 +397,47 @@ describe('v0.9.115 PM strip closure and dismissal', () => {
     expect(presentPmLiveStrip(make({ ...owed, handle: 'another' }), [key])?.lines).toHaveLength(2);
     expect(presentPmLiveStrip(make({ ...owed, result: { ...owed.result!, ref: { handle: owed.handle, revision: 2 } } }), [key])?.lines).toHaveLength(2);
     expect(presentPmLiveStrip(strip, strip.dismissKeys!)).toBeUndefined();
+  });
+});
+
+
+describe('B3.4 compact PM reminders', () => {
+  const tasks = ['one', 'two', 'three'].map(handle => interrupted('host-restarted', { handle }));
+
+  it('projects exactly one group of three interrupted tasks while the PM is idle or busy', () => {
+    for (const turn of [undefined, { startedAt: AFTER }]) {
+      expect(lines(tasks, undefined, { turn })).toEqual([
+        expect.objectContaining({ kind: 'reminder-group', text: '3 tasks were interrupted.', items: expect.any(Array) }),
+      ]);
+      const group = lines(tasks, undefined, { turn })[0];
+      expect(group).toMatchObject({ prompt: expect.stringMatching(/handle one[\s\S]*handle two[\s\S]*handle three/) });
+    }
+  });
+
+  it('keeps an interrupted original until its exact replacement was admitted', () => {
+    const original = { ...tasks[0], result: result('stopped', { ref: { handle: 'one', revision: 2 } }) };
+    const disposition = { value: 'superseded' as const, replacementHandle: 'retry', resultRevision: 2 };
+    const pending = { ...original, disposition };
+    const admitted = { ...original, disposition: { ...disposition, replacementAdmitted: true } };
+    const wrongRevision = { ...admitted, disposition: { ...admitted.disposition, resultRevision: 1 } };
+    const keep = pmLiveRelevant(REPLIED);
+    expect([pending, admitted, wrongRevision].map(keep)).toEqual([true, false, true]);
+    const abandoned = { ...original, disposition: { value: 'abandoned' as const, resultRevision: 2 } };
+    expect(lines([admitted, abandoned, tasks[2]])).toEqual([
+      expect.objectContaining({ kind: 'reminder-group', text: '1 task was interrupted.', prompt: expect.stringContaining('handle three') }),
+    ]);
+    expect(lines([admitted, abandoned])).toEqual([]);
+  });
+
+  it('keeps unconfirmed receipt in the group and a confirmed handoff in Continue until the reply watermark', () => {
+    const uncertain = settled(result('unknown', { recovery: 'delivery-unknown' }));
+    const confirmed = settled(result('ready', { delivery: 'delivered' }), { delivery: { state: 'delivered', observedAt: AFTER } });
+    expect(lines([uncertain])).toEqual([expect.objectContaining({ kind: 'reminder-group', items: [expect.objectContaining({
+      detail: expect.stringContaining('The PM’s receipt is unconfirmed.'),
+    })] })]);
+    expect(lines([confirmed])).toEqual([expect.objectContaining({ kind: 'continue' })]);
+    expect(lines([confirmed], undefined, { repliedAt: '2026-11-12T10:02:00.000Z' })).toEqual([
+      expect.objectContaining({ kind: 'reminder-group', items: [expect.objectContaining({ detail: expect.stringContaining('has not recorded a decision') })] }),
+    ]);
   });
 });

@@ -19,6 +19,8 @@ export interface WebAccessDecision {
 }
 
 export interface WebAccessApprovalRequest {
+  signal?: AbortSignal;
+  stageApproval?: (apply: () => void) => void;
   /** Stable host identity, distinct from the display name and free of VS Code types. */
   agentId?: string;
   /** Explicit session identity for the approval event seam. */
@@ -112,18 +114,19 @@ export class SessionWebAccessApprover {
   ) {}
 
   requestApproval = async (request: WebAccessApprovalRequest): Promise<WebAccessDecision> => {
+    if (request.signal?.aborted) return { allow: false };
     if (this.remembered) {
       return this.remembered;
     }
-    if (!this.sharePending) return this.record(this.prompt(request));
+    if (!this.sharePending) return this.record(this.prompt(request), request);
     const joined = this.join?.(request);
     if (joined) {
-      return this.record(joined);
+      return this.record(joined, request);
     }
     if (this.pending) {
       return this.pending;
     }
-    const pending = this.record(this.prompt(request));
+    const pending = this.record(this.prompt(request), request);
     this.pending = pending;
     try {
       return await pending;
@@ -135,16 +138,19 @@ export class SessionWebAccessApprover {
   };
 
   /** Normalize one participant's answer. An explicit crew-wide allow is remembered from whichever arrives. */
-  private record(decision: Promise<WebAccessDecision>): Promise<WebAccessDecision> {
+  private record(decision: Promise<WebAccessDecision>, request: WebAccessApprovalRequest): Promise<WebAccessDecision> {
     return decision
       .then((answer) => {
+        if (request.signal?.aborted) return { allow: false };
         const normalized: WebAccessDecision = {
           allow: answer.allow === true,
           ...(answer.reason?.trim() ? { reason: answer.reason.trim() } : {}),
           ...(answer.remember === true ? { remember: true } : {}),
         };
         if (normalized.allow && normalized.remember) {
-          this.remembered = normalized;
+          const apply = () => { this.remembered = normalized; };
+          if (request.stageApproval) request.stageApproval(apply);
+          else apply();
         }
         return normalized;
       })

@@ -11,6 +11,7 @@ import { workbookOutputSize, type PageBudget } from '../../content/WorkbookPage'
 import { temporaryFolder, removeTemporaryFolders } from './pathSafetyFixtures';
 import { SessionLocalReadScopeConsent } from '../localReadScope';
 import { assertOfficeInventoryWorkerBundleGraph } from '../../../scripts/office-inventory-worker-bundle.mjs';
+import { officeRouteWordText } from './officeInventoryRouteFixtures';
 
 const owned: Array<{ tools: WorkspaceTools; reader: OfficeReader }> = [];
 const budget: PageBudget = { unit: 'bytes', limit: 2500, reserved: 80, carrier: 'mcp' };
@@ -36,6 +37,136 @@ const PKG = 'http://schemas.openxmlformats.org/package/2006/relationships';
 const P = 'http://schemas.openxmlformats.org/presentationml/2006/main';
 const A = 'http://schemas.openxmlformats.org/drawingml/2006/main';
 const W = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main';
+
+it('pages only Word text in story order, with independent views and stable paragraph selectors', async () => {
+  const h = await host();
+  await fs.writeFile(join(h.root, 'clauses.docx'), await officeRouteWordText());
+  const pages: any[] = [];
+  let cursor: string | undefined;
+  do {
+    const result = await h.tools.run('inspect_office', { path: 'clauses.docx', ...(cursor ? { cursor } : { format: 'text', view: 'original' }) }, { workbookBudget: { ...budget, limit: 9900 } });
+    expect(result.status, result.output).toBe('success');
+    const page = JSON.parse(result.output); pages.push(page);
+    cursor = page.next_cursor ?? undefined;
+    expect(pages.length).toBeLessThan(30);
+  } while (cursor);
+  const body = pages.filter(page => page.story.ref === 'body');
+  expect(body.length).toBeGreaterThan(1);
+  const paragraphs = body.flatMap(page => page.prepared_fragments);
+  expect(body[0]).toMatchObject({ format: 'text', view: 'original', story: { paragraphs: 296, omitted_paragraphs: 2, omitted_revision_rows: 1 }, page: { first_complete: 1 } });
+  expect(paragraphs).toHaveLength(296);
+  expect(paragraphs.every(item => item.kind === 'paragraph' && !('runs' in item.record) && !('cell_ref' in item.record))).toBe(true);
+  expect(paragraphs[24]).toMatchObject({ id: 'D25', record: { text: 'In the table', selector: { paragraph_ref: 'D25' } } });
+  expect(paragraphs.at(-1)).toMatchObject({ id: 'D296', record: { text: 'Previous wording' } });
+  const header = pages.find(page => page.story.label === 'Header');
+  expect(header.prepared_fragments).toMatchObject([{ kind: 'paragraph', id: `${header.story.ref}-D1`, record: { text: 'Stored header' } }]);
+  expect(header.notice).toBe('Some document content may be missing.');
+  expect(header.coverage.unsupported).toContain('footnotes');
+  expect(header.coverage.unsupported).toContain('footers');
+  const changedView = await h.tools.run('inspect_office', { path: 'clauses.docx', format: 'text', view: 'current', story_ref: 'body' });
+  expect(JSON.parse(changedView.output)).toMatchObject({ story: { paragraphs: 298, omitted_revision_rows: 0 } });
+});
+
+it('continues an oversized Word paragraph at text offsets and credits only confirmed complete coverage', async () => {
+  const h = await host();
+  const unit = '名😀&quot;&amp;';
+  const source = xmlZip('docx', `<w:document xmlns:w="${W}"><w:body><w:p><w:r><w:t>Short</w:t></w:r></w:p><w:p><w:r><w:t>${unit.repeat(430)}</w:t></w:r></w:p><w:p><w:r><w:t>Tail</w:t></w:r></w:p></w:body></w:document>`);
+  const path = 'long-text.docx';
+  await fs.writeFile(join(h.root, path), await source.generateAsync({ type: 'nodebuffer' }));
+  const bound: PageBudget = { unit: 'bytes', carrier: 'codex', limit: 1800, reserved: 115 };
+  const read = (args: Record<string, unknown>, workbookBudget = bound) => h.tools.run('inspect_office', { path, ...args }, { workbookBudget });
+  const first = await read({ format: 'text' });
+  expect(first.status, first.output).toBe('success');
+  const page = JSON.parse(first.output);
+  expect(page.prepared_fragments.map((item: any) => item.id)).toEqual(['D1']);
+  expect(page.page).toMatchObject({ label: 'Paragraphs 1–1 of 3', complete: 1 });
+  for (const mismatch of [{ format: 'structure' }, { view: 'original' }, { story_ref: 'body' }]) {
+    expect((await read({ cursor: page.next_cursor, ...mismatch })).output).toContain('does not belong');
+  }
+  expect((await read({ format: 'text' }, { ...bound, limit: 300 })).output).toContain('no room');
+  let cursor = page.next_cursor;
+  let collected = '';
+  let skipped = '';
+  let final: any;
+  for (let count = 0; cursor && count < 30; count++) {
+    const result = await read({ cursor });
+    expect(result.status, result.output).toBe('success');
+    expect(workbookOutputSize(result.output, bound) + bound.reserved).toBeLessThanOrEqual(bound.limit);
+    final = JSON.parse(result.output);
+    for (const fragment of final.prepared_fragments.filter((item: any) => item.id === 'D2')) {
+      expect(final.page.label).toBe(final.page.complete ? 'Paragraphs 3–3 of 3' : 'Paragraph 2 of 3 (continued)');
+      expect(fragment.start_byte).toBe(Buffer.byteLength(collected));
+      expect(fragment.text).not.toMatch(/[\uD800-\uDBFF]$/u);
+      collected += fragment.text;
+      if (!skipped) {
+        skipped = result.output;
+        h.tools.observeWorkbookDelivery(result.output.replace(fragment.text.slice(0, 3), 'cut'), 'codex', 'payload-submitted');
+      } else h.tools.observeWorkbookDelivery(result.output, 'codex', 'payload-submitted');
+    }
+    cursor = final.next_cursor;
+  }
+  expect(cursor).toBeNull();
+  expect(final.prepared_fragments.map((item: any) => item.id)).toEqual(['D2', 'D3']);
+  expect(collected).toBe('名😀"&'.repeat(430));
+  expect(h.tools.workbookDeliveryFacts().flatMap(fact => fact.submitted_units)).not.toContain('paragraph:D2');
+  h.tools.observeWorkbookDelivery(skipped, 'codex', 'payload-submitted');
+  expect(h.tools.workbookDeliveryFacts().flatMap(fact => fact.submitted_units)).toContain('paragraph:D2');
+  expect(h.tools.workbookDeliveryFacts().flatMap(fact => fact.submitted_units)).not.toContain('paragraph:D1');
+  expect(h.tools.workbookDeliveryFacts().flatMap(fact => fact.observed_units)).toEqual([]);
+  expect(h.tools.workbookDeliveryFacts().find(fact => fact.submitted_units.includes('paragraph:D2'))?.scope).toMatchObject({
+    sourceVersion: page.snapshot_ref, sourceSha256: page.source_sha256,
+    wordText: { format: 'text', view: 'current', storyRef: 'body', storyParagraphs: 3, documentParagraphs: 3, documentStories: 1, limited: false },
+  });
+  await fs.writeFile(join(h.root, path), Buffer.from('changed'));
+  expect((await read({ cursor: page.next_cursor })).output).toContain('Source bytes changed');
+});
+
+it('puts typed tracked changes beside the Word clauses and pages other changes separately', async () => {
+  const h = await host();
+  const p = (text: string) => `<w:p><w:r><w:t>${text}</w:t></w:r></w:p>`;
+  const clauses = `<w:p><w:pPr><w:pPrChange w:id="1" w:author="Pat"><w:pPr/></w:pPrChange></w:pPr>
+    <w:r><w:t>Clause: </w:t></w:r><w:moveTo w:id="2" w:author="A]:"><w:del w:id="3" w:author="B"><w:r><w:delText>old</w:delText></w:r></w:del>
+    <w:r><w:t>${'new '.repeat(600)}</w:t></w:r></w:moveTo></w:p>`
+    + '<w:tbl><w:tblPr><w:tblPrChange w:id="4" w:author="Pat"><w:tblPr/></w:tblPrChange></w:tblPr>'
+    + '<w:tr><w:trPr><w:ins w:id="5" w:author="Pat"/></w:trPr><w:tc>' + p('Cell') + p('Another cell') + '</w:tc></w:tr></w:tbl>'
+    + '<w:customXmlInsRangeStart w:id="6" w:author="Pat"/><w:customXmlInsRangeEnd w:id="6"/>';
+  await fs.writeFile(join(h.root, 'changes.docx'), await officeRouteWordText(clauses));
+  const pages: any[] = [];
+  let cursor: string | undefined;
+  do {
+    const result = await h.tools.run('inspect_office', { path: 'changes.docx', ...(cursor ? { cursor } : { format: 'text', view: 'markup' }) }, { workbookBudget: budget });
+    expect(result.status, result.output).toBe('success');
+    const page = JSON.parse(result.output); pages.push(page);
+    expect(workbookOutputSize(result.output, budget) + budget.reserved).toBeLessThanOrEqual(budget.limit);
+    cursor = page.next_cursor ?? undefined;
+    expect(pages.length).toBeLessThan(20);
+  } while (cursor);
+  const first = pages[0];
+  expect(first.prepared_fragments[0]).toMatchObject({ id: 'D1', text: expect.stringContaining('Clause: [>A\\]\\: R2: [-B R3: old]'),
+    revisions: [{ revision_ref: 'R2', kind: 'move-to' }, { revision_ref: 'R3', kind: 'delete' }] });
+  expect(first).toMatchObject({ summary: { revisions: 6, revision_occurrences: 7 }, page: { revisions: 2, revision_occurrences: 2 },
+    revision_summary: '6 tracked changes in this document. 2 shown on this page.' });
+  const body = pages.filter(page => page.story.ref === 'body');
+  expect(body.find(page => page.revision_notice)?.revision_notice).toBe('Some changes have no inline text.');
+  const cells = body.flatMap(page => page.prepared_fragments).filter(item => item.id === 'D2' || item.id === 'D3');
+  expect(cells.map(item => item.record.revisions.map((revision: any) => revision.revision_ref))).toEqual([['R4', 'R5'], ['R5']]);
+  const other = pages.at(-1);
+  expect(other.story.label).toBe('Other tracked changes');
+  expect(other.page).toMatchObject({ revisions: 1, revision_occurrences: 1 });
+  expect(other.prepared_fragments).toMatchObject([{ kind: 'revision', id: 'R6', record: { story_ref: 'body', scope: 'other' } }]);
+});
+
+it('reports an empty body and rechecks read authority on the next Word text page', async () => {
+  const h = await host();
+  const path = 'empty.docx';
+  await fs.writeFile(join(h.root, path), await officeRouteWordText(''));
+  const first = await h.tools.run('inspect_office', { path, format: 'text' });
+  expect(first.status, first.output).toBe('success');
+  const page = JSON.parse(first.output);
+  expect(page).toMatchObject({ story: { ref: 'body', paragraphs: 0 }, prepared_fragments: [], next_cursor: expect.any(String) });
+  h.tools.setTurnWorkspaceAccess({ pathBase: h.root, readRoots: [join(h.root, 'restricted')], writeRoots: [] });
+  expect((await h.tools.run('inspect_office', { path, cursor: page.next_cursor })).status).toBe('refused');
+});
 function xmlZip(kind: 'docx' | 'pptx', body: string) {
   const zip = new JSZip(); const main = 'custom/main.xml';
   zip.file('[Content_Types].xml', `<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="xml" ContentType="application/xml"/><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Override PartName="/${main}" ContentType="application/vnd.openxmlformats-officedocument.${kind === 'pptx' ? 'presentationml.presentation' : 'wordprocessingml.document'}.main+xml"/></Types>`);

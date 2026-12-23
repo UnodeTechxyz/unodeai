@@ -1,8 +1,8 @@
 {
   "name": "unodeai",
   "displayName": "UnodeAi — Accountable AI Teams",
-  "description": "A team of AI agents in your editor. Give them a task: one does the work, another can review it, and you see what changed and which checks ran. For VS Code, Cursor, and Devin Desktop. Opens its Workbench and sidebar on first use.",
-  "version": "1.0.3",
+  "description": "A team of AI agents in your editor. Give them a task: one does the work, another can review it, and you see what changed and which checks ran. For VS Code, Cursor, and Devin Desktop. Opens its Workbench and sidebar on first use. Automatic review of eligible Codex commands is on by default. By default, Word text you select for a review can go to another provider without a separate prompt.",
+  "version": "1.0.4",
   "publisher": "unode",
   "license": "MIT",
   "icon": "images/icon.png",
@@ -1866,7 +1866,7 @@
     "@azure/identity": {
       "@azure/msal-node": "7.1.1"
     },
-    "hono": "4.13.16",
+    "hono": "4.13.27",
     "mocha": {
       "diff": "8.0.3",
       "serialize-javascript": "7.1.3",

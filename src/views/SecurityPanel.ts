@@ -56,6 +56,11 @@ export interface SecuritySnapshot {
   pathAccessGrants?: Array<{ id: string; path: string; kind: 'file' | 'directory'; permission: 'read' | 'readwrite'; lifetime: 'request' | 'session' }>;
   /** v0.9.102 (R2): Codex agents the person allowed network for, from a card, for this session. */
   codexSessionNetwork?: Array<{ agentId: string; agentName: string }>;
+  codexCommandApprovals?: Array<{
+    id: string; agentName: string; lifetime: 'conversation' | 'project'; effect: 'Read' | 'Write' | 'Delete';
+    directory?: string; root?: string; match: string; help: string;
+  }>;
+  codexReview?: { enabled: boolean; label: string; help: string };
   repositoryCliGrants?: RepositoryCliTrustRecord[];
   mcpServers: Array<{ id: string; name: string; ready: boolean; toolCount: number }>;
   agents?: Array<{
@@ -96,6 +101,9 @@ export interface SecurityPanelDeps {
   revokeLocalReadScope: (absoluteRoot: string) => void;
   revokePathAccess?: (id: string) => void;
   removeCodexSessionNetwork?: (agentId: string) => void;
+  removeCodexCommandApproval?: (id: string) => Promise<void>;
+  setCodexReviewEnabled?: (enabled: boolean) => Promise<void>;
+  pickCodexReviewer?: () => Promise<void>;
   revokeRepositoryCliGrant: (kind: RepositoryCliKind, cwd: string, digest: string) => void;
   /** v0.9.99: forget one kept "Always allow this tool" answer; the agent's next use of that tool asks again. */
   revokeAlwaysAllowedTool?: (agentId: string, toolName: string) => unknown;
@@ -152,7 +160,7 @@ export class SecurityPanel {
   private onMessage(msg: {
     command?: string; host?: unknown; kind?: unknown; mediaKind?: unknown; root?: unknown;
     cwd?: unknown; digest?: unknown; profileId?: unknown; destination?: unknown; profileRevision?: unknown;
-    agentId?: unknown; toolName?: unknown; id?: unknown;
+    agentId?: unknown; toolName?: unknown; id?: unknown; enabled?: unknown;
   }): void {
     if (msg?.command === 'revokeEgress' && typeof msg.host === 'string') {
       // Default to 'model' — the stronger grant — if the webview somehow omits the kind. Over-revoking the
@@ -189,6 +197,12 @@ export class SecurityPanel {
     } else if (msg?.command === 'revokePathAccess' && typeof msg.id === 'string') {
       this.deps.revokePathAccess?.(msg.id);
       void this.render();
+    } else if (msg?.command === 'removeCodexCommandApproval' && typeof msg.id === 'string') {
+      void Promise.resolve(this.deps.removeCodexCommandApproval?.(msg.id)).then(() => this.render(), () => this.render());
+    } else if (msg?.command === 'setCodexReviewEnabled' && typeof msg.enabled === 'boolean') {
+      void this.deps.setCodexReviewEnabled?.(msg.enabled).then(() => this.render(), () => this.render());
+    } else if (msg?.command === 'pickCodexReviewer') {
+      void this.deps.pickCodexReviewer?.().then(() => this.render(), () => this.render());
     } else if (msg?.command === 'removeCodexSessionNetwork' && typeof msg.agentId === 'string') {
       this.deps.removeCodexSessionNetwork?.(msg.agentId);
       void this.render();
@@ -274,6 +288,13 @@ export function renderSecurityHtml(
         + `${esc(grant.kind === 'file' ? 'Exact file' : 'Folder and contents')} · ${esc(grant.permission === 'readwrite' ? 'Read + Write' : 'Read')} · For this ${esc(grant.lifetime)}`
         + ` <button class="link" data-path-grant="${esc(grant.id)}">revoke</button></li>`).join('')
       : '<li class="muted">No deliberate file access grants. A grant becomes available on a running agent\'s next matching file call.</li>';
+
+    const codexCommandList = s.codexCommandApprovals?.length
+      ? s.codexCommandApprovals.map((entry) => `<li title="${esc(entry.help)}">${esc(entry.agentName)} &middot; ${esc(entry.effect)} &middot; ${entry.lifetime === 'project' ? 'This project' : 'This conversation'}`
+        + `<div><code>${esc(entry.match)}</code></div>`
+        + (entry.directory && entry.root ? `<div class="muted">From ${esc(entry.directory)} &middot; In ${esc(entry.root)}</div>` : '')
+        + ` <button class="link" data-codex-command-rule="${esc(entry.id)}">Remove</button></li>`).join('')
+      : '<li class="muted">No remembered Codex command or site approvals.</li>';
 
     const codexNetworkList = s.codexSessionNetwork?.length
       ? s.codexSessionNetwork.map((entry) => `<li>${esc(entry.agentName)} · Network · For this session`
@@ -410,6 +431,12 @@ export function renderSecurityHtml(
     <h2>Codex network for this session</h2>
     <p>Sandboxed Codex commands need permission to use the network. The grant starts next turn and ends when you revoke it or this window closes or reloads.<br>Full access always allows network. Commands with network can send readable files, including credentials.</p>
     <ul id="codexSessionNetwork">${codexNetworkList}</ul>
+    <h3>Codex command approvals</h3>
+    ${s.codexReview ? `<p title="${esc(s.codexReview.help)}">Automatic review ${s.codexReview.enabled ? 'is on' : 'is off'} for this project.
+      <button class="link" data-codex-review="${s.codexReview.enabled ? 'off' : 'on'}">${s.codexReview.enabled ? 'Turn off automatic review' : 'Turn on automatic review'}</button>
+      <button class="link" id="pickCodexReviewer">Choose reviewer</button> ${esc(s.codexReview.label)}</p>
+      <p>${esc(s.codexReview.help)}</p>` : ''}
+    <ul id="codexCommandApprovals">${codexCommandList}</ul>
   </div>
 
   <div class="card">
@@ -482,6 +509,11 @@ export function renderSecurityHtml(
       })));
     document.querySelectorAll('button[data-path-grant]').forEach((b) =>
       b.addEventListener('click', () => vscode.postMessage({ command: 'revokePathAccess', id: b.getAttribute('data-path-grant') })));
+    document.querySelectorAll('button[data-codex-command-rule]').forEach((b) =>
+      b.addEventListener('click', () => vscode.postMessage({ command: 'removeCodexCommandApproval', id: b.getAttribute('data-codex-command-rule') })));
+    const codexReview = document.querySelector('button[data-codex-review]');
+    codexReview?.addEventListener('click', () => vscode.postMessage({ command: 'setCodexReviewEnabled', enabled: codexReview.dataset.codexReview === 'on' }));
+    document.getElementById('pickCodexReviewer')?.addEventListener('click', () => vscode.postMessage({ command: 'pickCodexReviewer' }));
     document.querySelectorAll('button[data-codex-network]').forEach((b) =>
       b.addEventListener('click', () => vscode.postMessage({ command: 'removeCodexSessionNetwork', agentId: b.getAttribute('data-codex-network') })));
     document.querySelectorAll('button[data-cli-kind]').forEach((b) =>

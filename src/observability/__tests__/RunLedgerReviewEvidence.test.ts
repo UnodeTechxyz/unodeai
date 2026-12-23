@@ -83,6 +83,19 @@ describe('review evidence in the run ledger', () => {
     expect(evidenceOf(reloaded).reviewEvidence).not.toHaveProperty('receipt');
   });
 
+  it('retains bounded Word delivery counts and drops invalid counts on reload', () => {
+    const ledger = ledgerWith(CHECKED);
+    const delivery = { attemptId: 'attempt-1', required: 3, delivered: 1 };
+    ledger.recordDelegationEvidence({
+      handle: 'review-handle', agentId: 'reviewer', outcome: 'tool-activity-recorded',
+      evidence: { ...settled, reviewEvidence: CHECKED, reviewDocumentDelivery: delivery },
+    });
+    expect(evidenceOf(new RunLedger(stored(ledger))).reviewDocumentDelivery).toEqual(delivery);
+    const saved = ledger.snapshot();
+    saved[0].delegations[0].evidence!.reviewDocumentDelivery = { ...delivery, delivered: 4 };
+    expect(evidenceOf(new RunLedger(saved)).reviewDocumentDelivery).toBeUndefined();
+  });
+
   it('loads a ledger written before the record existed, with no record for its delegations', () => {
     const legacy = stored(ledgerWith(undefined));
     expect(JSON.stringify(legacy)).not.toContain('reviewEvidence');

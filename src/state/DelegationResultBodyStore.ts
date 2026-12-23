@@ -2,7 +2,7 @@ import * as fs from 'node:fs/promises';
 import { createHash, randomBytes } from 'node:crypto';
 import * as path from 'node:path';
 import type { BigIntStats } from 'node:fs';
-import { RESULT_MAILBOX_LIMITS } from './DelegationResultMailbox';
+import { RESULT_MAILBOX_LIMITS, resultMailboxKey, type ResultCompletionIdentity } from './DelegationResultMailbox';
 
 type BodyIo = Pick<typeof fs, 'lstat' | 'realpath' | 'opendir' | 'mkdir' | 'open' | 'link' | 'unlink'>;
 export type ResultBodyStorageReason = 'storage-unavailable' | 'unsafe-path' | 'path-check-limit' | 'safe-publish-unavailable'
@@ -46,7 +46,7 @@ export interface ResultBodyStoreOptions {
   io?: BodyIo;
 }
 const HEX = /^[a-f0-9]{64}$/;
-const BODY = /^([a-f0-9]{64})\.body$/;
+const FINAL = /^[a-f0-9]{64}\.(?:body|handoff)$/;
 const STAGE = /^[a-f0-9]{64}\.stage$/;
 const sameNode = (a: BigIntStats, b: BigIntStats) => a.dev === b.dev && a.ino === b.ino;
 const sha = (bytes: Uint8Array) => createHash('sha256').update(bytes).digest('hex');
@@ -136,29 +136,81 @@ export class DelegationResultBodyStore {
       requireRoom(usage, 0, bytes.length - RESULT_MAILBOX_LIMITS.bodyBytes);
       if (!this.reservations().includes(key)) fail('reservation-required');
       if (!this.publishChecked) fail('storage-unavailable'); // Optional recovery only; never refuse task dispatch.
-      this.options.assertCurrent(key);
-      const stage = path.join(this.staging, `${randomBytes(32).toString('hex')}.stage`);
-      const handle = await this.io.open(stage, 'wx', 0o600);
-      this.issuedStages.add(stage);
-      try { this.assert(); await handle.writeFile(bytes); this.assert(); await handle.sync(); this.assert(); }
-      finally { await handle.close(); await this.remember(stage); }
-      // A failure keeps this exact staging file charged: never delete the sole unverified copy.
-      const staged = await this.readFile(stage); if (!staged.equals(bytes)) fail('storage-error');
-      try {
-        await this.io.link(stage, final);
-        await this.syncDirectory(this.root);
-      } catch (error) {
-        this.assert();
-        if (code(error) !== 'EEXIST') fail(publishUnsupported(error) ? 'safe-publish-unavailable' : 'storage-error');
-      } finally { await this.remember(stage); await this.remember(final); }
-      this.assert(); const published = await this.readFile(final);
-      if (!published.equals(bytes)) fail('conflict');
-      // Only this operation's verified staging name is removed; the immutable final body stays.
-      await this.io.unlink(stage); this.forget(stage); this.assert();
-      this.issuedStages.delete(stage);
+      await this.publish(final, bytes);
       this.options.assertCurrent(key);
       return ref;
     }, key);
+  }
+
+  /** The automatic wake started its handoff. Only the conversation acknowledgement proves receipt. */
+  writeHandoffStarted(identity: ResultCompletionIdentity, sourceDigest: string): Promise<void> {
+    const marker = this.handoffMarker(identity, sourceDigest);
+    return this.run(async () => {
+      const existing = await this.maybeRead(marker.target);
+      if (existing) {
+        if (!existing.equals(marker.bytes)) fail('conflict');
+        await this.syncDirectory(this.root);
+      } else {
+        requireRoom(this.measure(), 1, marker.bytes.length);
+        if (!this.publishChecked) fail('storage-unavailable');
+        await this.publish(marker.target, marker.bytes);
+      }
+      this.assert();
+    }, resultMailboxKey(identity.coordinatorId, identity.ref));
+  }
+
+  hasHandoffStarted(identity: ResultCompletionIdentity, sourceDigest: string): Promise<boolean> {
+    const marker = this.handoffMarker(identity, sourceDigest);
+    return this.run(async () => {
+      const bytes = await this.maybeRead(marker.target);
+      if (!bytes) { await this.checkRoot(); return false; }
+      if (!bytes.equals(marker.bytes)) fail('conflict');
+      return true;
+    });
+  }
+
+  reclaimHandoffStarted(identity: ResultCompletionIdentity, sourceDigest: string, assertClosed: () => void): Promise<void> {
+    const marker = this.handoffMarker(identity, sourceDigest);
+    return this.run(async () => {
+      assertClosed();
+      const bytes = await this.maybeRead(marker.target);
+      if (!bytes) return;
+      if (!bytes.equals(marker.bytes)) fail('conflict');
+      assertClosed();
+      try { await this.io.unlink(marker.target); }
+      finally { await this.remember(marker.target); }
+      await this.syncDirectory(this.root);
+    });
+  }
+
+  private handoffMarker(identity: ResultCompletionIdentity, sourceDigest: string): { target: string; bytes: Buffer } {
+    if (!HEX.test(sourceDigest)) fail('invalid-body');
+    const key = sha(Buffer.from(JSON.stringify([this.options.workspaceId, identity.coordinatorId, identity.ref.handle,
+      identity.ref.revision, identity.attemptId, identity.settledEventId, sourceDigest])));
+    return { target: path.join(this.root, `${key}.handoff`), bytes: Buffer.from(`handoff-started:${key}\n`) };
+  }
+
+  private async publish(final: string, bytes: Buffer): Promise<void> {
+    this.assert();
+    const stage = path.join(this.staging, `${randomBytes(32).toString('hex')}.stage`);
+    const handle = await this.io.open(stage, 'wx', 0o600);
+    this.issuedStages.add(stage);
+    try { this.assert(); await handle.writeFile(bytes); this.assert(); await handle.sync(); this.assert(); }
+    finally { await handle.close(); await this.remember(stage); }
+    // A failure keeps this exact staging file charged: never delete the sole unverified copy.
+    const staged = await this.readFile(stage); if (!staged.equals(bytes)) fail('storage-error');
+    try {
+      try { await this.io.link(stage, final); }
+      catch (error) {
+        if (code(error) !== 'EEXIST') fail(publishUnsupported(error) ? 'safe-publish-unavailable' : 'storage-error');
+      }
+      await this.syncDirectory(this.root);
+    } finally { await this.remember(stage); await this.remember(final); }
+    this.assert(); const published = await this.readFile(final);
+    if (!published.equals(bytes)) fail('conflict');
+    // Only this operation's verified staging name is removed; the immutable final stays.
+    await this.io.unlink(stage); this.forget(stage); this.assert();
+    this.issuedStages.delete(stage);
   }
 
   read(ref: ResultBodyFileRef): Promise<string> {
@@ -278,7 +330,7 @@ export class DelegationResultBodyStore {
       for await (const entry of directory) {
         this.assert();
         if (folder === this.root && entry.name === 'staging' && entry.isDirectory() && !entry.isSymbolicLink()) continue;
-        if (!(folder === this.root ? BODY.test(entry.name) : STAGE.test(entry.name)) || !entry.isFile() || entry.isSymbolicLink()) fail('unsafe-path');
+        if (!(folder === this.root ? FINAL.test(entry.name) : STAGE.test(entry.name)) || !entry.isFile() || entry.isSymbolicLink()) fail('unsafe-path');
         await this.remember(path.join(folder, entry.name));
       }
     }
@@ -289,7 +341,8 @@ export class DelegationResultBodyStore {
     try { stat = await this.io.lstat(target, { bigint: true }); }
     catch (error) { if (code(error) === 'ENOENT') { this.forget(target); return; } throw error; }
     if (!stat.isFile() || stat.isSymbolicLink() || stat.ino === 0n) fail('unsafe-path');
-    if (stat.size > BigInt(RESULT_MAILBOX_LIMITS.bodyBytes)) fail('invalid-body');
+    // An oversized marker still counts toward quota. Its exact read reports uncertainty.
+    if (stat.size > BigInt(RESULT_MAILBOX_LIMITS.bodyBytes) && path.extname(target) !== '.handoff') fail('invalid-body');
     this.files.set(target, stat); this.recount();
   }
   private forget(target: string): void { this.files.delete(target); this.recount(); }

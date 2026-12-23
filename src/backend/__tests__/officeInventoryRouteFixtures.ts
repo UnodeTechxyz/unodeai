@@ -80,3 +80,23 @@ export async function officeRouteDocument() {
 export function officeRouteParagraph(page: any) {
   return page.prepared_fragments.find((item: any) => item.kind === 'paragraph')?.record;
 }
+
+export function officeRouteWordText(body?: string) {
+  const zip = new JSZip();
+  const word = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main';
+  const relations = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
+  const packageRelations = 'http://schemas.openxmlformats.org/package/2006/relationships';
+  const p = (text: string) => `<w:p><w:r><w:t>${text}</w:t></w:r></w:p>`;
+  const row = (content: string) => `<w:tbl><w:tr>${content}</w:tr></w:tbl>`;
+  const cell = (text: string) => `<w:tc>${p(text)}</w:tc>`;
+  body ??= Array.from({ length: 295 }, (_, index) => index === 24 ? row(cell('In the table')) : p(`Clause ${index + 1}`)).join('')
+    + '<w:p><w:del w:id="17" w:author="Reviewer"><w:r><w:delText>Previous wording</w:delText></w:r></w:del><w:ins w:id="18" w:author="Reviewer"><w:r><w:t>Updated wording</w:t></w:r></w:ins></w:p>'
+    + row('<w:trPr><w:ins w:id="19" w:author="Reviewer"/></w:trPr><w:tc>' + p('Inserted row') + row(cell('Nested in the inserted row')) + '</w:tc>');
+  zip.file('[Content_Types].xml', '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/header.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml"/><Override PartName="/word/footnotes.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.footnotes+xml"/></Types>');
+  zip.file('_rels/.rels', `<Relationships xmlns="${packageRelations}"><Relationship Id="main" Type="${relations}/officeDocument" Target="word/document.xml"/></Relationships>`);
+  zip.file('word/_rels/document.xml.rels', `<Relationships xmlns="${packageRelations}"><Relationship Id="header" Type="${relations}/header" Target="header.xml"/><Relationship Id="footnotes" Type="${relations}/footnotes" Target="footnotes.xml"/></Relationships>`);
+  zip.file('word/document.xml', `<w:document xmlns:w="${word}" xmlns:r="${relations}"><w:body>${body}<w:sectPr><w:headerReference r:id="header"/><w:footerReference r:id="missing"/></w:sectPr></w:body></w:document>`);
+  zip.file('word/header.xml', `<w:hdr xmlns:w="${word}">${p('Stored header')}</w:hdr>`);
+  zip.file('word/footnotes.xml', `<w:footnotes xmlns:w="${word}"><w:footnote w:id="1">${p('Outside the supported stories')}</w:footnote></w:footnotes>`);
+  return zip.generateAsync({ type: 'nodebuffer' });
+}

@@ -184,10 +184,10 @@ async function feed(f: Flow, ...lines: unknown[]): Promise<void> {
   await tick();
 }
 
-function hook(f: Flow, toolName: string, input: Record<string, unknown>, toolUseId: string): Promise<{ allow: boolean; reason?: string }> {
+function hook(f: Flow, sessionId: string | undefined, toolName: string, input: Record<string, unknown>, toolUseId: string): Promise<{ allow: boolean; reason?: string }> {
   expect(f.gates).toHaveLength(1);
   const route = f.gates[0].jsonEndpoints.find((endpoint) => endpoint.path === '/gate')!;
-  return route.handler({ tool_name: toolName, tool_input: input, tool_use_id: toolUseId }) as Promise<{ allow: boolean; reason?: string }>;
+  return route.handler({ hook_event_name: 'PreToolUse', session_id: sessionId, tool_name: toolName, tool_input: input, tool_use_id: toolUseId }) as Promise<{ allow: boolean; reason?: string }>;
 }
 
 /** The terminal messages the session published to the person for request `requestId`. */
@@ -244,7 +244,7 @@ describe('module integration, not activation evidence: Continue after a Claude C
     // 6. Held: written to the CLI, not opened. The wake's own shell call is refused and its result completes nothing.
     await feed(f, cli.lifecycle(continuePacket.uuid, 'queued'));
     await feed(f, cli.bash('toolu_wake_flow1', 'echo wake-flow-1', 'Run echo wake-flow-1'));
-    expect(await hook(f, 'Bash', { command: 'echo wake-flow-1' }, 'toolu_wake_flow1')).toEqual({ allow: false, reason: REQUEST_ENDED });
+    expect(await hook(f, cli.sessionId, 'Bash', { command: 'echo wake-flow-1' }, 'toolu_wake_flow1')).toEqual({ allow: false, reason: REQUEST_ENDED });
     await feed(f, cli.toolResult('toolu_wake_flow1', REQUEST_ENDED, true), ...cli.wakeReplies('The background command finished, flow-1.'),
       cli.wakeEnds('The background command finished, flow-1.', task, 0.0003));
     expect(f.unrequested.map((entry) => entry.phase)).toEqual(['started', 'ended']);
@@ -256,7 +256,13 @@ describe('module integration, not activation evidence: Continue after a Claude C
 
     // 7. A shell call through the real command gate, allowed by policy.
     await feed(f, cli.bash('toolu_req_flow1', 'echo request-flow-1', 'Run echo request-flow-1'));
-    expect(await hook(f, 'Bash', { command: 'echo request-flow-1' }, 'toolu_req_flow1')).toEqual({ allow: true });
+    const requestCommand = { command: 'echo request-flow-1' };
+    for (const sessionId of ['other-session', undefined]) {
+      expect(await hook(f, sessionId, 'Bash', requestCommand, 'toolu_req_flow1'), 'session mismatch denial').toEqual({
+        allow: false, reason: 'This call did not match the active Claude session. Nothing was run.',
+      });
+    }
+    expect(await hook(f, cli.sessionId, 'Bash', requestCommand, 'toolu_req_flow1')).toEqual({ allow: true });
     await feed(f, cli.toolResult('toolu_req_flow1', 'request-flow-1'), cli.text('Checked the result, flow-1.'));
     expect(terminalsFor(f, continued[1])).toEqual([]);
 

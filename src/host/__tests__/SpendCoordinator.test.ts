@@ -414,7 +414,7 @@ describe('usage units and receipts', () => {
         .flatMap(event => event.kind === 'usage-receipt' ? [event.receipt] : []);
       expect(receipts).toEqual([
         expect.objectContaining({ requestId: 'first-request', usageUnitId: audio.operationId, audio_seconds: 17,
-          displayCost: expect.objectContaining({ nanoUsd: '1275000', sourceDate: '2026-11-23' }) }),
+          displayCost: expect.objectContaining({ nanoUsd: '1147500', sourceDate: '2026-12-22' }) }),
         expect.objectContaining({ requestId: 'first-request', usageUnitId: search.operationId, web_search_requests: 1,
           tokens: expect.objectContaining({ input: 14, output: 3 }) }),
       ]);
@@ -438,7 +438,7 @@ describe('usage units and receipts', () => {
     const receipt = h.ledger.snapshot().events.find(({ event }) => event.kind === 'usage-receipt')?.event;
     expect(receipt).toMatchObject({ receipt: { requestId: 'req-search', usageUnitId: operationId,
       connectionId: 'unode', modelId: 'claude-haiku-5-5', web_search_requests: 1, tokens: { input: 2857, output: 185 },
-      displayCost: { nanoUsd: '10378200', sourceDate: '2026-11-23', basis: 'unode-reference' } } });
+      displayCost: { nanoUsd: '10226920', sourceDate: '2026-11-23', basis: 'unode-reference' } } });
     h.coordinator.dispose();
   });
   it('records a coverage gap for a paid search without a request ID', async () => {
@@ -469,10 +469,10 @@ describe('usage units and receipts', () => {
     await h.coordinator.drained();
     const receipt = h.ledger.snapshot().events.find(({ event }) => event.kind === 'usage-receipt')?.event;
     expect(receipt).toMatchObject({ receipt: { modelId: 'gpt-transcribe', audio_seconds: 1205,
-      displayCost: { basis: 'unode-reference', sourceDate: '2026-11-23', nanoUsd: '90375000' } } });
+      displayCost: { basis: 'unode-reference', sourceDate: '2026-12-22', nanoUsd: '81337500' } } });
     expect(JSON.stringify(receipt)).not.toContain('Private recording text');
     expect(h.coordinator.aggregateForRead().contributions).toContainEqual(expect.objectContaining({
-      displayClass: 'selected-reference', displayNano: 90_375_000n, reminderNano: 90_375_000n,
+      displayClass: 'selected-reference', displayNano: 81_337_500n, reminderNano: 81_337_500n,
     }));
     h.coordinator.dispose();
   });
@@ -957,6 +957,18 @@ describe('notice claims', () => {
 });
 
 describe('spend view dates', () => {
+  it('projects the cache note from the winning reference when the capture changes', () => {
+    const meta = { provider: 'unode' as const, sourceUrl: 'https://www.unodetech.xyz/api/pricing', capturedAt: '2026-12-22T00:00:00Z' };
+    const row = { model_name: 'm1', model_ratio: 1, cache_ratio: 0 };
+    let winner = catalogFromNewApiPricing([{ ...row,
+      long_context_ratio: { enabled: true, threshold: 100, input_multiplier: 2, output_multiplier: 3 },
+    }], meta);
+    const h = harness({ catalogs: () => ({ unode: winner }) });
+    expect(h.coordinator.viewModel().catalogs[0]).toMatchObject({ estimatedLongContextCache: true });
+    winner = catalogFromNewApiPricing([row], { ...meta, capturedAt: '2026-12-23T00:00:00Z' });
+    expect(h.coordinator.viewModel().catalogs[0]).toMatchObject({ estimatedLongContextCache: false });
+  });
+
   it('dates "Tracked since" in the local day, like the project period beside it (field finding F2)', async () => {
     // 05:13 UTC on the 28th is still the evening of the 27th in Vancouver.
     const at = Date.parse('2026-09-28T05:13:00.000Z');

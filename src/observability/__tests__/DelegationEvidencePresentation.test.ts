@@ -3,7 +3,7 @@ import { REVIEW_EVIDENCE_NOT_SUBMITTED, type ReviewEvidenceState } from '../../b
 import type { ReviewSetV1 } from '../../backend/ReviewFindings';
 import type { DelegationEvidenceRecord } from '../../backend/TeamTools';
 import { compileTaskContract } from '../../backend/TaskContract';
-import { presentDelegationEvidence } from '../DelegationEvidencePresentation';
+import { presentDelegationEvidence, reviewDocumentCoverageLine } from '../DelegationEvidencePresentation';
 import { RunLedger, type RunDelegation } from '../RunLedger';
 import { renderRunEvidencePack } from '../RunEvidencePack';
 
@@ -95,6 +95,39 @@ describe('delegation evidence presentation', () => {
     empty.receipt.citations = 0;
     empty.receipt.citedFiles = 0;
     expect(presentDelegationEvidence(task({ reviewEvidence: empty })).headline).toMatchObject({ text: 'Review \u00b7 no findings', tone: 'neutral' });
+  });
+
+  it('joins a complete Word review claim only to the delivery evidence of the settled result', () => {
+    const complete = structuredClone(checked);
+    complete.receipt.reportedCoverage = 'complete';
+    const ref = { handle: 'task', revision: 1 };
+    const identity = { coordinatorId: 'pm', ref, attemptId: 'review-attempt', settledEventId: 'finished' };
+    const docContract = { ...contract, inputs: contract.inputs.map(input => ({ ...input, path: 'draft.docx' })) };
+    const exact = { ...identity, state: 'ready' as const, delivery: 'delivered' as const };
+    const view = (delivered: number | undefined, evidence = complete, result = exact, receiptAttempt = identity.attemptId) =>
+      presentDelegationEvidence(task({ reviewEvidence: evidence, reviewDocumentDelivery: { attemptId: receiptAttempt, required: 3, delivered } },
+        { contract: docContract, currentResultRevision: result.ref.revision, resultReservation: identity, resultHistory: [result] })).documentCoverage;
+
+    for (const delivered of [0, 1]) {
+      const summary = `Reviewer reported complete coverage. UnodeAi recorded ${delivered} of 3 documents as fully delivered.`;
+      expect(view(delivered)).toMatchObject({ text: `Reviewer: complete \u00b7 Delivered: ${delivered} of 3`, summary,
+        hover: `${summary} Delivery records show the document text the host handed over. They cannot verify what the reviewer read.` });
+    }
+    expect(view(undefined)?.text).toBe('Reviewer: complete \u00b7 Evidence unavailable');
+    expect(view(3)).toBeUndefined();
+    expect(view(1, checked)).toBeUndefined();
+    expect(view(1, complete, { ...exact, attemptId: 'different' })).toBeUndefined();
+    expect(view(1, complete, { ...exact, ref: { ...ref, revision: 2 } })).toBeUndefined();
+    expect(view(1, complete, exact, 'stale-receipt')).toBeUndefined();
+  });
+
+  it('uses singular document wording for one required document', () => {
+    const summary = 'Reviewer reported complete coverage. UnodeAi recorded 0 of 1 document as fully delivered.';
+    expect(reviewDocumentCoverageLine('complete', { attemptId: 'review-attempt', required: 1, delivered: 0 })).toMatchObject({
+      text: 'Reviewer: complete \u00b7 Delivered: 0 of 1',
+      summary,
+      hover: `${summary} Delivery records show the document text the host handed over. They cannot verify what the reviewer read.`,
+    });
   });
 
   it.each([

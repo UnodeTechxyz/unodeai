@@ -5,10 +5,12 @@ import { SpendCoordinator } from '../../host/SpendCoordinator';
 import { MemorySpendLedger } from '../../state/SpendStore';
 import { parseUserTargets } from '../../models/spend/SpendTargets';
 import type { MediaModel } from '../../models/MediaModelSelection';
+import { canonicalDestination } from '../../security/ModelEgressAuthority';
 import {
   CANNOT_PROVIDE_SUGGESTIONS,
   ReplySuggestionService,
   type SuggestionConnection,
+  type ReplySuggestionServiceDeps,
 } from '../ReplySuggestionService';
 import { SUGGESTION_SYSTEM_PROMPT } from '../ReplySuggestionInput';
 import { MAX_TRACKED_REQUESTS } from '../../host/RequestCeiling';
@@ -86,6 +88,8 @@ function setup(options: {
   key?: string | undefined;
   /** Runs as the consent decision is answered, before the request may leave. */
   onConsent?: () => void;
+  catalog?: ReplySuggestionServiceDeps['catalog'];
+  runCli?: ReplySuggestionServiceDeps['runCli'];
 } = {}) {
   let model: MediaModel | undefined = 'model' in options ? options.model : { connectionId: 'unode', modelId: 'sugg-1' };
   let revision = 1;
@@ -131,6 +135,8 @@ function setup(options: {
     readModel: () => model,
     settingsRevision: () => revision,
     connection: (id) => (connection && connection.connectionId === id ? connection : undefined),
+    catalog: options.catalog,
+    runCli: options.runCli,
     apiKey: async (name) => {
       if (holdKey) await holdKey;
       return name === 'UNODE_API_KEY' ? ('key' in options ? options.key : KEY) : undefined;
@@ -202,6 +208,60 @@ async function flush(spend: SpendCoordinator): Promise<void> {
 }
 
 describe('ReplySuggestionService', () => {
+  it('keeps the saved transcription choice visible but sends no request for it', async () => {
+    const model = { connectionId: 'unode', modelId: 'gpt-live-transcribe' };
+    const h = setup({ model, catalog: () => ({ staticModels: [{ id: 'claude-haiku-5-5' }] }) });
+    expect(h.service.settingView().label).toContain(model.modelId);
+    expect(h.service.settingView().problem).toBe('Your saved model can’t write chat replies. Choose claude-haiku-5-5 or Off.');
+    expect(await h.ask()).toEqual({ kind: 'none', reason: 'cannot-provide' });
+    expect(h.sent).toEqual([]);
+    expect(h.egress).toEqual([]);
+  });
+
+  it.each([
+    ['claude-cli', 'haiku', 'Claude CLI'],
+    ['codex-cli', 'codex-cli-default', 'Codex CLI'],
+  ] as const)('uses one subscription request through %s and reports disappearance inline', async (provider, modelId, displayName) => {
+    const model = { connectionId: provider, modelId };
+    const connection = { connectionId: provider, revision: 3, displayName, textApi: false, cliInstalled: true };
+    const runCli = vi.fn<NonNullable<ReplySuggestionServiceDeps['runCli']>>(async request => {
+      expect(request.provider).toBe(provider);
+      expect(request.transcript).toContain('Fixed it in parser.ts');
+      if (!request.admit()) throw new Error('budget');
+      request.onSpawn();
+      return '"Add a regression test?"';
+    });
+    const h = setup({ model, connection, runCli });
+    const beginUsage = vi.spyOn(h.spend, 'beginUsageUnit');
+    h.spend.beginRequest('r1', 'dev');
+    expect(await h.ask()).toMatchObject({ kind: 'suggestion', text: 'Add a regression test?' });
+    expect(runCli).toHaveBeenCalledOnce();
+    expect(h.sent).toEqual([]);
+    expect(h.egress).toEqual([]);
+    await flush(h.spend);
+    expect(beginUsage).toHaveBeenCalledWith(expect.objectContaining({
+      modelId, route: { connectionId: provider, connectionName: displayName, route: 'subscription' }, purpose: 'reply-suggestion',
+    }));
+    const events = h.ledger.snapshot().events.map(({ event }) => event);
+    expect(events.filter(event => event.kind === 'usage-unit-start')).toEqual([
+      expect.objectContaining({ connectionId: provider, modelId, providerAttempts: 1 }),
+    ]);
+    expect(events).toContainEqual(expect.objectContaining({ kind: 'coverage-gap', reason: 'no-terminal-usage' }));
+    expect(events.some(event => event.kind === 'usage-receipt')).toBe(false);
+    const failure = `Couldn't get suggestions from ${displayName}. Try again or pick another model.`;
+    runCli.mockRejectedValueOnce(new Error('signed out fixture'));
+    expect(await h.ask('signed-out')).toMatchObject({ kind: 'none', reason: 'failed' });
+    expect(h.service.settingView().problem).toBe(failure);
+    expect(runCli).toHaveBeenCalledTimes(2);
+    h.setConnection({ ...connection, cliInstalled: false });
+    expect(await h.ask('removed')).toMatchObject({ kind: 'none', reason: 'failed' });
+    expect(h.service.settingView().problem).toBe(failure);
+    expect(runCli).toHaveBeenCalledTimes(2);
+    h.setConnection(connection);
+    expect(await h.ask('reinstalled')).toMatchObject({ kind: 'suggestion', text: 'Add a regression test?' });
+    expect(h.service.settingView().problem).toBeUndefined();
+  });
+
   it('sends one plain text request to the exact chosen route and records it as a Reply suggestion unit', async () => {
     const h = setup();
     h.gate.begin('r1');
@@ -361,9 +421,37 @@ function productionRevoke(h: ReturnType<typeof setup>, dismissed: string[]) {
     modelDeclineKey: () => 'decline', consentDeclines: { add: () => false },
     consentGrants: { revokeModel: () => true, revoke: () => true }, imageConnections: { invalidate() {} },
     persistConsentGrants: async () => {}, persistConsentDeclines: async () => {}, replySuggestions: h.service,
+    codexDeclineKey: () => 'codex-decline', codexEgressConsent: { revoke: async () => true },
+    canonicalDestination, CLAUDE_SUGGESTION_DESTINATION: 'https://api.anthropic.com',
     chatViewProvider: { dismissReplySuggestions: () => dismissed.push('dismissed') },
   }) as (host: string, kind: string, mediaKind: undefined, scope: { profileId: string; destination: string; profileRevision: number }) => void;
 }
+
+it.each([
+  ['claude-cli', 'haiku', 'model', 'direct', 'api.anthropic.com'],
+  ['codex-cli', 'codex-cli-default', 'codex', 'codex-cli', 'api.openai.com'],
+] as const)('discards a running %s suggestion when its grant is revoked', async (provider, modelId, kind, profileId, host) => {
+  let signal: AbortSignal | undefined;
+  let finish!: (text: string) => void;
+  const h = setup({
+    model: { connectionId: provider, modelId },
+    connection: { connectionId: provider, cliInstalled: true, textApi: false },
+    runCli: async request => {
+      if (!request.admit()) throw new Error('refused');
+      request.onSpawn();
+      signal = request.signal;
+      return new Promise(resolve => { finish = resolve; });
+    },
+  });
+  const result = h.ask();
+  expect(signal?.aborted).toBe(false);
+  const dismissed: string[] = [];
+  productionRevoke(h, dismissed)(host, kind, undefined, { profileId, profileRevision: 1, destination: `https://${host}:443` });
+  expect(signal?.aborted).toBe(true);
+  finish('Late suggestion');
+  expect(await result).toMatchObject({ kind: 'none', reason: 'cancelled' });
+  expect(dismissed).toEqual(['dismissed']);
+});
 
 function productionKeyChange(h: ReturnType<typeof setup>, dismissed: string[]) {
   let finishRefresh!: () => void;
