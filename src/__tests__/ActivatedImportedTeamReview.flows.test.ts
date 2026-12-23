@@ -2,6 +2,9 @@ import { afterAll, beforeAll, expect, it, vi } from 'vitest';
 import { configureActivatedCli } from './support/activatedCliIsolation';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
+import { execFileSync } from 'node:child_process';
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { isDeepStrictEqual } from 'node:util';
 
 const host = await vi.hoisted(async () => (await import('./support/activatedVscode')).createActivatedHost());
 vi.mock('vscode', async () => (await import('./support/activatedVscode')).activatedVscodeModule(host));
@@ -9,6 +12,8 @@ vi.mock('vscode', async () => (await import('./support/activatedVscode')).activa
 import { PersistenceManager } from '../state/PersistenceManager';
 import { AccessTable } from '../host/AccessTable';
 import { RunLedger } from '../observability/RunLedger';
+import { HostRegistry } from '../history/HostRegistry';
+import { WINDOWS_POWERSHELL_ARGS } from '../host/windowsPowerShell';
 import { CodexBackend } from '../backend/CodexBackend';
 import { ClaudeHeadlessBackend } from '../backend/ClaudeHeadlessBackend';
 import { OpenAICompatBackend } from '../backend/OpenAICompatBackend';
@@ -60,6 +65,12 @@ const original = Buffer.from(JSON.stringify({ version: '1.0', members: portable,
 const panels = recordPanels(host);
 host.overrides['vscode.commands.executeCommand'] = async (command: string, ...args: unknown[]) => host.commands.get(command)?.(...args);
 let notifyTeamChange: (() => void) | undefined;
+const processOrigin = new AsyncLocalStorage<'checkpoint host identity' | 'fixture Git probe' | 'member'
+  | 'narrowing watcher' | 'widening watcher'>();
+const publishHostIdentity = HostRegistry.prototype.publishSelf;
+const checkpointIdentity = vi.spyOn(HostRegistry.prototype, 'publishSelf').mockImplementation(function (this: HostRegistry) {
+  return processOrigin.run(processOrigin.getStore() ?? 'checkpoint host identity', () => publishHostIdentity.call(this));
+});
 host.overrides['vscode.workspace.createFileSystemWatcher'] = (pattern: string) => ({
   onDidChange: (callback: () => void) => { if (pattern === '**/.unode/team.json') notifyTeamChange = callback; },
   onDidCreate() {}, onDidDelete() {}, dispose() {},
@@ -74,7 +85,10 @@ beforeAll(async () => {
 });
 
 installActivatedExtension(host, () => {}, { agents: 'stored' });
-afterAll(async () => { await (await import('../extension')).deactivate(); });
+afterAll(async () => {
+  checkpointIdentity.mockRestore();
+  await (await import('../extension')).deactivate();
+});
 
 function showTeam() {
   const view = host.views.get('unode.teamPanel') as { resolveWebviewView: (surface: unknown) => void;
@@ -350,12 +364,60 @@ it('reopens Agent Builder with Documentation selected after the imported file re
   }
 });
 
+async function finishTeamFileRefresh(origin: 'narrowing watcher' | 'widening watcher') {
+  let completed = false;
+  const inputsChanged = AccessTable.prototype.inputsChanged;
+  const change = vi.spyOn(AccessTable.prototype, 'inputsChanged').mockImplementation(function (this: AccessTable, agentId) {
+    inputsChanged.call(this, agentId);
+    // This notification follows publication on both paths. Let the watcher finish its synchronous tail.
+    if (processOrigin.getStore() === origin) queueMicrotask(() => { completed = true; });
+  });
+  try {
+    expect(notifyTeamChange).toBeDefined();
+    processOrigin.run(origin, notifyTeamChange!);
+    await pumpWhile(() => !completed, flush, { detail: () => origin });
+  } finally {
+    change.mockRestore();
+  }
+}
+
+function heldGitProbe() {
+  const gateForProbe = gate();
+  const finished = gateForProbe.wait.then(() => processOrigin.run('fixture Git probe', () => {
+    execFileSync('git', ['--version'], { cwd: workspace, windowsHide: true });
+  }));
+  return async () => {
+    gateForProbe.release();
+    await finished;
+  };
+}
+
+function isHostIdentityProbe(method: string, program: string, argv: readonly string[]): boolean {
+  return (process.platform === 'win32' && method === 'spawn' && program === 'powershell'
+      && isDeepStrictEqual(argv, WINDOWS_POWERSHELL_ARGS))
+    || (process.platform === 'darwin' && method === 'execFile'
+      && ((program === 'sysctl' && isDeepStrictEqual(argv, ['-n', 'kern.boottime']))
+        || (program === 'ps' && isDeepStrictEqual(argv, ['-o', 'pid=,lstart=', '-p', String(process.pid)]))));
+}
+
 it.each(scopeCases.slice(0, 2))('keeps the $state HTTP agent on its backend until its next turn', async ({ member, state }) => {
   const team = showTeam();
   const { manager } = team;
   const start = vi.spyOn(OpenAICompatBackend.prototype, 'start');
   const stop = vi.spyOn(OpenAICompatBackend.prototype, 'stop');
-  const helper = vi.fn();
+  const calls: { origin: string; method: string; program: string; background: boolean }[] = [];
+  // The watcher-start mutant may reach this fixture executable only. The guard redirects it to a no-op Node child.
+  const fakeCli = { executable: path.join(workspace, 'fixture-http-watcher-cli'), args: () => ['-e', ''] };
+  configureActivatedCli(fakeCli, (method, command, argv) => {
+    const origin = processOrigin.getStore() ?? 'unattributed';
+    const program = path.basename(command.replace(/^"|"$/g, '')).replace(/\.exe$/i, '').toLowerCase();
+    const background = (origin === 'fixture Git probe' && method === 'execFileSync' && program === 'git'
+        && isDeepStrictEqual(argv, ['--version']))
+      || (origin === 'checkpoint host identity' && isHostIdentityProbe(method, program, argv));
+    calls.push({ origin, method, program, background });
+  });
+  const releaseNarrowingProbe = heldGitProbe();
+  const releaseWideningProbe = heldGitProbe();
   let finish!: () => void;
   const hold = new Promise<void>(resolve => { finish = resolve; });
   scripts.set(member.model, () => ({ text: 'Narrowing fixture reply.', ...(state === 'running' ? { hold } : {}) }));
@@ -363,61 +425,73 @@ it.each(scopeCases.slice(0, 2))('keeps the $state HTTP agent on its backend unti
   try {
     // Set up a local write permission so the next request proves its removal from the HTTP tool surface.
     manager.get(member.id)!.config.allowedTools = ['read', 'write'];
-    await manager.start(member.id, { pin: 'take' });
+    await processOrigin.run('member', () => manager.start(member.id, { pin: 'take' }));
     const backend = manager.getBackend(member.id);
     const beforeStarts = start.mock.calls.length;
+    const send = (from: string, kind: 'ask.question' | 'task.assign', instruction: string) =>
+      processOrigin.run('member', () => manager['bus'].send(from, member.id, kind, { instruction }));
     if (state === 'running') {
-      manager['bus'].send('user', member.id, 'ask.question', { instruction: 'First request' });
+      send('user', 'ask.question', 'First request');
       await pumpWhile(() => requestCount() < 1, flush);
       const earlier = requests.find(request => request.model === member.model);
       expect(earlier?.tools?.map(tool => tool.function.name)).toContain('write_file');
       expect(manager.get(member.id)?.status).toBe('running');
-      manager['bus'].send(pm.id, member.id, 'task.assign', { instruction: 'Queued assignment' });
+      send(pm.id, 'task.assign', 'Queued assignment');
     }
-    configureActivatedCli(undefined, helper);
     const narrowed = [{ path: path.join(workspace, 'docs', 'review'), permission: 'read' }];
+    const expectUnchangedLaunch = () => {
+      expect(calls.filter(call => !call.background), 'Unexpected process attempt').toEqual([]);
+      expect(manager['backendReplacements'].has(member.id), 'Replacement before turn admission').toBe(false);
+      expect(manager.getBackend(member.id), 'Backend changed before turn admission').toBe(backend);
+      expect(manager.get(member.id)?.status).toBe(state);
+      expect(manager.get(member.id)?.config.folderAccess, 'Narrowed folder intersection').toEqual(narrowed);
+      expect(manager.get(member.id)?.config.allowedTools).toEqual(['read']);
+      expect(start).toHaveBeenCalledTimes(beforeStarts);
+      expect(stop).not.toHaveBeenCalled();
+      expect(requestCount()).toBe(state === 'running' ? 1 : 0);
+    };
     await writeNarrowedMember(member, {
       allowedTools: ['read'], folderAccess: [{ path: path.join('docs', 'review'), permission: 'read' }],
-    });
+    }, false);
+    await finishTeamFileRefresh('narrowing watcher');
     await pumpWhile(() => storage().loadAgents().find(agent => agent.id === member.id)?.folderAccess?.[0]?.permission !== 'read', flush);
 
-    expect(manager.getBackend(member.id)).toBe(backend);
-    expect(manager.get(member.id)?.status).toBe(state);
-    expect(manager.get(member.id)?.config.folderAccess).toEqual(narrowed);
-    expect(start).toHaveBeenCalledTimes(beforeStarts);
-    expect(stop).not.toHaveBeenCalled();
-    expect(helper).not.toHaveBeenCalled();
+    await releaseNarrowingProbe();
+    expect(calls.filter(call => call.origin === 'fixture Git probe' && call.background)).toHaveLength(1);
+    expectUnchangedLaunch();
     expect(team.webview.html.includes(limitsNotice)).toBe(state === 'running');
 
     // A wider edit cannot undo the intersection, even before the narrowed launch exists.
     await fs.writeFile(teamFile, original);
-    const renders = team.renders();
-    notifyTeamChange?.();
-    await pumpWhile(() => team.renders() === renders, flush);
-    expect(manager.get(member.id)?.config.folderAccess).toEqual(narrowed);
-    expect(manager.get(member.id)?.config.allowedTools).toEqual(['read']);
-    expect(helper).not.toHaveBeenCalled();
+    await finishTeamFileRefresh('widening watcher');
+    await releaseWideningProbe();
+    expect(calls.filter(call => call.origin === 'fixture Git probe' && call.background)).toHaveLength(2);
+    expectUnchangedLaunch();
 
-    if (state === 'idle') manager['bus'].send('user', member.id, 'ask.question', { instruction: 'Send after narrowing' });
+    if (state === 'idle') send('user', 'ask.question', 'Send after narrowing');
     finish();
     await pumpWhile(() => requestCount() < (state === 'running' ? 2 : 1), flush);
     expect(manager.getBackend(member.id)).not.toBe(backend);
     expect(start).toHaveBeenCalledTimes(beforeStarts + 1);
+    expect(stop).toHaveBeenCalledTimes(1);
     const request = requests.filter(request => request.model === member.model).at(-1)!;
     const names = request.tools?.map(tool => tool.function.name);
     expect(names).toContain('read_file');
-    expect(names).not.toContain('write_file');
+    expect(names, 'Next request advertises the narrowed tools').not.toContain('write_file');
     if (state === 'running') {
       expect(JSON.stringify(request.messages)).toContain('Queued assignment');
       expect(JSON.stringify(request.messages)).toContain('Narrowing fixture reply.');
     }
     await pumpWhile(() => manager.get(member.id)?.status !== 'idle', flush);
+    expect(requestCount()).toBe(state === 'running' ? 2 : 1);
+    expect(calls.filter(call => !call.background), 'Unexpected process attempt').toEqual([]);
     expect(team.webview.html).not.toContain(limitsNotice);
   } finally {
     finish();
     configureActivatedCli();
     start.mockRestore();
     stop.mockRestore();
+    scripts.delete(member.model);
     await manager.stop(member.id);
     await fs.writeFile(teamFile, original);
   }

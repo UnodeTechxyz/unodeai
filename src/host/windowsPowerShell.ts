@@ -13,6 +13,7 @@ import { createHash } from 'node:crypto';
 import * as path from 'node:path';
 import { samePath } from '../backend/folderAccess';
 import { killProcessTree } from '../backend/processTree';
+import { WINDOWS_POWERSHELL_MODULE_PATH_PREAMBLE } from './windowsPowerShellModulePath';
 import {
   resolveHostExecutable,
   type HostExecutableResolutionOptions,
@@ -36,7 +37,8 @@ function frameFixedScript(script: string): Buffer {
   }
   // Submit one dot-sourced block so statements share scope and keep their error flow. The last blank line
   // submits the block. The tail preserves the status of a final non-terminating error.
-  return Buffer.from('. {\n' + script + (script.endsWith('\n') ? '' : '\n') + 'exit ([int](-not $?))\n}\n\n', 'ascii');
+  return Buffer.from(WINDOWS_POWERSHELL_MODULE_PATH_PREAMBLE + '\n. {\n'
+    + script + (script.endsWith('\n') ? '' : '\n') + 'exit ([int](-not $?))\n}\n\n', 'ascii');
 }
 
 export interface WindowsPowerShellBinding {

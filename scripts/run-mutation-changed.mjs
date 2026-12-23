@@ -45,6 +45,12 @@ function parseArgs(args) {
 async function main() {
   const { base, workers, dryRun } = parseArgs(process.argv.slice(2));
   const started = Date.now();
+  const groups = FOCUSED_GROUPS.map((group) => loadFocusedGroup(ROOT, group));
+  const selected = await Promise.all(groups.map(group => changedSelection(ROOT, group, base)));
+  if (groups.every((group, index) => selected[index].cases.length === group.mutations.length)) {
+    console.log('all cases selected: skipped locally, PR CI runs the complete population');
+    return;
+  }
   for (const [label, script] of [
     ['runner contract', 'scripts/mutation-runtime.selftest.mjs'],
     ['classifier contract', 'scripts/mutation-focused-runtime.selftest.mjs'],
@@ -54,11 +60,10 @@ async function main() {
   }
 
   // Every anchor and proof file of every case is checked, selected or not, as the complete run does.
-  const groups = FOCUSED_GROUPS.map((group) => loadFocusedGroup(ROOT, group));
   const originals = new Map();
   const items = [];
   const selections = [];
-  for (const group of groups) {
+  for (const [index, group] of groups.entries()) {
     for (const mutation of group.mutations) {
       const proof = group.proofById.get(mutation.id).proof;
       const proofFile = proof.kind === 'checker' ? proof.script : proof.testFile;
@@ -68,7 +73,7 @@ async function main() {
       const anchor = replaceExactlyOnce(originals.get(mutation.file), mutation);
       if (anchor.kind === 'invalid') throw new Error(`${mutation.id} INVALID: ${anchor.reason}`);
     }
-    const selection = await changedSelection(ROOT, group, base);
+    const selection = selected[index];
     selections.push({ group: group.key, selection: selection.label, selected: selection.cases.length, population: group.mutations.length });
     console.log(selection.cases.length === 0
       ? `PARTIAL — 0 mapped cases; full gate not run (${group.label}: ${selection.label}; all ${group.mutations.length} anchors still match).`

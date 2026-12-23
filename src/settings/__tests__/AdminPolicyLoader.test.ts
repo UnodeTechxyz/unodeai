@@ -307,6 +307,7 @@ describe('synthetic Windows ACL records (no OS ACL reads)', () => {
 describe('Windows adapter with a blocked ACL runner (fixture filesystem only)', () => {
   let root: string;
   let helper: string;
+  const framedHelper = () => '$env:PSModulePath = "$PSHOME\\Modules"\n& {\n' + helper + '\n}';
 
   beforeEach(async () => {
     // The adapter inspects each ancestor and rejects links, including a linked temp root.
@@ -340,6 +341,18 @@ describe('Windows adapter with a blocked ACL runner (fixture filesystem only)', 
       return { stdout: JSON.stringify(paths.map(() => ({ owner: isProtected() ? 'S-1-5-18' : 'fixture', aces: [] }))) };
     });
   }
+
+  it('narrows module discovery before both machine policy helper operations', async () => {
+    await mkdir(join(root, 'UnodeAi'));
+    await writeFile(policyPathUnder(root), bytes);
+    const runner = fixtureRunner();
+    const adapter = windowsAdminPolicyAdapter(process.cwd(), runner);
+    expect(await adapter.read()).toMatchObject({ kind: 'bytes' });
+    expect(runner.mock.calls.map(([, args]) => args[6])).toEqual(['folder', 'acl', 'acl']);
+    for (const [, args] of runner.mock.calls) {
+      expect(args[4]).toBe(framedHelper());
+    }
+  });
 
   async function watchFixture(runner: ReturnType<typeof fixtureRunner>) {
     vi.useFakeTimers();
@@ -453,7 +466,7 @@ describe('Windows adapter with a blocked ACL runner (fixture filesystem only)', 
     const loader = new AdminPolicyLoader(windowsAdminPolicyAdapter(applicationRoot, runner));
     expect(await loader.refresh()).toMatchObject({ kind: 'verified', policy });
     expect(runner.mock.calls.map(([, args]) => args[4])).toEqual(
-      runner.mock.calls.map(() => `& {\n${helper}\n}`));
+      runner.mock.calls.map(() => framedHelper()));
     runner.mockClear();
     await writeFile(script, helper + ' ', 'utf8');
     const tampered = new AdminPolicyLoader(windowsAdminPolicyAdapter(applicationRoot, runner));
@@ -472,7 +485,7 @@ describe('Windows adapter with a blocked ACL runner (fixture filesystem only)', 
     expect(await adapter.read()).toEqual({ kind: 'absent', verified: false });
     expect(runner.mock.calls.map(([, args]) => args[6])).toEqual(['folder', 'acl']);
     const [folderArgs, aclArgs] = runner.mock.calls.map(([, args]) => args);
-    const fixedArgs = ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', `& {\n${helper}\n}`, '-Operation'];
+    const fixedArgs = ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', framedHelper(), '-Operation'];
     expect(folderArgs).toEqual([...fixedArgs, 'folder']);
     expect(aclArgs).toEqual([...fixedArgs, 'acl', '-PathsBase64', expect.stringMatching(/^[A-Za-z0-9+/]+={0,2}$/)]);
     const paths = JSON.parse(Buffer.from(aclArgs[8], 'base64').toString('utf8'));

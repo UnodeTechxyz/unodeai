@@ -1,34 +1,60 @@
 <p align="center">
-  <img src="images/unode.png" alt="UnodeAi" width="128" height="128">
+  <img src="https://raw.githubusercontent.com/UnodeTechxyz/unodeai/main/images/unode.png" alt="UnodeAi" width="128" height="128">
 </p>
 
 # UnodeAi
 
-**Accountable AI teams for office work and coding.**
+**Accountable AI Teams**
 
-- **Office work.** Analyze Excel and CSV data, write Word and PDF reports, build PowerPoint decks with editable charts, and draft tracked changes to contracts.
-- **Coding.** Fix bugs, build features and run your project’s tests. Put Codex on the fix and Claude on the review.
+- **Office work.** Analyze Excel and CSV data. Draft Word and PDF reports, build PowerPoint slides with editable charts, and suggest tracked changes in Word contracts.
+- **Coding.** Use Codex to fix code and run tests. Have Claude Code review the diff.
 
-UnodeAi has team presets for finance, marketing, sales, contracts and compliance, procurement, business operations, and software engineering.
+## How review works
 
-Start with one agent or have a project manager hand work to specialists. The Workbench shows recorded changes, checks, and open findings. UnodeAi runs in VS Code, Cursor, and Devin Desktop and connects through your API key or an existing Claude Code or Codex CLI login. UnodeAi sends no telemetry; see the [privacy policy](PRIVACY.md). Under **Approve for me**, the default for Codex in Act mode, automatic review can send an eligible command, its working folder and Codex’s reason to a reviewer before the command runs outside the sandbox. Automatic review is on by default. You can turn it off in **Security**. Word text you select under **Attach full Word text** can go to a reviewer on another provider without a separate prompt, unless your settings require approval.
+In Act mode, Codex defaults to **Approve for me**, with automatic review on for eligible commands and an off switch in **Security**. UnodeAi can send the command, its working folder and Codex’s reason to a reviewer before the command runs outside the sandbox. By default, Word text you select under **Attach full Word text** can go to a reviewer on another provider without a separate prompt, and UnodeAi asks first if your settings require approval.
 
-After a new installation, UnodeAi opens its Workbench once. The Workbench shows the UnodeAi sidebar once per folder in your editor profile, whether you open the folder directly or through a saved workspace. With no folder open, it shows the sidebar once per window. To turn both off, set `unode.workbench.autoOpen` to `false`.
+After a new installation, UnodeAi opens the Workbench once. The sidebar opens once per folder in your editor profile, including in saved workspaces, or once per window with no folder open. Set `unode.workbench.autoOpen` to `false` to turn both off.
+
+[Privacy policy](https://github.com/UnodeTechxyz/unodeai/blob/main/PRIVACY.md) · [Security model](https://github.com/UnodeTechxyz/unodeai/blob/main/SECURITY.md)
+
+UnodeAi sends no telemetry.
 
 [![Install for VS Code](https://img.shields.io/badge/Install_for_VS_Code-007ACC?style=for-the-badge)](https://marketplace.visualstudio.com/items?itemName=unode.unodeai)
 
 For Cursor or Devin Desktop, install from [Open VSX](https://open-vsx.org/extension/unode/unodeai) or use a VSIX from [our GitHub releases](https://github.com/UnodeTechxyz/unodeai/releases). The VS Code Marketplace copy is for VS Code.
 
-[Open VSX](https://open-vsx.org/extension/unode/unodeai) · [Quick start](#quick-start) · [Wiki](https://github.com/UnodeTechxyz/unodeai/blob/HEAD/docs/wiki/README.md) · [User guide](USAGE.md)
+[Open VSX](https://open-vsx.org/extension/unode/unodeai) · [Quick start](https://github.com/UnodeTechxyz/unodeai/blob/main/README.md#quick-start) · [Wiki](https://github.com/UnodeTechxyz/unodeai/blob/main/docs/wiki/README.md) · [User guide](https://github.com/UnodeTechxyz/unodeai/blob/main/USAGE.md)
+
+## Turn Excel data into slides
+
+Put an Excel workbook in your project folder and ask Solo to total sales by region and create a PowerPoint slide with an editable bar chart. Compare the chart values with the workbook before sharing. For a written brief, ask for a Word report with a table of the totals. Follow the [Excel-to-PowerPoint walkthrough](https://github.com/UnodeTechxyz/unodeai/blob/main/docs/wiki/README.md#turn-excel-data-into-a-powerpoint-chart).
+
+![Illustration of a regional sales table in Excel and the same totals in a PowerPoint bar chart.](https://raw.githubusercontent.com/UnodeTechxyz/unodeai/main/images/excel-to-powerpoint.png)
+
+## Fix a failing test
+
+Run **UnodeAi: Create, Save or Open Team…** from the Command Palette and choose **Starter Team**. In **Team connections & models**, assign **Codex CLI** to the Generalist and **Claude CLI** to the Reviewer. Ask the Project Manager to reproduce a failing test, fix it, rerun the test, and have the reviewer check the diff. Open **Job outcome** to see recorded changes, check results, and review findings when available.
+
+To have UnodeAi run your test command itself and record the result, set it under **UnodeAi Settings** → **Team** → **Completion checks**. Follow the [Claude Code and Codex walkthrough](https://github.com/UnodeTechxyz/unodeai/blob/main/docs/wiki/README.md#use-claude-code-and-codex-together-in-vs-code).
+
+![Illustration of Codex fixing a bug, Claude reviewing the diff, and the user inspecting the recorded results.](https://raw.githubusercontent.com/UnodeTechxyz/unodeai/main/images/code-fix-review.png)
 
 ## Quick start
 
-Install UnodeAi from **Extensions** in VS Code. Look for publisher `unode` and extension ID `unode.unodeai`. Open your project folder and run **UnodeAi: Get Started** from the Command Palette. For Open VSX or a VSIX file, see the [installation guide](USAGE.md#1-install-unodeai).
+1. **Choose a task.** Install UnodeAi from **Extensions** in VS Code. Look for publisher `unode` and extension ID `unode.unodeai`. Open a project folder and run **UnodeAi: Get Started** from the Command Palette. Pick a suggestion or enter **Your own task**, then choose **Continue**.
+2. **Connect your AI.** Use an existing connection, choose **Claude Code** or **Codex** under **Use a coding tool**, or choose a provider such as **OpenRouter** under **I have a key**.
+3. **Start.** Review the task and the connection for each role. Choose **Start with one agent** or **Start with a team**.
+
+![The three first-task pages: choose a task, connect an AI, then review the team before it starts.](https://raw.githubusercontent.com/UnodeTechxyz/unodeai/main/images/demo.gif)
+
+Read **Request summary** for Solo or **Job outcome** for a completed team task.
+
+### First-run details
+
+For Open VSX or a VSIX file, see the [installation guide](https://github.com/UnodeTechxyz/unodeai/blob/main/USAGE.md#1-install-unodeai).
 
 On a fresh installation with no team, the Workbench opens once without taking focus. First-task setup saves your task
 and connection choices locally for that workspace.
-
-You can connect before opening a project folder. To start a task, open a folder. Use **Copy task** before **Open Folder** because the window reloads. In an untrusted folder, **Manage Workspace Trust** opens VS Code’s trust controls. Chat can run in Restricted Mode with limited tools.
 
 1. **Task.** Pick a suggestion or enter **Your own task** and choose **Continue**. You can also use **Continue** to keep a selected suggestion. If you pick a suggestion after typing, **Restore my task** on the Task page brings your text back. Choose **Connect your AI first** to set up a connection before selecting a task.
 2. **Connect.** If setup is needed, **Choose your AI** offers existing connections first. Choose **Claude Code** or **Codex** under **Use a coding tool**, or choose **Unode**, **Roam** or **OpenRouter** under **I have a key**. To sign up, choose **Unode** or **Roam** under **New here? Sign up**, then choose **Paste Unode key** or **Paste Roam key** when you return. **Add my own provider** under **I have a key** lists OpenAI and saved OpenAI-compatible gateways, with **Add custom gateway…** at the end. **More setup options** opens the Setup Guide.
@@ -37,35 +63,13 @@ You can connect before opening a project folder. To start a task, open a folder.
 Choose **Explain this project** to see a local overview of a folder on this computer without connecting to AI, including in
 Restricted Mode. Folders opened from a remote host or a network address have no overview. With a ready connection the overview appears on **Start**. After a reload, choose **Show project overview** to read it again.
 
-![The three first-task pages: choose a task, connect an AI, then review the team before it starts.](images/demo.gif)
-
 When you start a task from first-task setup, you can see **Your team is ready.** or **Solo is ready.**, with **Show sidebar**, **Open Settings**, and **Got it**. **Got it** dismisses the message for this editor profile.
 
-Open the presentation when it’s ready and compare the chart with the workbook totals. Read **Request summary** for Solo or **Job outcome** for a completed team task.
-
-You can also run **UnodeAi: Setup Guide** to review connections and permissions before sending a task. See the [first-time setup guide](USAGE.md#2-first-time-setup).
-
-### Compatibility and limits
-
-Previous releases were tested on Windows, macOS and WSL2 Ubuntu. Editor testing covered VS Code, Cursor, and Devin Desktop. Native Linux desktop and Dev Containers are unverified.
-Office page previews need Windows with Word, PowerPoint or LibreOffice installed. See [Office documents, spreadsheets and presentations](USAGE.md#office-documents-spreadsheets-and-presentations).
-[Live dictation](USAGE.md#dictate-a-message) was tested on Windows x64 and macOS 26.
-
-## Turn Excel data into slides
-
-Put an Excel workbook in your project folder and ask Solo to total sales by region and create a PowerPoint slide with an editable bar chart. Compare the chart values with the workbook before sharing. Follow the [Excel-to-PowerPoint walkthrough](https://github.com/UnodeTechxyz/unodeai/blob/HEAD/docs/wiki/README.md#turn-excel-data-into-a-powerpoint-chart).
-
-![Illustration of a regional sales table in Excel and the same totals in a PowerPoint bar chart.](images/excel-to-powerpoint.png)
-
-## Fix a failing test
-
-Run **UnodeAi: Create, Save or Open Team…** from the Command Palette and choose **Starter Team**. In **Team connections & models**, assign **Codex CLI** to the Generalist and **Claude CLI** to the Reviewer. Ask the Project Manager to reproduce a failing test, fix it, rerun the test, and have the reviewer check the diff. Open **Job outcome** to see recorded changes, check results, and review findings when available.
-
-To have UnodeAi run your test command itself and record the result, set it under **UnodeAi Settings** → **Team** → **Completion checks**. Follow the [Claude Code and Codex walkthrough](https://github.com/UnodeTechxyz/unodeai/blob/HEAD/docs/wiki/README.md#use-claude-code-and-codex-together-in-vs-code).
-
-![Illustration of Codex fixing a bug, Claude reviewing the diff, and the user inspecting the recorded results.](images/code-fix-review.png)
+You can also run **UnodeAi: Setup Guide** to review connections and permissions before sending a task. See the [first-time setup guide](https://github.com/UnodeTechxyz/unodeai/blob/main/USAGE.md#2-first-time-setup).
 
 ## Office work
+
+Choose a team preset for finance, marketing, sales, contracts and compliance, procurement, or business operations.
 
 - **Excel and CSV.** It reads XLSX and CSV files, including formulas and their saved results. It does not calculate
   formulas itself; on request, installed Excel (Windows) or LibreOffice recalculates a copy. When you ask it to
@@ -87,15 +91,18 @@ To have UnodeAi run your test command itself and record the result, set it under
   Some optional helpers in the bundled Word and PowerPoint skills need Python 3.10 or newer; the built-in Office tools
   don't.
 
-Advanced Office generation can run model-written code with ordinary command authority. See the [payload inventory](SECURITY.md#payload-inventory).
+Advanced Office generation can run model-written code with ordinary command authority. See the [payload inventory](https://github.com/UnodeTechxyz/unodeai/blob/main/SECURITY.md#payload-inventory).
 
-More on formats, requirements and limits: [Office documents, spreadsheets and presentations](USAGE.md#office-documents-spreadsheets-and-presentations).
+More on formats, requirements and limits: [Office documents, spreadsheets and presentations](https://github.com/UnodeTechxyz/unodeai/blob/main/USAGE.md#office-documents-spreadsheets-and-presentations).
 
 ## Coding
 
 - Agents read and edit your code and run your project's own commands, such as tests and builds, under the command
   setting you choose. File changes made through UnodeAi get restore points when it can keep a copy. If it can't,
   the change still goes ahead and UnodeAi tells you what it can restore, if anything.
+
+For vibe coding projects, add the optional **Vibe Coding Engineering** pack in **Team Rules** to give your team a process where one agent writes and another reviews. Set up **Completion checks** to record test results. In the Workbench, open **Job outcome** to see recorded changes, check results and review findings when available.
+
 - A **Request summary** can show recorded file changes, the project checks UnodeAi ran, and the cost when the
   provider reports usage. A turn that closes a team run shows **Job outcome**.
 - In the optional worktree mode each agent gets its own git worktree. If you set up and approve a verify command,
@@ -105,10 +112,12 @@ More on formats, requirements and limits: [Office documents, spreadsheets and pr
 
 ## Working as a team
 
+Start with one agent or have a project manager hand work to specialists. The Workbench shows recorded changes, checks, and open findings.
+
 - The Starter Team has a project manager, a Generalist and an independent Reviewer, plus Solo for small tasks.
   Choose from 54 role templates and 27 team presets, including 15 under **Knowledge Work**. Use **Financial Analysis** for budget scenarios,
   **Marketing** for a campaign brief, **Sales** for account research, **Contract & Compliance** for a draft redline,
-  or **Hardware Procurement** to compare supplier quotes. See [how to choose a team](USAGE.md#3-create-save-or-open-team).
+  or **Hardware Procurement** to compare supplier quotes. See [how to choose a team](https://github.com/UnodeTechxyz/unodeai/blob/main/USAGE.md#3-create-save-or-open-team).
 - For independent review, use **Starter Team** or run **UnodeAi: Add Agent** and choose **Reviewer** for your team.
 - The project manager plans, hands out the work and collects the results. Teammates can message it while they work.
 - The reviewer's findings are numbered and kept. The project manager decides what to do about each one, and a
@@ -117,13 +126,18 @@ More on formats, requirements and limits: [Office documents, spreadsheets and pr
   of work, the record says so.
 - The **Job outcome** card lists what changed, each review finding and where it stands, and what is left to do.
 - You can export a run as a Markdown evidence pack, or as portable JSON that leaves out the text and file contents
-  ([run evidence packs](USAGE.md#run-evidence-packs)).
+  ([run evidence packs](https://github.com/UnodeTechxyz/unodeai/blob/main/USAGE.md#run-evidence-packs)).
 
 ## How you know what happened
 
 - **See what was checked.** A teammate's task card shows the recorded result, such as **Task checks passed**, **Replied, not verified** or **No evidence**. The card keeps that result when the Project Manager adds a decision.
 - **A passed check means that check ran and passed, not that the content is right.** Review the finished document before sharing. The record lists structure, data, page rendering and visual review separately.
 - **Reviews are independent.** Whoever made a fix can't close the finding about it.
+
+## Security, permissions and compatibility
+
+You can connect before opening a project folder. To start a task, open a folder. Use **Copy task** before **Open Folder** because the window reloads. In an untrusted folder, **Manage Workspace Trust** opens VS Code’s trust controls. Chat can run in Restricted Mode with limited tools.
+
 - **You set the permissions.** The **Autonomy** menu in the chat box sets each agent to **Approve for me** (the
   default), **Ask for approval** or **Full access**. Hover or focus an option for its description. The selected option
   shows a **Limited by:** line when limits apply. Hover over its info icon or focus the selected option for details.
@@ -131,14 +145,14 @@ More on formats, requirements and limits: [Office documents, spreadsheets and pr
   their own controls. Codex agents
   run under their own Codex profile (below). Commands you allow run with your user account's permissions and are
   not limited to the project folder. File content an agent sends to its model can contain credentials, and
-  UnodeAi does not remove them. See [Autonomy](USAGE.md#autonomy) and [File access grants](USAGE.md#file-access-grants).
-- **Security.** UnodeAi stores pasted API keys in the editor’s secure storage and sends no telemetry. Agents with read access can fetch public pages by default. Set `unode.webAccess` to `ask` to approve fetches or `off` to disable them. Restricted Mode limits tools such as file writes and shell commands. You can still run connection checks. See the [security model](SECURITY.md) for the network policy.
+  UnodeAi does not remove them. See [Autonomy](https://github.com/UnodeTechxyz/unodeai/blob/main/USAGE.md#autonomy) and [File access grants](https://github.com/UnodeTechxyz/unodeai/blob/main/USAGE.md#file-access-grants).
+- **Security.** UnodeAi stores pasted API keys in the editor’s secure storage and sends no telemetry. Agents with read access can fetch public pages by default. Set `unode.webAccess` to `ask` to approve fetches or `off` to disable them. Restricted Mode limits tools such as file writes and shell commands. You can still run connection checks. See the [security model](https://github.com/UnodeTechxyz/unodeai/blob/main/SECURITY.md) for the network policy.
 
 ### Claude, Codex and compatible models
 
 Claude CLI and Codex CLI run through your own logins. The Unode gateway, OpenRouter and other OpenAI-compatible
 endpoints, your own local gateways included, use your own API keys. Claude and Codex agents can both lead a
-team. Each connection keeps its own permission model; details are in [Provider settings](USAGE.md#provider-settings).
+team. Each connection keeps its own permission model; details are in [Provider settings](https://github.com/UnodeTechxyz/unodeai/blob/main/USAGE.md#provider-settings).
 
 Choosing a Codex agent and its program is your consent for the Codex App Server to start. Each Codex agent runs
 under a Codex permission profile that you choose:
@@ -159,6 +173,12 @@ sandbox to those folders. MCP tool calls that Codex routes for approval get a Un
 Codex connects to OpenAI and to the model provider configured in your Codex. UnodeAi does not control those
 network destinations. It also does not claim that Codex reads are confined to the workspace.
 
+### Compatibility and limits
+
+Previous releases were tested on Windows, macOS and WSL2 Ubuntu. Editor testing covered VS Code, Cursor, and Devin Desktop. Native Linux desktop and Dev Containers are unverified.
+Office page previews need Windows with Word, PowerPoint or LibreOffice installed. See [Office documents, spreadsheets and presentations](https://github.com/UnodeTechxyz/unodeai/blob/main/USAGE.md#office-documents-spreadsheets-and-presentations).
+[Live dictation](https://github.com/UnodeTechxyz/unodeai/blob/main/USAGE.md#dictate-a-message) was tested on Windows x64 and macOS 26.
+
 ## Choose image and transcription models
 
 Choose a configured OpenAI-compatible connection and model in **Agent Builder > Media models**, then use **Save** in the Agent Builder's top bar.
@@ -170,7 +190,7 @@ format, choose **Edit…** on the custom gateway card and continue to the media 
 
 Use the composer microphone, then choose **Unode realtime** in **Settings > Providers > Defaults > Voice input** on a local
 Windows x64 or supported macOS desktop. Previous testing covered macOS 26 only. The microphone shows the price
-estimate or **Price estimate unavailable** before Start. See [Dictate a message](USAGE.md#dictate-a-message).
+estimate or **Price estimate unavailable** before Start. See [Dictate a message](https://github.com/UnodeTechxyz/unodeai/blob/main/USAGE.md#dictate-a-message).
 
 See the [changelog](CHANGELOG.md) for release notes.
 
@@ -178,19 +198,19 @@ See the [changelog](CHANGELOG.md) for release notes.
 
 ### Can UnodeAi work with Excel, Word, and PowerPoint files?
 
-Yes. Analyze Excel and CSV data, draft or edit Word documents with tracked changes, and create PowerPoint slides with editable tables and charts. Formula recalculation uses Excel or LibreOffice, and Office page previews require Windows with Word, PowerPoint, or LibreOffice installed. [Office formats and requirements](USAGE.md#office-documents-spreadsheets-and-presentations)
+Yes. Analyze Excel and CSV data, draft or edit Word documents with tracked changes, and create PowerPoint slides with editable tables and charts. Formula recalculation uses Excel or LibreOffice, and Office page previews require Windows with Word, PowerPoint, or LibreOffice installed. [Office formats and requirements](https://github.com/UnodeTechxyz/unodeai/blob/main/USAGE.md#office-documents-spreadsheets-and-presentations)
 
 ### Can one AI model review another model's work?
 
-Assign the work and review to different agents, each with its own model. The Project Manager can decide a review is unnecessary, and you can ask for a separate review when you want one. [Team review and results](#working-as-a-team)
+Assign the work and review to different agents, each with its own model. The Project Manager can decide a review is unnecessary, and you can ask for a separate review when you want one. [Team review and results](https://github.com/UnodeTechxyz/unodeai/blob/main/README.md#working-as-a-team)
 
 ### How do I use Claude Code and Codex together in VS Code?
 
-Set up the two CLIs under **UnodeAi Settings → Providers → Command-line tools**. In a **Starter Team**, assign **Codex CLI** to the Generalist and **Claude CLI** to the Reviewer, then ask the Project Manager for a fix and a separate review. [Full walkthrough](#fix-a-failing-test)
+Set up the two CLIs under **UnodeAi Settings → Providers → Command-line tools**. In a **Starter Team**, assign **Codex CLI** to the Generalist and **Claude CLI** to the Reviewer, then ask the Project Manager for a fix and a separate review. [Full walkthrough](https://github.com/UnodeTechxyz/unodeai/blob/main/README.md#fix-a-failing-test)
 
 ### Does UnodeAi collect telemetry?
 
-UnodeAi sends no telemetry. The content an agent reads can be included in requests to the model provider you chose. [Privacy policy](PRIVACY.md)
+UnodeAi sends no telemetry. The content an agent reads can be included in requests to the model provider you chose. [Privacy policy](https://github.com/UnodeTechxyz/unodeai/blob/main/PRIVACY.md)
 
 ### Do I need a subscription to use UnodeAi?
 
@@ -198,7 +218,7 @@ You can connect with your API key or use your existing Claude Code or Codex CLI 
 
 ## Contact and support
 
-[Security model](SECURITY.md) · [Privacy policy](PRIVACY.md) · [Models and pricing](https://www.unodetech.xyz/pricing?lang=en)
+[Security model](https://github.com/UnodeTechxyz/unodeai/blob/main/SECURITY.md) · [Privacy policy](https://github.com/UnodeTechxyz/unodeai/blob/main/PRIVACY.md) · [Models and pricing](https://www.unodetech.xyz/pricing?lang=en)
 
 For questions or private help, email [support@unodetech.xyz](mailto:support@unodetech.xyz). Report bugs and suggest ideas in [GitHub Issues](https://github.com/UnodeTechxyz/unodeai/issues). Issues are public, so keep API keys, private files and account data out of them. Send security reports by email only.
 
@@ -206,4 +226,4 @@ Open **UnodeAi: Report a Problem** from the Command Palette or choose **Report a
 
 ## License
 
-See [LICENSE](LICENSE).
+See [LICENSE](https://github.com/UnodeTechxyz/unodeai/blob/main/LICENSE).

@@ -9,7 +9,7 @@ import { isPathStrictlyInside } from '../../backend/pathContainment';
 // Each activated test file has its own Vitest module graph. No installed CLI is a permissible child.
 const state = vi.hoisted(() => ({
   base: '', fake: undefined as undefined | { executable: string; args: () => string[]; started?: (argv: string[], child: cp.ChildProcess) => void },
-  record: undefined as undefined | ((method: string, command: string) => void),
+  record: undefined as undefined | ((method: string, command: string, argv: readonly string[]) => void),
   fixtureCommand: undefined as undefined | { command: string; cwd: string },
   discoverable: [] as string[],
   violations: [] as string[],
@@ -108,9 +108,9 @@ function refuse(command: string): never {
 // Deny unknown programs, even renamed CLIs; do not forward arbitrary shell commands or CLI launchers.
 const hostHelpers = new Set(['powershell', 'taskkill', 'ps', 'sysctl', 'reg', 'git']);
 function guard(method: string, command: string, args: unknown[]): void {
-  state.record?.(method, command);
   const program = command.replace(/^"|"$/g, '');
   const argv = Array.isArray(args[0]) ? args[0].map(String) : [];
+  state.record?.(method, command, argv);
   const options = (Array.isArray(args[0]) ? args[1] : args[0]) as { shell?: unknown; cwd?: string } | undefined;
   const name = path.basename(program).replace(/\.exe$/i, '').toLowerCase();
   const nodeFixture = path.isAbsolute(program) && samePath(process.execPath, program)
@@ -130,7 +130,7 @@ function guardedChildProcess(actual: typeof cp): typeof cp {
     if (fake && path.isAbsolute(command.replace(/^"|"$/g, ''))
         && samePath(fake.executable, command.replace(/^"|"$/g, ''))) {
       const argv = Array.isArray(args) ? [...args] : [];
-      state.record?.('spawn', command);
+      state.record?.('spawn', command, argv);
       const child = actual.spawn(process.execPath, [...fake.args(), ...argv], { ...(Array.isArray(args) ? options : args), shell: false });
       fake.started?.(argv, child);
       return child;

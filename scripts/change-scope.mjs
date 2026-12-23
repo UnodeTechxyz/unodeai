@@ -14,6 +14,11 @@
  * delete plus an add must be safe on both paths.
  *--------------------------------------------------------------------------------------------*/
 
+import { createRequire } from 'node:module';
+import { isDeepStrictEqual } from 'node:util';
+
+const require = createRequire(import.meta.url);
+
 const REGULAR_FILE = '100644';
 const ABSENT = '000000';
 const RAW_RECORD = /^:(\d{6}) (\d{6}) ([0-9a-f]{40,64}) ([0-9a-f]{40,64}) ([A-Z])$/;
@@ -84,6 +89,87 @@ export function docsOnlyScope(entries) {
  * place counts: adding or deleting one changes what the package is, and takes the complete workflow.
  */
 const SHIPPED_ROOT_DOCS = new Set(['README.md', 'USAGE.md', 'CHANGELOG.md', 'SECURITY.md']);
+const RELEASE_UNIT_DOCS = new Set([...SHIPPED_ROOT_DOCS, 'docs/wiki/README.md', 'docs/wiki/index.html']);
+const RELEASE_UNIT_PACKAGES = ['package.json', 'package-lock.json'];
+const RELEASE_VERSION = /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$/;
+
+function uniqueJson(text) {
+  // The CI docs-scope entry point imports this module before npm ci.
+  const { parseTree } = require('jsonc-parser');
+  const errors = [];
+  const tree = parseTree(text, errors, { disallowComments: true });
+  function unique(node) {
+    if (node.type === 'object') {
+      const keys = node.children.map(({ children }) => children[0].value);
+      if (keys.length !== new Set(keys).size) return false;
+    }
+    return (node.children ?? []).every(unique);
+  }
+  if (errors.length || tree?.type !== 'object' || !unique(tree)) throw new Error('invalid or ambiguous package JSON');
+  // JSON.parse preserves own keys such as "__proto__" for the structural comparison.
+  return { tree, value: JSON.parse(text), text };
+}
+
+function versionInputs(read, side) {
+  const { findNodeAtLocation } = require('jsonc-parser');
+  const manifest = uniqueJson(read('package.json', side));
+  const lock = uniqueJson(read('package-lock.json', side));
+  const version = manifest.value.version;
+  const packages = lock.value.packages;
+  if (typeof version !== 'string' || !RELEASE_VERSION.test(version) || lock.value.lockfileVersion !== 3
+    || lock.value.version !== version || packages?.['']?.version !== version) throw new Error('invalid or inconsistent package versions');
+  function withoutStamps(document, paths) {
+    const nodes = paths.map(path => findNodeAtLocation(document.tree, path)).sort((a, b) => b.offset - a.offset);
+    return nodes.reduce((text, { offset, length }) => text.slice(0, offset) + '""' + text.slice(offset + length), document.text);
+  }
+  return { version, metadata: [
+    withoutStamps(manifest, [['version']]),
+    withoutStamps(lock, [['version'], ['packages', '', 'version']]),
+  ] };
+}
+
+// Keep wiki markup, attributes, comments and raw-text elements byte-identical. Allow copy edits
+// in ordinary text nodes. Unknown or unbalanced markup syntax takes the full gate.
+function wikiMarkup(text) {
+  const syntax = /<!--[\s\S]*?-->|<(script|style|title|textarea|xmp|iframe|noembed|noframes|plaintext)\b[^>]*>[\s\S]*?<\/\1\s*>|<!doctype html>|<\/?[a-z][a-z0-9:-]*(?:\s+(?:"[^"]*"|'[^']*'|[^"'<>])*)?\s*\/?>|</gi;
+  const tokens = [...text.matchAll(syntax)].map(match => match[0]);
+  if (tokens.includes('<') || tokens.some(token =>
+    /^<(?:script|style|title|textarea|xmp|iframe|noembed|noframes|plaintext)\b/i.test(token) && !/<\/[^>]+>$/.test(token))) {
+    throw new Error('unrecognized wiki markup');
+  }
+  return tokens;
+}
+
+/** Scope only the release-chain unit step. The blob reader uses side 0 for base and 1 for head. */
+export function releaseChainUnitScope(entries, read) {
+  const full = reason => ({ eligible: false, reason });
+  const paths = entries.map(entry => entry.path);
+  const changed = new Set(paths);
+  if (!paths.length || changed.size !== paths.length || entries.some(entry =>
+    entry.status !== 'M' || !isRegularFileChange(entry)
+    || !(RELEASE_UNIT_DOCS.has(entry.path) || RELEASE_UNIT_PACKAGES.includes(entry.path)))) {
+    return full('the delta is outside the exact in-place release text and version list');
+  }
+  try {
+    if (changed.has('docs/wiki/index.html')
+      && !isDeepStrictEqual(wikiMarkup(read('docs/wiki/index.html', 0)), wikiMarkup(read('docs/wiki/index.html', 1)))) {
+      return full('wiki markup or executable content changed');
+    }
+    const versionChanged = RELEASE_UNIT_PACKAGES.some(path => changed.has(path));
+    if (versionChanged) {
+      if (!RELEASE_UNIT_PACKAGES.every(path => changed.has(path))) return full('both package files must change');
+      const base = versionInputs(read, 0);
+      const head = versionInputs(read, 1);
+      if (base.version === head.version || !isDeepStrictEqual(base.metadata, head.metadata)) {
+        return full('the package delta exceeds a version stamp change');
+      }
+    }
+    return { eligible: true, paths, versionChanged };
+  } catch (error) {
+    return full(error.message);
+  }
+}
+
 const PUBLIC_ROOT_DOCS = new Set([
   ...SHIPPED_ROOT_DOCS, 'AGENTS.md', 'BUILDING.md', 'CODE_OF_CONDUCT.md', 'CONTRIBUTING.md', 'THIRD_PARTY_NOTICES.md', 'TRADEMARK.md',
 ]);

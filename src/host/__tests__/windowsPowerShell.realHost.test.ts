@@ -20,8 +20,10 @@ function fixedRequest(cwd: string, script: string) {
 }
 
 async function compare(cwd: string, script: string) {
+  // Give the legacy transport the same module scope so the comparison measures stdin behavior.
+  const legacyScript = '$env:PSModulePath = "$PSHOME\\Modules"\n' + script;
   const legacy = await legacyRun(windowsPowerShellPath(systemRoot),
-    ['-NoLogo', '-NoProfile', '-NonInteractive', '-InputFormat', 'None', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')],
+    ['-NoLogo', '-NoProfile', '-NonInteractive', '-InputFormat', 'None', '-EncodedCommand', Buffer.from(legacyScript, 'utf16le').toString('base64')],
     { cwd, env: windowsPowerShellEnvironment(systemRoot, cwd, inputVariable, ''), windowsHide: true, timeout: 15_000 })
     .then(result => ({ ...result, code: 0 }), error => ({ stdout: error.stdout, stderr: error.stderr, code: error.code }));
   const actual = await runWindowsPowerShell(fixedRequest(cwd, script));

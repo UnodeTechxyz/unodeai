@@ -9,6 +9,7 @@
 
 import { spawn, ChildProcess } from 'child_process';
 import * as os from 'os';
+import { WINDOWS_POWERSHELL_MODULE_PATH_PREAMBLE } from '../host/windowsPowerShellModulePath';
 import { resolveHostExecutable } from '../security/HostExecutableResolver';
 
 const PROCESS_TREE_KILL_TIMEOUT_MS = 5_000;
@@ -369,7 +370,8 @@ export const runHostTool: HostToolRun = (executable, args, timeoutMs) => {
  * Lists every process with its parent: a CIM query on Windows, with each creation time, and `ps` elsewhere. POSIX
  * gives an orphan a new parent, so its parent number never belongs to an older process.
  */
-const WINDOWS_PROCESS_LIST_COMMAND = 'Get-CimInstance Win32_Process | ForEach-Object { "$($_.ProcessId) $($_.ParentProcessId) $(if ($_.CreationDate) { $_.CreationDate.ToFileTimeUtc() } else { \'-\' })" }';
+const WINDOWS_PROCESS_LIST_COMMAND = WINDOWS_POWERSHELL_MODULE_PATH_PREAMBLE
+  + '; Get-CimInstance Win32_Process | ForEach-Object { "$($_.ProcessId) $($_.ParentProcessId) $(if ($_.CreationDate) { $_.CreationDate.ToFileTimeUtc() } else { \'-\' })" }';
 
 function defaultListProcesses(platform: NodeJS.Platform, resolveExecutable: HostExecutableResolver, run: HostToolRun): () => Promise<ProcessRow[] | undefined> {
   return async () => {

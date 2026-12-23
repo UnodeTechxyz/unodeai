@@ -4,9 +4,9 @@
 
 # UnodeAi User Manual
 
-Version covered: UnodeAi 1.0.4
+Version covered: UnodeAi 1.0.5
 
-**Accountable AI teams for office work and coding.**
+**Accountable AI Teams**
 
 Use UnodeAi to analyze spreadsheets, draft and review Word documents, prepare PDF reports, and build editable PowerPoint presentations. For coding, agents can fix bugs, build features and run your project’s tests, with a second agent reviewing the diff. Team presets cover finance, marketing, sales, procurement, contracts and compliance, business operations, and software engineering.
 
@@ -23,6 +23,8 @@ Open **UnodeAi: Report a Problem** from the Command Palette or choose **Report a
 ## 1. Install UnodeAi
 
 For Cursor or Devin Desktop, install from [Open VSX](https://open-vsx.org/extension/unode/unodeai) or use a VSIX from [our GitHub releases](https://github.com/UnodeTechxyz/unodeai/releases). The VS Code Marketplace copy is for VS Code.
+
+In 1.0.5, the Marketplace listing and README lead with office work and put the Excel-to-PowerPoint walkthrough, coding example, and setup links near the top.
 
 ### Visual Studio Marketplace (VS Code)
 
@@ -6842,6 +6844,8 @@ changes while the card waits, or before the file is saved, nothing is saved and 
 receipt of a placed signature records who confirmed it, when, the page, the position and the signature's hash.
 
 On Windows, document helpers send fixed PowerShell scripts over standard input. The command approval shows the SHA-256 of each script launch. If the executable or the input to PowerShell differs from the approval, the helper reports the mismatch and stops before launch.
+
+**Windows in 1.0.5.** Office and PDF previews, PDF export, PDF-to-Word conversion, and Excel formula recalculation can start faster on PCs with many PowerShell modules installed for all users.
 
 **Seeing PDF pages.** `view_pdf_pages` turns up to 10 pages of a PDF into page images, which the agent then views with
 `view_office_images`; images reach only a connection that accepts images. It runs the fixed Windows.Data.Pdf page

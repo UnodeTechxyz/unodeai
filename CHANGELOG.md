@@ -2,6 +2,16 @@
 
 All notable changes to UnodeAi are documented here.
 
+## [1.0.5] - 2026-12-23
+
+### Windows
+
+- **Faster startup for Office and PDF tools on some Windows PCs.** UnodeAi’s built-in PowerShell helpers now look only for modules that come with Windows PowerShell. Before the fix, a helper took about 23 seconds to start on a Windows test machine with 54 PowerShell module folders installed for all users. The fix covers the helpers used for Office and PDF previews, PDF export, PDF-to-Word conversion, Excel formula recalculation, and background checks.
+
+### Marketplace listing
+
+- Updated the Marketplace listing and README to make office workflows, coding examples, and setup links easier to find.
+
 ## [1.0.4] - 2026-12-22
 
 ### Documents and Word files

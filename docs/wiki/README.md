@@ -1,6 +1,6 @@
 # UnodeAi Wiki · AI teams for office work and coding
 
-Version covered: UnodeAi 1.0.4
+Version covered: UnodeAi 1.0.5
 
 Use UnodeAi to analyze Excel and CSV files, draft and review Word documents, prepare PDF reports, and build PowerPoint decks with editable charts. Choose one agent for a small task or have a project manager coordinate a team for finance, marketing, sales, procurement, contracts and compliance, or business operations. For coding, agents can fix bugs, build features and run your project’s tests, with a second agent reviewing the diff.
 
@@ -21,6 +21,8 @@ Use UnodeAi to analyze Excel and CSV files, draft and review Word documents, pre
 5. **Start.** Review each role’s connection and model. The Project Manager is your main contact with **Start with a team**. **Start with one agent** uses the connection and model on Solo’s row. Use **Edit** and **Apply** to change any role, **Change** to choose the default connection, or **Change task** to edit the task.
    **Use my other connections too** fills unset crew roles with ready connections. To undo a row, choose **Edit**, **Use default**, then **Apply**.
 6. Open the files the agent produced and compare them with the source material. Read **Request summary** for Solo or **Job outcome** for a finished team task to see the recorded changes, checks, and review findings.
+
+In 1.0.5, the Marketplace listing and README lead with office work and put the Excel-to-PowerPoint walkthrough, coding example, and setup links near the top.
 
 Choose **Explain this project** for a local overview of the selected folder, with or without an AI connection or
 workspace trust. Folders opened from a remote host or a network address have no overview. With a ready connection it appears on **Start**. After reload, choose **Show project overview** to read it again.
@@ -264,6 +266,8 @@ PDF files with their default app), Reveal (Reveal in File Explorer, Reveal in Fi
 for a DOCX or PPTX on Windows, macOS or Linux, Export PDF. Export PDF saves a PDF with the same name next to the file.
 It is your own action with its own command and write approvals, under the agent's current permissions; it works while the agent is
 busy and does not run in Plan mode.
+
+**Windows in 1.0.5.** Office and PDF previews, PDF export, PDF-to-Word conversion, and Excel formula recalculation can start faster on PCs with many PowerShell modules installed for all users.
 
 **Visible signature.** Save a transparent PNG (up to 2 MB) in **Settings > More > My signature**. It stays on this
 computer and the saved image is not sent to a model (a signed PDF is a file like any other, which an agent's own file

@@ -62,7 +62,7 @@ afterAll(async () => {
   await removeTemporaryFolders();
 });
 const digest = (b: Buffer | string) => createHash('sha256').update(b).digest('hex');
-const stdinDigest = (script: string) => digest('. {\n' + script + (script.endsWith('\n') ? '' : '\n') + 'exit ([int](-not $?))\n}\n\n');
+const stdinDigest = (script: string) => digest('$env:PSModulePath = "$PSHOME\\Modules"\n. {\n' + script + (script.endsWith('\n') ? '' : '\n') + 'exit ([int](-not $?))\n}\n\n');
 function deferred() { let resolve!: () => void; const promise = new Promise<void>(r => { resolve = r; }); return { resolve, promise }; }
 async function host(options: { mode?: 'all' | 'ask' | 'none'; approve?: (command: string, context: any) => Promise<{ allow: boolean }>; pages?: number; gate?: ReturnType<typeof deferred>; source?: Buffer; helperStop?: 'stopped' | 'unconfirmed'; assets?: ContentAssetStore } = {}) {
   const root = await temporaryFolder('unode-public-render-'); lookup.executable = join(root, 'fixed-powershell.exe'); await fs.writeFile(lookup.executable, 'inert interpreter fixture');

@@ -5,17 +5,18 @@ network. Use the source at the public release tag to review its security
 controls. The release record links the source commit to the SHA-256 of the
 extension package.
 
-**Latest completed release review (1.0.4, 2026-12-22).** See the [audit log](#audit-log).
+**Latest completed release review (1.0.5, 2026-12-23).** See the [audit log](#audit-log).
 
 ## Supported versions
 
 | Version | Security support |
 | --- | --- |
-| 1.0.4 | Current release |
-| 1.0.3 | Update to 1.0.4 |
-| 1.0.2 | Update to 1.0.4 |
-| 1.0.1 | Update to 1.0.4 |
-| 1.0.0 | Update to 1.0.4 |
+| 1.0.5 | Current release |
+| 1.0.4 | Update to 1.0.5 |
+| 1.0.3 | Update to 1.0.5 |
+| 1.0.2 | Update to 1.0.5 |
+| 1.0.1 | Update to 1.0.5 |
+| 1.0.0 | Update to 1.0.5 |
 
 **Command permission fix in 1.0.0.** From 0.9.97 through 0.9.116, foreground commands from OpenAI-compatible
 agents missed a final check before they started. The initial policy and consent checks still ran. If the working
@@ -3797,6 +3798,9 @@ packaged recorder for your platform. See the [payload inventory](#payload-invent
 
 ## 8. Dependency audit
 
+**1.0.5 (2026-12-23).** Dependencies keep the versions and integrity hashes of 1.0.4. On 2026-12-23, `npm audit` and
+`npm audit --omit=dev` both reported zero vulnerabilities.
+
 **1.0.4 (2026-12-22).** The `hono` override moves from exactly 4.13.16 to exactly 4.13.27. On 2026-12-22, before this
 update, `npm audit` and `npm audit --omit=dev` each reported three low-severity entries from one advisory,
 GHSA-fchq-xxfc-3c5m: `hono` before 4.13.26, which `@modelcontextprotocol/sdk` and `@hono/node-server` depend on. The
@@ -4109,6 +4113,7 @@ otherwise the owner uploads the same file by hand.
 
 | Version | Source tag and commit | Canonical VSIX |
 | --- | --- | --- |
+| 1.0.5 | Tag `v1.0.5` | SHA-256 checked by the release workflow |
 | 1.0.4 | Tag `v1.0.4` | SHA-256 checked by the release workflow |
 | 1.0.3 | Tag `v1.0.3` | SHA-256 checked by the release workflow |
 | 1.0.2 | Tag `v1.0.2` | SHA-256 checked by the release workflow |
@@ -4139,6 +4144,14 @@ in a security advisory.
 ---
 
 ## Audit log
+
+- **2026-12-23. 1.0.5 release security review (offline).** UnodeAi’s built-in Windows PowerShell helpers now search
+  only the module folder of the Windows PowerShell installation that runs them. Each helper sets this path before
+  calling any cmdlet. The scripts use only built-in cmdlets. This covers Office and PDF previews, PDF export,
+  PDF-to-Word conversion, Excel formula recalculation, publisher signature checks for command-line tools, process
+  checks, the process list used to stop commands, and organization policy reads. The change is limited to these
+  built-in helpers. Document command approvals still show the SHA-256 of the exact input sent to PowerShell.
+  The Marketplace listing and README also changed.
 
 - **2026-12-22. 1.0.4 release security review (offline).** Reviewed product changes since 1.0.3: Codex command
   rules, site reads, grouped approvals, automatic review, Word text and tracked changes, rule packs, interrupted

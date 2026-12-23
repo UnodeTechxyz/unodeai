@@ -112,7 +112,7 @@ export function classifyReleaseTestRun({ exitCode, signal, stdout = '', stderr =
   }
 
   if (counts.pending > 0) errors.push(`${counts.pending} assertion(s) remained pending.`);
-  if (counts.failed > 0) errors.push(`${counts.failed} assertion(s) failed.`);
+  if (counts.failed > 0) errors.push(`Failed tests (assertions): ${counts.failed}.`);
   if (counts.todo > 0) errors.push(`${counts.todo} todo assertion(s) are not admitted by the release gate.`);
   if (counts.unknown > 0) errors.push(`${counts.unknown} assertion(s) have an unknown status.`);
   if (report.testResults.some((file) => file?.status !== 'passed')) {
@@ -172,7 +172,7 @@ export function classifyReleaseTestRun({ exitCode, signal, stdout = '', stderr =
     errors.push('Suite-summary counts are missing or inconsistent.');
   }
   if ((suiteFailed ?? 0) > 0 || (suitePending ?? 0) > 0) {
-    errors.push(`Suite summary is incomplete: failed=${String(suiteFailed)}, pending=${String(suitePending)}.`);
+    errors.push(`Vitest suite summary: failed suites=${String(suiteFailed)}, pending suites=${String(suitePending)}.`);
   }
 
   const minimumFiles = finiteCount(baseline?.minimumFiles);
@@ -194,6 +194,7 @@ export function classifyReleaseTestRun({ exitCode, signal, stdout = '', stderr =
       skipped: counts.skipped,
       pending: counts.pending,
       failed: counts.failed,
+      failedSuites: suiteFailed,
       todo: counts.todo,
       unhandledError: reportedUnhandledErrors > 0 || WORKER_ERROR_PATTERNS.some((pattern) => pattern.test(output)),
       failedTests,
@@ -217,6 +218,10 @@ function fromRoot(file, root) {
 function firstLine(message) {
   const line = String(message ?? '').split(/\r?\n/).map((part) => part.trim()).find(Boolean) ?? '';
   return line.length > 300 ? `${line.slice(0, 300)}…` : line;
+}
+
+export function fileErrorMessage(message) {
+  return firstLine(message) || 'Vitest supplied no error message.';
 }
 
 /** The first stack frame in the repository's own code: where the failing line is. */
@@ -272,7 +277,7 @@ export function renderReleaseGateFailure(classified, { root } = {}) {
   });
   const fileErrors = Array.isArray(classified.summary?.fileErrors) ? classified.summary.fileErrors : [];
   listed(fileErrors, 'Files that failed outside any test', (failure) => [
-    `- ${fromRoot(failure.file, root)} (${failure.status})${firstLine(failure.message) ? `: ${firstLine(failure.message)}` : ''}`,
+    `- ${fromRoot(failure.file, root)} (${failure.status}): ${fileErrorMessage(failure.message)}`,
   ]);
   return lines.join('\n');
 }

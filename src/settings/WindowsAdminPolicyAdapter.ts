@@ -4,6 +4,7 @@ import { execFile } from 'node:child_process';
 import { readFile } from 'node:fs/promises';
 import { isAbsolute, join, parse } from 'node:path';
 import { promisify } from 'node:util';
+import { WINDOWS_POWERSHELL_MODULE_PATH_PREAMBLE } from '../host/windowsPowerShellModulePath';
 import { createFilePolicyAdapter, policyPathUnder, type AdminPolicyAdapter, type PolicyOwnershipProbe, type PolicyRead } from './AdminPolicyAdapter';
 
 const run = promisify(execFile);
@@ -67,7 +68,8 @@ export function windowsAdminPolicyAdapter(applicationRoot: string, runner: Windo
       throw new Error('Installed admin-policy helper differs from the reviewed bytes');
     }
     const helper = bytes.toString('utf8');
-    const args = ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', `& {\n${helper}\n}`, '-Operation', operation];
+    const command = `${WINDOWS_POWERSHELL_MODULE_PATH_PREAMBLE}\n& {\n${helper}\n}`;
+    const args = ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', command, '-Operation', operation];
     if (paths) args.push('-PathsBase64', Buffer.from(JSON.stringify(paths), 'utf8').toString('base64'));
     const { stdout } = await runner(executable, args, { windowsHide: true, timeout: operation === 'folder' ? 15_000 : 5000, maxBuffer: 64 * 1024 });
     return stdout.trim();

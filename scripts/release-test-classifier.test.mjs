@@ -102,6 +102,37 @@ describe('release test classifier', () => {
     }]);
   });
 
+  it('distinguishes three failed assertions from four failed suites', () => {
+    const assertions = ['a', 'b', 'c'].map(name => assertion(name, 'failed'));
+    const report = fixture({ files: 3, assertions, success: false });
+    report.testResults.forEach((file, index) => {
+      file.status = 'failed';
+      file.assertionResults = [assertions[index]];
+    });
+    Object.assign(report, { numTotalTestSuites: 4, numPassedTestSuites: 0, numFailedTestSuites: 4 });
+    const result = classify({ report, exitCode: 1 });
+    expect(result.ok).toBe(false);
+    const text = renderReleaseGateFailure(result);
+    expect(text).toContain('Failed tests (assertions): 3.');
+    expect(text).toContain('failed suites=4');
+    expect(text).toContain('Failed tests (3):');
+    expect(result.summary).toMatchObject({ failed: 3, failedSuites: 4, fileErrors: [] });
+  });
+
+  it('reports a failed hook with zero failed assertions, even if Vitest omits the message', () => {
+    // Vitest JSON for afterAll throwing after a passing assertion. A nested afterAll can leave message empty.
+    const report = fixture({ files: 1, assertions: [assertion('passes its assertion')], success: false });
+    Object.assign(report, { numPassedTestSuites: 0, numFailedTestSuites: 1 });
+    Object.assign(report.testResults[0], { status: 'failed', message: 'synthetic teardown failed' });
+    const classifyHook = () => classify({ report, exitCode: 1, baseline: { minimumFiles: 1, minimumTests: 1 } });
+    const result = classifyHook();
+    expect(result.ok).toBe(false);
+    expect(result.summary).toMatchObject({ failed: 0, failedSuites: 1, failedTests: [] });
+    expect(renderReleaseGateFailure(result), 'hook error message must be visible').toContain('file-0.test.ts (failed): synthetic teardown failed');
+    report.testResults[0].message = '';
+    expect(renderReleaseGateFailure(classifyHook())).toContain('file-0.test.ts (failed): Vitest supplied no error message.');
+  });
+
   it('prints each failed test by file and full name, with its first failure line and the line it failed on', () => {
     const root = '/home/runner/work/unode';
     const failure = [
@@ -118,7 +149,7 @@ describe('release test classifier', () => {
     report.numPassedTestSuites = report.numTotalTestSuites - 1;
     const text = renderReleaseGateFailure(classify({ report, exitCode: 1 }), { root });
     expect(text.split('\n')[0]).toBe('Release test gate FAILED:');
-    expect(text).toContain('- 1 assertion(s) failed.');
+    expect(text).toContain('- Failed tests (assertions): 1.');
     expect(text).toContain([
       'Failed tests (1):',
       '- src/backend/__tests__/WorkspaceToolsSecurity.test.ts › sandbox hardening refuses a cmdlet',

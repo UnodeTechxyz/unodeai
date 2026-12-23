@@ -178,6 +178,20 @@ describe('owned document helper lifecycle on the same fixed PowerShell launch', 
 describe('the approved PowerShell launch', () => {
   const executable = windowsPowerShellPath(SYSTEM_ROOT);
 
+  it('starts the bound stdin with the system module path and preserves the script block', async () => {
+    const h = harness();
+    const script = "Write-Output 'one'\r\nWrite-Output 'two'";
+    const running = runDocumentWindowsPowerShell({
+      ...documentRequest(new AbortController().signal), script, binding: bindWindowsPowerShell(executable, script),
+    }, h.deps);
+    const { child } = h.spawned[0];
+    child.emit('close', 0, null);
+    await running;
+    expect(Buffer.concat(child.stdinChunks).toString('ascii')).toBe(
+      '$env:PSModulePath = "$PSHOME\\Modules"\n. {\n' + script + '\nexit ([int](-not $?))\n}\n\n',
+    );
+  });
+
   it('displays every flag and the SHA-256 of the exact stdin bytes sent', async () => {
     const h = harness();
     const binding = bindWindowsPowerShell(executable, SCRIPT);
@@ -334,7 +348,7 @@ describe('runWindowsPowerShell: what is started', () => {
     const { child, args, options } = h.spawned[0];
     expect(args).toEqual(WINDOWS_POWERSHELL_ARGS);
     expect(Buffer.concat(child.stdinChunks)).toEqual(Buffer.from(
-      '. {\n' + script + (script.endsWith('\n') ? '' : '\n') + 'exit ([int](-not $?))\n}\n\n', 'utf8'));
+      '$env:PSModulePath = "$PSHOME\\Modules"\n. {\n' + script + (script.endsWith('\n') ? '' : '\n') + 'exit ([int](-not $?))\n}\n\n', 'utf8'));
     expect(child.stdin.writableEnded).toBe(true);
     // The redirected console can drop empty lines while collecting a block.
     expect(script.trim()).not.toMatch(/\r?\n\r?\n/);
