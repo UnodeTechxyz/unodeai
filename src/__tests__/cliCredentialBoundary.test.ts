@@ -33,9 +33,9 @@ describe('CLI credential/configuration read boundary', () => {
   });
 
   it('invalidates the metadata exception if home is read or aliased', () => {
-    const publish = 'this.publishCodexControlHome(path.resolve(this.workspaceRoot, home));';
+    const publish = 'this.publishCodexControlHome(this.effectiveConfigHome);';
     expect(metadataSource.split(publish)).toHaveLength(2);
-    for (const extra of ['readFile(home);', 'const copy = home;']) {
+    for (const extra of ['readFile(this.effectiveConfigHome);', 'const copy = this.effectiveConfigHome;']) {
       expect(metadata(metadataSource.replace(publish, `${publish} ${extra}`)).size).toBe(0);
     }
   });
@@ -49,12 +49,42 @@ describe('CLI credential/configuration read boundary', () => {
 
   it('does not admit a different home initializer or publication target', () => {
     for (const [from, to] of [
-      ["environmentValue(environment, 'CODEX_HOME', process.platform) || path.join(", "environmentValue(environment, 'CODEX_HOME', process.platform) ?? path.join("],
-      ['this.publishCodexControlHome(path.resolve(this.workspaceRoot, home))', 'this.publishCodexControlHome(home)'],
+      ["repositoryCliEffectiveHome('codex', cwd, this.childEnvironment)", "readFile(repositoryCliEffectiveHome('codex', cwd, this.childEnvironment))"],
+      ['this.publishCodexControlHome(this.effectiveConfigHome)', 'this.publishCodexControlHome(readFile(this.effectiveConfigHome))'],
     ]) {
       expect(metadataSource.split(from)).toHaveLength(2);
       expect(metadata(metadataSource.replace(from, to)).size).toBe(0);
     }
+  });
+
+  it('pins the repository home resolver and the reviewed repository filename literals', () => {
+    const file = 'src/security/RepositoryCliConfig.ts';
+    const source = readFileSync(file, 'utf8');
+    const sites = (body: string, filename = file) =>
+      [...metadata(body, filename)].map(node => node.getText()).sort();
+    expect(sites(source)).toEqual(["'auth.json'", "'config.toml'", 'homedir()', 'homedir()']);
+    expect(sites(source, 'src/security/Other.ts')).toEqual([]);
+    const lookup = "|| environmentValue(env, 'HOME', platform) || homedir();";
+    const publication = "return path.resolve(cwd, override || path.join(home, kind === 'codex' ? '.codex' : '.claude'));";
+    for (const [from, to] of [
+      [lookup, lookup.replace('homedir()', 'readFile(homedir())')],
+      [publication, `readFile(home); ${publication}`],
+      [publication, `const alias = home; ${publication}`],
+    ]) {
+      expect(source.split(from)).toHaveLength(2);
+      expect(sites(source.replace(from, to))).toEqual(["'auth.json'", "'config.toml'", 'homedir()']);
+    }
+    const reserved = "'.sqlite-maintenance.lock', 'auth.json'";
+    expect(source.split(reserved)).toHaveLength(2);
+    expect(sites(source.replace(reserved, "'.sqlite-maintenance.lock', readFile('auth.json')"))).toEqual(["'config.toml'", 'homedir()', 'homedir()']);
+    const configFile = "CODEX_PROJECT_CONFIG_FILE = 'config.toml'";
+    expect(source.split(configFile)).toHaveLength(2);
+    expect(sites(source.replace(configFile, "CODEX_PROJECT_CONFIG_FILE = readFile('config.toml')")))
+      .toEqual(["'auth.json'", 'homedir()', 'homedir()']);
+    const planted = "const unrelated = readFile('auth.json');";
+    expect([...metadata(`${source}\n${planted}`, file)]
+      .filter(node => node.getText() === "'auth.json'").map(node => node.getStart()))
+      .toEqual([source.indexOf("'auth.json'")]);
   });
 
   it('pins each reviewed installation-location lookup and rejects a changed function or file', () => {
@@ -99,7 +129,6 @@ describe('CLI credential/configuration read boundary', () => {
           ts.isCallExpression(node)
           && ts.isIdentifier(node.expression)
           && node.expression.text === 'homedir'
-          && relativeFile !== 'src/security/RepositoryCliConfig.ts'
         ) {
           findings.push(`${path.relative(process.cwd(), file)}: homedir()`);
         }

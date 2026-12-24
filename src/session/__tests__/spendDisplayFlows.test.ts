@@ -71,6 +71,11 @@ async function flow(kind: 'codex' | 'openai-compat', terminal: BackendEvent | un
 }
 const turn = (usage?: Record<string, unknown>, stopped = false) => ({ kind: 'turn_complete', result: { text: stopped ? '[Stopped]' : 'done', isError: stopped, ...(usage ? { usage } : {}) } }) as BackendEvent;
 
+function expectSpendRow(html: string, label: string, cost: string) {
+  expect(html).toContain(`<div role="row" class="spend-usage-row"><span role="cell" class="spend-label">${label}</span>`
+    + `<span role="cell" class="spend-token">15 tok</span><span role="cell" class="spend-cost">${cost}</span></div>`);
+}
+
 describe('S2 spend display through the real session and spend pipeline', () => {
   // F1: a provider request whose process died before reporting usage is shown as usage unknown, once.
   it('shows a coverage gap from an unexpected backend exit as usage unknown in the header and console', async () => {
@@ -89,24 +94,35 @@ describe('S2 spend display through the real session and spend pipeline', () => {
     expect(priced.usage).toMatchObject({ partial: true, costBasis: 'api-equivalent' });
     expect(priced.console).toBe('Partial subscription (about $0.0200 at API rates)');
     expect(priced.header).toContain(' · Partial subscription (about $0.020 at API rates)');
+    expectSpendRow(priced.html, 'Partial usage (stopped early)', '~$0.02');
     const unpriced = await flow('codex', turn({ inputTokens: 12, outputTokens: 3, usageBasis: 'reported-partial', costBasis: 'api-equivalent' }, true), { stop: true });
     expect(unpriced.console).toBe('Partial subscription (price per turn unknown)');
     expect(unpriced.header).toContain(' · Partial subscription (price per turn unknown)');
+    expectSpendRow(unpriced.html, 'Partial usage (stopped early)', 'Price unknown');
+  });
+
+  it('keeps a stopped gateway turn in the partial Dashboard row with and without a price', async () => {
+    const usage = { inputTokens: 12, outputTokens: 3, usageBasis: 'reported-partial' };
+    const priced = await flow('openai-compat', turn({ ...usage, costUsd: 0.02, costBasis: 'billed' }, true), { stop: true });
+    const unpriced = await flow('openai-compat', turn(usage, true), { stop: true });
+    expectSpendRow(priced.html, 'Partial usage (stopped early)', '~$0.02');
+    expectSpendRow(unpriced.html, 'Partial usage (stopped early)', 'Price unknown');
   });
 
   // F3: the Spend section names an unpriced subscription turn from the route recorded with it, never from current settings.
   it('words an unpriced Codex subscription turn as a subscription in Dashboard Spend, and an old record without its route as unknown', async () => {
     const codex = await flow('codex', turn({ inputTokens: 12, outputTokens: 3, usageBasis: 'reported', costBasis: 'api-equivalent' }));
     expect(codex.console).toBe('Subscription (price per turn unknown)');
-    expect(codex.rows).toEqual([{ label: 'Subscription (no per-turn amount)', tokens: 15, costText: 'Subscription, no per-turn amount' }]);
-    expect(codex.html).toContain('Subscription (no per-turn amount)'); expect(codex.html).toContain('Subscription, no per-turn amount');
+    expect(codex.rows).toEqual([{ label: 'Subscription', tokens: 15, costText: 'Price per turn unknown' }]);
+    expectSpendRow(codex.html, 'Subscription', 'Price per turn unknown');
     const receipt = codex.ledger.snapshot().events.map(stored => stored.event).find(event => event.kind === 'usage-receipt') as any;
     expect(receipt.receipt.billingRoute).toBe('subscription');
     expect(receipt.receipt.reminderValue).toEqual({ tokens: 15, basis: 'reported-tokens' });
     const gateway = await flow('openai-compat', turn({ inputTokens: 12, outputTokens: 3, usageBasis: 'reported' }));
-    expect(gateway.rows).toEqual([{ label: 'Price unavailable (tokens only)', tokens: 15, costText: 'cost unknown' }]);
+    expect(gateway.rows).toEqual([{ label: 'Tokens only', tokens: 15, costText: 'Price unavailable' }]);
+    expectSpendRow(gateway.html, 'Tokens only', 'Price unavailable');
     expect(gateway.ledger.snapshot().events.some(stored => stored.event.kind === 'usage-receipt' && 'billingRoute' in (stored.event as any).receipt)).toBe(false);
-    // A record written before v0.9.108 has no route: it loads unchanged and stays "cost unknown".
+    // A legacy record has no route, so the display cannot identify it as a subscription.
     const old = new MemorySpendLedger();
     for (const stored of codex.ledger.snapshot().events) {
       const { schemaVersion: _s, eventId, hostEpoch: _h, sequence: _q, recordedAt: _r, ...payload } = stored.event as any;
@@ -114,7 +130,8 @@ describe('S2 spend display through the real session and spend pipeline', () => {
       await old.append(payload, eventId);
     }
     const reloaded = await flow('codex', undefined, { request: false, ledger: old });
-    expect(reloaded.rows).toEqual([{ label: 'Price unavailable (tokens only)', tokens: 15, costText: 'cost unknown' }]);
+    expect(reloaded.rows).toEqual([{ label: 'Tokens only', tokens: 15, costText: 'Price unavailable' }]);
+    expectSpendRow(reloaded.html, 'Tokens only', 'Price unavailable');
     expect(validUsageReceipt({ ...receipt.receipt })).toBe(true);
     const { billingRoute: _b, ...without } = receipt.receipt; expect(validUsageReceipt(without)).toBe(true);
     expect(validUsageReceipt({ ...receipt.receipt, billingRoute: 'gateway' })).toBe(false);

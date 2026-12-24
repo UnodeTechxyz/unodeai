@@ -37,6 +37,7 @@ import {
   aggregateSpend,
   counterEpochOf,
   counterTotals,
+  DISPLAY_CLASSES,
   latestApplicableReset,
   noticeCounterKey,
   noticeKey,
@@ -47,6 +48,7 @@ import {
   type AggregateResult,
   type CounterScope,
   type CounterTotals,
+  type DisplayClass,
 } from '../models/spend/SpendAggregate';
 import {
   effectiveTargets,
@@ -248,29 +250,25 @@ interface PendingWrite {
   onDurable?: (stored: StoredSpendEvent) => void;
 }
 
-const CLASS_LABELS: Record<string, string> = {
+const CLASS_LABELS: Record<DisplayClass, string> = {
   'billed': 'Billed',
-  'exact-route': 'Account / user-configured estimate',
-  'selected-reference': 'Selected reference estimate',
-  'reference': 'Reference estimate (display only)',
-  'published': 'Gateway published estimate (display only)',
-  'api-equivalent': 'API-equivalent (subscription)',
-  'subscription-unpriced': 'Subscription (no per-turn amount)',
-  'reported-partial': 'Partial (stopped before completion)',
-  'reconstructed': 'Reconstructed (not reported)',
-  'unavailable': 'Price unavailable (tokens only)',
+  'exact-route': 'Estimate (account or your price)',
+  'selected-reference': 'Estimate (reference you chose)',
+  'reference': 'Estimate (reference, for comparison)',
+  'published': 'Estimate (gateway’s published price, for comparison)',
+  'api-equivalent': 'Subscription (at API rates)',
+  'subscription-unpriced': 'Subscription (at API rates)',
+  'reported-partial': 'Partial usage (stopped early)',
+  'reconstructed': 'Estimated usage (not reported)',
+  'unavailable': 'Price source unknown',
 };
 
-/**
- * v0.9.108 S2: a row's cost in words. A stopped turn says it is partial, a subscription says it is one, and a row
- * without a price says the cost is unknown rather than showing nothing.
- */
-export function rowCostText(cls: string, hasCost: boolean, nanoUsd: bigint): string {
-  const amount = `~${formatUsd(nanoUsd)}`;
-  if (cls === 'reported-partial') return hasCost ? `Partial usage ${amount}` : 'Usage recorded, cost unknown';
-  if (cls === 'api-equivalent' || cls === 'subscription-unpriced') return hasCost ? `Subscription (API-equivalent ${amount})` : 'Subscription, no per-turn amount';
-  if (!hasCost) return 'cost unknown';
-  return cls === 'billed' ? formatUsd(nanoUsd) : amount;
+function spendRowCopy(cls: DisplayClass, hasCost: boolean, nanoUsd: bigint): Pick<SpendRowView, 'label' | 'costText'> {
+  const label = CLASS_LABELS[cls];
+  if (hasCost) return { label, costText: `${cls === 'billed' ? '' : '~'}${formatUsd(nanoUsd)}` };
+  if (cls === 'api-equivalent' || cls === 'subscription-unpriced') return { label: 'Subscription', costText: 'Price per turn unknown' };
+  if (cls === 'unavailable') return { label: 'Tokens only', costText: 'Price unavailable' };
+  return { label, costText: 'Price unknown' };
 }
 
 interface ClaimCandidate {
@@ -1382,12 +1380,12 @@ export class SpendCoordinator {
     const totals = counterTotals(aggregate, control, scope);
     const latest = latestApplicableReset(control, scope);
     const rows: SpendRowView[] = [];
-    for (const [cls, row] of Object.entries(totals.byClass)) {
+    for (const cls of DISPLAY_CLASSES) {
+      const row = totals.byClass[cls];
       if (row.count === 0) continue;
       rows.push({
-        label: CLASS_LABELS[cls] ?? cls,
+        ...spendRowCopy(cls, row.hasCost, row.nanoUsd),
         tokens: row.tokens,
-        costText: rowCostText(cls, row.hasCost, row.nanoUsd),
       });
     }
     // v0.9.110: what reply suggestions used, as its own line. It is part of the rows above, not added to them.
@@ -1396,7 +1394,7 @@ export class SpendCoordinator {
       rows.push({
         label: 'Reply suggestion (included above)',
         tokens: suggestion.tokens,
-        costText: suggestion.hasCost ? `~${formatUsd(suggestion.nanoUsd)}` : 'cost unknown',
+        costText: suggestion.hasCost ? `~${formatUsd(suggestion.nanoUsd)}` : 'Price unknown',
       });
     }
     const percent = (() => {

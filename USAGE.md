@@ -4,7 +4,7 @@
 
 # UnodeAi User Manual
 
-Version covered: UnodeAi 1.0.5
+Version covered: UnodeAi 1.0.6
 
 **Accountable AI Teams**
 
@@ -4563,7 +4563,9 @@ sandboxed command reached a local server, and through a local proxy it fetched a
 database or another service listens on this computer, treat a sandboxed Codex command as able to use it, and,
 through a proxy, to reach the internet. UnodeAi cannot close this gap; it is in Codex's sandbox.
 
-**Repository CLI configuration asks before it can run.** This applies when the agent's working directory, or an ancestor that the native CLI searches, contains `.claude`, `.mcp.json`, or `.codex` project configuration. In that case UnodeAi shows a redacted summary before either CLI starts. The check includes a repository root when VS Code opened only one subfolder. For declared hooks, the dialog shows the executable's basename without exposing its arguments. HOME `.claude` and `.codex` stay native user configuration, and UnodeAi does not inspect them. **Trust and load** keeps native project and user features. **Continue without project automation** runs Claude with only its user settings and starts Codex with a process-local `untrusted` project override. Trust and load uses the corresponding `trusted` override, so the dialog controls Codex's project layer without editing your config file. In untrusted mode, Codex skills may still load as instructions. Any effect they request is still subject to the active Codex sandbox and approval profile. The grant is bound to the containing workspace folder, the CLI working directory, the CLI kind, and what the configuration can do. If any of these changes, UnodeAi asks again. It does not ask again when Claude Code itself rewrites the permission lists (`allow`, `deny`, `ask`) in `settings.local.json`, as it does when you answer its prompts, or when a settings file is only reformatted; UnodeAi's own tool gate still decides every tool call. A change to hooks, environment values, MCP servers or helper programs still asks. A start in **Continue without project automation** mode loads none of this configuration, so a change to it does not stop that start. You can revoke the grant in the Security panel.
+**Repository CLI configuration asks before it can run.** This applies when the agent's working directory, or an ancestor that the native CLI searches, contains `.claude`, `.mcp.json`, or `.codex` project configuration. In that case UnodeAi shows a redacted summary before either CLI starts. The check includes a repository root when VS Code opened only one subfolder. For declared hooks, the dialog shows the executable's basename without exposing its arguments. HOME `.claude` and `.codex`, and a settings folder set by `CODEX_HOME` or `CLAUDE_CONFIG_DIR`, stay native user configuration, and UnodeAi does not inspect them when they are outside the workspace. If such a settings folder is inside the workspace and is also a `.claude` or `.codex` project folder that UnodeAi checks, it is reviewed as project configuration; any other settings folder is not. **Trust and load** keeps native project and user features. **Continue without project automation** runs Claude with only its user settings and starts Codex with a process-local `untrusted` project override. Trust and load uses the corresponding `trusted` override, so the dialog controls Codex's project layer without editing your config file. In untrusted mode, Codex skills may still load as instructions. Any effect they request is still subject to the active Codex sandbox and approval profile. The grant is bound to the containing workspace folder, the CLI working directory, the CLI kind, and what the configuration can do. If any of these changes, UnodeAi asks again. It does not ask again when Claude Code itself rewrites the permission lists (`allow`, `deny`, `ask`) in `settings.local.json`, as it does when you answer its prompts, or when a settings file is only reformatted; UnodeAi's own tool gate still decides every tool call. A change to hooks, environment values, MCP servers or helper programs still asks. A start in **Continue without project automation** mode loads none of this configuration, so a change to it does not stop that start. You can revoke the grant in the Security panel.
+
+**Files UnodeAi can't read in a project `.codex` folder.** UnodeAi skips known Codex runtime files and folders at the top of a project's `.codex` folder: SQLite databases with their journal files, locks, logs, sessions and credentials. A lock on one of those files no longer blocks the start. Helpers, for example in `.codex/tmp`, are still checked. If you approved project automation before 1.0.6, UnodeAi may ask you to approve it once more. If an optional project file, such as a helper, can't be read, UnodeAi tries to start the agent with project automation off. When that start succeeds, Chat names the file, for example “Couldn’t read ../.codex/tmp/helper.cmd. This start uses your own settings with project automation off.” UnodeAi stops the start if the same folder supplies both personal settings and project automation, or if Codex can't confirm that project automation is off. If the project's Codex `config.toml` can't be read, Codex does not start, and the Team card names the file: “Couldn't read .codex/config.toml. Make the file readable and start the agent again.” UnodeAi can also refuse when an unreadable `config.toml` is in a `.codex` folder above the Git repository, even when Codex's default search would skip it. Make the file readable, or start the agent in a working folder outside the folder that contains that `.codex` folder.
 
 **Automatic price refresh is user-controlled.** In **Settings > Spend**, under **Automatic price refresh**, use **Unode automatic daily price refresh** or **Roam automatic daily price refresh**. Both are on by default. Unbound `unode.pricingSources` entries have a separate **Global pricing sources** toggle under Settings > More. Both settings live in user storage, not in repository settings. A scheduled refresh never runs at activation and never prompts. It contacts only a host that already has metadata consent. Concurrent triggers are merged, and failures back off. Settings can load balances from approved hosts when it displays or refreshes provider cards. Balance checks, model catalogs, Marketplace catalogs and custom gateway model loading have no daily schedule.
 
@@ -5060,7 +5062,8 @@ killed only after UnodeAi has seen its whole process tree end and the command's 
 command started can keep that output open after the command's own shell has ended; UnodeAi waits up to five
 seconds for it. Otherwise it says the stop was not confirmed and that the command may still be running; the
 agent's later commands still run. When an agent's session ends, UnodeAi stops its background commands. A stop it cannot confirm, also one it tried before, is shown
-in a warning and named in the UnodeAi output channel.
+in a warning and named in the UnodeAi output channel. On Windows, UnodeAi can use the copy of Windows PowerShell in
+the system folder to check the stop, even when PATH doesn't include it.
 
 **When the window closes or reloads**, VS Code gives UnodeAi only a few seconds before it ends the extension.
 So UnodeAi stops every command it started at once, without checking first which processes belong to it, and waits
@@ -5596,7 +5599,8 @@ The Dashboard summarizes agents, message activity, workflow state, token use and
 **Reminders, never a brake (0.9.89).** UnodeAi records the tokens each request used, and the best-sourced cost it
 can honestly show. It can remind you when a target is crossed. Crossing a target never stops, pauses, refuses or
 shortens work. You decide whether to stop. Open it with **UnodeAi: Open Spend**, which opens the Dashboard with its
-**Spend** section first.
+**Spend** section first. Dashboard Spend cards fit at narrow widths. Amounts marked **~** are estimates, and the
+**Request summary** can show an estimated amount in its headline.
 
 **What is counted.** Every model turn is recorded once, with the tokens the provider reported:
 
@@ -5626,7 +5630,7 @@ Subscription CLI usage (Claude or Codex signed in with a subscription) shows an 
 selected reference. It is never a bill, and it never triggers a dollar reminder. Having a key stored, or a gateway
 listing the groups a key *may* use, never counts as knowing what that key pays.
 
-**How an amount reads.** The Chat header and the agent cards in Team use the labels below. A priced subscription reads `Subscription (API-equivalent ~$x)` in Spend rows. Each row shows the cost source.
+**How an amount reads.** The Chat header and the agent cards in Team use the labels below. In Dashboard Spend, a priced subscription row is labelled **Subscription (at API rates)** and its amount starts with **~**. Each row shows the cost source.
 
 | You see | Meaning |
 | --- | --- |
@@ -5635,7 +5639,7 @@ listing the groups a key *may* use, never counts as knowing what that key pays.
 | `Partial usage ~$x` | It includes a stopped turn, counted with only the usage reported before it stopped. |
 | `Usage recorded, cost unknown` | A stopped turn reported usage, but no price is known for it. |
 | `Subscription (about $x at API rates)` | What subscription usage would cost at API rates. |
-| `Subscription (price per turn unknown)` | Subscription usage with no per-turn amount and no reference price for the model. In Spend rows this reads `Subscription, no per-turn amount`. Earlier rows keep `Price unavailable (tokens only)`. |
+| `Subscription (price per turn unknown)` | Subscription usage with no per-turn amount and no reference price for the model. In Dashboard Spend, the row is labelled **Subscription** and says **Price per turn unknown**. Earlier rows keep `Price unavailable (tokens only)`. |
 | `Partial subscription (about $x at API rates)` or `Partial subscription (price per turn unknown)` | A stopped turn on a subscription. |
 | `1 turn unreported` or `N turns unreported` | Added when a turn made a provider request whose usage was never reported, for example because its process exited mid-turn. |
 | `Usage and cost unknown` | No turn's usage was reported at all. |

@@ -4016,7 +4016,7 @@ export const MUTATIONS = [
   {
     name: 'Codex launches without asking about repository configuration',
     file: CODEX,
-    from: '      this.repositoryLaunchApproval = await this.deps.onBeforeRepositoryConfig?.();',
+    from: '      this.repositoryLaunchApproval = await this.deps.onBeforeRepositoryConfig?.({ cwd, effectiveHome: this.effectiveConfigHome });',
     to: "      this.repositoryLaunchApproval = { mode: 'native', assertCurrent: () => undefined };",
   },
   {
@@ -4033,8 +4033,8 @@ export const MUTATIONS = [
     id: 'main-v0984-codex-trust-cwd',
     name: 'a subfolder Codex agent is missing from the trust override, so Codex writes trust into the user config',
     file: CODEX,
-    from: '      this.repositoryLaunchApproval ? { ...this.repositoryLaunchApproval, cwd: this.workspaceRoot } : undefined,',
-    to: '      this.repositoryLaunchApproval,',
+    from: "      cwd: approval.mode === 'native' ? this.workspaceRoot : this.repositoryPhysicalCwd,",
+    to: "      cwd: approval.mode === 'native' ? undefined : this.repositoryPhysicalCwd,",
     testFile: 'src/backend/__tests__/CodexBackend.test.ts',
     testName: 'CodexBackend App Server covers the working directory and every folder up to the workspace root in the trust override',
     proof: { kind: 'vitest' },
@@ -4176,7 +4176,7 @@ export const MUTATIONS = [
     from: 'if (!Array.isArray(answer.layers) || keys.some(key => asObject(projects[key]).trust_level !== level)) {',
     to: 'if (!Array.isArray(answer.layers)) {',
     testFile: 'src/backend/__tests__/codexEffectiveConfig.test.ts',
-    testName: 'the effective-config assertions requires effective trust for the workspace and working directory even without a project layer',
+    testName: 'the effective-config assertions requires every effective trust key through the volume root even without a project layer',
     proof: { kind: 'vitest' },
   },
   {
@@ -5663,8 +5663,8 @@ export const MUTATIONS = [
     id: "main-v0990-claude-threshold-not-installed",
     name: "the agent's threshold never reaches Claude's environment",
     file: "src/backend/ClaudeHeadlessBackend.ts",
-    from: "pythonCacheEnvironment(mergeEnvironment(process.platform, env, compactionEnvironment.env), cache?.current() ? cache.root : undefined,",
-    to: "pythonCacheEnvironment(env, cache?.current() ? cache.root : undefined,",
+    from: "const launchEnvironment = mergeEnvironment(process.platform, env, compactionEnvironment.env);",
+    to: "const launchEnvironment = mergeEnvironment(process.platform, env);",
     testFile: "src/backend/__tests__/ClaudeNativeCompaction.backend.test.ts",
     testName: "Claude native compaction (v0.9.90 Slice 5) installs the agent's threshold in the child's environment only",
     proof: { kind: 'vitest' },
@@ -16409,7 +16409,7 @@ export const MUTATIONS = [
     "id": "main-v09100-release-metadata-uses",
     "name": "a new read or alias of home inherits the location exception",
     "file": "src/__tests__/cliCredentialMetadata.ts",
-    "from": "homes.length !== 2 || ",
+    "from": "homes.length !== 4 || ",
     "to": "",
     "testFile": "src/__tests__/cliCredentialBoundary.test.ts",
     "testName": "CLI credential/configuration read boundary invalidates the metadata exception if home is read or aliased",
@@ -16421,8 +16421,8 @@ export const MUTATIONS = [
     "id": "main-v09100-release-metadata-initializer",
     "name": "a different home initializer inherits the location exception",
     "file": "src/__tests__/cliCredentialMetadata.ts",
-    "from": " && tokens(node.initializer.getText(source)) === tokens(homeExpression)",
-    "to": "",
+    "from": "if (syntax === tokens(homeExpression)) initializers++;",
+    "to": "if (ts.isBinaryExpression(node) && node.left.getText(source) === 'this.effectiveConfigHome') initializers++;",
     "testFile": "src/__tests__/cliCredentialBoundary.test.ts",
     "testName": "CLI credential/configuration read boundary does not admit a different home initializer or publication target",
     "proof": {
@@ -30510,6 +30510,174 @@ export const MUTATIONS = [
     "to": "      const digest = snapshot ? input.versions.at(-1)?.version",
     "testFile": "src/backend/__tests__/OfficeReadDelivery.test.ts",
     "testName": "credits only the exact derived Word view and digest after delivery",
+    "proof": {
+      "kind": "vitest"
+    }
+  },
+  {
+    "id": "main-v106-cli-read-reserved-root",
+    "name": "Read reserved runtime paths during repository inspection",
+    "file": "src/security/RepositoryCliConfig.ts",
+    "from": "const names = entries.filter(entry => !RESERVED_ROOT_NAMES[kind].has(pathKey(entry.name))",
+    "to": "const names = entries.filter(entry => true",
+    "testFile": "src/security/__tests__/RepositoryCliConfig.test.ts",
+    "testName": "repository CLI configuration boundary skips reserved paths with or without an ancestor configuration (true)",
+    "proof": {
+      "kind": "vitest"
+    }
+  },
+  {
+    "id": "main-v106-cli-drop-temp-helpers",
+    "name": "Skip Codex temporary folders that may contain project helpers",
+    "file": "src/security/RepositoryCliConfig.ts",
+    "from": "'thread-writer-locks', '.sandbox', '.sandbox_migration',",
+    "to": "'thread-writer-locks', '.sandbox', '.sandbox_migration', 'tmp', '.tmp',",
+    "testFile": "src/security/__tests__/RepositoryCliConfig.test.ts",
+    "testName": "repository CLI configuration boundary binds helper bytes and rejects native approval when a helper in tmp is locked",
+    "proof": {
+      "kind": "vitest"
+    }
+  },
+  {
+    "id": "main-v106-cli-drop-locked-helper",
+    "name": "Treat a locked temporary helper as empty during review",
+    "file": "src/security/RepositoryCliConfig.ts",
+    "from": "const bytes = read(absolute, () => readFileSync(absolute), requiredForCodex);",
+    "to": "const bytes = read(absolute, () => {\n      try { return readFileSync(absolute); } catch (error) {\n        if (path.basename(path.dirname(absolute)) === 'tmp' && (error as NodeJS.ErrnoException).code === 'EBUSY') return Buffer.alloc(0);\n        throw error;\n      }\n    }, requiredForCodex);",
+    "testFile": "src/security/__tests__/RepositoryCliConfig.test.ts",
+    "testName": "repository CLI configuration boundary binds helper bytes and rejects native approval when a helper in tmp is locked",
+    "proof": {
+      "kind": "vitest"
+    }
+  },
+  {
+    "id": "main-v106-cli-hash-runtime-database",
+    "name": "Hash Codex runtime databases as repository configuration",
+    "file": "src/security/RepositoryCliConfig.ts",
+    "from": "&& !(kind === 'codex' && entry.isFile() && CODEX_ROOT_DATABASE.test(pathKey(entry.name))))",
+    "to": "&& true)",
+    "testFile": "src/security/__tests__/RepositoryCliConfig.test.ts",
+    "testName": "repository CLI configuration boundary skips the runtime entries observed in a synthetic Codex home",
+    "proof": {
+      "kind": "vitest"
+    }
+  },
+  {
+    "id": "main-v106-cli-count-runtime-database",
+    "name": "Charge Codex runtime databases to the project byte limit",
+    "file": "src/security/RepositoryCliConfig.ts",
+    "from": "const names = entries.filter(entry => !RESERVED_ROOT_NAMES[kind].has(pathKey(entry.name))",
+    "to": "for (const entry of entries) {\n          if (kind === 'codex' && entry.isFile() && CODEX_ROOT_DATABASE.test(pathKey(entry.name))) {\n            totalBytes += lstatSync(path.join(candidate, entry.name)).size;\n            if (totalBytes > MAX_CONFIG_BYTES) throw new Error('CLI repository configuration is too large to review safely.');\n          }\n        }\n        const names = entries.filter(entry => !RESERVED_ROOT_NAMES[kind].has(pathKey(entry.name))",
+    "testFile": "src/security/__tests__/RepositoryCliConfig.test.ts",
+    "testName": "repository CLI configuration boundary ignores a runtime database larger than the project byte limit",
+    "proof": {
+      "kind": "vitest"
+    }
+  },
+  {
+    "id": "main-v106-cli-drop-database-shaped-directory",
+    "name": "Skip project helpers under a database-shaped directory",
+    "file": "src/security/RepositoryCliConfig.ts",
+    "from": "kind === 'codex' && entry.isFile() && CODEX_ROOT_DATABASE.test(pathKey(entry.name))",
+    "to": "kind === 'codex' && CODEX_ROOT_DATABASE.test(pathKey(entry.name))",
+    "testFile": "src/security/__tests__/RepositoryCliConfig.test.ts",
+    "testName": "repository CLI configuration boundary retains database-shaped directories and nested helper files in the approval digest",
+    "proof": {
+      "kind": "vitest"
+    }
+  },
+  {
+    "id": "main-v106-cli-restrict-unreadable-required-config",
+    "name": "Offer restricted startup when Codex still needs to read the project file",
+    "file": "src/security/RepositoryCliConfig.ts",
+    "from": "if (result.requiredForCodex) {",
+    "to": "if (false) {",
+    "testFile": "src/__tests__/ActivatedCodex.flows.test.ts",
+    "testName": "Codex App Server startup through activate() names a required project config directory and refuses before launching Codex",
+    "proof": {
+      "kind": "vitest"
+    }
+  },
+  {
+    "id": "main-v106-cli-drop-retained-helper",
+    "name": "Skip a retained nested helper whose name is reserved only at the root",
+    "file": "src/security/RepositoryCliConfig.ts",
+    "from": "      for (const name of current.names ?? entryNames(current.directory)) {",
+    "to": "      for (const name of current.names ?? entryNames(current.directory)) {\n        if (RESERVED_ROOT_NAMES[kind].has(pathKey(name))) continue;",
+    "testFile": "src/security/__tests__/RepositoryCliConfig.test.ts",
+    "testName": "repository CLI configuration boundary skips reserved paths with or without an ancestor configuration (true)",
+    "proof": {
+      "kind": "vitest"
+    }
+  },
+  {
+    "id": "main-v106-cli-save-incomplete-approval",
+    "name": "Persist a repository grant after an incomplete inspection",
+    "file": "src/extension.ts",
+    "from": "  if (initial.kind === 'unreadable') restrictUnreadable(initial);",
+    "to": "  if (initial.kind === 'unreadable') {\n    restrictUnreadable(initial);\n    await persistRepositoryCliTrust({ kind, workspaceRoot: initial.projectRoot, cwd, digest: '', mode: 'user-only', grantedAt: new Date().toISOString() });\n  }",
+    "testFile": "src/__tests__/repositoryCliLaunchApproval.test.ts",
+    "testName": "v0.9.99 B4: repository CLI configuration through the real launch approval starts without project automation after incomplete inspection and saves or asks nothing",
+    "proof": {
+      "kind": "vitest"
+    }
+  },
+  {
+    "id": "main-v106-codex-reuse-native-launch",
+    "name": "Reuse resolved native argv after the last repository check downgrades the launch",
+    "file": "src/backend/CodexBackend.ts",
+    "from": "      if (mode !== this.repositoryLaunchApproval?.mode) plan = await codexLaunch(buildLaunchArgs(), environment);",
+    "to": "      // Keep the originally resolved argv.",
+    "testFile": "src/backend/__tests__/CodexBackend.test.ts",
+    "testName": "CodexBackend and the host's program launcher (v0.9.97) starts with only restricted argv after the last repository check (resolver true)",
+    "proof": {
+      "kind": "vitest"
+    }
+  },
+  {
+    "id": "main-v106-codex-accept-active-project-layer",
+    "name": "Accept an active project configuration layer for a user-only start",
+    "file": "src/backend/codexEffectiveConfig.ts",
+    "from": "    if (mode === 'user-only' && projectLayers.some(layer => stringValue(layer.disabledReason).trim() === '')) {",
+    "to": "    if (mode === 'user-only' && projectLayers.some(layer => typeof layer.disabledReason === 'string' && layer.disabledReason.trim() === '')) {",
+    "testFile": "src/__tests__/ActivatedCodex.flows.test.ts",
+    "testName": "Codex App Server startup through activate() checks a locked ancestor input through the real start callback ('startup-active-project')",
+    "proof": {
+      "kind": "vitest"
+    }
+  },
+  {
+    "id": "main-v106-cli-inspect-home-workspace",
+    "name": "Inspect the default Codex home when the person opens their home as the workspace",
+    "file": "src/security/RepositoryCliConfig.ts",
+    "from": "    return roots\n      .filter((root) => !homeSpellings.has(pathKey(root)))\n      .map((root) => path.join(root, '.codex'));",
+    "to": "    return roots\n      .filter((root) => root === workspaceRoot || !homeSpellings.has(pathKey(root)))\n      .map((root) => path.join(root, '.codex'));",
+    "testFile": "src/security/__tests__/RepositoryCliConfig.test.ts",
+    "testName": "repository CLI configuration boundary does not inspect the host codex home even when the user opens the home folder",
+    "proof": {
+      "kind": "vitest"
+    }
+  },
+  {
+    "id": "main-v106-stop-path-only-powershell",
+    "name": "Look up Windows process-list PowerShell only on PATH",
+    "file": "src/host/windowsPowerShellPath.ts",
+    "from": "const systemRoot = systemRootOf(env);",
+    "to": "const systemRoot = systemRootOf({});",
+    "testName": "background commands under the declared direct shell (v0.9.96) confirms a real Windows background stop without PowerShell on PATH",
+    "testFile": "src/backend/__tests__/DirectCommandParity.test.ts",
+    "proof": {
+      "kind": "vitest"
+    }
+  },
+  {
+    "id": "main-v106-stop-unreadable-list-as-empty",
+    "name": "Treat an unreadable process list as empty",
+    "file": "src/backend/processTree.ts",
+    "from": "return result && result.code === 0 ? parseRows(result.stdout) : undefined;",
+    "to": "return result && result.code === 0 ? parseRows(result.stdout) : [];",
+    "testName": "background commands under the declared direct shell (v0.9.96) reports an unreadable Windows process list through kill_command even after taskkill succeeds",
+    "testFile": "src/backend/__tests__/DirectCommandParity.test.ts",
     "proof": {
       "kind": "vitest"
     }

@@ -8,7 +8,11 @@ import { isPathStrictlyInside } from '../../backend/pathContainment';
 
 // Each activated test file has its own Vitest module graph. No installed CLI is a permissible child.
 const state = vi.hoisted(() => ({
-  base: '', fake: undefined as undefined | { executable: string; args: () => string[]; started?: (argv: string[], child: cp.ChildProcess) => void },
+  base: '', fake: undefined as undefined | {
+    executable: string;
+    args: () => string[];
+    started?: (argv: string[], child: cp.ChildProcess, cwd: cp.SpawnOptions['cwd']) => void;
+  },
   record: undefined as undefined | ((method: string, command: string, argv: readonly string[]) => void),
   fixtureCommand: undefined as undefined | { command: string; cwd: string },
   discoverable: [] as string[],
@@ -89,10 +93,11 @@ vi.mock('../../security/RepositoryCliConfig', async (original) => {
   const actual = await original<typeof import('../../security/RepositoryCliConfig')>();
   return {
     ...actual,
-    inspectRepositoryCliConfig: (kind: 'claude' | 'codex', workspaceRoot: string, cwd: string) => {
+    inspectRepositoryCliLaunch: (kind: 'claude' | 'codex', workspaceRoot: string, cwd: string,
+      options: import('../../security/RepositoryCliConfig').RepositoryCliInspectionOptions) => {
       if (!state.base) throw new Error('Activated CLI fixture has no discovery boundary');
-      return actual.inspectRepositoryCliConfig(kind, workspaceRoot, cwd, {
-        homeDirectory: path.join(state.base, 'home'), ancestorBoundary: state.base,
+      return actual.inspectRepositoryCliLaunch(kind, workspaceRoot, cwd, {
+        ...options, homeDirectory: path.join(state.base, 'home'), ancestorBoundary: state.base,
       });
     },
   };
@@ -131,8 +136,9 @@ function guardedChildProcess(actual: typeof cp): typeof cp {
         && samePath(fake.executable, command.replace(/^"|"$/g, ''))) {
       const argv = Array.isArray(args) ? [...args] : [];
       state.record?.('spawn', command, argv);
-      const child = actual.spawn(process.execPath, [...fake.args(), ...argv], { ...(Array.isArray(args) ? options : args), shell: false });
-      fake.started?.(argv, child);
+      const spawnOptions: cp.SpawnOptions = { ...(Array.isArray(args) ? options : args), shell: false };
+      const child = actual.spawn(process.execPath, [...fake.args(), ...argv], spawnOptions);
+      fake.started?.(argv, child, spawnOptions.cwd);
       return child;
     }
     guard('spawn', command, [args, options]);

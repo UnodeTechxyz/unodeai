@@ -1355,13 +1355,21 @@ function projectUsage(observed: RequestCloseoutRecordV1, lookup: JobUsageLookup)
     ...(basis.nano !== undefined && !basis.unpriced ? { amount: formatUsd(basis.nano) } : {}),
   }));
   const complete = !conflict && !unattributed && settled === observed.usageUnitIds.length;
+  const amount = rows.length === 1 && complete ? rows[0].amount : undefined;
   return {
     state: 'recorded',
     coverage: conflict ? 'conflict' : complete ? 'complete' : 'partial',
     tokens,
     rows,
-    ...(complete && rows.length === 1 && rows[0].amount ? { single: rows[0].amount } : {}),
+    ...(amount ? { single: singleUsageHeadline(byBasis.keys().next().value, amount) } : {}),
   };
+}
+
+function singleUsageHeadline(basis: string | undefined, amount: string): string {
+  if (basis === 'billed') return amount;
+  if (basis === 'api-equivalent' || basis === 'subscription-unpriced') return `~${amount} at API rates (subscription)`;
+  if (basis === 'reported-partial') return `~${amount} estimated (partial usage)`;
+  return `~${amount} estimated`;
 }
 
 function usageSection(observed: RequestCloseoutRecordV1, usage: ProjectedUsage): RequestSummarySection {

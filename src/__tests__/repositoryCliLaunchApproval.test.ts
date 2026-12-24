@@ -5,7 +5,9 @@ import * as path from 'node:path';
 import ts from 'typescript';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
-  inspectRepositoryCliConfig, repositoryCliTrustKey, repositoryCliTrustMatches, repositoryCliTrustRecord, workspaceRootForCliCwd,
+  inspectRepositoryCliConfig, inspectRepositoryCliLaunch, repositoryCliTrustKey, repositoryCliTrustMatches,
+  repositoryCliTrustRecord, repositoryCliUnreadableRefusal, workspaceRootForCliCwd,
+  type RepositoryCliLaunchApproval, type RepositoryCliLaunchContext,
 } from '../security/RepositoryCliConfig';
 
 /**
@@ -26,7 +28,7 @@ function extensionFunction(name: string, host: object) {
 const roots: string[] = [];
 afterEach(() => { while (roots.length) rmSync(roots.pop()!, { recursive: true, force: true }); });
 
-function harness(answer: string) {
+function harness(answer: string, workspaceIsHostHome = false) {
   const root = mkdtempSync(path.join(tmpdir(), 'unode-cf5-repo-'));
   roots.push(root);
   mkdirSync(path.join(root, '.claude'), { recursive: true });
@@ -34,6 +36,7 @@ function harness(answer: string) {
   writeFileSync(path.join(root, '.claude', 'settings.local.json'), JSON.stringify({ permissions: { allow: ['Bash(npm test)'] } }));
   const state = new Map<string, unknown>();
   const questions: string[] = [];
+  let unreadable: { path: string; dualRoleHome: boolean } | undefined;
   const host: Record<string, unknown> = {
     vscode: {
       workspace: { workspaceFolders: [{ uri: { fsPath: root } }], isTrusted: true },
@@ -41,9 +44,12 @@ function harness(answer: string) {
     },
     firstWorkspaceRoot: () => root,
     workspaceRootForCliCwd,
-    inspectRepositoryCliConfig: (kind: 'claude' | 'codex', workspaceRoot: string, cwd: string) =>
-      inspectRepositoryCliConfig(kind, workspaceRoot, cwd, { homeDirectory: path.dirname(root), ancestorBoundary: root }),
-    repositoryCliTrustKey, repositoryCliTrustMatches, repositoryCliTrustRecord,
+    inspectRepositoryCliLaunch: (kind: 'claude' | 'codex', workspaceRoot: string, cwd: string, options: { effectiveHome: string }) =>
+      unreadable ? { kind: 'unreadable', projectRoot: root, ...unreadable }
+        : inspectRepositoryCliLaunch(kind, workspaceRoot, cwd, {
+          ...options, homeDirectory: workspaceIsHostHome ? root : path.dirname(root), ancestorBoundary: root,
+        }),
+    repositoryCliTrustKey, repositoryCliTrustMatches, repositoryCliTrustRecord, repositoryCliUnreadableRefusal,
     rootWorkspaceState: { get: (key: string) => state.get(key), update: async (key: string, value: unknown) => { state.set(key, structuredClone(value)); } },
     REPOSITORY_CLI_TRUST_KEY: 'trust',
     attentionAppearance: () => undefined,
@@ -53,11 +59,54 @@ function harness(answer: string) {
   host.repositoryCliTrustRecords = extensionFunction('repositoryCliTrustRecords', host);
   host.persistRepositoryCliTrust = extensionFunction('persistRepositoryCliTrust', host);
   const approve = extensionFunction('repositoryCliLaunchApproval', host) as
-    (kind: 'claude', cwd: string, requester: string) => Promise<{ mode: string; assertCurrent: () => void }>;
-  return { root, state, questions, approve: () => approve('claude', root, 'Developer') };
+    (kind: 'claude', context: RepositoryCliLaunchContext, requester: string) => Promise<RepositoryCliLaunchApproval>;
+  return {
+    root, state, questions,
+    approve: () => approve('claude', {
+      cwd: root, effectiveHome: path.join(root, workspaceIsHostHome ? '.claude' : 'user-config'),
+    }, 'Developer'),
+    failRead: (dualRoleHome = false) => { unreadable = { path: '.claude/settings.json', dualRoleHome }; },
+  };
 }
 
 describe('v0.9.99 B4: repository CLI configuration through the real launch approval', () => {
+  it('does not ask about the default CLI home when the person opens their home as the workspace', async () => {
+    const h = harness('Trust and load', true);
+    const approved = await h.approve();
+    expect(approved.mode).toBe('native');
+    expect(() => approved.assertCurrent()).not.toThrow();
+    expect(h.questions).toEqual([]);
+    expect(h.state.has('trust')).toBe(false);
+  });
+
+  it('starts without project automation after incomplete inspection and saves or asks nothing', async () => {
+    const h = harness('Trust and load');
+    h.failRead();
+    const approved = await h.approve();
+    expect(approved).toMatchObject({ mode: 'user-only', unreadablePath: '.claude/settings.json' });
+    expect(() => approved.assertCurrent()).not.toThrow();
+    expect(h.state.has('trust')).toBe(false);
+    expect(h.questions).toEqual([]);
+  });
+
+  it('downgrades only this launch on a late read failure and keeps the earlier complete grant', async () => {
+    const h = harness('Trust and load');
+    const approved = await h.approve();
+    const stored = h.state.get('trust');
+    h.failRead();
+    approved.assertCurrent();
+    expect(approved).toMatchObject({ mode: 'user-only', unreadablePath: '.claude/settings.json' });
+    expect(h.state.get('trust')).toBe(stored);
+    expect(h.questions).toHaveLength(1);
+  });
+
+  it('names the failed file and refuses before consent when its CLI home also supplies project automation', async () => {
+    const h = harness('Trust and load');
+    h.failRead(true);
+    await expect(h.approve()).rejects.toThrow(/\.claude\/settings\.json.*also supplies project automation/);
+    expect(h.state.has('trust')).toBe(false);
+    expect(h.questions).toEqual([]);
+  });
   it('a repository-supplied configuration still asks before the first start, then not again for benign rewrites', async () => {
     const h = harness('Trust and load');
     await expect(h.approve()).resolves.toMatchObject({ mode: 'native' });

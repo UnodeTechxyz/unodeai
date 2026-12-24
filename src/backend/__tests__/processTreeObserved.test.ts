@@ -298,8 +298,9 @@ describe('terminateProcessTreeObserved (v0.9.96)', () => {
       const calls: Array<[string, string[], number]> = [];
       const outcome = await terminateProcessTreeObserved(100, {
         platform: 'win32',
+        env: {},
         kill: host.kill,
-        resolveExecutable: (name) => `C:\\host\\${name}.exe`,
+        resolveExecutable: (name) => `C:\\host\\${name === 'taskkill' ? 'taskkill.exe' : name}`,
         runHostTool: async (executable, args, timeoutMs) => {
           calls.push([executable, args, timeoutMs]);
           if (executable.endsWith('taskkill.exe')) { host.alive.delete(100); host.alive.delete(101); return { code: 0, stdout: '' }; }

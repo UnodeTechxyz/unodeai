@@ -26988,7 +26988,7 @@
       "proof": {
         "kind": "vitest",
         "testFile": "src/backend/__tests__/codexEffectiveConfig.test.ts",
-        "testName": "the effective-config assertions requires effective trust for the workspace and working directory even without a project layer"
+        "testName": "the effective-config assertions requires every effective trust key through the volume root even without a project layer"
       }
     },
     {
@@ -27219,6 +27219,146 @@
         "kind": "vitest",
         "testFile": "src/backend/__tests__/OfficeReadDelivery.test.ts",
         "testName": "credits only the exact derived Word view and digest after delivery"
+      }
+    },
+    {
+      "id": "main-v106-cli-read-reserved-root",
+      "boundary": "Read reserved runtime paths during repository inspection",
+      "sourceFile": "src/security/RepositoryCliConfig.ts",
+      "proof": {
+        "kind": "vitest",
+        "testFile": "src/security/__tests__/RepositoryCliConfig.test.ts",
+        "testName": "repository CLI configuration boundary skips reserved paths with or without an ancestor configuration (true)"
+      }
+    },
+    {
+      "id": "main-v106-cli-drop-temp-helpers",
+      "boundary": "Skip Codex temporary folders that may contain project helpers",
+      "sourceFile": "src/security/RepositoryCliConfig.ts",
+      "proof": {
+        "kind": "vitest",
+        "testFile": "src/security/__tests__/RepositoryCliConfig.test.ts",
+        "testName": "repository CLI configuration boundary binds helper bytes and rejects native approval when a helper in tmp is locked"
+      }
+    },
+    {
+      "id": "main-v106-cli-drop-locked-helper",
+      "boundary": "Treat a locked temporary helper as empty during review",
+      "sourceFile": "src/security/RepositoryCliConfig.ts",
+      "proof": {
+        "kind": "vitest",
+        "testFile": "src/security/__tests__/RepositoryCliConfig.test.ts",
+        "testName": "repository CLI configuration boundary binds helper bytes and rejects native approval when a helper in tmp is locked"
+      }
+    },
+    {
+      "id": "main-v106-cli-hash-runtime-database",
+      "boundary": "Hash Codex runtime databases as repository configuration",
+      "sourceFile": "src/security/RepositoryCliConfig.ts",
+      "proof": {
+        "kind": "vitest",
+        "testFile": "src/security/__tests__/RepositoryCliConfig.test.ts",
+        "testName": "repository CLI configuration boundary skips the runtime entries observed in a synthetic Codex home"
+      }
+    },
+    {
+      "id": "main-v106-cli-count-runtime-database",
+      "boundary": "Charge Codex runtime databases to the project byte limit",
+      "sourceFile": "src/security/RepositoryCliConfig.ts",
+      "proof": {
+        "kind": "vitest",
+        "testFile": "src/security/__tests__/RepositoryCliConfig.test.ts",
+        "testName": "repository CLI configuration boundary ignores a runtime database larger than the project byte limit"
+      }
+    },
+    {
+      "id": "main-v106-cli-drop-database-shaped-directory",
+      "boundary": "Skip project helpers under a database-shaped directory",
+      "sourceFile": "src/security/RepositoryCliConfig.ts",
+      "proof": {
+        "kind": "vitest",
+        "testFile": "src/security/__tests__/RepositoryCliConfig.test.ts",
+        "testName": "repository CLI configuration boundary retains database-shaped directories and nested helper files in the approval digest"
+      }
+    },
+    {
+      "id": "main-v106-cli-restrict-unreadable-required-config",
+      "boundary": "Offer restricted startup when Codex still needs to read the project file",
+      "sourceFile": "src/security/RepositoryCliConfig.ts",
+      "proof": {
+        "kind": "vitest",
+        "testFile": "src/__tests__/ActivatedCodex.flows.test.ts",
+        "testName": "Codex App Server startup through activate() names a required project config directory and refuses before launching Codex"
+      }
+    },
+    {
+      "id": "main-v106-cli-drop-retained-helper",
+      "boundary": "Skip a retained nested helper whose name is reserved only at the root",
+      "sourceFile": "src/security/RepositoryCliConfig.ts",
+      "proof": {
+        "kind": "vitest",
+        "testFile": "src/security/__tests__/RepositoryCliConfig.test.ts",
+        "testName": "repository CLI configuration boundary skips reserved paths with or without an ancestor configuration (true)"
+      }
+    },
+    {
+      "id": "main-v106-cli-save-incomplete-approval",
+      "boundary": "Persist a repository grant after an incomplete inspection",
+      "sourceFile": "src/extension.ts",
+      "proof": {
+        "kind": "vitest",
+        "testFile": "src/__tests__/repositoryCliLaunchApproval.test.ts",
+        "testName": "v0.9.99 B4: repository CLI configuration through the real launch approval starts without project automation after incomplete inspection and saves or asks nothing"
+      }
+    },
+    {
+      "id": "main-v106-codex-reuse-native-launch",
+      "boundary": "Reuse resolved native argv after the last repository check downgrades the launch",
+      "sourceFile": "src/backend/CodexBackend.ts",
+      "proof": {
+        "kind": "vitest",
+        "testFile": "src/backend/__tests__/CodexBackend.test.ts",
+        "testName": "CodexBackend and the host's program launcher (v0.9.97) starts with only restricted argv after the last repository check (resolver true)"
+      }
+    },
+    {
+      "id": "main-v106-codex-accept-active-project-layer",
+      "boundary": "Accept an active project configuration layer for a user-only start",
+      "sourceFile": "src/backend/codexEffectiveConfig.ts",
+      "proof": {
+        "kind": "vitest",
+        "testFile": "src/__tests__/ActivatedCodex.flows.test.ts",
+        "testName": "Codex App Server startup through activate() checks a locked ancestor input through the real start callback ('startup-active-project')"
+      }
+    },
+    {
+      "id": "main-v106-cli-inspect-home-workspace",
+      "boundary": "Inspect the default Codex home when the person opens their home as the workspace",
+      "sourceFile": "src/security/RepositoryCliConfig.ts",
+      "proof": {
+        "kind": "vitest",
+        "testFile": "src/security/__tests__/RepositoryCliConfig.test.ts",
+        "testName": "repository CLI configuration boundary does not inspect the host codex home even when the user opens the home folder"
+      }
+    },
+    {
+      "id": "main-v106-stop-path-only-powershell",
+      "boundary": "Look up Windows process-list PowerShell only on PATH",
+      "sourceFile": "src/host/windowsPowerShellPath.ts",
+      "proof": {
+        "kind": "vitest",
+        "testFile": "src/backend/__tests__/DirectCommandParity.test.ts",
+        "testName": "background commands under the declared direct shell (v0.9.96) confirms a real Windows background stop without PowerShell on PATH"
+      }
+    },
+    {
+      "id": "main-v106-stop-unreadable-list-as-empty",
+      "boundary": "Treat an unreadable process list as empty",
+      "sourceFile": "src/backend/processTree.ts",
+      "proof": {
+        "kind": "vitest",
+        "testFile": "src/backend/__tests__/DirectCommandParity.test.ts",
+        "testName": "background commands under the declared direct shell (v0.9.96) reports an unreadable Windows process list through kill_command even after taskkill succeeds"
       }
     }
   ]

@@ -122,7 +122,7 @@ export interface CommandExecutionProvider {
 }
 
 export type BackgroundStart =
-  | { ok: true; process: ChildProcess }
+  | { ok: true; process: ChildProcess; stop?: () => Promise<ProcessTerminationOutcome> }
   /** `notStarted`: a host condition refused the start before any process existed. */
   | { ok: false; error: string; notStarted?: CommandPreparationFailure };
 

@@ -26,7 +26,7 @@ describe('Dashboard Spend section', () => {
     project: {
       kind: 'project-period', title: 'Project, today', periodId: '2026-09-28@UTC', eligibleTokens: 150, eligibleNanoUsd: 0n,
       tokens: { input: 100, cached: 0, output: 50, total: 150 },
-      rows: [{ label: 'Billed', tokens: 100, costText: '$0.01' }, { label: 'Reconstructed (not reported)', tokens: 50 }],
+      rows: [{ label: 'Billed', tokens: 100, costText: '$0.01' }, { label: 'Estimated usage (not reported)', tokens: 50, costText: 'Price unknown' }],
       unattributedUnits: 0, target: { tokens: { value: 100, repositoryNarrowed: false } }, percent: 150, counterEpoch: 'initial',
       reset: { scope: 'project-period', periodId: '2026-09-28@UTC' },
     },
@@ -38,14 +38,24 @@ describe('Dashboard Spend section', () => {
     expect(html).toContain('Reminders only');
     expect(html).toContain('Project, today — over target');
     expect(html).not.toContain('over target, work is continuing');
-    expect(html).toContain('<td>Billed</td>');
-    expect(html).toContain('<td>Reconstructed (not reported)</td>');
+    expect(html).toContain('<span role="cell" class="spend-label">Billed</span><span role="cell" class="spend-token">100 tok</span><span role="cell" class="spend-cost">$0.01</span>');
+    expect(html).toContain('<span role="cell" class="spend-label">Estimated usage (not reported)</span><span role="cell" class="spend-token">50 tok</span><span role="cell" class="spend-cost">Price unknown</span>');
     expect(html).toContain('2 turn(s) may have used tokens');
     expect(html).toContain('Tracked since v0.9.89 (2026-09-27)');
     expect(html).toContain('command:unode.reviewRepositorySpendTargets');
     for (const href of html.match(/href="command:[^"]*"/g) ?? []) {
       expect(href).not.toContain('?');
     }
+  });
+
+  it('names each usage table with its card heading and keeps the empty message standalone', () => {
+    const project = view.project!;
+    const html = renderSpendSection({ ...view, requests: [{ ...project, title: 'Recent request' }, { ...project, rows: [] }] });
+    expect([...html.matchAll(/role="table" aria-labelledby="([^"]+)"/g)].map(([, id]) => id))
+      .toEqual(['spend-counter-title-0', 'spend-counter-title-1']);
+    expect(html).toContain('<h3 id="spend-counter-title-0">Project, today — over target</h3>');
+    expect(html).toContain('<h3 id="spend-counter-title-1">Recent request — over target</h3>');
+    expect(html).toContain('<div class="spend-usage spend-usage-empty">No usage in this counter yet.</div>');
   });
 
   it('says usage is updating while settled usage is still being saved', () => {

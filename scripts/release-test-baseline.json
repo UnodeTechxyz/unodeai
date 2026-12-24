@@ -14,6 +14,7 @@
       "final-component file links on POSIX real file symlinks retain the protected referent for named effects"
     ],
     "linux": [
+      "background commands under the declared direct shell (v0.9.96) confirms a real Windows background stop without PowerShell on PATH",
       "native voice production module requires without opening a device",
       "activated CLI isolation resolves Windows LocalApplicationData inside the fixture home",
       "keeps every child process deferred until trusted input across 25 hours of activation (win32)",
@@ -122,6 +123,7 @@
       "a working folder opened through its 8.3 short name names an in-folder location the language service reports by its full name relative to the folder"
     ],
     "darwin": [
+      "background commands under the declared direct shell (v0.9.96) confirms a real Windows background stop without PowerShell on PATH",
       "native voice production module requires without opening a device",
       "activated CLI isolation resolves Windows LocalApplicationData inside the fixture home",
       "keeps every child process deferred until trusted input across 25 hours of activation (win32)",

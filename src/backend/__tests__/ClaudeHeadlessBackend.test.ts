@@ -559,6 +559,38 @@ describe('ClaudeHeadlessBackend repository automation boundary', () => {
     expect(spawn.calls[0].args).not.toContain('--setting-sources');
     await backend.stop(20);
   });
+
+  it('rebuilds restricted argv when the final repository read fails', async () => {
+    const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'unode-claude-repo-recheck-'));
+    const spawn = fakeSpawn();
+    let restricted = false;
+    const backend = new ClaudeHeadlessBackend(makeConfig({ workingDirectory: directory }), undefined, undefined, {
+      onBeforeRepositoryConfig: async ({ cwd, effectiveHome }) => {
+        expect(effectiveHome).toBe(path.join(cwd, 'fixture-home'));
+        return {
+          projectRoot: cwd,
+          get mode() { return restricted ? 'user-only' : 'native'; },
+          get unreadablePath() { return restricted ? '.claude/settings.json' : undefined; },
+          assertCurrent: () => { restricted = true; },
+        };
+      },
+      spawn: spawn.fn as any,
+    });
+    const events: BackendEvent[] = [];
+    backend.onEvent(event => events.push(event));
+    try {
+      await backend.start({ CLAUDE_CONFIG_DIR: 'fixture-home' }, { pin: 'take' });
+      expect(spawn.calls).toHaveLength(1);
+      expect(spawn.calls[0].args).toEqual(expect.arrayContaining(['--setting-sources', 'user', '--settings']));
+      expect(spawn.calls[0].options?.env.CLAUDE_CONFIG_DIR).toBe('fixture-home');
+      expect(events.filter(event => event.kind === 'runtime_notice')).toEqual([{
+        kind: 'runtime_notice', text: 'Couldn’t read .claude/settings.json. This start uses your own settings with project automation off.',
+      }]);
+    } finally {
+      await backend.stop(20);
+      await fs.rm(directory, { recursive: true, force: true });
+    }
+  });
 });
 
 it.each(['owned', 'process', 'agent'] as const)('uses the desktop Python cache or retains the %s choice in the Claude child', async source => {

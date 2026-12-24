@@ -9,7 +9,7 @@
 
 import { spawn, ChildProcess } from 'child_process';
 import * as os from 'os';
-import { WINDOWS_POWERSHELL_MODULE_PATH_PREAMBLE } from '../host/windowsPowerShellModulePath';
+import { windowsProcessListInvocation } from '../host/windowsPowerShellPath';
 import { resolveHostExecutable } from '../security/HostExecutableResolver';
 
 const PROCESS_TREE_KILL_TIMEOUT_MS = 5_000;
@@ -255,6 +255,8 @@ export type HostToolRun = (executable: string, args: string[], timeoutMs: number
 /** The host facts a termination needs. Production uses the defaults; tests replace each one. */
 export interface ProcessTreeTerminationDeps {
   platform?: NodeJS.Platform;
+  /** Host environment for locating the Windows system PowerShell. Defaults to process.env. */
+  env?: NodeJS.ProcessEnv;
   resolveExecutable?: HostExecutableResolver;
   /** `process.kill`; signal 0 asks whether the process exists. */
   kill?: (pid: number, signal: NodeJS.Signals | 0) => void;
@@ -370,16 +372,17 @@ export const runHostTool: HostToolRun = (executable, args, timeoutMs) => {
  * Lists every process with its parent: a CIM query on Windows, with each creation time, and `ps` elsewhere. POSIX
  * gives an orphan a new parent, so its parent number never belongs to an older process.
  */
-const WINDOWS_PROCESS_LIST_COMMAND = WINDOWS_POWERSHELL_MODULE_PATH_PREAMBLE
-  + '; Get-CimInstance Win32_Process | ForEach-Object { "$($_.ProcessId) $($_.ParentProcessId) $(if ($_.CreationDate) { $_.CreationDate.ToFileTimeUtc() } else { \'-\' })" }';
-
-function defaultListProcesses(platform: NodeJS.Platform, resolveExecutable: HostExecutableResolver, run: HostToolRun): () => Promise<ProcessRow[] | undefined> {
+function defaultListProcesses(platform: NodeJS.Platform, resolveExecutable: HostExecutableResolver, run: HostToolRun,
+  env: NodeJS.ProcessEnv = process.env): () => Promise<ProcessRow[] | undefined> {
   return async () => {
     let result: { code: number | null; stdout: string } | undefined;
     try {
-      result = platform === 'win32'
-        ? await run(resolveExecutable('powershell'), ['-NoProfile', '-NonInteractive', '-Command', WINDOWS_PROCESS_LIST_COMMAND], OBSERVED_HOST_TOOL_TIMEOUT_MS)
-        : await run(resolveExecutable('ps'), ['-e', '-o', 'pid=', '-o', 'ppid='], OBSERVED_HOST_TOOL_TIMEOUT_MS);
+      if (platform === 'win32') {
+        const { executable, args } = windowsProcessListInvocation(env, resolveExecutable);
+        result = await run(executable, args, OBSERVED_HOST_TOOL_TIMEOUT_MS);
+      } else {
+        result = await run(resolveExecutable('ps'), ['-e', '-o', 'pid=', '-o', 'ppid='], OBSERVED_HOST_TOOL_TIMEOUT_MS);
+      }
     } catch {
       return undefined;
     }
@@ -430,7 +433,7 @@ export async function terminateProcessTreeObserved(pid: number, deps: ProcessTre
   const resolveExecutable = deps.resolveExecutable ?? resolveHostExecutable;
   const kill = deps.kill ?? ((target: number, signal: NodeJS.Signals | 0) => { process.kill(target, signal); });
   const run = deps.runHostTool ?? runHostTool;
-  const listProcesses = deps.listProcesses ?? defaultListProcesses(platform, resolveExecutable, run);
+  const listProcesses = deps.listProcesses ?? defaultListProcesses(platform, resolveExecutable, run, deps.env);
   const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
   const now = deps.now ?? Date.now;
   const confirmTimeoutMs = deps.confirmTimeoutMs ?? TERMINATION_CONFIRM_TIMEOUT_MS;
@@ -605,7 +608,7 @@ export async function captureChildProcessTree(child: ChildProcess, deps: Process
   const pid = child.pid;
   if (pid === undefined || childEnded(child)) return { child, rows: [], problem: 'the root had already ended' };
   const list = deps.listProcesses ?? defaultListProcesses(deps.platform ?? process.platform,
-    deps.resolveExecutable ?? resolveHostExecutable, deps.runHostTool ?? runHostTool);
+    deps.resolveExecutable ?? resolveHostExecutable, deps.runHostTool ?? runHostTool, deps.env);
   const rows = await list().catch(() => undefined);
   const root = rows?.find(row => row.pid === pid);
   if (!rows || !root || childEnded(child)) {
@@ -631,7 +634,7 @@ export async function terminateCapturedChildTree(tree: CapturedChildTree, deps: 
   }
   const platform = deps.platform ?? process.platform;
   const list = deps.listProcesses ?? defaultListProcesses(platform,
-    deps.resolveExecutable ?? resolveHostExecutable, deps.runHostTool ?? runHostTool);
+    deps.resolveExecutable ?? resolveHostExecutable, deps.runHostTool ?? runHostTool, deps.env);
   const kill = deps.kill ?? ((pid, signal) => { process.kill(pid, signal); });
   const problems: string[] = [];
   const remaining = (snapshot: ProcessRow[], report: boolean) => rows.filter(row => {

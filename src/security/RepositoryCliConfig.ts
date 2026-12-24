@@ -8,14 +8,35 @@ import {
 } from 'node:fs';
 import { homedir } from 'node:os';
 import * as path from 'node:path';
+import { environmentValue } from '../host/mergeEnvironment';
 
 export type RepositoryCliKind = 'claude' | 'codex';
 export type RepositoryAutomationMode = 'native' | 'user-only';
 
+export interface RepositoryCliLaunchContext {
+  readonly cwd: string;
+  readonly effectiveHome: string;
+}
+
+export type ApproveRepositoryCliLaunch = (context: RepositoryCliLaunchContext) => Promise<RepositoryCliLaunchApproval>;
+
+export function repositoryCliEffectiveHome(kind: RepositoryCliKind, cwd: string, env: NodeJS.ProcessEnv): string {
+  const platform = process.platform;
+  const override = environmentValue(env, kind === 'codex' ? 'CODEX_HOME' : 'CLAUDE_CONFIG_DIR', platform);
+  const home = (platform === 'win32' && environmentValue(env, 'USERPROFILE', platform))
+    || environmentValue(env, 'HOME', platform) || homedir();
+  return path.resolve(cwd, override || path.join(home, kind === 'codex' ? '.codex' : '.claude'));
+}
+
+export function repositoryCliRestrictedNotice(unreadablePath: string): string {
+  return `Couldn’t read ${unreadablePath}. This start uses your own settings with project automation off.`;
+}
+
 export interface RepositoryCliLaunchApproval {
-  mode: RepositoryAutomationMode;
+  readonly mode: RepositoryAutomationMode;
   /** Canonical project root used for a process-local native CLI trust override. */
   projectRoot: string;
+  readonly unreadablePath?: string;
   /** Re-hash immediately before spawn so a file cannot change after the dialog. */
   assertCurrent: () => void;
 }
@@ -43,6 +64,7 @@ export interface RepositoryCliInspection {
 export interface RepositoryCliInspectionOptions {
   /** Test seam and explicit exclusion boundary; configuration inside this directory is never inferred. */
   homeDirectory?: string;
+  effectiveHome?: string;
   /** Test-only virtual filesystem ceiling. Production discovery always reaches the real volume root. */
   ancestorBoundary?: string;
 }
@@ -60,6 +82,55 @@ export interface RepositoryCliTrustRecord {
 const MAX_DISCOVERY_DEPTH = 64;
 const MAX_CONFIG_FILES = 512;
 const MAX_CONFIG_BYTES = 5 * 1024 * 1024;
+
+const RESERVED_ROOT_NAMES: Record<RepositoryCliKind, ReadonlySet<string>> = {
+  codex: new Set([
+    '.sqlite-maintenance.lock', 'auth.json', 'history.jsonl', 'installation_id', 'log', 'sessions', 'archived_sessions',
+    'thread-writer-locks', '.sandbox', '.sandbox_migration',
+  ]),
+  claude: new Set(['.credentials.json', 'history.jsonl', 'debug', 'file-history', 'session-env']),
+};
+
+const CODEX_ROOT_DATABASE = /\.sqlite(?:-(?:wal|shm|journal))?$/;
+const CODEX_PROJECT_CONFIG_FILE = 'config.toml';
+const CONFIG_FILE_NAMES: Record<RepositoryCliKind, ReadonlySet<string>> = {
+  codex: new Set(['hooks.json']),
+  claude: new Set(['settings.json', 'settings.local.json']),
+};
+
+type UnreadableLaunchInput = {
+  kind: 'unreadable'; path: string; dualRoleHome: boolean; requiredForCodex: boolean; projectRoot: string;
+};
+
+export type RepositoryCliInspectionResult =
+  | { kind: 'complete'; inspection: RepositoryCliInspection }
+  | UnreadableLaunchInput;
+
+export function repositoryCliUnreadableRefusal(result: UnreadableLaunchInput): string | undefined {
+  if (result.requiredForCodex) {
+    return `Couldn't read ${result.path}. Make the file readable and start the agent again.`;
+  }
+  if (result.dualRoleHome) {
+    return `Couldn’t read ${result.path}. Your CLI settings folder also supplies project automation. Make the file readable and start the agent again.`;
+  }
+}
+
+class UnreadableRepositoryCliInput extends Error {
+  constructor(readonly result: UnreadableLaunchInput) {
+    super(`Couldn’t read ${result.path}.`);
+  }
+}
+
+export function inspectRepositoryCliLaunch(
+  kind: RepositoryCliKind, workspaceRoot: string, cwd: string, options: RepositoryCliInspectionOptions,
+): RepositoryCliInspectionResult {
+  try {
+    return { kind: 'complete', inspection: inspectRepositoryCliConfig(kind, workspaceRoot, cwd, options) };
+  } catch (error) {
+    if (!(error instanceof UnreadableRepositoryCliInput)) throw error;
+    return error.result;
+  }
+}
 
 /**
  * Inspect only the exact project-configuration locations used by the selected CLI. The walk is
@@ -89,14 +160,29 @@ export function inspectRepositoryCliConfig(
   }
 
   const candidates = discoveryCandidates(kind, canonicalWorkspace, canonicalCwd, homeSpellings, canonicalBoundary);
+  const effectiveHome = options.effectiveHome ? homeExclusionSpellings(options.effectiveHome) : new Set<string>();
   const files: Array<{ absolute: string; relative: string; bytes: Buffer }> = [];
   const configPaths: string[] = [];
   const blockedLinks: string[] = [];
   let totalBytes = 0;
+  let unreadableInput: UnreadableLaunchInput | undefined;
+  let dualRoleHome = false;
 
-  const addFile = (absolute: string, labelRoot = canonicalWorkspace): void => {
-    const relative = slash(path.relative(labelRoot, absolute));
-    const bytes = readFileSync(absolute);
+  const unreadable = (absolute: string, requiredForCodex = false): UnreadableRepositoryCliInput => {
+    const relative = slash(path.relative(canonicalWorkspace, absolute)) || '.';
+    const displayPath = relative.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]/g, '�');
+    return new UnreadableRepositoryCliInput({
+      kind: 'unreadable', path: displayPath, dualRoleHome: false, requiredForCodex, projectRoot: canonicalWorkspace,
+    });
+  };
+
+  const read = <T>(absolute: string, operation: () => T, requiredForCodex = false): T => {
+    try { return operation(); } catch { throw unreadable(absolute, requiredForCodex); }
+  };
+
+  const addFile = (absolute: string, requiredForCodex = false): void => {
+    const relative = slash(path.relative(canonicalWorkspace, absolute));
+    const bytes = read(absolute, () => readFileSync(absolute), requiredForCodex);
     totalBytes += bytes.byteLength;
     if (files.length >= MAX_CONFIG_FILES || totalBytes > MAX_CONFIG_BYTES) {
       throw new Error('CLI repository configuration is too large to review safely.');
@@ -104,43 +190,95 @@ export function inspectRepositoryCliConfig(
     files.push({ absolute, relative, bytes });
   };
 
-  const walkConfigDirectory = (directory: string): void => {
-    const pending = [directory];
+  const entryNames = (directory: string): string[] =>
+    read(directory, () => readdirSync(directory)).sort((a, b) => a.localeCompare(b));
+  const addConfigFile = (absolute: string, stat: Stats, requiredForCodex = false): void => {
+    if (!stat.isFile()) throw unreadable(absolute, requiredForCodex);
+    addFile(absolute, requiredForCodex);
+  };
+
+  const walkConfigDirectory = (directory: string, names: string[], codexConfig: string | undefined): void => {
+    const pending: Array<{ directory: string; names?: string[] }> = [{ directory, names }];
     while (pending.length > 0) {
       const current = pending.pop()!;
-      const entries = readdirSync(current, { withFileTypes: true })
-        .sort((a, b) => a.name.localeCompare(b.name));
-      for (const entry of entries) {
-        const absolute = path.join(current, entry.name);
+      for (const name of current.names ?? entryNames(current.directory)) {
+        if (current.directory === directory && name === codexConfig) continue;
+        const absolute = path.join(current.directory, name);
         const relative = slash(path.relative(canonicalWorkspace, absolute));
-        const stat = lstatSync(absolute);
+        const rootName = current.directory === directory ? pathKey(name) : '';
+        const stat = read(absolute, () => lstatSync(absolute));
         if (isLinkLike(stat)) {
           blockedLinks.push(relative);
           continue;
         }
-        if (stat.isDirectory()) pending.push(absolute);
+        if (CONFIG_FILE_NAMES[kind].has(rootName)) addConfigFile(absolute, stat);
+        else if (stat.isDirectory()) pending.push({ directory: absolute });
         else if (stat.isFile()) addFile(absolute);
       }
     }
   };
 
   for (const candidate of candidates) {
-    let stat: Stats;
+    const isConfigDirectory = path.basename(candidate) !== '.mcp.json';
+    const matchesHome = isConfigDirectory && effectiveHome.has(pathKey(candidate));
+    const dualRoleCandidate = matchesHome && isInside(canonicalWorkspace, candidate);
+    if (unreadableInput && (kind === 'claude' || unreadableInput.requiredForCodex) && (!dualRoleCandidate || dualRoleHome)) continue;
     try {
-      stat = lstatSync(candidate);
+      const stat = read(candidate, () => {
+        try {
+          return lstatSync(candidate);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+          throw error;
+        }
+      });
+      if (!stat) continue;
+      const relative = slash(path.relative(canonicalWorkspace, candidate));
+      if (isLinkLike(stat)) {
+        configPaths.push(relative);
+        blockedLinks.push(relative);
+        dualRoleHome ||= dualRoleCandidate;
+        continue;
+      }
+      if (matchesHome && !dualRoleCandidate && stat.isDirectory()) continue;
+      if (stat.isDirectory() && isConfigDirectory) {
+        // Filter known runtime entries before opening files or charging them to the review limits.
+        // Database-shaped directories and links still go through the configuration walk.
+        const entries = read(candidate, () => readdirSync(candidate, { withFileTypes: true }));
+        const names = entries.filter(entry => !RESERVED_ROOT_NAMES[kind].has(pathKey(entry.name))
+          && !(kind === 'codex' && entry.isFile() && CODEX_ROOT_DATABASE.test(pathKey(entry.name))))
+          .map(entry => entry.name).sort((a, b) => a.localeCompare(b));
+        if (names.length === 0) continue;
+        dualRoleHome ||= dualRoleCandidate;
+        // Codex reads a project's config.toml even when its layer is untrusted. The native root can be
+        // set by user or managed root markers, so check this file throughout the discovery candidates.
+        const codexConfig = kind === 'codex' ? names.find(name => pathKey(name) === CODEX_PROJECT_CONFIG_FILE) : undefined;
+        if (codexConfig && !unreadableInput?.requiredForCodex && !(unreadableInput && dualRoleCandidate)) {
+          const absolute = path.join(candidate, codexConfig);
+          const configStat = read(absolute, () => lstatSync(absolute), true);
+          if (isLinkLike(configStat)) blockedLinks.push(slash(path.relative(canonicalWorkspace, absolute)));
+          else addConfigFile(absolute, configStat, true);
+        }
+        if (unreadableInput) continue;
+        configPaths.push(relative);
+        walkConfigDirectory(candidate, names, codexConfig);
+      } else {
+        dualRoleHome ||= dualRoleCandidate;
+        if (unreadableInput) continue;
+        configPaths.push(relative);
+        if (!isConfigDirectory) addConfigFile(candidate, stat);
+        else if (stat.isFile()) addFile(candidate);
+      }
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue;
-      throw error;
+      if (!(error instanceof UnreadableRepositoryCliInput)) throw error;
+      if (!unreadableInput || (error.result.requiredForCodex && !unreadableInput.requiredForCodex)) {
+        unreadableInput = error.result;
+      }
+      dualRoleHome ||= dualRoleCandidate;
     }
-    const relative = slash(path.relative(canonicalWorkspace, candidate));
-    configPaths.push(relative || path.basename(candidate));
-    if (isLinkLike(stat)) {
-      blockedLinks.push(relative);
-    } else if (stat.isDirectory()) {
-      walkConfigDirectory(candidate);
-    } else if (stat.isFile()) {
-      addFile(candidate);
-    }
+  }
+  if (unreadableInput) {
+    throw new UnreadableRepositoryCliInput({ ...unreadableInput, dualRoleHome });
   }
 
   files.sort((a, b) => a.relative.localeCompare(b.relative));
@@ -223,7 +361,7 @@ export function workspaceRootForCliCwd(workspaceRoots: string[], cwd: string): s
     .sort((left, right) => right.physical.length - left.physical.length)[0]?.root;
 }
 
-function physicalOrResolved(value: string): string {
+export function physicalOrResolved(value: string): string {
   const resolved = path.resolve(value);
   try { return path.resolve(realpathSync.native(resolved)); } catch { return resolved; }
 }
@@ -245,6 +383,23 @@ function discoveryCandidates(
   homeSpellings: ReadonlySet<string>,
   ancestorBoundary: string,
 ): string[] {
+  const roots = repositoryCliAncestorRoots(cwd, ancestorBoundary);
+  if (kind === 'codex') {
+    return roots
+      .filter((root) => !homeSpellings.has(pathKey(root)))
+      .map((root) => path.join(root, '.codex'));
+  }
+
+  const workspaceAncestors = roots.filter((root) => isInside(workspaceRoot, root));
+  return [
+    ...workspaceAncestors
+      .filter((root) => !homeSpellings.has(pathKey(root)))
+      .map((root) => path.join(root, '.claude')),
+    ...roots.map((root) => path.join(root, '.mcp.json')),
+  ];
+}
+
+export function repositoryCliAncestorRoots(cwd: string, ancestorBoundary = path.parse(cwd).root): string[] {
   const roots: string[] = [];
   let current = cwd;
   for (let depth = 0; depth < MAX_DISCOVERY_DEPTH; depth++) {
@@ -260,19 +415,7 @@ function discoveryCandidates(
     throw new Error('CLI configuration discovery exceeded its bounded depth.');
   }
 
-  if (kind === 'codex') {
-    return roots
-      .filter((root) => !homeSpellings.has(pathKey(root)))
-      .map((root) => path.join(root, '.codex'));
-  }
-
-  const workspaceAncestors = roots.filter((root) => isInside(workspaceRoot, root));
-  return [
-    ...workspaceAncestors
-      .filter((root) => !homeSpellings.has(pathKey(root)))
-      .map((root) => path.join(root, '.claude')),
-    ...roots.map((root) => path.join(root, '.mcp.json')),
-  ];
+  return roots;
 }
 
 /**

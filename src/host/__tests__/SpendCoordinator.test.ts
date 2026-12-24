@@ -1,12 +1,13 @@
 import { compactionUsageSink, summaryCompletionUsage } from '../../compaction/CompactionUsage';
 import { beginVoiceRequest } from '../VoiceRequest';
 import { describe, expect, it, vi } from 'vitest';
-import { rowCostText, SpendAlert, SpendCoordinator, SpendCoordinatorDeps, SpendRoute } from '../SpendCoordinator';
+import { SpendAlert, SpendCoordinator, SpendCoordinatorDeps, SpendRoute } from '../SpendCoordinator';
 import { MemorySpendLedger, SpendEventRejectedError, SpendLedger } from '../../state/SpendStore';
 import { catalogFromNewApiPricing } from '../../models/spend/PriceCatalog';
 import { gatewayCandidates, gatewaySnapshotFromPricing, PriceCandidate, StoredReferencePriceMode } from '../../models/spend/PriceResolver';
 import { parseRepositoryBudget, parseUserTargets, UserTargets } from '../../models/spend/SpendTargets';
-import { noticeKey } from '../../models/spend/SpendAggregate';
+import { noticeKey, type Contribution, type DisplayClass } from '../../models/spend/SpendAggregate';
+import { renderSpendSection } from '../../views/spendDashboard';
 import { StoredSpendEvent } from '../../models/spend/SpendTypes';
 import { unodeSearchCost } from '../../backend/UnodeSearchPricing';
 import { TranscriptionHost, type TranscriptionOperation } from '../../media/TranscriptionHost';
@@ -199,7 +200,7 @@ describe('usage units and receipts', () => {
         // The reminder ledger retains eligible progress already recorded before the final receipt.
         expect(request.eligibleNanoUsd).toBe(mode === 'native aggregate' ? 197_001_000n : BigInt(expected));
       }
-      if (mode === 'stopped') expect(request.rows[0].costText).toBe('Partial usage ~$0.10');
+      if (mode === 'stopped') expect(request.rows[0].costText).toBe('~$0.10');
       if (mode === 'unknown' || mode === 'missing usage' || mode === 'known request floor' || mode === 'mismatch' || (!subscription && native)) {
         expect(h.alerts).toContainEqual(expect.objectContaining({ dimension: 'usd', threshold: 100 }));
       }
@@ -592,21 +593,78 @@ describe('usage units and receipts', () => {
     expect(h.coordinator.viewModel().coverageGaps).toBe(1);
   });
 
+  const rowCopy: Array<[DisplayClass, string, string, string, string]> = [
+    ['billed', 'Billed', '$22.10', 'Billed', 'Price unknown'],
+    ['exact-route', 'Estimate (account or your price)', '~$22.10', 'Estimate (account or your price)', 'Price unknown'],
+    ['selected-reference', 'Estimate (reference you chose)', '~$22.10', 'Estimate (reference you chose)', 'Price unknown'],
+    ['reference', 'Estimate (reference, for comparison)', '~$22.10', 'Estimate (reference, for comparison)', 'Price unknown'],
+    ['published', 'Estimate (gateway’s published price, for comparison)', '~$22.10', 'Estimate (gateway’s published price, for comparison)', 'Price unknown'],
+    ['api-equivalent', 'Subscription (at API rates)', '~$22.10', 'Subscription', 'Price per turn unknown'],
+    ['subscription-unpriced', 'Subscription (at API rates)', '~$22.10', 'Subscription', 'Price per turn unknown'],
+    ['reported-partial', 'Partial usage (stopped early)', '~$22.10', 'Partial usage (stopped early)', 'Price unknown'],
+    ['reconstructed', 'Estimated usage (not reported)', '~$22.10', 'Estimated usage (not reported)', 'Price unknown'],
+    ['unavailable', 'Price source unknown', '~$22.10', 'Tokens only', 'Price unavailable'],
+  ];
+  const estimateNote = 'Amounts marked ~ are estimates. Only rows marked Billed show charges.';
+  const request = { kind: 'request', requestId: 'req1' } as const;
+
+  function renderCounter(contributions: Contribution[], secondCard = false): string {
+    const h = harness();
+    const aggregate = { ...h.coordinator.aggregateForRead(), contributions };
+    const card = h.coordinator['counterView'](aggregate, h.ledger.snapshot().control, request, 'Request', undefined, { scope: 'request', requestId: request.requestId });
+    const html = renderSpendSection({ ...h.coordinator.viewModel(), project: undefined, agents: [], requests: secondCard ? [card, card] : [card] });
+    h.coordinator.dispose();
+    return html;
+  }
+
+  function displayContribution(displayClass: DisplayClass, displayNano?: bigint): Contribution {
+    return { segment: 'display', sequence: 1, recordedAt: new Date(NOW).toISOString(), requestId: request.requestId,
+      agentId: 'pm', usageUnitId: 'display', displayClass, displayTokens: 15, inputTokens: 12, cachedInputTokens: 0,
+      outputTokens: 3, displayNano, reminderTokens: 15, reminderNano: 0n };
+  }
+
+  function cells(html: string): string[][] {
+    return [...html.matchAll(/<div role="row"[^>]*>(.*?)<\/div>/g)]
+      .map(([, row]) => [...row.matchAll(/<span role="cell"[^>]*>([^<]*)<\/span>/g)].map(([, cell]) => cell));
+  }
+
+  it.each(rowCopy)('renders one class and one cost cell for %s', (kind, priced, amount, unpriced, missing) => {
+    const withAmount = renderCounter([displayContribution(kind, 22_100_000_000n)]);
+    const withoutAmount = renderCounter([displayContribution(kind)]);
+    expect(cells(withAmount)).toEqual([[priced, '15 tok', amount]]);
+    expect(cells(withoutAmount)).toEqual([[unpriced, '15 tok', missing]]);
+    expect(withAmount.includes(estimateNote)).toBe(kind !== 'billed');
+    expect(withoutAmount).not.toContain(estimateNote);
+  });
+
+  it('keeps separate classes and distinguishes zero from missing in the reply suggestion subtotal', () => {
+    const unpriced = displayContribution('api-equivalent');
+    const suggestion = { ...displayContribution('reconstructed'), purpose: 'reply-suggestion' as const };
+    expect(cells(renderCounter([unpriced, suggestion]))).toEqual([
+      ['Subscription', '15 tok', 'Price per turn unknown'],
+      ['Estimated usage (not reported)', '15 tok', 'Price unknown'],
+      ['Reply suggestion (included above)', '15 tok', 'Price unknown'],
+    ]);
+    const billedZero = displayContribution('billed', 0n);
+    const hasZero = renderCounter([billedZero, { ...suggestion, displayNano: 0n }], true);
+    expect(cells(hasZero)).toEqual(Array.from({ length: 2 }, () => [
+      ['Billed', '15 tok', '$0.000000'],
+      ['Estimated usage (not reported)', '15 tok', '~$0.000000'],
+      ['Reply suggestion (included above)', '15 tok', '~$0.000000'],
+    ]).flat());
+    expect(hasZero.split(estimateNote)).toHaveLength(2);
+    const priced = renderCounter([{ ...suggestion, displayNano: 22_100_000_000n }]);
+    expect(cells(priced)[1]).toEqual(['Reply suggestion (included above)', '15 tok', '~$22.10']);
+  });
+
   it('words each spend row: partial, subscription, unknown, billed and estimated', async () => {
-    expect(rowCostText('reported-partial', true, 12_000_000n)).toMatch(/^Partial usage ~\$0\.01/);
-    expect(rowCostText('reported-partial', false, 0n)).toBe('Usage recorded, cost unknown');
-    expect(rowCostText('api-equivalent', true, 20_000_000n)).toMatch(/^Subscription \(API-equivalent ~\$0\.02/);
-    expect(rowCostText('unavailable', false, 0n)).toBe('cost unknown');
-    expect(rowCostText('reconstructed', false, 0n)).toBe('cost unknown');
-    expect(rowCostText('billed', true, 10_000_000n)).toMatch(/^\$0\.01/);
-    expect(rowCostText('reference', true, 10_000_000n)).toMatch(/^~\$0\.01/);
     // A stopped turn's partial usage reaches the Spend view under its own wording.
     const h = harness(); h.setCandidates(coefficient());
     h.coordinator.beginUsageUnit({ usageUnitId: 'stopped', requestId: 'req1', agentId: 'pm', modelId: 'm1' });
     h.coordinator.noteModelRequest('stopped');
     h.coordinator.settleUsageUnit('stopped', { inputTokens: 1_000_000, outputTokens: 0, usageBasis: 'reported-partial' });
     await flush(h.coordinator);
-    expect(h.coordinator.viewModel().requests[0].rows).toEqual([expect.objectContaining({ label: 'Partial (stopped before completion)', costText: expect.stringMatching(/^Partial usage ~\$1/) })]);
+    expect(h.coordinator.viewModel().requests[0].rows).toEqual([{ label: 'Partial usage (stopped early)', tokens: 1_000_000, costText: '~$1.00' }]);
   });
 
   it('refuses progress for an attempt that was never observed', async () => {

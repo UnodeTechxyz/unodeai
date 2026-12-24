@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import * as path from 'node:path';
 import { assertCodexEffectiveProcessConfig, codexEffectiveModelProvider, codexInitializeParams } from '../codexEffectiveConfig';
-import { buildCodexAppServerArgs, codexProjectTrustKeys, codexProtocolPermissionSettings } from '../CodexSpawnArgs';
+import { buildCodexAppServerArgs, codexLaunchTrustRoots, codexProjectTrustKeys, codexProtocolPermissionSettings } from '../CodexSpawnArgs';
 
 // The design these tests realise: the assertions an agent start makes on App Server's own `config/read` answer, moved
 // into one pure function that the start and the compatibility check share, unchanged in behaviour (CodexBackend.test.ts
@@ -120,11 +120,16 @@ describe('the effective-config assertions', () => {
     const [key] = codexProjectTrustKeys([projectRoot]);
     const userOnly = { profile, repository: { projectRoot, mode: 'user-only' as const } };
     const native = { profile, repository: { projectRoot, mode: 'native' as const } };
-    const untrusted = { projects: { [key]: { trust_level: 'untrusted' } } };
+    const untrusted = { projects: Object.fromEntries(
+      codexProjectTrustKeys(codexLaunchTrustRoots(userOnly.repository)).map(name => [name, { trust_level: 'untrusted' }]),
+    ) };
     const trusted = { projects: { [key]: { trust_level: 'trusted' } } };
     expect(() => assertCodexEffectiveProcessConfig(effective(profile, untrusted, disabled), userOnly)).not.toThrow();
     expect(() => assertCodexEffectiveProcessConfig(effective(profile, untrusted, enabled), userOnly))
       .toThrow('Codex refused to start: Continue without project automation did not disable the project configuration layer.');
+    expect(() => assertCodexEffectiveProcessConfig(effective(profile, untrusted, [
+      { name: { type: 'project' }, disabledReason: ' ' },
+    ]), userOnly)).toThrow(/did not disable the project configuration layer/);
     expect(() => assertCodexEffectiveProcessConfig(effective(profile, trusted, enabled), native)).not.toThrow();
     expect(() => assertCodexEffectiveProcessConfig(effective(profile, trusted, disabled), native))
       .toThrow('Codex refused to start: Trust and load did not enable the project configuration layer.');
@@ -132,16 +137,15 @@ describe('the effective-config assertions', () => {
     expect(() => assertCodexEffectiveProcessConfig(effective('ask-for-approval', {}, enabled), { profile: 'ask-for-approval' })).not.toThrow();
   });
 
-  it('requires effective trust for the workspace and working directory even without a project layer', () => {
+  it('requires every effective trust key through the volume root even without a project layer', () => {
     const projectRoot = path.resolve('project');
     const cwd = path.join(projectRoot, 'agent');
     const repository = { projectRoot, cwd, mode: 'user-only' } as const;
     const expectation = { profile: 'ask-for-approval', repository } as const;
-    const [rootKey, cwdKey] = codexProjectTrustKeys([projectRoot, cwd]);
-    const projects = {
-      [rootKey]: { trust_level: 'untrusted' },
-      [cwdKey]: { trust_level: 'untrusted' },
-    };
+    const [rootKey, cwdKey, ancestorKey] = codexProjectTrustKeys([projectRoot, cwd, path.dirname(projectRoot)]);
+    const projects = Object.fromEntries(codexProjectTrustKeys(codexLaunchTrustRoots(repository)).map(key => [
+      key, { trust_level: 'untrusted' },
+    ]));
     expect(() => assertCodexEffectiveProcessConfig(effective('ask-for-approval'), expectation))
       .toThrow(/could not confirm the host-owned project trust/);
     expect(() => assertCodexEffectiveProcessConfig(effective('ask-for-approval', {
@@ -149,6 +153,11 @@ describe('the effective-config assertions', () => {
     }), expectation)).toThrow(/could not confirm the host-owned project trust/);
     expect(() => assertCodexEffectiveProcessConfig(effective('ask-for-approval', {
       projects: { ...projects, [cwdKey]: { trust_level: 'trusted' } },
+    }), expectation)).toThrow(/could not confirm the host-owned project trust/);
+    const { [ancestorKey]: omitted, ...withoutAncestor } = projects;
+    expect(omitted).toEqual({ trust_level: 'untrusted' });
+    expect(() => assertCodexEffectiveProcessConfig(effective('ask-for-approval', {
+      projects: withoutAncestor,
     }), expectation)).toThrow(/could not confirm the host-owned project trust/);
     expect(() => assertCodexEffectiveProcessConfig(effective('ask-for-approval', { projects }), expectation)).not.toThrow();
   });

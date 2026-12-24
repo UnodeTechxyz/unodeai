@@ -22,15 +22,19 @@ export const SPEND_DASHBOARD_STYLES = /* css */`
     background: var(--vscode-inputValidation-warningBackground, transparent);
     border: 1px solid var(--vscode-inputValidation-warningBorder, var(--vscode-panel-border)); }
   .spend .spend-note { margin: 6px 0; font-size: 12px; color: var(--vscode-descriptionForeground); }
-  .spend-counters { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px; }
-  .spend-counter { border: 1px solid var(--vscode-panel-border); border-radius: 6px; padding: 10px; }
+  .spend-counters { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr)); gap: 12px; }
+  .spend-counter { min-width: 0; overflow-wrap: anywhere; border: 1px solid var(--vscode-panel-border); border-radius: 6px; padding: 10px min(10px, 4%); }
   .spend-counter.over { border-color: var(--vscode-inputValidation-warningBorder, var(--vscode-panel-border)); }
   .spend-counter h3 { font-size: 13px; margin-bottom: 6px; }
   .spend-counter .progress { font-size: 12px; margin-bottom: 6px; }
   .spend-counter .progress b { color: var(--vscode-foreground); }
-  .spend-counter table { width: 100%; border-collapse: collapse; font-size: 12px; }
-  .spend-counter td { padding: 2px 4px; border-top: 1px solid var(--vscode-panel-border); }
-  .spend-counter td.num { text-align: right; white-space: nowrap; }
+  .spend-usage { font-size: 12px; }
+  .spend-usage-row, .spend-usage-empty { padding: 2px 0; border-top: 1px solid var(--vscode-panel-border); }
+  .spend-usage-row { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px min(6px, 2%); }
+  .spend-usage-row > * { min-width: 0; max-width: 100%; }
+  .spend-usage-row .spend-label { flex: 0 0 100%; }
+  .spend-usage-row .spend-token { white-space: nowrap; overflow-x: auto; }
+  .spend-usage-row .spend-cost { margin-inline-start: auto; text-align: end; }
   .spend-counter .meta { font-size: 11px; color: var(--vscode-descriptionForeground); margin-top: 6px; }
 `;
 
@@ -55,20 +59,24 @@ function targetLine(view: CounterView): string {
     + `${narrowed ? ' (project-suggested target accepted by you)' : ''}</div>`;
 }
 
-function counterCard(view: CounterView): string {
+function counterCard(view: CounterView, index: number): string {
   const over = (view.percent ?? 0) >= 100;
-  const rows = view.rows.length === 0
-    ? '<tr><td>No usage in this counter yet.</td><td></td><td></td></tr>'
-    : view.rows.map((row) => `<tr><td>${esc(row.label)}</td><td class="num">${tokens(row.tokens)} tok</td><td class="num">${esc(row.costText ?? '—')}</td></tr>`).join('');
+  const heading = `spend-counter-title-${index}`;
+  const rows = view.rows.map((row) => '<div role="row" class="spend-usage-row">'
+    + `<span role="cell" class="spend-label">${esc(row.label)}</span>`
+    + `<span role="cell" class="spend-token">${tokens(row.tokens)} tok</span>`
+    + `<span role="cell" class="spend-cost">${esc(row.costText ?? '—')}</span></div>`).join('');
+  const usage = rows ? `<div class="spend-usage" role="table" aria-labelledby="${heading}">${rows}</div>`
+    : '<div class="spend-usage spend-usage-empty">No usage in this counter yet.</div>';
   const meta = [
     `in ${tokens(view.tokens.input)} · cached ${tokens(view.tokens.cached)} · out ${tokens(view.tokens.output)}`,
     view.unattributedUnits > 0 ? `${view.unattributedUnits} turn(s) had provider attempts whose usage was not reported` : '',
     view.lastReset ? `Counter reset ${esc(view.lastReset.resetAt.replace('T', ' ').slice(0, 16))} UTC (it held ${tokens(view.lastReset.previousTokens)} reminder tokens; history kept)` : '',
   ].filter(Boolean).join('<br>');
   return /* html */`<div class="spend-counter${over ? ' over' : ''}">
-    <h3>${esc(view.title)}${over ? ' — over target' : ''}</h3>
+    <h3 id="${heading}">${esc(view.title)}${over ? ' — over target' : ''}</h3>
     ${targetLine(view)}
-    <table>${rows}</table>
+    ${usage}
     <div class="meta">${meta}</div>
   </div>`;
 }
@@ -97,10 +105,11 @@ export function renderSpendSection(view: SpendViewModel | undefined): string {
     ...view.diagnostics.slice(0, 5).map((line) => esc(line)),
   ].filter(Boolean);
   const counters = [
-    ...(view.project ? [counterCard(view.project)] : []),
-    ...view.agents.filter((agent) => agent.target || agent.rows.length > 0).map(counterCard),
-    ...view.requests.slice(0, 3).map(counterCard),
+    ...(view.project ? [view.project] : []),
+    ...view.agents.filter((agent) => agent.target || agent.rows.length > 0),
+    ...view.requests.slice(0, 3),
   ];
+  const hasEstimate = counters.some(counter => counter.rows.some(row => row.costText?.startsWith('~')));
   return /* html */`
   <section class="spend" id="spend">
     <h2>Spend</h2>
@@ -116,7 +125,8 @@ export function renderSpendSection(view: SpendViewModel | undefined): string {
     ${warnings.map((line) => `<div class="spend-warn">${line}</div>`).join('')}
     <div class="spend-note">${catalogs ? `${catalogs}. ` : ''}${esc(mode)}</div>
     ${estimatedCache ? `<div class="spend-note">${LONG_CONTEXT_CACHE_NOTE}</div>` : ''}
-    <div class="spend-counters">${counters.join('') || '<div class="spend-note">No usage recorded yet.</div>'}</div>
+    ${hasEstimate ? '<div class="spend-note">Amounts marked ~ are estimates. Only rows marked Billed show charges.</div>' : ''}
+    <div class="spend-counters">${counters.map(counterCard).join('') || '<div class="spend-note">No usage recorded yet.</div>'}</div>
   </section>`;
 }
 

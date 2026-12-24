@@ -1,19 +1,26 @@
 import { createHash } from 'node:crypto';
-import { mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { lstatSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   inspectRepositoryCliConfig,
+  inspectRepositoryCliLaunch,
+  repositoryCliUnreadableRefusal,
   repositoryCliTrustMatches,
   repositoryCliTrustRecord,
   workspaceRootForCliCwd,
 } from '../RepositoryCliConfig';
 import { resolveEffectiveRoots } from '../../backend/folderAccess';
 
+vi.mock('node:fs', async (original) => {
+  const fs = await original<typeof import('node:fs')>();
+  return { ...fs, lstatSync: vi.fn(fs.lstatSync), readFileSync: vi.fn(fs.readFileSync), readdirSync: vi.fn(fs.readdirSync) };
+});
+
 const roots: string[] = [];
 function fixture(): string {
-  const root = mkdtempSync(path.join(tmpdir(), 'unode-repo-cli-'));
+  const root = realpathSync.native(mkdtempSync(path.join(tmpdir(), 'unode-repo-cli-')));
   roots.push(root);
   return root;
 }
@@ -26,10 +33,244 @@ function inspect(kind: 'claude' | 'codex', workspaceRoot: string, cwd: string, a
 }
 
 afterEach(() => {
+  vi.clearAllMocks();
   while (roots.length > 0) rmSync(roots.pop()!, { recursive: true, force: true });
 });
 
 describe('repository CLI configuration boundary', () => {
+  it.each([false, true])('skips reserved paths with or without an ancestor configuration (%s)', (withConfig) => {
+    const boundary = fixture();
+    const workspace = path.join(boundary, 'workspace');
+    const ancestorCodex = path.join(boundary, '.codex');
+    const workspaceCodex = path.join(workspace, '.codex');
+    mkdirSync(ancestorCodex);
+    mkdirSync(workspaceCodex, { recursive: true });
+    const workspaceConfig = path.join(workspaceCodex, 'config.toml');
+    const ancestorConfig = path.join(ancestorCodex, 'config.toml');
+    writeFileSync(workspaceConfig, 'model = "workspace"');
+    if (withConfig) writeFileSync(ancestorConfig, 'model = "ancestor"');
+    const before = inspect('codex', workspace, workspace, boundary);
+    expect(before.configPaths).toEqual(withConfig ? ['../.codex', '.codex'] : ['.codex']);
+    const approval = repositoryCliTrustRecord(before, 'native');
+
+    const sessions = path.join(ancestorCodex, 'sessions');
+    mkdirSync(sessions);
+    writeFileSync(path.join(sessions, 'large.jsonl'), Buffer.alloc(5 * 1024 * 1024 + 1));
+    for (let index = 0; index < 513; index++) writeFileSync(path.join(sessions, String(index)), '');
+    const held = path.join(ancestorCodex, '.sqlite-maintenance.lock');
+    writeFileSync(held, 'nonempty');
+    writeFileSync(path.join(workspaceCodex, '.sqlite-maintenance.lock'), '');
+    writeFileSync(path.join(ancestorCodex, 'auth.json'), 'synthetic');
+    writeFileSync(path.join(ancestorCodex, 'state_5.sqlite-wal'), 'synthetic');
+
+    const realRead = vi.mocked(readFileSync).getMockImplementation()!;
+    vi.mocked(readFileSync).mockImplementation(((file: string) => {
+      if (file === held) throw Object.assign(new Error('fixture lock'), { code: 'EBUSY' });
+      return realRead(file);
+    }) as typeof readFileSync);
+    try {
+      vi.clearAllMocks();
+      const after = inspect('codex', workspace, workspace, boundary);
+      expect(after).toEqual(before);
+      expect(repositoryCliTrustMatches(approval, after)).toBe(true);
+      expect(vi.mocked(readFileSync).mock.calls.map(([file]) => file)).toEqual(
+        withConfig ? [workspaceConfig, ancestorConfig] : [workspaceConfig],
+      );
+      expect(vi.mocked(lstatSync).mock.calls.map(([file]) => file)).not.toEqual(expect.arrayContaining([held]));
+      expect(readdirSync).not.toHaveBeenCalledWith(sessions);
+      expect(lstatSync).not.toHaveBeenCalledWith(path.join(ancestorCodex, 'auth.json'));
+    } finally {
+      vi.mocked(readFileSync).mockImplementation(realRead);
+    }
+
+    const helpers = path.join(workspaceCodex, 'helpers');
+    mkdirSync(helpers);
+    writeFileSync(path.join(helpers, 'auth.json'), 'helper dependency');
+    const withHelper = inspect('codex', workspace, workspace, boundary);
+    writeFileSync(path.join(helpers, 'auth.json'), 'changed helper dependency');
+    const edited = inspect('codex', workspace, workspace, boundary);
+    expect(edited.digest).not.toBe(withHelper.digest);
+    expect(edited.legacyDigest).not.toBe(withHelper.legacyDigest);
+  });
+
+  it('skips the runtime entries observed in a synthetic Codex home', () => {
+    const boundary = fixture();
+    const workspace = path.join(boundary, 'workspace');
+    const ancestorCodex = path.join(boundary, '.codex');
+    const workspaceCodex = path.join(workspace, '.codex');
+    const skills = path.join(workspaceCodex, 'skills');
+    mkdirSync(ancestorCodex);
+    mkdirSync(skills, { recursive: true });
+    const config = path.join(workspaceCodex, 'config.toml');
+    const skill = path.join(skills, 'SKILL.md');
+    writeFileSync(config, 'model = "workspace"');
+    writeFileSync(skill, 'Project skill');
+    const options = { homeDirectory: path.dirname(boundary), ancestorBoundary: boundary };
+    const before = inspectRepositoryCliLaunch('codex', workspace, workspace, options);
+    expect(before).toMatchObject({ kind: 'complete', inspection: { configPaths: ['.codex'] } });
+
+    const runtimePaths = ['thread-writer-locks', '.sandbox'].map(name => {
+      const directory = path.join(ancestorCodex, name);
+      mkdirSync(directory);
+      writeFileSync(path.join(directory, 'runtime.lock'), 'synthetic runtime data');
+      return directory;
+    });
+    const marker = path.join(ancestorCodex, '.sandbox_migration');
+    writeFileSync(marker, 'synthetic marker');
+    runtimePaths.push(marker);
+    const databases = [
+      'agent_message_board_1', 'goals_1', 'images_1', 'logs_2', 'memories_1', 'queue_1', 'state_5',
+      'thread_history_1', 'turn_metadata_1', 'future_database_17',
+    ].flatMap(name => ['', '-wal', '-shm', '-journal'].map(suffix => path.join(ancestorCodex, `${name}.sqlite${suffix}`)));
+    for (const file of databases) writeFileSync(file, 'synthetic database');
+
+    vi.clearAllMocks();
+    expect(inspectRepositoryCliLaunch('codex', workspace, workspace, options)).toEqual(before);
+    for (const entry of runtimePaths) {
+      expect(lstatSync).not.toHaveBeenCalledWith(entry);
+      expect(readdirSync).not.toHaveBeenCalledWith(entry);
+    }
+    expect(vi.mocked(readFileSync).mock.calls.map(([file]) => file)).toEqual([config, skill]);
+  });
+
+  it('ignores a runtime database larger than the project byte limit', () => {
+    const boundary = fixture();
+    const workspace = path.join(boundary, 'workspace');
+    const ancestorCodex = path.join(boundary, '.codex');
+    mkdirSync(ancestorCodex);
+    mkdirSync(workspace);
+    const before = inspect('codex', workspace, workspace, boundary);
+    const history = path.join(ancestorCodex, 'thread_history_1.sqlite');
+    writeFileSync(history, Buffer.alloc(5 * 1024 * 1024 + 1));
+    expect(inspect('codex', workspace, workspace, boundary)).toEqual(before);
+    expect(readFileSync).not.toHaveBeenCalledWith(history);
+    expect(lstatSync).not.toHaveBeenCalledWith(history);
+  });
+
+  it('retains database-shaped directories and nested helper files in the approval digest', () => {
+    const workspace = fixture();
+    const helpers = path.join(workspace, '.codex', 'directory.sqlite');
+    mkdirSync(helpers, { recursive: true });
+    const helper = path.join(helpers, 'helper.sqlite');
+    writeFileSync(helper, 'first version');
+    const before = inspect('codex', workspace, workspace);
+    writeFileSync(helper, 'second version');
+    expect(inspect('codex', workspace, workspace).digest).not.toBe(before.digest);
+  });
+
+  it.each(['tmp', '.tmp'])('binds helper bytes and rejects native approval when a helper in %s is locked', (directory) => {
+    const workspace = fixture();
+    const helpers = path.join(workspace, '.codex', directory);
+    mkdirSync(helpers, { recursive: true });
+    const helper = path.join(helpers, 'helper');
+    writeFileSync(helper, 'first version');
+    const before = inspect('codex', workspace, workspace);
+    writeFileSync(helper, 'second version');
+    const edited = inspect('codex', workspace, workspace);
+    expect(edited.digest).not.toBe(before.digest);
+    expect(edited.legacyDigest).not.toBe(before.legacyDigest);
+    expect(repositoryCliTrustMatches(repositoryCliTrustRecord(before, 'native'), edited)).toBe(false);
+
+    const realRead = vi.mocked(readFileSync).getMockImplementation()!;
+    vi.mocked(readFileSync).mockImplementation(((file: string) => {
+      if (file === helper) throw Object.assign(new Error('fixture lock'), { code: 'EBUSY' });
+      return realRead(file);
+    }) as typeof readFileSync);
+    try {
+      expect(inspectRepositoryCliLaunch('codex', workspace, workspace, {
+        homeDirectory: path.dirname(workspace), ancestorBoundary: workspace,
+      })).toMatchObject({ kind: 'unreadable', path: `.codex/${directory}/helper`, requiredForCodex: false });
+    } finally {
+      vi.mocked(readFileSync).mockImplementation(realRead);
+    }
+  });
+
+  it.each([
+    ['codex', '.codex/config.toml', true],
+    ['codex', '.codex/hooks.json', false],
+    ['claude', '.claude/settings.json', false],
+    ['claude', '.mcp.json', false],
+  ] as const)('reports a directory at a %s file location %s', (kind, relative, requiredForCodex) => {
+    const workspace = fixture();
+    const file = path.join(workspace, relative);
+    mkdirSync(file, { recursive: true });
+    const result = inspectRepositoryCliLaunch(kind, workspace, workspace, {
+      homeDirectory: path.dirname(workspace), ancestorBoundary: workspace,
+    });
+    expect(result).toMatchObject({ kind: 'unreadable', path: relative, requiredForCodex });
+    expect(readdirSync).not.toHaveBeenCalledWith(file);
+    if (result.kind === 'unreadable') {
+      expect(repositoryCliUnreadableRefusal(result)).toBe(requiredForCodex
+        ? `Couldn't read ${relative}. Make the file readable and start the agent again.` : undefined);
+    }
+  });
+
+  it.each(['codex', 'claude'] as const)('does not inspect the host %s home even when the user opens the home folder', (kind) => {
+    const boundary = fixture();
+    const home = path.join(boundary, 'home');
+    const folder = path.join(home, kind === 'codex' ? '.codex' : '.claude');
+    mkdirSync(folder, { recursive: true });
+    writeFileSync(path.join(folder, 'config.toml'), 'must not open');
+    const result = inspectRepositoryCliConfig(kind, home, home, {
+      homeDirectory: home, effectiveHome: folder, ancestorBoundary: boundary,
+    });
+    expect(result).toMatchObject({ present: false, configPaths: [] });
+    expect(lstatSync).not.toHaveBeenCalledWith(folder);
+    expect(readdirSync).not.toHaveBeenCalledWith(folder);
+    expect(readFileSync).not.toHaveBeenCalled();
+  });
+
+  it('keeps the named ancestor MCP file even when the CLI home lookup falls back to its spelling', () => {
+    const boundary = fixture();
+    const workspace = path.join(boundary, 'repo');
+    const external = path.join(boundary, '.codex');
+    mkdirSync(workspace);
+    mkdirSync(external);
+    writeFileSync(path.join(external, 'config.toml'), 'must not open');
+    writeFileSync(path.join(boundary, '.mcp.json'), '{}');
+    const native = realpathSync.native;
+    const lookup = vi.spyOn(realpathSync, 'native').mockImplementation(((file: string) => {
+      if (file === external || file === boundary && lookup.mock.calls.filter(([name]) => name === boundary).length > 1) {
+        throw Object.assign(new Error('fixture denied'), { code: 'EACCES' });
+      }
+      return native(file);
+    }) as typeof native);
+    try {
+      const options = { homeDirectory: path.dirname(boundary), ancestorBoundary: boundary };
+      expect(inspectRepositoryCliConfig('codex', workspace, workspace, { ...options, effectiveHome: external }).configPaths).toEqual([]);
+      lookup.mockClear();
+      expect(inspectRepositoryCliConfig('claude', workspace, workspace, { ...options, effectiveHome: boundary }).configPaths).toEqual(['../.mcp.json']);
+      expect(readdirSync).not.toHaveBeenCalledWith(external);
+    } finally {
+      lookup.mockRestore();
+    }
+  });
+
+  it('retains the first unreadable path and checks a later dual-role candidate without opening its content', () => {
+    const workspace = fixture();
+    const cwd = path.join(workspace, 'subfolder');
+    const effectiveHome = path.join(workspace, '.codex');
+    const failed = path.join(cwd, '.codex', 'config.toml');
+    mkdirSync(path.dirname(failed), { recursive: true });
+    mkdirSync(effectiveHome);
+    writeFileSync(failed, 'project source');
+    const userConfig = path.join(effectiveHome, 'config.toml');
+    writeFileSync(userConfig, 'user source');
+    const realRead = vi.mocked(readFileSync).getMockImplementation()!;
+    vi.mocked(readFileSync).mockImplementation(((file: string) => {
+      if (file === failed) throw Object.assign(new Error('fixture lock'), { code: 'EBUSY' });
+      return realRead(file);
+    }) as typeof readFileSync);
+    try {
+      const options = { homeDirectory: path.dirname(workspace), ancestorBoundary: workspace, effectiveHome };
+      expect(inspectRepositoryCliLaunch('codex', workspace, cwd, options)).toMatchObject({
+        kind: 'unreadable', path: 'subfolder/.codex/config.toml', dualRoleHome: true,
+      });
+      expect(vi.mocked(readFileSync).mock.calls.map(([file]) => file)).toEqual([failed]);
+    } finally {
+      vi.mocked(readFileSync).mockImplementation(realRead);
+    }
+  });
   it('uses exact presence checks and produces no configuration digest work for an ordinary repository', () => {
     const root = fixture();
     const nested = path.join(root, 'packages', 'app');

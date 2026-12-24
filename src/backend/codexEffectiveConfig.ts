@@ -6,12 +6,14 @@
  *--------------------------------------------------------------------------------------------*/
 
 import {
-  codexProjectTrustKeys, codexProjectTrustRoots, codexProtocolPermissionSettings, isSafeCodexMcpOverrideName,
+  codexProjectTrustKeys, codexLaunchTrustRoots, codexProtocolPermissionSettings, isSafeCodexMcpOverrideName,
   type CodexRepositoryLaunchMode,
 } from './CodexSpawnArgs';
 import type { ResolvedCodexPermissionProfile } from './CodexPermissionProfile';
 
 type JsonObject = Record<string, unknown>;
+
+export class CodexProjectTrustUnverified extends Error {}
 
 /** The `initialize` params: UnodeAi's client identity and the capabilities it uses. */
 export function codexInitializeParams(clientVersion: string | undefined): JsonObject {
@@ -125,20 +127,20 @@ export function assertCodexEffectiveProcessConfig(response: unknown, expectation
     throw new Error('Codex refused to start: MCP tool approval did not match the host-owned permission profile.');
   }
   if (expectation.repository) {
-    const { projectRoot, cwd, mode } = expectation.repository;
+    const { mode } = expectation.repository;
     const projects = asObject(config.projects);
-    const keys = codexProjectTrustKeys(codexProjectTrustRoots(projectRoot, cwd));
+    const keys = codexProjectTrustKeys(codexLaunchTrustRoots(expectation.repository));
     const level = mode === 'native' ? 'trusted' : 'untrusted';
     // A folder can have no project config layer. The merged trust map still has to confirm every launch key.
     if (!Array.isArray(answer.layers) || keys.some(key => asObject(projects[key]).trust_level !== level)) {
-      throw new Error('Codex refused to start: it could not confirm the host-owned project trust setting.');
+      throw new CodexProjectTrustUnverified('Codex refused to start: it could not confirm the host-owned project trust setting.');
     }
     const projectLayers = answer.layers.map(asObject).filter(layer => asObject(layer.name).type === 'project');
     if (mode === 'native' && projectLayers.some(layer => typeof layer.disabledReason === 'string')) {
       throw new Error('Codex refused to start: Trust and load did not enable the project configuration layer.');
     }
-    if (mode === 'user-only' && projectLayers.some(layer => typeof layer.disabledReason !== 'string')) {
-      throw new Error('Codex refused to start: Continue without project automation did not disable the project configuration layer.');
+    if (mode === 'user-only' && projectLayers.some(layer => stringValue(layer.disabledReason).trim() === '')) {
+      throw new CodexProjectTrustUnverified('Codex refused to start: Continue without project automation did not disable the project configuration layer.');
     }
   }
   return nativeMcpServersToDisable;

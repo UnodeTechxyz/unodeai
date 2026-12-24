@@ -3204,7 +3204,7 @@ describe('CodexBackend App Server', () => {
     // Where case matters, another case is another folder.
     expect(codexProjectTrustRoots('/Repo', '/repo/..agent', path.posix)).toEqual(['/Repo']);
 
-    // The argv on this platform, in both modes: the working folder is trusted as the mode says, and nothing outside.
+    // Both modes cover the working folder. Only untrusted keys extend above the workspace.
     const root = path.resolve(process.cwd(), 'CaseRepo');
     const child = path.join(root, '..agent', 'app');
     const cwd = process.platform === 'win32' ? child.toLowerCase() : child;
@@ -3212,9 +3212,18 @@ describe('CodexBackend App Server', () => {
       const override = buildCodexAppServerArgs({ projectRoot: root, mode, cwd }).find((argument) => argument.startsWith('projects='))!;
       const entries = [...override.matchAll(/"((?:[^"\\]|\\.)*)" = \{ trust_level = "(\w+)" \}/g)]
         .map((match) => ({ folder: JSON.parse(`"${match[1]}"`) as string, level: match[2] }));
-      expect(entries.length, mode).toBe(3);
       expect(entries.every((entry) => entry.level === level), mode).toBe(true);
-      expect(entries.every((entry) => isPathInsideOrEqual(root, entry.folder)), mode).toBe(true);
+      if (mode === 'native') {
+        expect(entries).toHaveLength(3);
+        expect(entries.every((entry) => isPathInsideOrEqual(root, entry.folder))).toBe(true);
+      } else {
+        const expected = [];
+        for (let current = cwd; ; current = path.dirname(current)) {
+          expected.push(current);
+          if (current === path.dirname(current)) break;
+        }
+        expect(entries.map(entry => entry.folder)).toEqual(expected);
+      }
       expect(entries.some((entry) => isPathInsideOrEqual(entry.folder, child) && isPathInsideOrEqual(child, entry.folder)), mode).toBe(true);
     }
   });
@@ -3232,7 +3241,7 @@ describe('CodexBackend App Server', () => {
     // Never above the workspace root, and never for an unrelated folder.
     expect(buildCodexAppServerArgs({ projectRoot: root, mode: 'native', cwd }).join(' '))
       .not.toContain(key(path.dirname(root)));
-    expect(buildCodexAppServerArgs({ projectRoot: root, mode: 'user-only', cwd: path.resolve(root, '..', 'elsewhere') })
+    expect(buildCodexAppServerArgs({ projectRoot: root, mode: 'native', cwd: path.resolve(root, '..', 'elsewhere') })
       .join(' ')).not.toContain('elsewhere');
 
     // The production backend passes its working directory into the override.
@@ -4817,6 +4826,55 @@ describe('CodexBackend and the host\'s program launcher (v0.9.97)', () => {
     expect(spawn.mock.calls[0][1]).toEqual([launcher, ...launchPlan.mock.calls[0][0]]);
     expect(spawn.mock.calls[0][2]).toMatchObject({ shell: false, env });
     await backend.stop();
+  });
+
+  it.each([false, true])('starts with only restricted argv after the last repository check (resolver %s)', async (useResolver) => {
+    const fake = fakeAppServer();
+    const launcher = path.join(process.cwd(), 'fixture', 'codex.js');
+    const configHome = path.resolve(process.cwd(), 'fixture-home');
+    const launchPlan = Object.assign(vi.fn(async (args: readonly string[], actualEnv: NodeJS.ProcessEnv) => {
+      expect(actualEnv.CODEX_HOME).toBe('fixture-home');
+      return { executable: launcher, args: [...args], shell: false as const };
+    }), { version: '0.180.0' });
+    let restricted = false;
+    let checks = 0;
+    const backend = new CodexBackend(config(), undefined, {
+      launchProgram: async start => {
+        await start.beforeStart(launcher);
+        await start.preflight(launcher, useResolver ? launchPlan : undefined);
+        return {
+          child: await start.spawn(launcher, useResolver ? { codexLaunch: launchPlan } : undefined),
+          executable: launcher, identityKey: 'fixture', release: () => undefined,
+        };
+      },
+      onBeforeRepositoryConfig: async context => {
+        expect(context.effectiveHome).toBe(configHome);
+        return {
+          projectRoot: context.cwd,
+          get mode() { return restricted ? 'user-only' : 'native'; },
+          get unreadablePath() { return restricted ? '.codex/config.toml' : undefined; },
+          assertCurrent: () => { if (++checks === (useResolver ? 2 : 1)) restricted = true; },
+        };
+      },
+      spawn: fake.spawn, access: () => access(), killProcessTree: async () => undefined,
+    });
+    const events: BackendEvent[] = [];
+    backend.onEvent(event => events.push(event));
+    try {
+      await backend.start({ CODEX_HOME: 'fixture-home' }, { pin: 'take' });
+      expect(launchPlan).toHaveBeenCalledTimes(useResolver ? 2 : 0);
+      if (useResolver) expect(launchPlan.mock.calls[0][0].join(' ')).toContain('trust_level = "trusted"');
+      expect(fake.calls).toHaveLength(1);
+      const args = fake.calls[0].args.join(' ');
+      expect(args).toContain('trust_level = "untrusted"');
+      expect(args).not.toContain('trust_level = "trusted"');
+      expect(events.filter(event => event.kind === 'runtime_notice')).toEqual([{
+        kind: 'runtime_notice', text: 'Couldn’t read .codex/config.toml. This start uses your own settings with project automation off.',
+      }]);
+      expect(events).toContainEqual(expect.objectContaining({ kind: 'ready' }));
+    } finally {
+      await backend.stop();
+    }
   });
 
   it('spawns App Server with the final environment filter, after every layer was merged', async () => {

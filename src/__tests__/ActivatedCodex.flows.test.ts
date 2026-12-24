@@ -6,6 +6,7 @@ import * as os from 'os';
 import * as path from 'path';
 import { once } from 'node:events';
 import type { ChildProcess } from 'node:child_process';
+import { samePath } from '../backend/folderAccess';
 
 /**
  * v0.9.102 (the Owner, 2026-11-12): Codex sandbox crossings through the extension's real entry. `activate()` runs with
@@ -50,6 +51,18 @@ const host = vi.hoisted(() => {
   return { overrides, commands, views, panels, warnings, infos, stub, codexExe, control, fakeScript, binFolder };
 });
 
+const blockedProjectRead = vi.hoisted(() => ({ path: '', attempts: 0 }));
+vi.mock('node:fs', async original => {
+  const actual = await original<typeof import('node:fs')>();
+  const readFileSync = ((file: Parameters<typeof actual.readFileSync>[0], options?: any) => {
+    if (file === blockedProjectRead.path) {
+      blockedProjectRead.attempts++;
+      throw Object.assign(new Error('Synthetic read lock'), { code: 'EBUSY' });
+    }
+    return actual.readFileSync(file, options);
+  }) as typeof actual.readFileSync;
+  return { ...actual, readFileSync };
+});
 
 
 vi.mock('../backend/processTree', async (original) => {
@@ -175,6 +188,7 @@ const logFile = path.join(host.binFolder, 'log.jsonl');
 function setScenario(scenario: { escapes: string[]; sandboxAttemptBetween: boolean; reply: string;
   sandboxAttemptCommand?: string; sandboxAttemptOutput?: string; networkContext?: boolean; escapeBeforeTurnReply?: boolean;
   finishOnEarlySteer?: boolean; startupStderr?: string; unknownConfigField?: boolean; effectiveConfig?: Record<string, unknown>;
+  effectiveLayers?: Array<{ name: { type: 'project' }; disabledReason?: string }>;
   computerUse?: { app: string; persist: string[] }; readFile?: { path: string };
   commandReview?: { inner: string; result: string };
   taskDocument?: { marker: string; assignment: string; comparison: string; older: boolean; files: string[]; dispatch: Record<string, unknown> } }) {
@@ -290,6 +304,7 @@ function codexSolo(id: string, name: string, profile?: 'ask-for-approval'): Agen
 let screen: ReturnType<typeof chatScreen>;
 let chatProvider: any;
 const runningAppServers = new Set<ChildProcess>();
+let workspaceAppServerStarts = 0;
 const history = (agentId: string): Array<{ role: string; text: string }> => chatProvider.loadHistory(agentId) as Array<{ role: string; text: string }>;
 const historyText = (agentId: string): string => history(agentId).map((message) => message.text).join('\n');
 
@@ -300,8 +315,10 @@ beforeAll(async () => {
   }]);
   configureActivatedCli({
     executable: host.codexExe, args: () => [host.fakeScript, host.control],
-    started: (args, child) => {
+    started: (args, child, cwd) => {
       if (args[0] !== 'app-server') return;
+      // The background runtime check starts from extension storage.
+      if (typeof cwd === 'string' && samePath(cwd, workspace)) workspaceAppServerStarts++;
       runningAppServers.add(child);
       child.once('close', () => runningAppServers.delete(child));
     },
@@ -357,6 +374,11 @@ beforeAll(async () => {
     codexSolo('startup-liveness', 'Startup liveness'),
     codexSolo('startup-warning', 'Startup warning'),
     codexSolo('startup-unverified', 'Startup unverified'),
+    codexSolo('startup-runtime-lock', 'Startup runtime lock'),
+    codexSolo('startup-unreadable', 'Startup unreadable configuration'),
+    codexSolo('startup-required-config', 'Startup required configuration'),
+    codexSolo('startup-active-project', 'Startup active project'),
+    codexSolo('startup-unverified-keys', 'Startup unverified trust keys'),
     // An agent with a Folder Access ceiling: Read + Write to the workspace only.
     { ...codexSolo('fenced', 'Fenced'), folderAccess: [{ path: workspace, permission: 'readwrite' as const }] },
   ]);
@@ -441,6 +463,86 @@ describe('Codex App Server startup through activate()', () => {
     } finally {
       setScenario({ escapes: [], sandboxAttemptBetween: false, reply: '' });
       await host.commands.get('unode.stopAllAgents')!();
+    }
+  });
+
+  // These starts share the once-per-window background check with the startup failure recovery test.
+  it.each([
+    { id: 'startup-runtime-lock', name: '.sqlite-maintenance.lock', succeeds: true, reserved: true },
+    { id: 'startup-unreadable', name: 'helper', succeeds: true, reserved: false },
+    { id: 'startup-active-project', name: 'helper', succeeds: false, reserved: false, active: true },
+    { id: 'startup-unverified-keys', name: 'helper', succeeds: false, reserved: false, missingKeys: true },
+  ])('checks a locked ancestor input through the real start callback ($id)', async ({ id, name, succeeds, reserved, active, missingKeys }) => {
+    const directory = path.join(base, '.codex');
+    const file = path.join(directory, name);
+    fs.mkdirSync(directory);
+    fs.writeFileSync(file, 'Nonempty synthetic input');
+    blockedProjectRead.path = file;
+    blockedProjectRead.attempts = 0;
+    const reply = 'The synthetic start completed.';
+    const pathLabel = `../.codex/${name}`;
+    const failure = `Couldn’t read ${pathLabel}. UnodeAi couldn’t verify that project automation was off.`;
+    const notice = `Couldn’t read ${pathLabel}. This start uses your own settings with project automation off.`;
+    const beforeLog = fakeLog().length;
+    const beforeWarnings = host.warnings.length;
+    const state = new RootScopedWorkspaceState(context.workspaceState as never, workspace);
+    const trustKey = 'unode.repositoryCliTrust.v1';
+    const beforeGrants = state.get(trustKey);
+    setScenario({
+      escapes: [], sandboxAttemptBetween: false, reply,
+      effectiveConfig: missingKeys ? { projects: {} } : undefined,
+      effectiveLayers: reserved ? [] : [{
+        name: { type: 'project' }, ...(active ? {} : { disabledReason: 'Untrusted' }),
+      }],
+    });
+    try {
+      await screen.select(id);
+      await screen.send('Start the synthetic task.');
+      await until(() => historyText(id).includes(reply) || historyText(id).includes(failure));
+      const events = fakeLog().slice(beforeLog);
+      const launch = events.find(entry => entry.argv?.[0] === 'app-server')!;
+      const trust = launch.argv!.find(arg => arg.startsWith('projects='))!;
+      if (reserved) expect(trust).toContain('trust_level = "trusted"');
+      else {
+        const ancestorKey = process.platform === 'win32' ? base.toLowerCase() : base;
+        expect(trust).toContain(`${JSON.stringify(ancestorKey)} = { trust_level = "untrusted" }`);
+        expect(trust).not.toContain('trust_level = "trusted"');
+      }
+      expect(events.some(entry => entry.message?.method === 'config/read')).toBe(true);
+      expect(events.some(entry => entry.message?.method === 'thread/start')).toBe(succeeds);
+      expect(events.some(entry => entry.message?.method === 'turn/start')).toBe(succeeds);
+      expect(historyText(id).includes(reply)).toBe(succeeds);
+      expect(historyText(id).includes(failure)).toBe(!succeeds);
+      const notices = chatProvider.transcriptItems(id).filter((item: { text?: string }) => item.text === notice);
+      expect(notices).toHaveLength(succeeds && !reserved ? 1 : 0);
+      expect(blockedProjectRead.attempts).toBe(reserved ? 0 : 1);
+      expect(host.warnings.slice(beforeWarnings).filter(text => text.includes('executable configuration'))).toEqual([]);
+      expect(state.get(trustKey)).toEqual(beforeGrants);
+    } finally {
+      blockedProjectRead.path = '';
+      await host.commands.get('unode.stopAllAgents')!();
+      fs.unlinkSync(file);
+      fs.rmdirSync(directory);
+      setScenario({ escapes: [], sandboxAttemptBetween: false, reply: '' });
+    }
+  });
+
+  it('names a required project config directory and refuses before launching Codex', async () => {
+    const id = 'startup-required-config';
+    const directory = path.join(workspace, '.codex');
+    fs.mkdirSync(path.join(directory, 'config.toml'), { recursive: true });
+    const beforeStarts = workspaceAppServerStarts;
+    const beforeWarnings = host.warnings.length;
+    try {
+      await screen.select(id);
+      await screen.send('Start the synthetic task.');
+      await until(() => historyText(id).includes("Couldn't read .codex/config.toml. Make the file readable and start the agent again."));
+      expect(workspaceAppServerStarts).toBe(beforeStarts);
+      expect(host.warnings.slice(beforeWarnings).filter(text => text.includes('executable configuration'))).toEqual([]);
+      expect(historyText(id)).not.toContain('This start uses your own settings');
+    } finally {
+      fs.rmdirSync(path.join(directory, 'config.toml'));
+      fs.rmdirSync(directory);
     }
   });
 

@@ -14,6 +14,7 @@ import * as path from 'node:path';
 import { samePath } from '../backend/folderAccess';
 import { killProcessTree } from '../backend/processTree';
 import { WINDOWS_POWERSHELL_MODULE_PATH_PREAMBLE } from './windowsPowerShellModulePath';
+import { SYSTEM_ROOT_PATTERN, systemRootOf, windowsPowerShellPath } from './windowsPowerShellPath';
 import {
   resolveHostExecutable,
   type HostExecutableResolutionOptions,
@@ -21,8 +22,7 @@ import {
 
 export const WINDOWS_POWERSHELL_ARGS = Object.freeze(['-NoLogo', '-NoProfile', '-NonInteractive', '-InputFormat', 'None', '-Command', '-'] as const);
 
-/** A drive-letter Windows folder directly below the drive root, as `SystemRoot` always is (`C:\Windows`). */
-export const SYSTEM_ROOT_PATTERN = /^[A-Za-z]:\\[^\\/:*?"<>|]+$/;
+export { SYSTEM_ROOT_PATTERN, windowsPowerShellPath } from './windowsPowerShellPath';
 
 /** How much of stderr is kept. It is a diagnostic only and never decides anything. */
 export const WINDOWS_POWERSHELL_STDERR_LIMIT = 2 * 1024;
@@ -57,11 +57,6 @@ export function windowsPowerShellCommand(first: WindowsPowerShellBinding, ...res
   const launches = [first, ...rest];
   const commands = launches.map(({ executable }) => `& "${executable.replace(/"/g, '""')}" ${WINDOWS_POWERSHELL_ARGS.join(' ')}`);
   return commands.join('; ') + ' # stdin-sha256=' + launches.map(launch => launch.stdinSha256).join(',');
-}
-
-/** `%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe`. */
-export function windowsPowerShellPath(systemRoot: string): string {
-  return path.win32.join(systemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
 }
 
 /** The system modules folder, the only `PSModulePath` the script sees. */
@@ -167,18 +162,6 @@ type RunMode = { kind: 'probe'; timeoutMs: number } | { kind: 'document'; signal
 
 const BASE64 = /^[A-Za-z0-9+/]*={0,2}$/;
 const INPUT_VARIABLE = /^[A-Z][A-Z0-9_]{0,63}$/;
-
-/**
- * `SystemRoot` from the environment. On Windows the name is matched without case, as Windows does; two spellings
- * with different values are refused rather than guessed between.
- */
-function systemRootOf(env: NodeJS.ProcessEnv): string | undefined {
-  const values = new Set(Object.keys(env)
-    .filter((name) => name.toLowerCase() === 'systemroot')
-    .map((name) => env[name])
-    .filter((value): value is string => typeof value === 'string'));
-  return values.size === 1 ? [...values][0] : undefined;
-}
 
 /** A request the caller built wrongly is refused before anything runs. */
 function requestProblem(request: CommonRequest, mode: RunMode): string | undefined {

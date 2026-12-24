@@ -4,6 +4,8 @@ import { bootWebviewScript, type WebviewElement } from './support/webviewBoot';
 vi.mock('vscode', () => ({ env: { clipboard: { writeText: vi.fn() } } }));
 import * as vscode from 'vscode';
 import { ChatViewProvider } from '../ChatViewProvider';
+import { projectRequestSummary } from '../../observability/RequestCloseout';
+import { RequestCloseoutAccumulator } from '../../session/RequestCloseoutAccumulator';
 
 const ts = '2026-11-12T10:00:00.000Z';
 const cap = '(shortened by UnodeAi)';
@@ -362,6 +364,18 @@ for (const container of ['sidebar', 'workbench'] as const) {
       expect(h.copy('Copy earlier report')).not.toContain('Section note');
       expect(nodes(h.root).filter(node => node.className === 'earlier-results-body')[0].children).toEqual([]);
       expect(nodes(h.root).filter(node => node.className === 'job-outcome-earlier-report')[0].open).toBe(false);
+    });
+
+    it('copies the subscription qualifier on the Request summary headline', () => {
+      const accumulator = new RequestCloseoutAccumulator({ requestId: 'request', rootAgentId: 'pm', originTurnId: 'turn', terminalTurnId: 'turn' });
+      accumulator.usageUnit('unit');
+      const record = accumulator.finish({ terminal: { kind: 'answered' }, recordedAt: ts, eventsCut: false })!;
+      const view = projectRequestSummary(record, { usage: () => ({
+        state: 'settled', quarantined: false, unattributed: false,
+        rows: [{ displayClass: 'api-equivalent', inputTokens: 15, cachedInputTokens: 0, outputTokens: 5, nanoUsd: '22100000000' }],
+      }) });
+      const h = setup([{ kind: 'requestSummary', id: 'request', renderKey: 'request', view }]);
+      expect(h.copy('Copy request summary')).toContain('\\~$22.10 at API rates (subscription)');
     });
 
     it('copies PM text and current running/quiet facts without prompts or controls; reports resolved and rejected writes', async () => {

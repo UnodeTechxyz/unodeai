@@ -8,6 +8,7 @@ import { mergeEnvironment } from '../host/mergeEnvironment';
 import * as path from 'node:path';
 import type { ResolvedCodexPermissionProfile } from './CodexPermissionProfile';
 import { isPathStrictlyInside } from './pathContainment';
+import { repositoryCliAncestorRoots } from '../security/RepositoryCliConfig';
 
 export { codexWriteCapable } from './CodexPermissionProfile';
 
@@ -92,6 +93,14 @@ export function codexProjectTrustRoots(projectRoot: string, cwd?: string, pathAp
   return roots;
 }
 
+/** The same roots are sent at spawn and required in the merged configuration. */
+export function codexLaunchTrustRoots(repository: CodexRepositoryLaunchMode): string[] {
+  const { projectRoot, cwd, mode } = repository;
+  return mode === 'native'
+    ? codexProjectTrustRoots(projectRoot, cwd)
+    : repositoryCliAncestorRoots(path.resolve(cwd ?? projectRoot));
+}
+
 /** The final argv boundary: bypass flags are always banned; the unsafe sandbox is profile-gated. */
 export function assertSafeCodexSpawnArgs(
   args: readonly string[],
@@ -153,7 +162,7 @@ export function buildCodexAppServerArgs(
   }
   if (repository) {
     args.push('-c', codexProjectTrustOverride(
-      codexProjectTrustRoots(repository.projectRoot, repository.cwd),
+      codexLaunchTrustRoots(repository),
       repository.mode === 'native' ? 'trusted' : 'untrusted',
     ));
   }

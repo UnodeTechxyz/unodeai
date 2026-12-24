@@ -1,6 +1,6 @@
 # UnodeAi Wiki · AI teams for office work and coding
 
-Version covered: UnodeAi 1.0.5
+Version covered: UnodeAi 1.0.6
 
 Use UnodeAi to analyze Excel and CSV files, draft and review Word documents, prepare PDF reports, and build PowerPoint decks with editable charts. Choose one agent for a small task or have a project manager coordinate a team for finance, marketing, sales, procurement, contracts and compliance, or business operations. For coding, agents can fix bugs, build features and run your project’s tests, with a second agent reviewing the diff.
 
@@ -707,6 +707,9 @@ honestly show. The cost carries one of these labels:
 - a dated Unode or Roam reference (captured 2026-12-22, marked stale after 30 days, and updated from the provider
   card without sending any key)
 
+Dashboard Spend cards fit at narrow widths. Amounts marked **~** are estimates, and the **Request summary** can show an
+estimated amount in its headline.
+
 You can set optional targets per request, per project day or month, and per agent (Settings → Spend, User Settings
 only). At 80% of a target, you get a quiet note. At 100%, 150%, 200% and every further whole multiple, you get
 **Over target — work is continuing**, with a chime and a dialog. If the usage arrives after the work ended, the same
@@ -833,7 +836,8 @@ No background command starts while its agent runs no further commands, even one 
 stop that cannot be confirmed when a session ends is shown in a warning. When the window closes or reloads, UnodeAi
 stops every command it started at once and waits for those stops while VS Code lets it; no command starts after
 that, even one approved before. It does not watch the stops finish, and the output channel names each background
-command stopped this way.
+command stopped this way. On Windows, UnodeAi can use the copy of Windows PowerShell in the system folder to check a
+stop, even when PATH doesn't include it.
 
 Command approvals now belong to one shell grammar: `cmd.exe`, PowerShell, or POSIX shell. **Enable safe commands**
 adds the reviewed list for all three. After an upgrade, a command approved for the project before 0.9.96 may ask
@@ -989,9 +993,14 @@ fresh digest-bound approval.
 Repository `.claude`, `.mcp.json`, and `.codex` configuration may sit in the agent cwd or in an ancestor folder
 that the native CLI discovers. Before either CLI starts, such configuration gets its own trust dialog. The dialog
 is redacted and bound to the content. Opening only a subfolder of the repository cannot bypass it. `.claude` and
-`.codex` in HOME are user configuration, and they stay uninspected. If the content changes, the dialog asks again.
+`.codex` in HOME, and a CLI settings folder outside the workspace, are user configuration and stay uninspected; a
+settings folder inside the workspace is reviewed only when it is also a `.claude` or `.codex` project folder that
+UnodeAi checks. If the content changes, the dialog asks again.
 Trust and load enables the project layer with a process-local trusted override. Continue without project automation
 disables that layer with an untrusted override. Neither choice edits the user's Codex config.
+
+UnodeAi skips known Codex runtime files and folders (SQLite databases with their journal files, locks, logs, sessions and credentials) at the top of a project `.codex` folder, so a lock on one of them no longer blocks the start. Helpers are still checked. After the update to 1.0.6, UnodeAi may ask once
+more for a project automation approval given before. If an optional project file can't be read, UnodeAi tries to start the agent with project automation off, and Chat names the file when that start succeeds. UnodeAi stops the start if the same folder supplies both personal settings and project automation, or if Codex can't confirm that project automation is off. If the project's Codex `config.toml` can't be read, Codex does not start and the Team card names the file. UnodeAi can also refuse for an unreadable `config.toml` in a `.codex` folder above the Git repository, even when Codex's default search would skip it.
 
 The only scheduled network task is a daily price refresh. In **Settings > Spend**, under **Automatic price refresh**, use **Unode automatic daily price refresh** or **Roam automatic daily price refresh**. Unbound `unode.pricingSources` has a separate global toggle. They are user-owned and on by default. The
 refreshes are coalesced, back off after failures, never run at activation, and can contact only a previously approved

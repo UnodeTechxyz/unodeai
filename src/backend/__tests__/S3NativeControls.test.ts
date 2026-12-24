@@ -230,7 +230,9 @@ function attachFakeAppServer(h: Awaited<ReturnType<typeof nativeFixture>>, after
   };
   h.runtime.deps.spawn = () => proc;
   h.runtime.deps.killProcessTree = async () => { proc.exitCode = 0; proc.emit('exit', 0); };
-  h.runtime.runtimeEnv = { CODEX_HOME: path.join(h.cwd, 'fixture-codex-home') }; h.runtime.spawnAppServer('fixture-codex.exe', false);
+  h.runtime.effectiveConfigHome = path.join(h.cwd, 'fixture-codex-home');
+  h.runtime.childEnvironment = { CODEX_HOME: h.runtime.effectiveConfigHome };
+  h.runtime.spawnAppServer('fixture-codex.exe', false);
   h.runtime.threadId = 'thread-note'; h.runtime.turnId = 'turn-note'; h.runtime.turnRun = {};
   return messages;
 }
@@ -341,16 +343,21 @@ describe('S3 actual host control-file publication', () => {
     const cwd = await root(); const published: SecurityControlArtifactLocation[][] = []; const proc = fakeProcess();
     const fallback = path.join(cwd, 'fallback-home'); const initialized = path.join(cwd, 'initialized-home'); const actualConfig = path.join(cwd, 'selected-profile', 'config.toml');
     const backend = new CodexBackend(config(cwd, 'codex'), undefined, {
+      launchProgram: async start => {
+        const executable = 'fixture-codex.exe';
+        await start.beforeStart(executable);
+        await start.preflight(executable);
+        return { child: await start.spawn(executable), executable, identityKey: 'fixture-codex', release: () => undefined };
+      },
       spawn: ((_exe: string, _args: string[], options: any) => {
         expect(published.at(-1)).toEqual([{ kind: 'codex-config', path: path.join(fallback, 'config.toml') }, { kind: 'codex-auth', path: path.join(fallback, 'auth.json') }]);
         expect(options.env.CODEX_HOME).toBe(fallback); return proc;
       }) as any, onControlFiles: files => published.push(files.map(file => ({ ...file }))), killProcessTree: async () => { proc.exitCode = 0; proc.emit('exit', 0); },
-    }); backends.push(backend); const runtime = backend as any; runtime.runtimeEnv = { CODEX_HOME: fallback };
-    runtime.spawnAppServer('fixture-codex.exe', false);
+    }); backends.push(backend); const runtime = backend as any;
     runtime.request = vi.fn(async (method: string) => method === 'initialize' ? { codexHome: initialized }
       : method === 'config/read' ? effective([{ name: { type: 'system', file: path.join(cwd, 'ignored-system.toml') } },
         { name: { type: 'user', file: actualConfig } }]) : { data: [] });
-    await runtime.initializeAppServer();
+    await backend.start({ CODEX_HOME: fallback }, { pin: 'take' });
     expect(published.some(files => files.some(file => file.kind === 'codex-auth' && file.path === path.join(initialized, 'auth.json')))).toBe(true);
     expect(published.at(-1)).toEqual(expect.arrayContaining([{ kind: 'codex-config', path: actualConfig }, { kind: 'codex-auth', path: path.join(initialized, 'auth.json') }]));
     expect(published.at(-1)).toHaveLength(2);

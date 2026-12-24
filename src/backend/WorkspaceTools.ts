@@ -547,6 +547,7 @@ interface BgCommand {
   id: string;
   command: string;
   proc?: ChildProcess;
+  stop?: () => Promise<ProcessTerminationOutcome>;
   continuation?: ContinuingCommand;
   output: string;
   /**
@@ -1166,7 +1167,13 @@ export class WorkspaceTools {
   }
 
   /** How a background command's process tree is stopped; replaced in tests. */
-  private terminateBackgroundTree: (proc: ChildProcess) => Promise<ProcessTerminationOutcome> = (proc) => terminateChildProcessTree(proc);
+  private terminateBackgroundTree: (proc: ChildProcess) => Promise<ProcessTerminationOutcome> = (proc) =>
+    terminateChildProcessTree(proc, process.platform === 'win32' ? {
+      resolveExecutable: (candidate) => resolveHostExecutable(candidate, {
+        workspaceRoots: [this.configuredPathBase, this.pathBase],
+        worktreeRoots: this.configuredSharedReadRoot ? [this.configuredSharedReadRoot] : [],
+      }),
+    } : undefined);
   /** How long a stop waits for a background command's output to close; replaced in tests. */
   private backgroundCloseConfirmMs = TERMINATION_CONFIRM_TIMEOUT_MS;
   /** The host shutdown, at which no stop waits for that close; replaced in tests. */
@@ -8156,7 +8163,7 @@ export class WorkspaceTools {
     if (!started.ok) {
       return failed(`${lead}Error: Failed to start the command: ${started.error}`, { contentSource: 'mixed-external' });
     }
-    return succeeded(`${lead}${this.trackBackgroundCommand(gated.command, started.process)}`, { commandStartedInBackground: true });
+    return succeeded(`${lead}${this.trackBackgroundCommand(gated.command, started.process, started.stop)}`, { commandStartedInBackground: true });
   }
 
   private temporaryFolderWriteRoot(target: string): string | undefined {
@@ -8173,9 +8180,9 @@ export class WorkspaceTools {
   }
 
   /** Register a started long-running command and return its handle immediately. */
-  private trackBackgroundCommand(command: string, proc: ChildProcess): string {
+  private trackBackgroundCommand(command: string, proc: ChildProcess, stop?: BgCommand['stop']): string {
     const id = `bg_${++this.bgCounter}`;
-    const entry: BgCommand = { id, command, proc, output: '', status: 'running', exitCode: null, progressRevision: 0, closed: false };
+    const entry: BgCommand = { id, command, proc, stop, output: '', status: 'running', exitCode: null, progressRevision: 0, closed: false };
     this.bgCommands.set(id, entry);
     const activity = this.fileWrites.fileActivity.begin();
     proc.once('close', activity.finish);
@@ -8313,7 +8320,9 @@ export class WorkspaceTools {
     entry.progressRevision += 1;
     let outcome: ProcessTerminationOutcome;
     try {
-      outcome = entry.continuation ? await entry.continuation.stop() : await this.terminateBackgroundTree(entry.proc!);
+      if (entry.continuation) outcome = await entry.continuation.stop();
+      else if (entry.stop) outcome = await entry.stop();
+      else outcome = await this.terminateBackgroundTree(entry.proc!);
     } catch (error) {
       outcome = { status: 'unknown', detail: error instanceof Error ? error.message : String(error) };
     }

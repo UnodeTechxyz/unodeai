@@ -10,7 +10,6 @@ import { CODEX_STARTUP_FAILURE_SUMMARY, CodexStartupStderr, codexStartupFailureM
 
 import { HandoffTransportAttempt } from './HandoffTransportAttempt';
 
-import { environmentValue } from '../host/mergeEnvironment';
 import { normalizeFilePath, filePathAliasSchema } from './FilePathAlias';
 import { PM_TASK_CLOSURE_TOOL, type PmTaskClosure, type PmTaskTarget } from '../observability/PmTaskClosure';
 import { ChildProcess, spawn as nodeSpawn } from 'child_process';
@@ -20,7 +19,6 @@ import { interruptionDetail } from './InterruptionDetail';
 import { codexNativeErrorDetail, codexSandboxCrossingDiagnostic, type CodexSandboxAttempt,
   type CodexSandboxCrossingDiagnostic } from './CodexSandboxDiagnostic';
 import * as path from 'node:path';
-import * as os from 'node:os';
 import { randomUUID } from 'node:crypto';
 import { windowsNameProblem } from './workspacePath';
 import { AgentConfig, AgentModelParams, ChatMode, TaskWorkspaceAccess, type UserAttachment } from '../types';
@@ -43,7 +41,11 @@ import { terminateChildProcessTree, treeSeenStopped, type ProcessTerminationOutc
 import { StreamJsonParser } from './StreamJsonParser';
 import { EmptyReplyTracker } from './EmptyReplyTracker';
 import { requireAbsoluteWorkingDirectory } from './WorkspaceBinding';
-import type { RepositoryCliLaunchApproval } from '../security/RepositoryCliConfig';
+import { mergeEnvironment } from '../host/mergeEnvironment';
+import {
+  physicalOrResolved, repositoryCliEffectiveHome, repositoryCliRestrictedNotice,
+  type ApproveRepositoryCliLaunch, type RepositoryCliLaunchApproval,
+} from '../security/RepositoryCliConfig';
 import type { PinMode } from '../host/cliRuntimePin';
 import { literalCommandSegments, noPolicyVerdict, type CommandPolicy } from './CommandPolicy';
 import { type CommandShellIdentity, commandShellIdentity, posixShellKindFromBasename } from './CommandShell';
@@ -76,7 +78,7 @@ import {
   codexReadCapable,
   type ResolvedCodexPermissionProfile,
 } from './CodexPermissionProfile';
-import { assertCodexEffectiveProcessConfig, codexEffectiveModelProvider, codexEffectiveSearchMode, codexInitializeParams } from './codexEffectiveConfig';
+import { assertCodexEffectiveProcessConfig, CodexProjectTrustUnverified, codexEffectiveModelProvider, codexEffectiveSearchMode, codexInitializeParams } from './codexEffectiveConfig';
 import { parseCodexAccountModels, type CodexAccountModel } from './CodexModelLoader';
 import type { CodexLaunchPlanResolver } from './cliClosure';
 import { imageRequestUrl, reducedImageNotes, ALLOWED_IMAGE_MIMES, composeUserTextAttachments, imageFitsInline, splitUserAttachments, userAttachmentIndexes } from '../attachments';
@@ -771,7 +773,7 @@ export interface CodexBackendDeps {
   /** Resolve binary version and CLI login only after model-egress consent, before App Server spawn. */
   preflight?: (env: NodeJS.ProcessEnv, executable: string, codexLaunch?: CodexLaunchPlanResolver) => Promise<string | void>;
   /** Detect and approve content-bound repository configuration before any CLI/helper process starts. */
-  onBeforeRepositoryConfig?: () => Promise<RepositoryCliLaunchApproval>;
+  onBeforeRepositoryConfig?: ApproveRepositoryCliLaunch;
   /** Called with the program before anything of it runs. Rejection means no process and no egress. */
   onBeforeEgress?: (executable: string, onPending: (pending: EgressConsentPending) => void) => Promise<void>;
   /** Load-bearing route assertion, invoked immediately before the consent and spawn path. */
@@ -1060,7 +1062,10 @@ export class CodexBackend implements AgentBackend {
   /** Whether each attempt of the running turn reported usage. */
   private attemptReportedUsage: boolean[] = [];
   private requestSequence = 0;
-  private runtimeEnv: NodeJS.ProcessEnv = {};
+  private childEnvironment: NodeJS.ProcessEnv = {};
+  private effectiveConfigHome = '';
+  private repositoryPhysicalCwd?: string;
+  private restrictedNoticeSent = false;
   private ownedPythonCache?: OwnedPythonCache;
   private controlFiles: SecurityControlArtifactLocation[] = [];
   private activeAttachments: TurnAttachments | undefined;
@@ -1203,7 +1208,12 @@ export class CodexBackend implements AgentBackend {
     this.appServerRestart = undefined;
     try {
       this.assertSafeArguments();
-      this.repositoryLaunchApproval = await this.deps.onBeforeRepositoryConfig?.();
+      this.childEnvironment = finalCodexSpawnEnv(mergeEnvironment(process.platform, env));
+      const cwd = this.workspaceRoot;
+      this.effectiveConfigHome = repositoryCliEffectiveHome('codex', cwd, this.childEnvironment);
+      this.restrictedNoticeSent = false;
+      this.repositoryLaunchApproval = await this.deps.onBeforeRepositoryConfig?.({ cwd, effectiveHome: this.effectiveConfigHome });
+      this.repositoryPhysicalCwd = this.repositoryLaunchApproval ? physicalOrResolved(cwd) : undefined;
       this.assertHostCanStart();
       this.deps.assertResolvedRoute?.();
       this.programStart = {};
@@ -1218,6 +1228,7 @@ export class CodexBackend implements AgentBackend {
       this.stopAdminRestrictionWatch?.(); this.stopAdminRestrictionWatch = undefined;
       const attempt = this.programStart;
       await this.endFailedStart(attempt);
+      if (error instanceof CodexProjectTrustUnverified && this.repositoryLaunchApproval?.unreadablePath) throw error;
       if (error instanceof CodexForegroundFailure) throw error;
       if (this.deps?.foreground && attempt?.failure) {
         throw new CodexForegroundFailure('process-failed',
@@ -1479,7 +1490,7 @@ export class CodexBackend implements AgentBackend {
     // The trust override must also cover the working directory and every folder up to the workspace root:
     // otherwise Codex keys a subfolder agent by the subfolder and writes a trust entry into the user's config.
     return buildCodexAppServerArgs(
-      this.repositoryLaunchApproval ? { ...this.repositoryLaunchApproval, cwd: this.workspaceRoot } : undefined,
+      this.repositoryLaunchMode(),
       this.spawnedProfile,
       this.spawnedNetwork,
       this.spawnedSearchDisabled,
@@ -1513,7 +1524,6 @@ export class CodexBackend implements AgentBackend {
    * program it will run; a restart reuses the session's pinned program, whose consent was already given.
    */
   private async launchAppServer(env: NodeJS.ProcessEnv, pin: PinMode, firstStart: boolean): Promise<void> {
-    this.runtimeEnv = sanitizedCodexEnv(env);
     const launched = await this.deps!.launchProgram({
       pin,
       onPending: (message) => {
@@ -1596,23 +1606,22 @@ export class CodexBackend implements AgentBackend {
 
   private spawnAppServer(executable: string, managed: boolean, codexLaunch?: CodexLaunchPlanResolver): ChildProcess | Promise<ChildProcess> {
     const spawn = this.deps?.spawn ?? nodeSpawn;
-    const args = this.buildArgs();
-    assertSafeCodexSpawnArgs(args, this.spawnedProfile);
-    if (managed) assertManagedCodexArgs(args);
+    const buildLaunchArgs = () => {
+      const args = this.buildArgs();
+      assertSafeCodexSpawnArgs(args, this.spawnedProfile);
+      if (managed) assertManagedCodexArgs(args);
+      return args;
+    };
+    // The cache is optional and must still be owned at spawn. Its overlay cannot change the CLI home.
     const cache = this.deps?.pythonCache?.();
-    const cacheEnvironment = pythonCacheEnvironment(finalCodexSpawnEnv(this.runtimeEnv), cache?.current() ? cache.root : undefined,
+    const prepared = pythonCacheEnvironment(this.childEnvironment, cache?.current() ? cache.root : undefined,
       process.platform, this.config.env);
-    const environment = { ...cacheEnvironment.environment };
-    if (cacheEnvironment.source === 'user') this.emit({ kind: 'log', stream: 'stderr', line: 'Python bytecode cache: user environment override retained.' });
-    this.ownedPythonCache = cacheEnvironment.source === 'unode' ? cache : undefined;
-    const home = environmentValue(environment, 'CODEX_HOME', process.platform) || path.join(
-      (process.platform === 'win32' ? environmentValue(environment, 'USERPROFILE', process.platform) || environmentValue(environment, 'HOME', process.platform) : environmentValue(environment, 'HOME', process.platform)) || os.homedir(), '.codex');
-    this.publishCodexControlHome(path.resolve(this.workspaceRoot, home));
+    const environment = prepared.environment;
+    this.ownedPythonCache = prepared.source === 'unode' ? cache : undefined;
+    if (prepared.source === 'user') this.emit({ kind: 'log', stream: 'stderr', line: 'Python bytecode cache: user environment override retained.' });
+    this.publishCodexControlHome(this.effectiveConfigHome);
     const start = (plan: { executable: string; args: string[] }) => {
-      if (codexLaunch) {
-        if (this.stopped) throw new Error('Codex start was cancelled before the App Server was launched.');
-        this.repositoryLaunchApproval?.assertCurrent();
-      }
+      if (this.stopped) throw new Error('Codex start was cancelled before the App Server was launched.');
       const proc = spawn(plan.executable, plan.args, {
         cwd: this.workspaceRoot,
         // The last filter, after every layer of the environment was merged, in both modes.
@@ -1652,7 +1661,15 @@ export class CodexBackend implements AgentBackend {
       });
       return proc;
     };
-    return codexLaunch ? codexLaunch(args, environment).then(start) : start({ executable, args });
+    const args = buildLaunchArgs();
+    if (!codexLaunch) return start({ executable, args });
+    const mode = this.repositoryLaunchApproval?.mode;
+    return codexLaunch(args, environment).then(async plan => {
+      if (this.stopped) throw new Error('Codex start was cancelled before the App Server was launched.');
+      this.repositoryLaunchApproval?.assertCurrent();
+      if (mode !== this.repositoryLaunchApproval?.mode) plan = await codexLaunch(buildLaunchArgs(), environment);
+      return start(plan);
+    });
   }
 
   private async initializeAppServer(): Promise<void> {
@@ -1675,7 +1692,14 @@ export class CodexBackend implements AgentBackend {
     }
     await this.installNativeSkillRoot();
     await this.discoverAccountModels();
-    if (!this.stopped && this.proc) this.program?.startSucceeded?.();
+    if (!this.stopped && this.proc) {
+      this.program?.startSucceeded?.();
+      const unreadablePath = this.repositoryLaunchApproval?.unreadablePath;
+      if (unreadablePath && !this.restrictedNoticeSent) {
+        this.restrictedNoticeSent = true;
+        this.emit({ kind: 'runtime_notice', text: repositoryCliRestrictedNotice(unreadablePath) });
+      }
+    }
   }
 
   private async initializeAppServerProcess(discoverNativeMcp: boolean): Promise<string[]> {
@@ -1781,7 +1805,13 @@ export class CodexBackend implements AgentBackend {
 
   /** Ask App Server for its own merged view; the extension never opens CODEX_HOME or ~/.codex itself. */
   private async assertEffectiveProcessConfig(discoverNativeMcp: boolean): Promise<string[]> {
+    const unreadablePath = this.repositoryLaunchApproval?.unreadablePath;
+    const exclusionFailure = (cause: unknown) => new CodexProjectTrustUnverified(
+      `Couldn’t read ${unreadablePath}. UnodeAi couldn’t verify that project automation was off. Make the file readable and start the agent again.`,
+      { cause },
+    );
     const response = await this.request('config/read', { cwd: this.workspaceRoot, includeLayers: true }).catch(error => {
+      if (unreadablePath) throw exclusionFailure(error);
       if (!this.deps?.foreground) throw error;
       throw new Error('The Codex App Server could not report its effective configuration. Check the selected installation and rerun.', { cause: error });
     });
@@ -1790,11 +1820,17 @@ export class CodexBackend implements AgentBackend {
     const effective = asObject(asObject(response).config);
     const provider = asObject(asObject(effective.model_providers)[this.effectiveModelProvider ?? '']);
     this.effectiveModelEndpoint = stringValue(provider.base_url) || stringValue(effective.openai_base_url) || undefined;
-    const enabledServers = assertCodexEffectiveProcessConfig(response, { profile: this.spawnedProfile, sessionNetwork: this.spawnedNetwork,
-      nativeSearchDisabled: this.spawnedSearchDisabled,
-      nativeMcp: this.deps?.foreground ? (discoverNativeMcp ? 'discover' : 'disabled') : undefined,
-      disabledNativeMcpServers: this.deps?.foreground ? this.disabledNativeMcpServers : undefined,
-      repository: this.repositoryLaunchApproval ? { ...this.repositoryLaunchApproval, cwd: this.workspaceRoot } : undefined });
+    let enabledServers: string[];
+    try {
+      enabledServers = assertCodexEffectiveProcessConfig(response, { profile: this.spawnedProfile, sessionNetwork: this.spawnedNetwork,
+        nativeSearchDisabled: this.spawnedSearchDisabled,
+        nativeMcp: this.deps?.foreground ? (discoverNativeMcp ? 'discover' : 'disabled') : undefined,
+        disabledNativeMcpServers: this.deps?.foreground ? this.disabledNativeMcpServers : undefined,
+        repository: this.repositoryLaunchMode() });
+    } catch (error) {
+      if (unreadablePath && error instanceof CodexProjectTrustUnverified) throw exclusionFailure(error);
+      throw error;
+    }
     this.effectiveSearchMode = codexEffectiveSearchMode(response);
     const layers = asObject(response).layers;
     for (const layer of Array.isArray(layers) ? layers : []) {
@@ -1805,6 +1841,15 @@ export class CodexBackend implements AgentBackend {
       }
     }
     return enabledServers;
+  }
+
+  private repositoryLaunchMode() {
+    const approval = this.repositoryLaunchApproval;
+    if (!approval) return undefined;
+    return {
+      mode: approval.mode, projectRoot: approval.projectRoot,
+      cwd: approval.mode === 'native' ? this.workspaceRoot : this.repositoryPhysicalCwd,
+    };
   }
 
   private publishCodexControlHome(home: string): void {
@@ -5986,13 +6031,6 @@ function normalizeAccess(access: CodexRuntimeAccess): CodexRuntimeAccess {
   };
 }
 
-function sanitizedCodexEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
-  const safe = { ...env };
-  for (const key of Object.keys(safe)) {
-    if (key.toUpperCase() === 'OPENAI_API_KEY' || key.toUpperCase() === 'CODEX_API_KEY') delete safe[key];
-  }
-  return safe;
-}
 
 function asObject(value: unknown): JsonObject {
   return value && typeof value === 'object' && !Array.isArray(value) ? value as JsonObject : {};

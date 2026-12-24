@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFi
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { buildCodexAppServerArgs, codexProjectTrustOverride } from '../../backend/CodexSpawnArgs';
+import { buildCodexAppServerArgs, codexProjectTrustKeys } from '../../backend/CodexSpawnArgs';
 import { terminateChildProcessTree } from '../../backend/processTree';
 import type { GateProbeSpawn } from '../cliGateProbeRun';
 import {
@@ -148,10 +148,13 @@ describe('the managed post-click Codex check', () => {
       expect(h.received().find((message) => message.method === 'config/read')?.params).toEqual({ cwd: work.cwd, includeLayers: true });
       expect(h.spawns.map((call) => call.args[0])).toEqual(['--version', 'app-server']);
       expect(spawned.map(([, step]) => step)).toEqual(['version', 'app-server']);
-      // The untrusted project override names the check's own folder.
+      // The check asks for the same untrusted chain as an agent starting without project automation.
       const appServer = h.spawns[1];
       expect(appServer.args).toEqual(buildCodexAppServerArgs({ projectRoot: work.cwd, mode: 'user-only' }, 'ask-for-approval'));
-      expect(appServer.args).toContain(codexProjectTrustOverride([work.cwd], 'untrusted'));
+      const trust = appServer.args.find(argument => argument.startsWith('projects='));
+      for (const key of codexProjectTrustKeys([work.cwd, path.dirname(work.cwd), path.parse(work.cwd).root])) {
+        expect(trust).toContain(`${JSON.stringify(key)} = { trust_level = "untrusted" }`);
+      }
       const expected = managedCodexProbeEnv(env, work);
       expect(Object.keys(expected).sort()).toEqual(['APPDATA', 'CODEX_HOME', 'ComSpec', 'HOMEDRIVE', 'HOMEPATH', 'LOCALAPPDATA', 'PATH', 'PATHEXT', 'SystemRoot', 'TEMP', 'TMP', 'USERPROFILE', 'WINDIR'].sort());
       // What UnodeAi passes is exactly the allowlist, for both starts.
@@ -255,7 +258,10 @@ describe('the External Codex check', () => {
       // The neutral folder is resolved with realpathSync.native (8.3 short names expanded), so the expectation is too.
       const physicalCwd = realpathSync.native(probeCwd);
       expect(h.spawns[2].args).toEqual(buildCodexAppServerArgs({ projectRoot: physicalCwd, mode: 'user-only' }, 'ask-for-approval'));
-      expect(h.spawns[2].args).toContain(codexProjectTrustOverride([physicalCwd], 'untrusted'));
+      const trust = h.spawns[2].args.find(argument => argument.startsWith('projects='));
+      for (const key of codexProjectTrustKeys([physicalCwd, path.dirname(physicalCwd), path.parse(physicalCwd).root])) {
+        expect(trust).toContain(`${JSON.stringify(key)} = { trust_level = "untrusted" }`);
+      }
       for (const start of h.starts()) {
         expect(start.env.CODEX_HOME).toBe(userHome);
         expect(start.env.KEEP_ME).toBe('1');

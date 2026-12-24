@@ -5,18 +5,19 @@ network. Use the source at the public release tag to review its security
 controls. The release record links the source commit to the SHA-256 of the
 extension package.
 
-**Latest completed release review (1.0.5, 2026-12-23).** See the [audit log](#audit-log).
+**Latest completed release review (1.0.6, 2026-12-24).** See the [audit log](#audit-log).
 
 ## Supported versions
 
 | Version | Security support |
 | --- | --- |
-| 1.0.5 | Current release |
-| 1.0.4 | Update to 1.0.5 |
-| 1.0.3 | Update to 1.0.5 |
-| 1.0.2 | Update to 1.0.5 |
-| 1.0.1 | Update to 1.0.5 |
-| 1.0.0 | Update to 1.0.5 |
+| 1.0.6 | Current release |
+| 1.0.5 | Update to 1.0.6 |
+| 1.0.4 | Update to 1.0.6 |
+| 1.0.3 | Update to 1.0.6 |
+| 1.0.2 | Update to 1.0.6 |
+| 1.0.1 | Update to 1.0.6 |
+| 1.0.0 | Update to 1.0.6 |
 
 **Command permission fix in 1.0.0.** From 0.9.97 through 0.9.116, foreground commands from OpenAI-compatible
 agents missed a final check before they started. The initial policy and consent checks still ran. If the working
@@ -3798,6 +3799,9 @@ packaged recorder for your platform. See the [payload inventory](#payload-invent
 
 ## 8. Dependency audit
 
+**1.0.6 (2026-12-24).** Dependencies keep the versions and integrity hashes of 1.0.5. On 2026-12-24, `npm audit` and
+`npm audit --omit=dev` both reported zero vulnerabilities.
+
 **1.0.5 (2026-12-23).** Dependencies keep the versions and integrity hashes of 1.0.4. On 2026-12-23, `npm audit` and
 `npm audit --omit=dev` both reported zero vulnerabilities.
 
@@ -4113,6 +4117,7 @@ otherwise the owner uploads the same file by hand.
 
 | Version | Source tag and commit | Canonical VSIX |
 | --- | --- | --- |
+| 1.0.6 | Tag `v1.0.6` | SHA-256 checked by the release workflow |
 | 1.0.5 | Tag `v1.0.5` | SHA-256 checked by the release workflow |
 | 1.0.4 | Tag `v1.0.4` | SHA-256 checked by the release workflow |
 | 1.0.3 | Tag `v1.0.3` | SHA-256 checked by the release workflow |
@@ -4144,6 +4149,23 @@ in a security advisory.
 ---
 
 ## Audit log
+
+- **2026-12-24. 1.0.6 release security review (offline).** Reviewed product changes since 1.0.5. When UnodeAi
+  reviews project settings, it skips known Codex runtime entries at the top of a project's `.codex` folder. Helpers
+  such as those in `.codex/tmp` are still checked. An unreadable optional project file can allow a start with project
+  automation off: Claude with its user settings only, Codex with a process-local `untrusted` project override. Chat
+  names the file when that start succeeds. UnodeAi refuses when it cannot separate or verify the project settings, or
+  when it cannot read Codex's project `config.toml`. This can include files above the Git repository that Codex's
+  default search would skip. Unode Serve uses the same Codex check. On Windows, UnodeAi can use the system copy of
+  Windows PowerShell to check whether a background command stopped, even when PATH doesn't include it. The Spend cards
+  and Request summary label estimates and charges separately.
+
+  Offline Windows checks on the installed code candidate, before the version stamp changed to 1.0.6, used a local
+  stand-in for Codex and covered: the start with a busy database; a restricted start after an unreadable helper; the
+  refusal for an unreadable `config.toml`; a changed helper asking again; project automation staying off on a `subst`
+  drive with the stand-in; stopping a background command without PowerShell on PATH; and the Spend layout at three
+  widths. Reading back the native settings through a `subst` drive needed a sign-in and was outside the installed
+  checks.
 
 - **2026-12-23. 1.0.5 release security review (offline).** UnodeAi’s built-in Windows PowerShell helpers now search
   only the module folder of the Windows PowerShell installation that runs them. Each helper sets this path before

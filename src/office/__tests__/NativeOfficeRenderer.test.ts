@@ -55,7 +55,10 @@ async function appears(file: string, clock = { now: () => performance.now(),
   read = (name: string) => readFile(name, 'utf8')): Promise<string> {
   const deadline = clock.now() + 10_000;
   do {
-    try { return await read(file); } catch { /* The fixture has not published its marker yet. */ }
+    try {
+      const marker = await read(file);
+      if (marker !== '') return marker;
+    } catch { /* The fixture has not published its marker yet. */ }
     const remaining = deadline - clock.now();
     if (remaining <= 0) break;
     await clock.sleep(Math.min(5, remaining));
@@ -70,6 +73,23 @@ it('polls for a marker until it appears within the elapsed-time budget', async (
   await expect(appears('fixture-marker', clock, read)).resolves.toBe('stop');
   expect(elapsed).toBe(15);
   expect(read).toHaveBeenCalledTimes(4);
+});
+
+it('waits for marker text after an empty read', async () => {
+  let elapsed = 0;
+  const clock = { now: () => elapsed, sleep: async (ms: number) => { elapsed += ms; } };
+  const read = vi.fn(async () => 'deadline').mockResolvedValueOnce('');
+  await expect(appears('fixture-marker', clock, read)).resolves.toBe('deadline');
+  expect(read).toHaveBeenCalledTimes(2);
+  expect(elapsed).toBe(5);
+});
+
+it('rejects a persistently empty marker at the elapsed-time deadline', async () => {
+  let elapsed = 0;
+  const clock = { now: () => elapsed, sleep: async (ms: number) => { elapsed += ms; } };
+  const read = vi.fn(async () => '');
+  await expect(appears('fixture-marker', clock, read)).rejects.toThrow('marker never appeared');
+  expect(elapsed).toBe(10_000);
 });
 
 it('stops at the elapsed-time deadline even when reads consume most of the budget', async () => {

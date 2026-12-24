@@ -13,6 +13,8 @@
 
 In Act mode, Codex defaults to **Approve for me**, with automatic review on for eligible commands and an off switch in **Security**. UnodeAi can send the command, its working folder and Codex’s reason to a reviewer before the command runs outside the sandbox. By default, Word text you select under **Attach full Word text** can go to a reviewer on another provider without a separate prompt, and UnodeAi asks first if your settings require approval.
 
+If an optional project file, such as a Codex helper, can’t be read, UnodeAi can start the agent with project automation off, without asking, and names the file in Chat.
+
 After a new installation, UnodeAi opens the Workbench once. The sidebar opens once per folder in your editor profile, including in saved workspaces, or once per window with no folder open. Set `unode.workbench.autoOpen` to `false` to turn both off.
 
 [Privacy policy](https://github.com/UnodeTechxyz/unodeai/blob/main/PRIVACY.md) · [Security model](https://github.com/UnodeTechxyz/unodeai/blob/main/SECURITY.md)

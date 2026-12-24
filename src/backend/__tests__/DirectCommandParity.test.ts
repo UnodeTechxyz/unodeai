@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CommandPolicy } from '../CommandPolicy';
 import type { CommandExecutionProvider, CommandShellIdentity } from '../CommandExecution';
 import type { PreparedDirectCommand } from '../CommandExecution';
+import { createDirectCommandPreparer, createDirectExecutionProvider } from '../DirectCommandExecution';
 import { MessageBus } from '../../bus/MessageBus';
 import { HostShutdown, terminateChildProcessTree } from '../processTree';
 import { TeamTools } from '../TeamTools';
@@ -94,6 +95,72 @@ describe('background commands under the declared direct shell (v0.9.96)', () => 
     const confirmed = await tools.run('kill_command', { id: 'bg_2' });
     expect(confirmed).toMatchObject({ status: 'success', output: 'Background command "bg_2" killed.' });
     expect((await tools.run('check_command', { id: 'bg_2' })).output.split('\n')[0]).toBe('[bg_2 killed]');
+  });
+
+  it.runIf(process.platform === 'win32')('confirms a real Windows background stop without PowerShell on PATH', async () => {
+    const system32 = path.join(process.env.SystemRoot!, 'System32');
+    const fixture = 'background-worker.cjs';
+    await fs.writeFile(path.join(root, fixture), `
+      const { spawn } = require('node:child_process');
+      const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 90000)'], { stdio: 'ignore' });
+      require('node:fs').writeFileSync('worker-pids.json', JSON.stringify([process.pid, child.pid]));
+      setTimeout(() => {}, 90000);
+    `);
+    const tools = new WorkspaceTools(root, new Set(['execute']), 'agent', undefined, new CommandPolicy('all'));
+    let pids: number[] = [];
+    try {
+      vi.stubEnv('PATH', [system32, path.dirname(process.execPath)].join(path.delimiter));
+      const started = await tools.run('run_command', { command: `node.exe ${fixture}`, background: true });
+      expect(started.status, started.output).toBe('success');
+      const id = started.output.match(/ID: (bg_\d+)/)?.[1];
+      expect(id).toBeDefined();
+      await vi.waitFor(async () => {
+        const observed = JSON.parse(await fs.readFile(path.join(root, 'worker-pids.json'), 'utf8')) as number[];
+        expect(observed).toHaveLength(2);
+        for (const pid of observed) expect(process.kill(pid, 0)).toBe(true);
+        pids = observed;
+      }, { timeout: 5_000 });
+
+      expect(await tools.run('kill_command', { id })).toMatchObject({
+        status: 'success', output: `Background command "${id}" killed.`,
+      });
+      for (const pid of pids) expect(() => process.kill(pid, 0)).toThrow(expect.objectContaining({ code: 'ESRCH' }));
+      pids = [];
+    } finally {
+      vi.unstubAllEnvs();
+      await tools.disposeBackground();
+      for (const pid of pids) {
+        try { process.kill(pid, 'SIGKILL'); } catch { /* already gone */ }
+      }
+    }
+  }, 55_000);
+
+  it('reports an unreadable Windows process list through kill_command even after taskkill succeeds', async () => {
+    let alive = true;
+    const child = fakeChild();
+    const runHostTool = vi.fn(async (executable: string) => {
+      if (executable === 'powershell.exe') return { code: 1, stdout: '' };
+      alive = false;
+      child.emit('close', null);
+      return { code: 0, stdout: '' };
+    });
+    const tools = toolsWith(createDirectExecutionProvider(createDirectCommandPreparer({
+      platform: 'win32',
+      shell: () => ({ identity: CMD_SHELL, executable: 'cmd.exe' }),
+      spawn: () => child,
+      terminateTree: (proc) => terminateChildProcessTree(proc, {
+        platform: 'win32', env: {}, resolveExecutable: (candidate) => candidate, runHostTool,
+        kill: () => { if (!alive) throw Object.assign(new Error('fixture process ended'), { code: 'ESRCH' }); },
+      }),
+    })));
+
+    expect(await tools.run('run_command', { command: 'node worker.cjs', background: true })).toMatchObject({ status: 'success' });
+    expect(await tools.run('kill_command', { id: 'bg_1' })).toMatchObject({
+      status: 'failed',
+      failureKind: 'outcome_unknown',
+      output: 'Background command "bg_1" was told to stop, but UnodeAi could not confirm that its process tree stopped (the process list could not be read). It may still be running.',
+    });
+    expect(runHostTool.mock.calls.map(([executable]) => executable)).toEqual(['powershell.exe', 'taskkill']);
   });
 
   it('disposal stops every running command and returns the stops it could not confirm', async () => {

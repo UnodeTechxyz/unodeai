@@ -167,7 +167,10 @@ import { formatTaskAttemptCard, isOutsideContractPath, type TaskAttemptCard, typ
 import { SAVE_TASK_CHECKPOINT_DESCRIPTION, SAVE_TASK_CHECKPOINT_TOOL, saveTaskCheckpointParameters } from './TaskCheckpoints';
 import type { MessageBus } from '../bus/MessageBus';
 import { requireAbsoluteWorkingDirectory } from './WorkspaceBinding';
-import type { RepositoryCliLaunchApproval, RepositoryAutomationMode } from '../security/RepositoryCliConfig';
+import {
+  repositoryCliEffectiveHome, repositoryCliRestrictedNotice,
+  type ApproveRepositoryCliLaunch, type RepositoryCliLaunchApproval, type RepositoryAutomationMode,
+} from '../security/RepositoryCliConfig';
 import { resolveHostExecutable } from '../security/HostExecutableResolver';
 import { terminateChildProcessTree, treeSeenStopped, type ProcessTerminationOutcome } from './processTree';
 import { MCP_TOOL_CALL_NO_DEADLINE_MS, resolveMcpServerGrants, type MCPHub, type McpServerGrants } from '../mcp/MCPHub';
@@ -667,7 +670,7 @@ export interface ClaudeHeadlessBackendDeps {
    *  the process is not started and nothing is sent. Undefined = no gate. */
   onBeforeEgress?: EgressConsentGate;
   /** Content-bound repository automation decision, completed before any CLI/helper process starts. */
-  onBeforeRepositoryConfig?: () => Promise<RepositoryCliLaunchApproval>;
+  onBeforeRepositoryConfig?: ApproveRepositoryCliLaunch;
   /** Load-bearing route assertion, invoked before the Claude model process is spawned. */
   assertResolvedRoute?: () => void;
   /**
@@ -1210,7 +1213,11 @@ export class ClaudeHeadlessBackend implements AgentBackend {
     }
     this.assertSafeCliArguments();
     const toolGateScript = this.assertToolGateScript();
-    this.repositoryLaunchApproval = await this.deps.onBeforeRepositoryConfig?.();
+    const cwd = this.workspaceRoot;
+    const launchEnvironment = mergeEnvironment(process.platform, env, compactionEnvironment.env);
+    this.repositoryLaunchApproval = await this.deps.onBeforeRepositoryConfig?.({
+      cwd, effectiveHome: repositoryCliEffectiveHome('claude', cwd, launchEnvironment),
+    });
     this.repositoryAutomationMode = this.repositoryLaunchApproval?.mode ?? 'native';
     // Egress consent: before the claude CLI (which reaches Anthropic / the configured gateway) is spawned,
     // obtain the user's one-time consent for the destination host. Throws → nothing is spawned or sent.
@@ -1251,7 +1258,6 @@ export class ClaudeHeadlessBackend implements AgentBackend {
     // start boundary; a later setting change still reaches the fail-closed PreToolUse policy below.
     this.launchDisallowedNativeTools = this.disallowedNativeTools();
 
-    const cwd = this.workspaceRoot;
     await this.prepareToolGate(cwd, toolGateScript);
     const gateLaunch = this.gateLaunch!;
     let args: string[];
@@ -1306,12 +1312,18 @@ export class ClaudeHeadlessBackend implements AgentBackend {
     const spawnExecutable = useShell ? `"${executable}"` : executable;
     const spawn = this.deps.spawn ?? nodeSpawn;
     const cache = this.deps.pythonCache?.();
-    const childEnvironment = pythonCacheEnvironment(mergeEnvironment(process.platform, env, compactionEnvironment.env), cache?.current() ? cache.root : undefined,
+    // Only the cache setting is added here; the home used for inspection is the home at spawn.
+    const childEnvironment = pythonCacheEnvironment(launchEnvironment, cache?.current() ? cache.root : undefined,
       process.platform, this.config.env);
     if (childEnvironment.source === 'user') this.emit({ kind: 'log', stream: 'stderr', line: 'Python bytecode cache: user environment override retained.' });
     try {
       if (this.startCancelled || this.gateLaunch !== gateLaunch) throw new Error('Claude CLI refused to start: launch was stopped.');
       this.repositoryLaunchApproval?.assertCurrent();
+      const currentMode = this.repositoryLaunchApproval?.mode ?? 'native';
+      if (currentMode !== this.repositoryAutomationMode) {
+        this.repositoryAutomationMode = currentMode;
+        args = this.buildArgs();
+      }
       const proc: ChildProcess = spawn(spawnExecutable, args, {
         cwd,
         // The threshold variables live only in the child's environment, never in repository configuration.
@@ -1450,6 +1462,8 @@ export class ClaudeHeadlessBackend implements AgentBackend {
       return;
     }
     this.readyEmitted = true;
+    const unreadablePath = this.repositoryLaunchApproval?.unreadablePath;
+    if (unreadablePath) this.emit({ kind: 'runtime_notice', text: repositoryCliRestrictedNotice(unreadablePath) });
     this.emit({ kind: 'ready', model, backendSessionId });
   }
 

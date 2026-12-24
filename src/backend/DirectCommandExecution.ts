@@ -204,7 +204,9 @@ export function createDirectCommandPreparer(deps: DirectCommandExecutionDeps = {
         used = true;
         try {
           const proc = spawn(command, spawnOptions(opts.cwd));
-          return proc ? { ok: true, process: proc } : { ok: false, error: HOST_SHUTTING_DOWN.message, notStarted: HOST_SHUTTING_DOWN };
+          if (!proc) return { ok: false, error: HOST_SHUTTING_DOWN.message, notStarted: HOST_SHUTTING_DOWN };
+          const stop = platform === 'win32' && deps.terminateTree ? () => terminateTree(proc) : undefined;
+          return { ok: true, process: proc, stop };
         } catch (error) {
           return { ok: false, error: error instanceof Error ? error.message : String(error) };
         }

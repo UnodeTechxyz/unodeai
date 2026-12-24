@@ -2,6 +2,22 @@
 
 All notable changes to UnodeAi are documented here.
 
+## [1.0.6] - 2026-12-24
+
+### Codex agents
+
+- **Codex starts while another Codex process is running.** UnodeAi now skips known Codex runtime files and folders, such as SQLite databases and logs, at the top of a project’s `.codex` folder. A lock on one of those files no longer blocks the start. UnodeAi also skips the CLI’s own settings folder when it is outside the workspace. If you approved project automation before, UnodeAi may ask you to approve it once more after the update.
+- **A clear notice when a project file can’t be read.** If an optional project file, such as a helper in `.codex/tmp`, can’t be read, UnodeAi tries to start the agent with project automation off. When that start succeeds, Chat names the file: “Couldn’t read ../.codex/tmp/helper.cmd. This start uses your own settings with project automation off.” UnodeAi stops the start instead if the same folder supplies both your personal settings and project automation, or if Codex can’t confirm that project automation is off.
+- **A required settings file that can’t be read.** If the project’s Codex `config.toml` can’t be read, Codex doesn’t start and the Team card says, for example, “Couldn't read .codex/config.toml. Make the file readable and start the agent again.” Known limit: UnodeAi can also refuse to start when an unreadable `config.toml` is in a `.codex` folder above the Git repository, even when Codex’s default search would skip it. Make the file readable, or start the agent in a working folder outside the folder that contains that `.codex` folder. A fix is planned for 1.0.7.
+
+### Commands
+
+- **A confirmed stop when PATH lacks Windows PowerShell.** Before, when PATH didn’t include Windows PowerShell, stopping a background command could report that it might still be running, although it had ended. On Windows, UnodeAi can now use the copy of Windows PowerShell in the system folder even when PATH doesn’t include it. The result can read `Background command "bg_1" killed.` once UnodeAi confirms that the processes it tracked have ended and the command’s output has closed.
+
+### Spend
+
+- **Spend cards no longer overlap.** Token counts and amounts stay readable on narrow screens. Estimates based on your account or a price you entered are labelled **Estimate (account or your price)**, and the note says **Amounts marked ~ are estimates. Only rows marked Billed show charges.** The Request summary headline marks an estimate, for example **~$2,160.49 estimated**.
+
 ## [1.0.5] - 2026-12-23
 
 ### Windows

@@ -1,8 +1,26 @@
 import ts from 'typescript';
 import { createHash } from 'node:crypto';
 
-const homeExpression = `environmentValue(environment, 'CODEX_HOME', process.platform) || path.join(
-  (process.platform === 'win32' ? environmentValue(environment, 'USERPROFILE', process.platform) || environmentValue(environment, 'HOME', process.platform) : environmentValue(environment, 'HOME', process.platform)) || os.homedir(), '.codex')`;
+const homeExpression = "this.effectiveConfigHome = repositoryCliEffectiveHome('codex', cwd, this.childEnvironment)";
+const homeUses = [
+  'private effectiveConfigHome = \'\';',
+  'this.repositoryLaunchApproval = await this.deps.onBeforeRepositoryConfig?.({ cwd, effectiveHome: this.effectiveConfigHome })',
+];
+const spawnPublication = 'this.publishCodexControlHome(this.effectiveConfigHome)';
+const resolver = `export function repositoryCliEffectiveHome(kind: RepositoryCliKind, cwd: string, env: NodeJS.ProcessEnv): string {
+  const platform = process.platform;
+  const override = environmentValue(env, kind === 'codex' ? 'CODEX_HOME' : 'CLAUDE_CONFIG_DIR', platform);
+  const home = (platform === 'win32' && environmentValue(env, 'USERPROFILE', platform))
+    || environmentValue(env, 'HOME', platform) || homedir();
+  return path.resolve(cwd, override || path.join(home, kind === 'codex' ? '.codex' : '.claude'));
+}`;
+const reservedNames = `{
+  codex: new Set([
+    '.sqlite-maintenance.lock', 'auth.json', 'history.jsonl', 'installation_id', 'log', 'sessions', 'archived_sessions',
+    'thread-writer-locks', '.sandbox', '.sandbox_migration',
+  ]),
+  claude: new Set(['.credentials.json', 'history.jsonl', 'debug', 'file-history', 'session-env']),
+}`;
 const publisherBody = `{
   if (!path.isAbsolute(home) || windowsNameProblem(home)) return;
   this.controlFiles = [{ kind: 'codex-config', path: path.join(home, 'config.toml') },
@@ -23,6 +41,7 @@ const walk = (node: ts.Node, visit: (node: ts.Node) => void): void => {
 export function reviewedCredentialMetadata(source: ts.SourceFile, relativeFile: string): Set<ts.Node> {
   const allowed = reviewedHomeLocationMetadata(source, relativeFile);
   if (relativeFile === 'src/backend/localReadScope.ts') return reviewedProfileRootMetadata(source);
+  if (relativeFile === 'src/security/RepositoryCliConfig.ts') return reviewedRepositoryConfigMetadata(source);
   if (relativeFile !== 'src/backend/CodexBackend.ts') return allowed;
   const methods: ts.MethodDeclaration[] = [];
   walk(source, node => { if (ts.isMethodDeclaration(node)) methods.push(node); });
@@ -31,18 +50,57 @@ export function reviewedCredentialMetadata(source: ts.SourceFile, relativeFile: 
   if (publishers.length !== 1 || spawns.length !== 1) return allowed;
   const publisher = publishers[0].body, spawn = spawns[0].body;
   if (!publisher || !spawn || tokens(publisher.getText(source)) !== tokens(publisherBody)) return allowed;
-  const homes: ts.Identifier[] = [], initializers: ts.Expression[] = [];
-  let publishes = 0;
-  walk(spawn, node => {
-    if (ts.isIdentifier(node) && node.text === 'home') homes.push(node);
-    if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.name.text === 'home'
-      && node.initializer && tokens(node.initializer.getText(source)) === tokens(homeExpression)) initializers.push(node.initializer);
-    if (ts.isCallExpression(node) && tokens(node.getText(source)) === tokens('this.publishCodexControlHome(path.resolve(this.workspaceRoot, home))')) publishes++;
+  const homes: ts.Identifier[] = [];
+  let initializers = 0, publishes = 0, knownUses = 0;
+  const reviewedUses = new Set(homeUses.map(tokens));
+  walk(source, node => {
+    if (ts.isIdentifier(node) && node.text === 'effectiveConfigHome') homes.push(node);
+    if (!ts.isBinaryExpression(node) && !ts.isPropertyDeclaration(node) && !ts.isCallExpression(node)) return;
+    const syntax = tokens(node.getText(source));
+    if (syntax === tokens(homeExpression)) initializers++;
+    if (reviewedUses.has(syntax)) knownUses++;
+    if (ts.isCallExpression(node) && node.getStart(source) >= spawn.getStart(source)
+      && node.end <= spawn.end && syntax === tokens(spawnPublication)) publishes++;
   });
   // A new read or alias of home, or an edited initializer/publication, invalidates this whole exception.
-  if (homes.length !== 2 || initializers.length !== 1 || publishes !== 1) return allowed;
-  walk(initializers[0], node => allowed.add(node));
+  if (homes.length !== 4 || initializers !== 1 || publishes !== 1 || knownUses !== 2) return allowed;
   walk(publisher, node => allowed.add(node));
+  return allowed;
+}
+
+function reviewedRepositoryConfigMetadata(source: ts.SourceFile): Set<ts.Node> {
+  const allowed = new Set<ts.Node>();
+  const functions = source.statements.filter(ts.isFunctionDeclaration);
+  const resolvers = functions.filter(node => node.name?.text === 'repositoryCliEffectiveHome');
+  if (resolvers.length === 1 && tokens(resolvers[0].getText(source)) === tokens(resolver)) {
+    walk(resolvers[0], node => {
+      if (ts.isCallExpression(node) && node.getText(source) === 'homedir()') allowed.add(node);
+    });
+  }
+  const inspections = functions.filter(node => node.name?.text === 'inspectRepositoryCliConfig');
+  if (inspections.length === 1) {
+    walk(inspections[0], node => {
+      if (ts.isVariableDeclaration(node)
+        && tokens(node.getText(source)) === tokens('homeSpellings = homeExclusionSpellings(options.homeDirectory ?? homedir())')) {
+        walk(node, child => {
+          if (ts.isCallExpression(child) && child.getText(source) === 'homedir()') allowed.add(child);
+        });
+      }
+    });
+  }
+  const tables = source.statements.filter(ts.isVariableStatement).flatMap(node => [...node.declarationList.declarations])
+    .filter(node => ts.isIdentifier(node.name) && node.name.text === 'RESERVED_ROOT_NAMES');
+  const table = tables.length === 1 ? tables[0].initializer : undefined;
+  if (table && tokens(table.getText(source)) === tokens(reservedNames)) {
+    walk(table, node => {
+      if (ts.isStringLiteral(node) && node.text === 'auth.json') allowed.add(node);
+    });
+  }
+  // The project filename identifies a candidate's direct child after the home exclusion.
+  const projectFileNames = source.statements.filter(ts.isVariableStatement).flatMap(node => [...node.declarationList.declarations])
+    .filter(node => tokens(node.getText(source)) === tokens("CODEX_PROJECT_CONFIG_FILE = 'config.toml'"));
+  const projectFile = projectFileNames.length === 1 ? projectFileNames[0].initializer : undefined;
+  if (projectFile) allowed.add(projectFile);
   return allowed;
 }
 

@@ -726,13 +726,15 @@ import { CodexEgressConsent } from './security/CodexEgressConsent';
 import { AgentToolAlwaysAllow } from './host/AgentToolAlwaysAllow';
 import { codexDeclineKey, ConsentDeclines, mediaDeclineKey, modelDeclineKey, resolveImpliedConsent } from './security/ImpliedConsent';
 import {
-  inspectRepositoryCliConfig,
+  inspectRepositoryCliLaunch,
+  repositoryCliUnreadableRefusal,
   repositoryCliTrustKey,
   repositoryCliTrustMatches,
   repositoryCliTrustRecord,
   workspaceRootForCliCwd,
   type RepositoryAutomationMode,
   type RepositoryCliKind,
+  type RepositoryCliLaunchContext,
   type RepositoryCliLaunchApproval,
   type RepositoryCliTrustRecord,
 } from './security/RepositoryCliConfig';
@@ -2148,7 +2150,7 @@ async function revokeRepositoryCliTrust(kind: RepositoryCliKind, cwd: string, di
 
 async function repositoryCliLaunchApproval(
   kind: RepositoryCliKind,
-  cwd: string,
+  { cwd, effectiveHome }: RepositoryCliLaunchContext,
   requester: string,
   origin: { agentId?: string; sessionId?: string } = {},
 ): Promise<RepositoryCliLaunchApproval> {
@@ -2160,11 +2162,21 @@ async function repositoryCliLaunchApproval(
   if (!workspaceRoot) {
     throw new Error('The CLI agent working directory is outside every open workspace folder; no CLI process was started.');
   }
-  const inspection = inspectRepositoryCliConfig(kind, workspaceRoot, cwd);
+  const inspect = () => inspectRepositoryCliLaunch(kind, workspaceRoot, cwd, { effectiveHome });
+  const initial = inspect();
   const workspaceTrusted = vscode.workspace.isTrusted;
   let mode: RepositoryAutomationMode = workspaceTrusted ? 'native' : 'user-only';
+  let unreadablePath: string | undefined;
+  const restrictUnreadable = (result: Extract<ReturnType<typeof inspect>, { kind: 'unreadable' }>) => {
+    const refusal = repositoryCliUnreadableRefusal(result);
+    if (refusal) throw new Error(refusal);
+    unreadablePath = result.path;
+    mode = 'user-only';
+  };
+  const inspection = initial.kind === 'complete' ? initial.inspection : undefined;
+  if (initial.kind === 'unreadable') restrictUnreadable(initial);
 
-  if (inspection.present) {
+  if (inspection?.present) {
     const key = repositoryCliTrustKey(kind, inspection.cwd);
     const stored = repositoryCliTrustRecords().find((entry) => repositoryCliTrustKey(entry.kind, entry.cwd) === key);
     const reusable = repositoryCliTrustMatches(stored, inspection)
@@ -2217,15 +2229,23 @@ async function repositoryCliLaunchApproval(
   }
 
   return {
-    mode,
-    projectRoot: inspection.workspaceRoot,
+    get mode() { return mode; },
+    get unreadablePath() { return unreadablePath; },
+    projectRoot: initial.kind === 'complete' ? initial.inspection.workspaceRoot : initial.projectRoot,
     assertCurrent: () => {
       // v0.9.99: with project automation off nothing of the repository's configuration is loaded, so a change to
       // it cannot matter to this start. With Trust and load, only a change to what the configuration can do (not
       // Claude Code's own permission-list rewrites or reformatting) stops the start; the next start asks once.
-      if (mode === 'user-only') return;
-      const current = inspectRepositoryCliConfig(kind, workspaceRoot, cwd);
-      if (current.digest !== inspection.digest || current.present !== inspection.present) {
+      if (mode === 'user-only' || !inspection) return;
+      const current = inspect();
+      if (current.kind === 'unreadable') {
+        if (!vscode.workspace.isTrusted) {
+          throw new Error('Workspace Trust changed after repository configuration approval. Start again in restricted mode.');
+        }
+        restrictUnreadable(current);
+        return;
+      }
+      if (current.inspection.digest !== inspection.digest || current.inspection.present !== inspection.present) {
         throw new Error(`${kind === 'claude' ? 'Claude Code' : 'Codex CLI'} project configuration (hooks, MCP servers or helpers) changed after you approved it, so this start did not load it. Start the agent again to review the change.`);
       }
       if (mode === 'native' && !vscode.workspace.isTrusted) {
@@ -4744,7 +4764,7 @@ async function activateWithAdminPolicy(
           if (stamp) void recordCliRuntimeCheck({ provider: 'codex-cli', program: executable, version, checkedAt: new Date().toISOString(), stamp });
           return version;
         },
-        onBeforeRepositoryConfig: () => repositoryCliLaunchApproval('codex', agentCwd, scopedConfig.name, approvalOrigin),
+        onBeforeRepositoryConfig: (context) => repositoryCliLaunchApproval('codex', context, scopedConfig.name, approvalOrigin),
         // Unlike an API gateway, Codex owns this connection. The dedicated wording states that boundary.
         onBeforeEgress: (executable, onPending) => codexEgressGate(onPending, egressRequester, executable, approvalOrigin),
         assertResolvedRoute: routeBoundary,
@@ -4904,7 +4924,7 @@ async function activateWithAdminPolicy(
       webAccess,
       publicSearchOff: () => memberSearchOff(scopedConfig.id),
       transcription,
-      onBeforeRepositoryConfig: () => repositoryCliLaunchApproval('claude', agentCwd, scopedConfig.name, approvalOrigin),
+      onBeforeRepositoryConfig: (context) => repositoryCliLaunchApproval('claude', context, scopedConfig.name, approvalOrigin),
       // Egress consent: confirm the destination host once before the claude CLI is spawned (nothing sent
       // otherwise). Claude agents reach Anthropic via the user's own `claude` CLI config (api.anthropic.com).
       onBeforeEgress: (onPending) => egressGate('https://api.anthropic.com', onPending, egressRequester, undefined, approvalOrigin),

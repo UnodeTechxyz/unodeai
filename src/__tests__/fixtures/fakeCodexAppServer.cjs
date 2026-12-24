@@ -324,7 +324,7 @@ if (args[0] === '--version') {
         case 'initialized': break;
         case 'config/read':
           reply({ config: { ...config(), projects: fakeCodexProjectTrust(args), ...readControl().scenario.effectiveConfig },
-            origins: {}, layers: [] });
+            origins: {}, layers: readControl().scenario.effectiveLayers ?? [] });
           break;
         case 'hooks/list': reply({ data: [{ cwd: process.cwd(), hooks: [], warnings: [], errors: [] }] }); break;
         case 'model/list': reply({ data: [{ id: 'gpt-test', displayName: 'GPT Test', isDefault: true, hidden: false, inputModalities: ['text'] }] }); break;

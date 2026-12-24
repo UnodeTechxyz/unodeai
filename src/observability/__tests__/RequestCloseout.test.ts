@@ -297,7 +297,7 @@ describe('projectRequestSummary', () => {
 
   it('leads an answer-only turn with what was and was not observed', () => {
     const card = view(parsed(), settled([{ displayClass: 'api-equivalent', inputTokens: 900, cachedInputTokens: 400, outputTokens: 100, nanoUsd: '180000000' }]));
-    expect(line(card)).toBe('Answered · no workspace changes observed · $0.18 · 18s');
+    expect(line(card)).toBe('Answered · no workspace changes observed · ~$0.18 at API rates (subscription) · 18s');
     expect(section(card, 'Result').note).toBe('A reply was delivered. UnodeAi does not judge whether it is correct.');
     expect(section(card, 'Usage & timing').rows[0]).toEqual({ label: 'Tokens', value: '900 input (400 from cache), 100 output' });
   });
@@ -381,6 +381,18 @@ describe('projectRequestSummary', () => {
     expect(usage.rows[1].value).toBe('$0.01 for 1,100 tokens');
     expect(usage.note).toContain('not added into one total');
     expect(line(card)).not.toContain('$');
+  });
+
+  it.each([
+    ['billed', '$22.10'],
+    ['api-equivalent', '~$22.10 at API rates (subscription)'],
+    ['subscription-unpriced', '~$22.10 at API rates (subscription)'],
+    ['reported-partial', '~$22.10 estimated (partial usage)'],
+    ['reference', '~$22.10 estimated'],
+  ] as const)('identifies a single %s amount in the Request summary headline', (displayClass, text) => {
+    const summary = view(parsed(), settled([{ displayClass, inputTokens: 15, cachedInputTokens: 0, outputTokens: 5, nanoUsd: '22100000000' }]));
+    expect(summary.headline.filter(segment => segment.text.includes('$'))).toEqual([{ text, tone: 'neutral' }]);
+    expect(section(summary, 'Usage & timing').rows[1].value).toBe('$22.10 for 20 tokens');
   });
 
   it('marks usage partial while a unit is not settled', () => {
