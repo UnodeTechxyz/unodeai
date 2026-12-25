@@ -9,9 +9,10 @@ import { assertReleaseRunnerIntegrity, selfTestReleaseRunnerIntegrity } from './
 import { mergeShardRecords, parseShardPart, SHARD_RECORD_SCHEMA, shardRecordName, writeShardRecord } from './release-test-shards.mjs';
 import { diagnosticsPath, formatDiagnosticsSummary, releaseTestReporterArgs } from './release-test-diagnostics-reporter.mjs';
 import { capLocalReleaseWorkers } from './release-test-workers.mjs';
+import { loadReleaseTestBaseline } from './release-test-baseline.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-const baseline = JSON.parse(readFileSync(join(root, 'scripts', 'release-test-baseline.json'), 'utf8'));
+const baseline = loadReleaseTestBaseline(root);
 selfTestReleaseRunnerIntegrity();
 assertReleaseRunnerIntegrity({ root, baseline });
 

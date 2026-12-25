@@ -38,6 +38,7 @@ if (write) {
     const privateIds = new Set(supplement.mutations.map(({ id }) => id));
     supplement.baselineIds = baseline.groups.main.filter((id) => privateIds.has(id));
     baseline.groups.main = baseline.groups.main.filter((id) => !privateIds.has(id));
+    if (Object.hasOwn(supplement, 'retirements')) supplement.retirements = [];
     writeFileSync(join(ROOT, 'scripts', MUTATION_SUPPLEMENT_FILE), JSON.stringify(supplement, null, 2) + '\n', 'utf8');
   }
   writeFileSync(join(ROOT, 'scripts', POPULATION_IDS_FILE), `${JSON.stringify(baseline, null, 2)}\n`, 'utf8');

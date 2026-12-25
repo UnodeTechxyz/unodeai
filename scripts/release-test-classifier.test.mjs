@@ -1,5 +1,41 @@
 import { describe, expect, it } from 'vitest';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { RELEASE_TEST_BASELINE_FILE, RELEASE_TEST_SUPPLEMENT_FILE, loadReleaseTestBaseline } from './release-test-baseline.mjs';
 import { classifyReleaseTestRun, fileDurationsOf, renderReleaseGateFailure, reporterIdentityFromVitestList } from './release-test-classifier.mjs';
+
+it('loads the public release baseline alone and appends private skips without replacing the gate floor', () => {
+  const root = mkdtempSync(join(tmpdir(), 'unode-release-baseline-'));
+  try {
+    const scripts = join(root, 'scripts');
+    mkdirSync(scripts);
+    const write = (file, value) => writeFileSync(join(scripts, file), JSON.stringify(value));
+    const publicBaseline = {
+      minimumFiles: 2,
+      minimumTests: 3,
+      allowedSkippedTests: { linux: ['public skip'], win32: ['Windows skip'] },
+      environmentDependentSkips: { win32: ['public symlink test'] },
+    };
+    write(RELEASE_TEST_BASELINE_FILE, publicBaseline);
+    expect(loadReleaseTestBaseline(root)).toEqual(publicBaseline);
+    write(RELEASE_TEST_SUPPLEMENT_FILE, {
+      allowedSkippedTests: { linux: ['private skip'] },
+      environmentDependentSkips: { win32: ['private symlink test'], darwin: ['private macOS test'] },
+    });
+    expect(loadReleaseTestBaseline(root)).toEqual({
+      ...publicBaseline,
+      allowedSkippedTests: { linux: ['public skip', 'private skip'], win32: ['Windows skip'] },
+      environmentDependentSkips: {
+        win32: ['public symlink test', 'private symlink test'], darwin: ['private macOS test'],
+      },
+    });
+    write(RELEASE_TEST_SUPPLEMENT_FILE, { minimumTests: 0 });
+    expect(() => loadReleaseTestBaseline(root)).toThrow(/only platform skip lists/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
 
 function assertion(fullName, status = 'passed') {
   return { fullName, status, ...(status === 'failed' ? { failureMessages: [`${fullName} failed`] } : {}) };

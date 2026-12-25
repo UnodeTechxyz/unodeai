@@ -30,7 +30,7 @@ export function fail(message) {
   throw new CleanCheckError(message);
 }
 
-export function classifyPaths(paths, inventory, mappings = {}) {
+export function readInventoryDecisions(inventory) {
   const decisions = new Map();
   for (const line of inventory.trimEnd().split(/\r?\n/)) {
     const [decision, path, ...rest] = line.split('\t');
@@ -39,6 +39,11 @@ export function classifyPaths(paths, inventory, mappings = {}) {
     }
     decisions.set(path, decision);
   }
+  return decisions;
+}
+
+export function classifyPaths(paths, inventory, mappings = {}) {
+  const decisions = readInventoryDecisions(inventory);
   const tracked = new Set(paths);
   for (const path of paths) {
     if (!decisions.has(path)) fail('unclassified path in the Git tree. Compare the tree with the offline inventory.');

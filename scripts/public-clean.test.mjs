@@ -143,6 +143,8 @@ describe('public source boundary', () => {
       'scripts/license-texts/MIT.txt',
       'scripts/license-texts/saxes-6.0.0.txt',
       'scripts/mutation-warm-topologies.json',
+      'scripts/release-test-baseline.json',
+      'scripts/release-test-baseline.mjs',
       'scripts/release-test-diagnostics-reporter.mjs',
       'scripts/voice-darwin-build-lock.json',
       'scripts/voice-native-build-lock.json',

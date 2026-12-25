@@ -108,11 +108,18 @@ export function verifyRetirements({ plan, baseline, retirements, populations }) 
   return { retired, added, baselineRecordedAt: baseline.recordedAt };
 }
 
-/** Both checked-in files of this checkout. */
+/** The checked-in baseline and records, including any private supplement. */
 export function loadRetirementInputs(root) {
   const read = (file) => JSON.parse(readFileSync(join(root, 'scripts', file), 'utf8'));
   const baseline = read(POPULATION_IDS_FILE);
+  const retirements = read(RETIREMENTS_FILE);
   const supplement = readMutationSupplement(new URL('./', pathToFileURL(join(root, 'scripts', POPULATION_IDS_FILE))));
   if (supplement) baseline.groups.main.push(...supplement.baselineIds);
-  return { baseline, retirements: read(RETIREMENTS_FILE) };
+  if (supplement && Object.hasOwn(supplement, 'retirements')) {
+    if (!Array.isArray(retirements?.retirements) || !Array.isArray(supplement.retirements)) {
+      throw new Error('Public and private mutation retirements must be arrays.');
+    }
+    retirements.retirements.push(...supplement.retirements);
+  }
+  return { baseline, retirements };
 }

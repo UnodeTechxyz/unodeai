@@ -1753,7 +1753,7 @@
     "build": "npm run validate:skills && npm run compile",
     "build:bundle": "node scripts/generate-report-fields.mjs --check && npm run validate:skills && node esbuild.config.mjs",
     "lint": "eslint src --ext ts",
-    "pretest": "npm run check:custom-gateway-boundary && npm run check:provider-key-storage-boundary && npm run check:domain-boundary && npm run check:workspace-escape-boundary && npm run check:workspace-write-target && npm run check:refusal-detail-literals && npm run check:typed-outcome-authority && npm run check:orchestration-boundary && npm run check:chat-webview-protocol-boundary && npm run check:webview-theme-tokens && npm run check:modal-safety && npm run check:outcome-notices && npm run check:integration-catalog && npm run check:flow-immediate-reads",
+    "pretest": "npm run check:custom-gateway-boundary && npm run check:provider-key-storage-boundary && npm run check:domain-boundary && npm run check:workspace-escape-boundary && npm run check:workspace-write-target && npm run check:refusal-detail-literals && npm run check:typed-outcome-authority && npm run check:orchestration-boundary && npm run check:chat-webview-protocol-boundary && npm run check:webview-theme-tokens && npm run check:modal-safety && npm run check:outcome-notices && npm run check:integration-catalog && npm run check:flow-immediate-reads && node scripts/check-public-gate-baselines.mjs --private-pretest",
     "test": "node scripts/run-release-tests.mjs",
     "test:unit:raw": "vitest run",
     "test:release-stress": "node scripts/run-release-test-stress.mjs",
