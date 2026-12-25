@@ -11,13 +11,9 @@
 
 ## How review works
 
-In Act mode, agents default to **Approve for me**, with automatic review on for eligible commands from Codex, Claude and OpenAI-compatible agents and an off switch in **Security**. Before such a command runs, UnodeAi can send the command, its working folder, the agent’s reason and the folders it may write to a reviewer: your installed Codex CLI or Claude CLI, using that CLI’s sign-in and plan quota. A failed review can retry once. If the reviewer allows it and UnodeAi’s checks of current permissions and the reviewer’s listed writes still pass, the command can run without a card. A Codex command can run outside its sandbox, including a script whose listed writes are all in the workspace or the session’s temporary folder. A delete that UnodeAi verifies is inside the agent’s authorized workspace or session temporary folder follows your ordinary command setting, so it can run without a separate delete confirmation. A Codex session that can write can also get its own scratch folder in your system’s temporary folder, which UnodeAi tries to remove after the session stops. Each time an approval is settled, with or without a card, UnodeAi adds approval counts and wait and review times to its local **UnodeAi** output log, without command text. By default, Word text you select under **Attach full Word text** can go to a reviewer on another provider without a separate prompt, and UnodeAi asks first if your settings require approval.
+With **Approve for me** on, a second AI checks your agent’s commands before they run, so routine work doesn’t stop to ask you. The check uses your own Codex or Claude CLI and its plan. Turn it off any time in **Security**.
 
-If an optional project file, such as a Codex helper, can’t be read, UnodeAi can start the agent with project automation off, without asking, and names the file in Chat.
-
-After a new installation, UnodeAi opens the Workbench once. The sidebar opens once per folder in your editor profile, including in saved workspaces, or once per window with no folder open. Set `unode.workbench.autoOpen` to `false` to turn both off.
-
-[Privacy policy](https://github.com/UnodeTechxyz/unodeai/blob/main/PRIVACY.md) · [Security model](https://github.com/UnodeTechxyz/unodeai/blob/main/SECURITY.md)
+What UnodeAi sends and keeps: [Privacy policy](https://github.com/UnodeTechxyz/unodeai/blob/main/PRIVACY.md) · [Security model](https://github.com/UnodeTechxyz/unodeai/blob/main/SECURITY.md)
 
 UnodeAi sends no telemetry.
 
@@ -52,6 +48,10 @@ To have UnodeAi run your test command itself and record the result, set it under
 Read **Request summary** for Solo or **Job outcome** for a completed team task.
 
 ### First-run details
+
+After a new installation, UnodeAi opens the Workbench once. The sidebar opens once per folder in your editor profile, including in saved workspaces, or once per window with no folder open. Set `unode.workbench.autoOpen` to `false` to turn both off.
+
+If an optional project file, such as a Codex helper, can’t be read, UnodeAi can start the agent with project automation off, without asking, and names the file in Chat.
 
 For Open VSX or a VSIX file, see the [installation guide](https://github.com/UnodeTechxyz/unodeai/blob/main/USAGE.md#1-install-unodeai).
 

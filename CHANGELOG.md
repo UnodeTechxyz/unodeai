@@ -2,6 +2,12 @@
 
 All notable changes to UnodeAi are documented here.
 
+## [1.0.8] - 2026-12-25
+
+### Documentation
+
+- README: a shorter, plain-language **How review works**. The details are in the privacy policy, the security model and First-run details.
+
 ## [1.0.7] - 2026-12-24
 
 ### Commands

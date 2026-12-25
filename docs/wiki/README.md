@@ -1,6 +1,6 @@
 # UnodeAi Wiki · AI teams for office work and coding
 
-Version covered: UnodeAi 1.0.7
+Version covered: UnodeAi 1.0.8
 
 Use UnodeAi to analyze Excel and CSV files, draft and review Word documents, prepare PDF reports, and build PowerPoint decks with editable charts. Choose one agent for a small task or have a project manager coordinate a team for finance, marketing, sales, procurement, contracts and compliance, or business operations. For coding, agents can fix bugs, build features and run your project’s tests, with a second agent reviewing the diff.
 

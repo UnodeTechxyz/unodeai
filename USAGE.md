@@ -4,7 +4,7 @@
 
 # UnodeAi User Manual
 
-Version covered: UnodeAi 1.0.7
+Version covered: UnodeAi 1.0.8
 
 **Accountable AI Teams**
 
