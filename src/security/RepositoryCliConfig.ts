@@ -37,6 +37,7 @@ export interface RepositoryCliLaunchApproval {
   /** Canonical project root used for a process-local native CLI trust override. */
   projectRoot: string;
   readonly unreadablePath?: string;
+  readonly restrictedAncestorConfig?: string;
   /** Re-hash immediately before spawn so a file cannot change after the dialog. */
   assertCurrent: () => void;
 }
@@ -100,6 +101,8 @@ const CONFIG_FILE_NAMES: Record<RepositoryCliKind, ReadonlySet<string>> = {
 
 type UnreadableLaunchInput = {
   kind: 'unreadable'; path: string; dualRoleHome: boolean; requiredForCodex: boolean; projectRoot: string;
+  absolutePath?: string;
+  restrictedAncestorConfig?: string;
 };
 
 export type RepositoryCliInspectionResult =
@@ -107,12 +110,25 @@ export type RepositoryCliInspectionResult =
   | UnreadableLaunchInput;
 
 export function repositoryCliUnreadableRefusal(result: UnreadableLaunchInput): string | undefined {
-  if (result.requiredForCodex) {
+  if (result.requiredForCodex && !result.restrictedAncestorConfig) {
     return `Couldn't read ${result.path}. Make the file readable and start the agent again.`;
   }
   if (result.dualRoleHome) {
     return `Couldn’t read ${result.path}. Your CLI settings folder also supplies project automation. Make the file readable and start the agent again.`;
   }
+}
+
+/** A Git marker selects a candidate. Only the launched CLI's effective layers can qualify recovery. */
+function nearestPhysicalGitRoot(cwd: string, boundary: string): string | undefined {
+  for (let directory = cwd; isInside(boundary, directory); directory = path.dirname(directory)) {
+    try {
+      const marker = path.join(directory, '.git');
+      const stat = lstatSync(marker, { throwIfNoEntry: false });
+      if (stat?.isDirectory() || stat?.isFile() && /^gitdir:\s*\S/im.test(readFileSync(marker, 'utf8'))) return directory;
+    } catch { return undefined; }
+    if (path.dirname(directory) === directory) break;
+  }
+  return undefined;
 }
 
 class UnreadableRepositoryCliInput extends Error {
@@ -166,6 +182,8 @@ export function inspectRepositoryCliConfig(
   const blockedLinks: string[] = [];
   let totalBytes = 0;
   let unreadableInput: UnreadableLaunchInput | undefined;
+  let restrictedAncestorConfig: string | undefined;
+  let anotherRequiredInput = false;
   let dualRoleHome = false;
 
   const unreadable = (absolute: string, requiredForCodex = false): UnreadableRepositoryCliInput => {
@@ -173,6 +191,7 @@ export function inspectRepositoryCliConfig(
     const displayPath = relative.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]/g, '�');
     return new UnreadableRepositoryCliInput({
       kind: 'unreadable', path: displayPath, dualRoleHome: false, requiredForCodex, projectRoot: canonicalWorkspace,
+      absolutePath: absolute,
     });
   };
 
@@ -185,6 +204,10 @@ export function inspectRepositoryCliConfig(
     const bytes = read(absolute, () => readFileSync(absolute), requiredForCodex);
     totalBytes += bytes.byteLength;
     if (files.length >= MAX_CONFIG_FILES || totalBytes > MAX_CONFIG_BYTES) {
+      if (kind === 'codex' && dualRoleHome) {
+        throw new Error('Your Codex settings folder also supplies project automation and exceeds the review limit. '
+          + 'Reduce the project configuration or point CODEX_HOME to a separate Codex settings folder, then start the agent again.');
+      }
       throw new Error('CLI repository configuration is too large to review safely.');
     }
     files.push({ absolute, relative, bytes });
@@ -222,7 +245,9 @@ export function inspectRepositoryCliConfig(
     const isConfigDirectory = path.basename(candidate) !== '.mcp.json';
     const matchesHome = isConfigDirectory && effectiveHome.has(pathKey(candidate));
     const dualRoleCandidate = matchesHome && isInside(canonicalWorkspace, candidate);
-    if (unreadableInput && (kind === 'claude' || unreadableInput.requiredForCodex) && (!dualRoleCandidate || dualRoleHome)) continue;
+    const checkingRemainingRequired = !!restrictedAncestorConfig && !anotherRequiredInput;
+    if (unreadableInput && (kind === 'claude' || unreadableInput.requiredForCodex && !checkingRemainingRequired)
+      && (!dualRoleCandidate || dualRoleHome)) continue;
     try {
       const stat = read(candidate, () => {
         try {
@@ -253,7 +278,8 @@ export function inspectRepositoryCliConfig(
         // Codex reads a project's config.toml even when its layer is untrusted. The native root can be
         // set by user or managed root markers, so check this file throughout the discovery candidates.
         const codexConfig = kind === 'codex' ? names.find(name => pathKey(name) === CODEX_PROJECT_CONFIG_FILE) : undefined;
-        if (codexConfig && !unreadableInput?.requiredForCodex && !(unreadableInput && dualRoleCandidate)) {
+        if (codexConfig && (!unreadableInput?.requiredForCodex || checkingRemainingRequired)
+          && !(unreadableInput && dualRoleCandidate && !checkingRemainingRequired)) {
           const absolute = path.join(candidate, codexConfig);
           const configStat = read(absolute, () => lstatSync(absolute), true);
           if (isLinkLike(configStat)) blockedLinks.push(slash(path.relative(canonicalWorkspace, absolute)));
@@ -271,6 +297,14 @@ export function inspectRepositoryCliConfig(
       }
     } catch (error) {
       if (!(error instanceof UnreadableRepositoryCliInput)) throw error;
+      if (checkingRemainingRequired) anotherRequiredInput = true;
+      if (error.result.requiredForCodex && error.result.absolutePath) {
+        if (!unreadableInput?.requiredForCodex) {
+          const git = nearestPhysicalGitRoot(canonicalCwd, canonicalBoundary);
+          const project = path.dirname(path.dirname(error.result.absolutePath));
+          if (git && isInside(project, git) && !isInside(git, project)) restrictedAncestorConfig = error.result.absolutePath;
+        }
+      }
       if (!unreadableInput || (error.result.requiredForCodex && !unreadableInput.requiredForCodex)) {
         unreadableInput = error.result;
       }
@@ -278,7 +312,10 @@ export function inspectRepositoryCliConfig(
     }
   }
   if (unreadableInput) {
-    throw new UnreadableRepositoryCliInput({ ...unreadableInput, dualRoleHome });
+    const { absolutePath: _absolutePath, ...failure } = unreadableInput;
+    throw new UnreadableRepositoryCliInput({ ...failure, dualRoleHome,
+      ...(!dualRoleHome && !anotherRequiredInput && restrictedAncestorConfig ? { restrictedAncestorConfig } : {}),
+    });
   }
 
   files.sort((a, b) => a.relative.localeCompare(b.relative));

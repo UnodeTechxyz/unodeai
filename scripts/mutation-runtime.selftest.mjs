@@ -1,15 +1,18 @@
 import assert from 'node:assert/strict';
-import { resolve } from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
 import {
   compiledWorkersWarning,
   createMutationCopyFilter,
+  copyMutationTree,
   mutationCases,
   parseMutationSelection,
   replaceExactlyOnce,
   selectMutationCases,
   stableMutationId,
 } from './mutation-runtime.mjs';
-import { readFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { costPartition, PROOF_COSTS_SCHEMA, unmeasuredCases, validateProofCosts } from './mutation-partition.mjs';
 
 const cases = mutationCases('main', [
@@ -43,7 +46,7 @@ const shardSelections = [1, 2, 3].map((part) =>
 assert.deepEqual(new Set(shardSelections.flat()), new Set(cases.map((mutation) => mutation.id)));
 assert.equal(shardSelections.flat().length, cases.length);
 
-const root = resolve('C:/fixture/workspace');
+const root = resolve('fixture', 'workspace');
 const filter = createMutationCopyFilter(root);
 assert.equal(filter(root), true);
 assert.equal(filter(resolve(root, 'src', 'changed.ts')), true);
@@ -60,6 +63,46 @@ assert.equal(filter(resolve(root, 'out', 'backend', 'cliClosureWorker.js')), tru
 assert.equal(filter(resolve(root, 'src', 'fixtures', 'out', 'copy.js')), false);
 assert.equal(filter(resolve(root, 'dist', 'bundle.js')), false);
 assert.match(compiledWorkersWarning(resolve(root, 'no-such-checkout')), /npm run compile/);
+
+const copyFixture = mkdtempSync(join(tmpdir(), 'unode-copy-selftest-'));
+try {
+  const checkout = join(copyFixture, 'source');
+  const gate = join(checkout, '.v107-codex');
+  const oldGate = join(checkout, '.v106-gates');
+  const trackedGate = join(checkout, '.v105-gates');
+  const output = join(checkout, 'out');
+  for (const folder of [gate, join(oldGate, 'nested'), trackedGate, output]) mkdirSync(folder, { recursive: true });
+  writeFileSync(join(checkout, 'input.txt'), 'working tree bytes');
+  writeFileSync(join(output, 'worker.js'), 'compiled worker');
+  writeFileSync(join(oldGate, 'nested', 'report.txt'), 'prior gate output');
+  writeFileSync(join(trackedGate, 'input.txt'), 'tracked gate input');
+
+  const outsideTarget = join(copyFixture, 'outside-sandbox');
+  copyMutationTree(checkout, outsideTarget);
+  assert.equal(existsSync(join(outsideTarget, '.v106-gates')), false, 'copied an untracked root gate');
+  rmSync(outsideTarget, { recursive: true });
+
+  symlinkSync(join(copyFixture, 'missing-target'), join(oldGate, 'dangling'), 'junction');
+  const target = join(gate, 'sandbox');
+  copyMutationTree(checkout, target);
+  assert.equal(existsSync(join(target, '.v106-gates')), false, 'copied an untracked root gate');
+  assert.equal(existsSync(join(target, '.v107-codex')), false, 'copied the active scratch directory');
+  assert.equal(readFileSync(join(target, 'input.txt'), 'utf8'), 'working tree bytes');
+  assert.equal(readFileSync(join(target, 'out', 'worker.js'), 'utf8'), 'compiled worker');
+  rmSync(target, { recursive: true });
+  assert.equal(readFileSync(join(checkout, 'input.txt'), 'utf8'), 'working tree bytes');
+  assert.equal(readFileSync(join(oldGate, 'nested', 'report.txt'), 'utf8'), 'prior gate output');
+
+  for (const args of [['init', '--quiet'], ['add', '--', '.v105-gates/input.txt']]) {
+    const git = spawnSync('git', args, { cwd: checkout, encoding: 'utf8' });
+    assert.equal(git.status, 0, git.stderr);
+  }
+  copyMutationTree(checkout, outsideTarget);
+  assert.equal(readFileSync(join(outsideTarget, '.v105-gates', 'input.txt'), 'utf8'), 'tracked gate input');
+  assert.equal(existsSync(join(outsideTarget, '.v106-gates')), false, 'copied an untracked root gate');
+} finally {
+  rmSync(copyFixture, { recursive: true, force: true });
+}
 
 const applied = replaceExactlyOnce('before\r\nunique\r\nafter', {
   file: 'fixture.ts', from: 'before\nunique', to: 'before\nchanged',
@@ -78,6 +121,7 @@ assert.match(
   }).reason,
   /more than once/,
 );
+assert.equal(replaceExactlyOnce('aaaa', { from: 'aa', to: 'b' }).matchCount, 3);
 
 // Partitioned warm coordinators split by estimated time. v0.9.100's PR CI split 702 and 691 cases by count; the
 // slow proof files all fell to one side, which then took twice the time of the other.

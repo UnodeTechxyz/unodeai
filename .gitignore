@@ -119,3 +119,6 @@ scripts/probe-codex-appserver.jsonl
 # negation the controlled arm runs against a knowledge source that is not there.
 !src/harness/fixtures/**/.unode/
 !src/harness/fixtures/**/.unode/**
+
+# Local 1.0.7 verification evidence
+/.v107-codex/

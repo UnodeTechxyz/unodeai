@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // Change-scoped mutation feedback for a developer about to push: the focused main and cross-layer terminal-outcome
 // invariant cases that the changes since the base (default origin/main, plus staged, unstaged and untracked work)
-// can affect, judged on the warm engine. It is partial by construction and never the gate: it writes no receipt,
-// and CI and release scripts run only the complete population.
+// can affect, judged on the warm engine. Its report is partial feedback. CI and release scripts run the
+// complete population.
 //
 // This is the only entry that selects cases for the warm engine. The coordinator (mutation-warm-main.mjs) has no
 // selector and must not get one.
@@ -12,8 +12,9 @@
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import { changedSelection } from './mutation-changed-selection.mjs';
+import { changedSelections } from './mutation-changed-selection.mjs';
 import { FOCUSED_GROUPS, loadFocusedGroup } from './mutation-expected-population.mjs';
+import { mutationProofFile } from './mutation-focused-runtime.mjs';
 import { mutationResult, replaceExactlyOnce } from './mutation-runtime.mjs';
 import { runWarmEngine, WARM_ENGINE } from './mutation-warm-engine.mjs';
 import { assertReleaseRunnerIntegrity } from './release-runner-integrity.mjs';
@@ -46,17 +47,20 @@ async function main() {
   const { base, workers, dryRun } = parseArgs(process.argv.slice(2));
   const started = Date.now();
   const groups = FOCUSED_GROUPS.map((group) => loadFocusedGroup(ROOT, group));
-  const selected = await Promise.all(groups.map(group => changedSelection(ROOT, group, base)));
-  if (groups.every((group, index) => selected[index].cases.length === group.mutations.length)) {
-    console.log('all cases selected: skipped locally, PR CI runs the complete population');
-    return;
+  const selected = await changedSelections(ROOT, groups, base);
+  console.log(`Mutation comparison base: ${selected[0].baseCommit} (${base}).`);
+  if (selected[0].runnerInputs.length > 0) {
+    console.log(`Changed runner or manifest inputs: ${selected[0].runnerInputs.join(', ')}`);
   }
+  const selfTests = [];
   for (const [label, script] of [
     ['runner contract', 'scripts/mutation-runtime.selftest.mjs'],
     ['classifier contract', 'scripts/mutation-focused-runtime.selftest.mjs'],
   ]) {
     const result = spawnSync(process.execPath, [script], { cwd: ROOT, stdio: 'inherit', windowsHide: true });
     if (result.status !== 0) throw new Error(`${label} failed.`);
+    selfTests.push(script);
+    console.log(`Passed mutation self-test: ${script}`);
   }
 
   // Every anchor and proof file of every case is checked, selected or not, as the complete run does.
@@ -65,8 +69,7 @@ async function main() {
   const selections = [];
   for (const [index, group] of groups.entries()) {
     for (const mutation of group.mutations) {
-      const proof = group.proofById.get(mutation.id).proof;
-      const proofFile = proof.kind === 'checker' ? proof.script : proof.testFile;
+      const proofFile = mutationProofFile(group.proofById.get(mutation.id));
       if (!existsSync(join(ROOT, mutation.file))) throw new Error(`${mutation.id} source file is missing: ${mutation.file}`);
       if (!existsSync(join(ROOT, proofFile))) throw new Error(`${mutation.id} proof file is missing: ${proofFile}`);
       if (!originals.has(mutation.file)) originals.set(mutation.file, readFileSync(join(ROOT, mutation.file), 'utf8'));
@@ -74,18 +77,27 @@ async function main() {
       if (anchor.kind === 'invalid') throw new Error(`${mutation.id} INVALID: ${anchor.reason}`);
     }
     const selection = selected[index];
-    selections.push({ group: group.key, selection: selection.label, selected: selection.cases.length, population: group.mutations.length });
+    selections.push({
+      group: group.key, selection: selection.label, reason: selection.reason, selected: selection.cases.length,
+      population: group.mutations.length, removedIds: selection.removedIds,
+    });
     console.log(selection.cases.length === 0
       ? `PARTIAL — 0 mapped cases; full gate not run (${group.label}: ${selection.label}; all ${group.mutations.length} anchors still match).`
       : `PARTIAL ${group.label} mutation run: ${selection.label}; ${selection.cases.length}/${group.mutations.length} cases`);
     for (const note of selection.notes) console.log(note);
+    if (selection.removedIds.length > 0) console.log(`Removed ${group.label} cases: ${selection.removedIds.join(', ')}`);
     for (const mutation of selection.cases) {
-      const proof = group.proofById.get(mutation.id).proof;
+      const entry = group.proofById.get(mutation.id);
+      const proof = entry.proof;
       items.push({ id: mutation.id, group: group.key, file: mutation.file, mutation, proof,
-        testFile: proof.kind === 'checker' ? proof.script : proof.testFile, testName: proof.testName });
+        testFile: mutationProofFile(entry), testName: proof.testName });
     }
   }
 
+  if (groups.every((group, index) => selected[index].cases.length === group.mutations.length)) {
+    console.log('all cases selected: skipped locally, PR CI runs the complete population');
+    return;
+  }
   if (dryRun) {
     for (const item of items) console.log(`${item.id}\t${item.proof.kind}\t${item.testFile}`);
     console.log(`PARTIAL dry run: ${items.length} selected case(s); no mutations judged and no report written.`);
@@ -99,6 +111,9 @@ async function main() {
     partial: true,
     complete: false,
     base,
+    baseCommit: selected[0].baseCommit,
+    runnerInputs: selected[0].runnerInputs,
+    selfTests,
     status: 'passed',
     selections,
     cases: [],

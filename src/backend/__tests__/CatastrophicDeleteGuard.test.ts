@@ -1,15 +1,18 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import * as fs from 'fs/promises';
+import { promises as commandFs } from 'node:fs';
 import * as path from 'path';
+import { tmpdir } from 'node:os';
 import { MessageBus } from '../../bus/MessageBus';
 import type { CommandExecutionProvider } from '../CommandExecution';
 import { CommandPolicy, inspectCommand } from '../CommandPolicy';
 import { gateShellCommand } from '../ShellCommandGate';
+import { decideCommandPermission } from '../commandPermission';
 import { TeamTools } from '../TeamTools';
 import { Verifier } from '../Verifier';
 import { WorkspaceTools } from '../WorkspaceTools';
 import { BASH_SHELL, CMD_SHELL, directPreparer, ON_CMD, ON_POSIX, ON_WINDOWS_POWERSHELL, WINDOWS_POWERSHELL_SHELL } from './shellFixtures';
-import { protectedFixture, protectedFoldersIntact, removeTemporaryFolders, shortNameOf } from './pathSafetyFixtures';
+import { ordinaryDeleteFixture, protectedFixture, protectedFoldersIntact, removeTemporaryFolders, shortNameOf } from './pathSafetyFixtures';
 
 /*
  * v0.9.97 S0, defects S1 and A2 in released v0.9.96: the catastrophic-delete guard, which every mode applies,
@@ -18,6 +21,107 @@ import { protectedFixture, protectedFoldersIntact, removeTemporaryFolders, short
  */
 
 afterEach(removeTemporaryFolders);
+
+describe('ordinary delete proof', () => {
+  async function httpDelete(root: string, cwd: string, roots: string[], operand: string) {
+    const approve = vi.fn(async () => ({ allow: false }));
+    const execute = vi.fn(async () => ({ status: 'exited' as const, code: 0, output: 'fixture only' }));
+    const provider: CommandExecutionProvider = {
+      async acquire() {
+        return { ok: true, shell: BASH_SHELL, transport: 'terminal', signal: new AbortController().signal,
+          execute, async release() { /* nothing held */ } };
+      },
+    };
+    const tools = new WorkspaceTools(root, new Set(['execute']), 'agent', undefined, new CommandPolicy('all'), 120_000,
+      approve, undefined, undefined, provider);
+    tools.setTurnWorkspaceAccess({ pathBase: root, commandCwd: cwd, readRoots: [root], writeRoots: roots });
+    const command = `rm -rf -- "${operand}"`;
+    return { outcome: await tools.run('run_command', { command }), approve, execute, command };
+  }
+
+  it.each([
+    ['a link inside the tree', 'linked'],
+    ['a hard-linked file inside the tree', 'hardLinked'],
+    ['a protected entry inside the tree', 'protectedTree'],
+    ['a secret-named entry inside the tree', 'secretTree'],
+    ['a target outside the write roots', 'outside'],
+    ['an agent with no write roots', 'clean'],
+    ['the project root', 'root'],
+    ['the write root', 'writeRoot'],
+    ['the working directory', 'cwd'],
+  ] as const)('keeps the HTTP teammate on the human path for %s', async (label, target) => {
+    const fixture = await ordinaryDeleteFixture();
+    // WorkspaceTools relocates a cwd outside the agent's write roots. Give it the actual permitted cwd and use
+    // absolute operands for the parents and sibling, so the proof reads the intended objects.
+    const cwd = target === 'clean' ? fixture.root : fixture.cwd;
+    const operand = target === 'cwd' ? '.' : fixture[target].replace(/^([A-Za-z]):/, '/$1').split(path.sep).join('/');
+    const roots = target === 'clean' ? [] : [fixture.writeRoot];
+    const { outcome, approve, execute, command } = await httpDelete(fixture.root, cwd, roots, operand);
+    expect(outcome, label).toMatchObject({ status: 'refused', reason: 'consent' });
+    expect(approve).toHaveBeenCalledExactlyOnceWith(command, expect.objectContaining({ cwd, dangerous: true }));
+    expect(execute).not.toHaveBeenCalled();
+  });
+
+  it('allows an ordinary in-scope tree through the HTTP teammate gate', async () => {
+    const { root, writeRoot, cwd, clean } = await ordinaryDeleteFixture();
+    const { outcome, approve, execute } = await httpDelete(root, cwd, [writeRoot], path.basename(clean));
+    expect(outcome).toMatchObject({ status: 'success' });
+    expect(approve).not.toHaveBeenCalled();
+    expect(execute).toHaveBeenCalledOnce();
+  });
+
+  it('requires a person when a checked parent link is replaced before target resolution', async () => {
+    const { root, writeRoot, cwd, clean, outside } = await ordinaryDeleteFixture();
+    await fs.mkdir(path.join(outside, path.basename(clean)));
+    const parent = path.join(cwd, 'changing');
+    const target = path.join(parent, path.basename(clean));
+    await fs.symlink(outside, parent, process.platform === 'win32' ? 'junction' : 'dir');
+    const realpath = commandFs.realpath;
+    let replaced = false;
+    const resolve = vi.spyOn(commandFs, 'realpath').mockImplementation(async (candidate, options) => {
+      if (!replaced && candidate === target) {
+        replaced = true;
+        await fs.unlink(parent);
+        await fs.mkdir(target, { recursive: true });
+      }
+      return realpath(candidate, options);
+    });
+    try {
+      const { outcome, approve, execute, command } = await httpDelete(root, cwd, [writeRoot], 'changing/generated');
+      expect(outcome).toMatchObject({ status: 'refused', reason: 'consent' });
+      expect(approve).toHaveBeenCalledExactlyOnceWith(command, expect.objectContaining({ dangerous: true }));
+      expect(execute).not.toHaveBeenCalled();
+    } finally {
+      resolve.mockRestore();
+    }
+  });
+
+  it('keeps the Claude Bash decision on the human path for a linked target', async () => {
+    const base = await fs.realpath(await fs.mkdtemp(path.join(tmpdir(), 'unode-delete-proof-')));
+    try {
+      const workspace = path.join(base, 'workspace');
+      const temporary = path.join(base, 'owned-temp');
+      const outside = path.join(base, 'outside');
+      await Promise.all([workspace, temporary, outside].map(folder => fs.mkdir(folder)));
+      await fs.writeFile(path.join(workspace, 'generated.txt'), 'fixture');
+      await fs.writeFile(path.join(temporary, 'scratch.txt'), 'fixture');
+      await fs.symlink(outside, path.join(workspace, 'redirect'), process.platform === 'win32' ? 'junction' : 'dir');
+      const approve = vi.fn(async () => ({ allow: false }));
+      const deps = { cwd: workspace, policy: new CommandPolicy('all'), requestApproval: approve,
+        ordinaryDeleteScope: { workspaceRoots: [workspace, temporary], writeRoots: [workspace, temporary] } };
+      expect(await decideCommandPermission('Bash', { command: 'rm -rf generated.txt' }, deps)).toHaveProperty('behavior', 'allow');
+      expect(await decideCommandPermission('Bash', { command: 'rm -rf scratch.txt' }, { ...deps, cwd: temporary }))
+        .toHaveProperty('behavior', 'allow');
+      expect(approve).not.toHaveBeenCalled();
+      expect(await decideCommandPermission('Bash', { command: 'rm -rf redirect' }, deps)).toHaveProperty('behavior', 'deny');
+      expect(approve).toHaveBeenCalledWith('rm -rf redirect', expect.objectContaining({ dangerous: true }));
+      expect(await decideCommandPermission('Bash', { command: 'rm -rf ..' }, deps)).toHaveProperty('behavior', 'deny');
+      expect(approve).toHaveBeenCalledTimes(2);
+    } finally {
+      await fs.rm(base, { recursive: true, force: true });
+    }
+  });
+});
 
 type Shell = typeof CMD_SHELL;
 type CheckOptions = typeof ON_CMD;

@@ -1,6 +1,6 @@
 # UnodeAi Wiki · AI teams for office work and coding
 
-Version covered: UnodeAi 1.0.6
+Version covered: UnodeAi 1.0.7
 
 Use UnodeAi to analyze Excel and CSV files, draft and review Word documents, prepare PDF reports, and build PowerPoint decks with editable charts. Choose one agent for a small task or have a project manager coordinate a team for finance, marketing, sales, procurement, contracts and compliance, or business operations. For coding, agents can fix bugs, build features and run your project’s tests, with a second agent reviewing the diff.
 
@@ -294,7 +294,7 @@ or crashes during native rendering, a Word or PowerPoint instance UnodeAi starte
 and the next start cleans its temporary files only after it has exited (the Stop button does not leave this behind);
 after Stop the helper keeps closing in the background with no guaranteed time.
 
-**Costs.** A stopped turn reads *Partial usage ~$x* or *Usage recorded, cost unknown*. A subscription turn reads *Subscription (about $x at API rates)* or *Subscription (price per turn unknown)*. If some turns have no usage report, the label adds *1 turn unreported* or *N turns unreported*.
+**Costs.** A stopped turn reads *Partial usage ~$x* or *Usage recorded, cost unknown*; a stopped subscription turn reads *Partial usage · Subscription (at API rates) ~$x* or *Partial subscription (price per turn unknown)*. A subscription turn reads *Subscription (at API rates) ~$x* or *Subscription (price per turn unknown)*. If some turns have no usage report, the label adds *1 turn unreported* or *N turns unreported*.
 
 **Documents & images** on Windows offers **Prefer LibreOffice (Word/PowerPoint when LibreOffice is not available)**;
 other platforms show only Automatic and Prefer LibreOffice.
@@ -917,11 +917,9 @@ settings, Workspace Trust and the agent's read permission still apply.
 Automatic review is on by default for eligible **Approve for me** requests. UnodeAi applies existing approvals and
 permission checks first. The reviewer can allow an eligible command outside the sandbox or leave the decision to you.
 If review cannot run, an eligible request goes to the ordinary card. The default uses Codex CLI if it already has
-permission to send data. Otherwise UnodeAi tries the first recommended model it finds on a connection with a saved
-key and uses it only if that connection is approved and a price estimate is available. In **Security**,
-**Choose reviewer** can also select Claude CLI. The first review notice names the CLI or gateway model used for
-review. Hover to see what is sent, where it goes, and the plan quota or estimated price. Use **Turn off automatic
-review** in the same Security section.
+permission to send data. In **Security**, use **Choose reviewer** to select Codex CLI or Claude CLI. The first notice
+names the CLI. Hover to see what is sent, where it goes, and the plan quota. Use **Turn off automatic review** in the
+same Security section.
 
 Install Codex and log in yourself first. Then choose the native executable under
 **Settings > Providers > Codex CLI > Choose program…**. It lists the installed programs without starting
@@ -1000,7 +998,7 @@ Trust and load enables the project layer with a process-local trusted override. 
 disables that layer with an untrusted override. Neither choice edits the user's Codex config.
 
 UnodeAi skips known Codex runtime files and folders (SQLite databases with their journal files, locks, logs, sessions and credentials) at the top of a project `.codex` folder, so a lock on one of them no longer blocks the start. Helpers are still checked. After the update to 1.0.6, UnodeAi may ask once
-more for a project automation approval given before. If an optional project file can't be read, UnodeAi tries to start the agent with project automation off, and Chat names the file when that start succeeds. UnodeAi stops the start if the same folder supplies both personal settings and project automation, or if Codex can't confirm that project automation is off. If the project's Codex `config.toml` can't be read, Codex does not start and the Team card names the file. UnodeAi can also refuse for an unreadable `config.toml` in a `.codex` folder above the Git repository, even when Codex's default search would skip it.
+more for a project automation approval given before. If an optional project file can't be read, UnodeAi tries to start the agent with project automation off, and Chat names the file when that start succeeds. UnodeAi stops the start if the same folder supplies both personal settings and project automation, or if Codex can't confirm that project automation is off. If the project's Codex `config.toml` can't be read, Codex does not start and the Team card names the file. If the only unreadable required Codex configuration file is above the Git root, Codex can start with project automation off after it confirms that the file is excluded.
 
 The only scheduled network task is a daily price refresh. In **Settings > Spend**, under **Automatic price refresh**, use **Unode automatic daily price refresh** or **Roam automatic daily price refresh**. Unbound `unode.pricingSources` has a separate global toggle. They are user-owned and on by default. The
 refreshes are coalesced, back off after failures, never run at activation, and can contact only a previously approved

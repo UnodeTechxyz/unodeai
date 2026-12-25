@@ -4,7 +4,7 @@
 
 # UnodeAi User Manual
 
-Version covered: UnodeAi 1.0.6
+Version covered: UnodeAi 1.0.7
 
 **Accountable AI Teams**
 
@@ -215,6 +215,8 @@ Choose the secret name for your provider:
 
 **Claude CLI and Codex CLI need no key stored here.** Claude drives the logged-in `claude` CLI. Codex drives the logged-in Codex CLI through `codex app-server --stdio`. To see or change which program UnodeAi starts, use **Choose program…** on the **Claude CLI** or **Codex CLI** card in **Settings > Providers** (or the `unode.claudeCliPath` and `unode.codexCliPath` User settings). See [Which CLI program UnodeAi starts](#which-cli-program-unodeai-starts). UnodeAi never reads or copies `~/.codex/auth.json`, `~/.codex/config.toml`, or `CODEX_HOME`, and never injects an OpenAI API key. You can use Codex CLI 0.155.0 or newer. Windows validation records 0.155.1, and every newer build must still pass the live App Server handshake and the effective-policy checks. Codex consent is bound to that executable: choosing a program is your consent, and switching to another binary records a new grant with a new notice. If a new editor has no cache of account models, choose **Load models from Codex** in the Agent Builder. After the executable and login are verified, a short-lived App Server runs from extension storage—not the workspace. It requests only the list of models your account can see, stops, and caches that list for that program and version. After you approve startup, your native Codex hooks, notification command, MCP servers, plugins and configured model provider remain available. MCP grants that UnodeAi manages are separate. The extension host exposes only that agent's approved tools, without adding them to the global CLI configuration. MCP tool calls that Codex routes for approval get a UnodeAi card. But an MCP tool that Codex calls from inside its own `exec` code tool (measured with the bundled `node_repl` plugin) runs with no approval request.
 
+**Temporary files in Codex.** In Act mode, a Codex session with write access can use its own temporary folder for scratch files. Save anything you want to keep in the workspace. UnodeAi tries to remove the temporary folder after it confirms the session has stopped. It can remain if that stop can’t be confirmed or removal fails.
+
 **A slow Codex start is not failed.** Until Codex answers, the agent's row shows `Codex is still starting (N s). Press
 Stop to cancel.` every 10 seconds. A Codex restart under a waiting turn says once: `Codex is restarting and has not
 answered yet (N s). Your turn waits for it; press Stop to cancel.` If Codex has not answered after 30 seconds, UnodeAi
@@ -233,7 +235,7 @@ which executable was checked, its exit status or signal, and its output. On a Co
 comes from UnodeAi, not the model's explanation. The Team waiting summary shows the command alone. These cards
 still offer only **Allow once** and **Deny**.
 
-For Claude Code subscription usage with an API estimate, the Team panel shows `Subscription (about $x at API rates)`. Hover over the amount for an explanation. A plain dollar amount means a billed cost. Before a completed turn establishes a cost basis, the Team panel shows **cost unknown**. See [how an amount reads](#spend-what-a-request-cost-and-reminders).
+For Claude Code subscription usage with an API estimate, the Team panel shows `Subscription (at API rates) ~$x`. Hover over the amount for an explanation. A plain dollar amount means a billed cost. Before a completed turn establishes a cost basis, the Team panel shows **cost unknown**. See [how an amount reads](#spend-what-a-request-cost-and-reminders).
 
 In **Settings > Providers > Model services (API key)**, choose **Paste key…** on the service card.
 Choose **Replace key…** if a key is already stored. Once the key is saved, UnodeAi runs one **Test**.
@@ -346,6 +348,8 @@ The roster deliberately does not repeat the Workbench's transcript, tools, or di
 is still a separate stream for agent-to-agent coordination. It is not a copy of your conversation with an agent.
 
 ### Shared memory and delegation authority
+
+Claude Code agents started by UnodeAi do not read or save your personal Claude auto memory and can use the shared workspace notes described below.
 
 `memory_note` appends a one-line team note to `.unode/memory/notes.md`. The agent picks one structured kind:
 `pitfall`, `contract`, or `decision`. The host does not infer the kind from the text. A `contract` is a claimed
@@ -1745,8 +1749,8 @@ be lost if the host exits abruptly or storage is unavailable.
 
 ### Reply suggestions
 
-**After an answer, the message box can offer one suggested reply.** It appears under the box as **Suggestion:** with
-the text. Press **Tab** or **Accept suggestion (Tab)** to put it in the box. The suggestion service receives the recent
+**After an answer, the message box can offer one suggested reply.** It appears as grey text inside the empty box.
+Press **Tab** while the box is focused or click **Tab to accept** to turn it into a draft. The suggestion service receives the recent
 chat text described below. You can edit the suggested reply and press **Send** when you want to send it as a chat message.
 
 - **Off by default.** Open **Settings > Providers > Defaults > Reply suggestions**. Choose a listed model or
@@ -2419,6 +2423,7 @@ A file written three times is one entry; a file written and then deleted reads `
   unreported findings. A run evidence export includes the headlines.
 - **Required inputs read.** For a task with required inputs and recorded read counts, the task row can show how many
   UnodeAi saw the agent open in full or in part, for example **Required inputs read: 3 of 3**.
+- Under a delegated task's **Show details**, **Context supplied** lists the kind, name, location and size of each source sent with its original turn. The list is available while Chat retains that turn’s matching context receipt.
 - **Delivered files.** Under a task's **Show details**, **Open file** can open a recorded required output in a local
   workspace. The Project Manager or task agent can use it after the organization policy has been read, if the file
   still resolves to its recorded path and the agent can read it. If you click **Open file** and the file is gone,
@@ -2588,6 +2593,7 @@ Act mode lets an agent use its allowed tools. Depending on your settings, it may
 
 - **`apply_edit`** makes a targeted edit. It replaces an exact snippet instead of resending the whole file, and it goes through the same checkpoint/approval safety path.
 - **`search_files`** searches by regex or text and returns `file:line`, so agents find code instead of writing scratch scripts.
+- **`file_outline`** lists a readable file's symbols, line ranges and available nesting from the editor's language service. Use `read_file` to see the source. For another page, send the same path with `cursor` set to `nextCursor`. In an older Codex conversation, continue with `read_file` or open the Chat menu and choose **New Model Conversation (keep chat)** to use the outline.
 - **`go_to_definition`** and **`find_references`** ask this editor's language service where a symbol is declared and
   used. The agent names the file, the line and the symbol, and gets the locations it may read, in pages of 100.
   Locations outside its read access are counted as withheld and never named. Nothing else is searched to fill a gap.
@@ -3181,7 +3187,7 @@ An actual connection failure or provider error still reports an interruption. A 
 time limit is still honoured; retry attempts remain bounded even when waiting has no time ceiling.
 
 Older saved first-action/compaction-deadline outcomes remain readable; silence no longer creates one.
-Settled outcome cards scroll with their turns. Only pending approvals and consent remain above the input.
+Settled outcome cards scroll with their turns. Only pending approvals and consent remain above the input. Chat updates let you finish clicking a pending approval on the same card.
 
 After reload/import the results remain readable, but their old retry actions are unavailable: the original live
 host request cannot safely be reconstructed from saved text. Start a new request instead.
@@ -4214,6 +4220,7 @@ Each successful change shows **Saved.** When a key is missing, the row may tell 
   These checks look for keys and programs. They leave the programs closed and sign-in unchecked. To change an existing agent’s connection, open **Agent Builder**.
 - **Image generation** selects the inherited image model. Choose **Off** to disable the default.
 - **Transcription** selects the inherited audio-file transcription model. Choose **None** to clear it.
+  When UnodeAi finds Claude Code or Codex CLI, Transcription explains that it can’t send audio files to those programs. Choose a speech-to-text provider for audio files, or use your computer’s dictation to type in Chat.
 - **Reply suggestions** selects the suggestion model or **Off**.
 - **Voice input** selects the composer dictation route or **Off**.
 
@@ -4565,7 +4572,11 @@ through a proxy, to reach the internet. UnodeAi cannot close this gap; it is in 
 
 **Repository CLI configuration asks before it can run.** This applies when the agent's working directory, or an ancestor that the native CLI searches, contains `.claude`, `.mcp.json`, or `.codex` project configuration. In that case UnodeAi shows a redacted summary before either CLI starts. The check includes a repository root when VS Code opened only one subfolder. For declared hooks, the dialog shows the executable's basename without exposing its arguments. HOME `.claude` and `.codex`, and a settings folder set by `CODEX_HOME` or `CLAUDE_CONFIG_DIR`, stay native user configuration, and UnodeAi does not inspect them when they are outside the workspace. If such a settings folder is inside the workspace and is also a `.claude` or `.codex` project folder that UnodeAi checks, it is reviewed as project configuration; any other settings folder is not. **Trust and load** keeps native project and user features. **Continue without project automation** runs Claude with only its user settings and starts Codex with a process-local `untrusted` project override. Trust and load uses the corresponding `trusted` override, so the dialog controls Codex's project layer without editing your config file. In untrusted mode, Codex skills may still load as instructions. Any effect they request is still subject to the active Codex sandbox and approval profile. The grant is bound to the containing workspace folder, the CLI working directory, the CLI kind, and what the configuration can do. If any of these changes, UnodeAi asks again. It does not ask again when Claude Code itself rewrites the permission lists (`allow`, `deny`, `ask`) in `settings.local.json`, as it does when you answer its prompts, or when a settings file is only reformatted; UnodeAi's own tool gate still decides every tool call. A change to hooks, environment values, MCP servers or helper programs still asks. A start in **Continue without project automation** mode loads none of this configuration, so a change to it does not stop that start. You can revoke the grant in the Security panel.
 
-**Files UnodeAi can't read in a project `.codex` folder.** UnodeAi skips known Codex runtime files and folders at the top of a project's `.codex` folder: SQLite databases with their journal files, locks, logs, sessions and credentials. A lock on one of those files no longer blocks the start. Helpers, for example in `.codex/tmp`, are still checked. If you approved project automation before 1.0.6, UnodeAi may ask you to approve it once more. If an optional project file, such as a helper, can't be read, UnodeAi tries to start the agent with project automation off. When that start succeeds, Chat names the file, for example “Couldn’t read ../.codex/tmp/helper.cmd. This start uses your own settings with project automation off.” UnodeAi stops the start if the same folder supplies both personal settings and project automation, or if Codex can't confirm that project automation is off. If the project's Codex `config.toml` can't be read, Codex does not start, and the Team card names the file: “Couldn't read .codex/config.toml. Make the file readable and start the agent again.” UnodeAi can also refuse when an unreadable `config.toml` is in a `.codex` folder above the Git repository, even when Codex's default search would skip it. Make the file readable, or start the agent in a working folder outside the folder that contains that `.codex` folder.
+**Files UnodeAi can't read in a project `.codex` folder.** UnodeAi skips known Codex runtime files and folders at the top of a project's `.codex` folder: SQLite databases with their journal files, locks, logs, sessions and credentials. A lock on one of those files no longer blocks the start. Helpers, for example in `.codex/tmp`, are still checked. If you approved project automation before 1.0.6, UnodeAi may ask you to approve it once more. If an optional project file, such as a helper, can't be read, UnodeAi tries to start the agent with project automation off. When that start succeeds, Chat names the file, for example “Couldn’t read ../.codex/tmp/helper.cmd. This start uses your own settings with project automation off.” UnodeAi stops the start if the same folder supplies both personal settings and project automation, or if Codex can't confirm that project automation is off. If a required Codex config.toml at or below the Git root cannot be read, UnodeAi stops the start and names the file to make readable.
+
+If the only unreadable required Codex configuration is above the Git root, UnodeAi can start with project automation off after Codex confirms the file is excluded. If UnodeAi cannot confirm that the file is excluded, it names the file to make readable before you restart.
+
+If the same folder holds your Codex settings and project automation and exceeds the review limit, reduce the project configuration or set `CODEX_HOME` in the environment that starts VS Code or Serve to a separate personal Codex settings folder. Start the agent again after making that change.
 
 **Automatic price refresh is user-controlled.** In **Settings > Spend**, under **Automatic price refresh**, use **Unode automatic daily price refresh** or **Roam automatic daily price refresh**. Both are on by default. Unbound `unode.pricingSources` entries have a separate **Global pricing sources** toggle under Settings > More. Both settings live in user storage, not in repository settings. A scheduled refresh never runs at activation and never prompts. It contacts only a host that already has metadata consent. Concurrent triggers are merged, and failures back off. Settings can load balances from approved hosts when it displays or refreshes provider cards. Balance checks, model catalogs, Marketplace catalogs and custom gateway model loading have no daily schedule.
 
@@ -4939,7 +4950,7 @@ Modes:
 | `allowlist` | Only commands matching `unode.allowedCommands` can run |
 | `all` (default) | Runs commands automatically; recognised destructive commands ask once |
 
-A bounded guard reads each command under its shell. In Automatic, Ask each and Allowlist, recognised destructive commands ask for an exact, single-use confirmation showing the command and folder. These include recursive deletes of `.`, `..`, a drive or home root, `.git` or `.unode`. Don't run is the default; dismissal or no approval UI means not run. Disabled refuses every command, including dangerous deletes, and shows the command, folder and how to enable commands in the chat. For the selected agent, **Ask for approval** in the chat **Autonomy** menu requests both mediated write and command review. To change only User command review:
+A bounded guard reads each command under its shell. In Automatic, Ask each and Allowlist, recognised destructive commands ask for an exact, single-use confirmation. A delete that UnodeAi verifies is within the agent’s authorized workspace or session temporary folder follows the ordinary command setting. When a destructive command needs confirmation, the prompt names the teammate and working folder. Choose **Show command** to see the exact command. These include recursive deletes of `.`, `..`, a drive or home root, `.git` or `.unode`. Don't run is the default; dismissal or no approval UI means not run. Disabled refuses every command, including dangerous deletes, and shows the command, folder and how to enable commands in the chat. For the selected agent, **Ask for approval** in the chat **Autonomy** menu requests both mediated write and command review. To change only User command review:
 
 1. Run **UnodeAi: Open Settings** from the Command Palette.
 2. Open VS Code **Settings** and select **User**.
@@ -5113,17 +5124,24 @@ choose a watching script for you.
   still apply.
 - **Simultaneous requests.** When two or more Codex commands are waiting for approval, they appear in one group,
   for example **Commands waiting for approval (2)**, with a separate decision for each.
+- **Run and continue.** If the CLI turn finishes while a native command card is still waiting, the card can keep
+  its place. Choose **Run and continue** before its approval window closes. The same task resumes. If the CLI asks for the
+  same command again, UnodeAi can use your approval for that request. The request keeps its original limits. Other
+  teammates can keep working. Known limit: if the resumed turn asks again for the same command as a new item while
+  the older card is still open, approving both cards runs the command twice. Approve one of them and choose **Deny**
+  on the other.
 - **Automatic review, on by default.** Automatic review applies to eligible **Approve for me** requests. UnodeAi
-  applies existing approvals and permission checks first. The reviewer can allow an eligible command outside the
-  sandbox or leave the decision to you. If review cannot run, an eligible request goes to the ordinary approval
-  card.
-- The default uses Codex CLI if it already has permission to send data. Otherwise UnodeAi tries the first
-  recommended model it finds on a connection with a saved key and uses it only if that connection is approved and a
-  price estimate is available. In **Security**, find **Codex command approvals** and use **Choose reviewer** to pick a
-  model, including Claude CLI.
-- The first review notice names the CLI or gateway model used for review. Hover to see what is sent (the command,
-  folder and Codex's reason), where it goes, and the plan quota or estimated price. While a review runs,
-  **Checking a command.** offers **Choose now**.
+  applies existing approvals and permission checks first. For an eligible Codex script the command scanner cannot
+  read, **Approve for me** can accept an explicit report of no writes, or verify that every write the reviewer lists is
+  in the workspace or this session’s temporary folder. A card can show the stated purpose, paths UnodeAi recognizes in
+  the command, and writes the reviewer lists. The reviewer can allow an eligible command outside the sandbox or leave the decision to
+  you. If review cannot run, an eligible request goes to the ordinary approval card.
+- The default uses Codex CLI if it already has permission to send data. In **Security**, find
+  **Codex command approvals** and use **Choose reviewer** to choose Codex CLI or Claude CLI.
+  When the chosen reviewer is unavailable, you get the approval card.
+- The first review notice names the CLI used for review. Hover to see the information sent, its destination,
+  and the plan quota. A failed or timed-out review can retry once within the current request.
+  While a review runs, **Checking a command.** offers **Choose now**.
   If automatic review allows a command, you see **Automatic review allowed this command.** Use **Turn off** on the
   notice or receipt, or **Turn off automatic review** in **Security**.
 
@@ -5592,14 +5610,14 @@ Open the dashboard with:
 UnodeAi: Show Dashboard
 ```
 
-The Dashboard summarizes agents, message activity, workflow state, token use and costs. The cost summary shows `$x billed` for provider-reported charges and `~$x estimated` for other estimates. Subscription usage with an API estimate reads `~$x API-equivalent` in the Dashboard summary. When a cost basis is unknown, the summary shows **cost unknown**. The **Spend** section shows each cost source in its own row.
+The Dashboard summarizes agents, message activity, workflow state, token use and costs. The cost summary shows `$x billed` for provider-reported charges and `~$x estimated` for other estimates. Subscription usage with an API estimate reads `~$x Subscription (at API rates)` in the Dashboard summary. When a cost basis is unknown, the summary shows **cost unknown**. The **Spend** section shows each cost source in its own row.
 
 ### Spend: what a request cost, and reminders
 
 **Reminders, never a brake (0.9.89).** UnodeAi records the tokens each request used, and the best-sourced cost it
 can honestly show. It can remind you when a target is crossed. Crossing a target never stops, pauses, refuses or
 shortens work. You decide whether to stop. Open it with **UnodeAi: Open Spend**, which opens the Dashboard with its
-**Spend** section first. Dashboard Spend cards fit at narrow widths. Amounts marked **~** are estimates, and the
+**Spend** section first. In a narrow Dashboard, task details, team cards, charts and Spend stack or wrap to stay readable. Spend keeps each token count on one line, with the price below it when both do not fit. Amounts marked **~** are estimates, and the
 **Request summary** can show an estimated amount in its headline.
 
 **What is counted.** Every model turn is recorded once, with the tokens the provider reported:
@@ -5630,7 +5648,7 @@ Subscription CLI usage (Claude or Codex signed in with a subscription) shows an 
 selected reference. It is never a bill, and it never triggers a dollar reminder. Having a key stored, or a gateway
 listing the groups a key *may* use, never counts as knowing what that key pays.
 
-**How an amount reads.** The Chat header and the agent cards in Team use the labels below. In Dashboard Spend, a priced subscription row is labelled **Subscription (at API rates)** and its amount starts with **~**. Each row shows the cost source.
+**How an amount reads.** The Chat header and the agent cards in Team use the labels below. Spend, request summaries and job outcomes use **Subscription (at API rates)** for the same estimate, including in copied reports. Amounts marked **~** are estimates.
 
 | You see | Meaning |
 | --- | --- |
@@ -5638,9 +5656,9 @@ listing the groups a key *may* use, never counts as knowing what that key pays.
 | `~$x` | An estimate from a labelled price source, or a total that mixes cost bases. |
 | `Partial usage ~$x` | It includes a stopped turn, counted with only the usage reported before it stopped. |
 | `Usage recorded, cost unknown` | A stopped turn reported usage, but no price is known for it. |
-| `Subscription (about $x at API rates)` | What subscription usage would cost at API rates. |
+| `Subscription (at API rates) ~$x` | What subscription usage would cost at API rates. |
 | `Subscription (price per turn unknown)` | Subscription usage with no per-turn amount and no reference price for the model. In Dashboard Spend, the row is labelled **Subscription** and says **Price per turn unknown**. Earlier rows keep `Price unavailable (tokens only)`. |
-| `Partial subscription (about $x at API rates)` or `Partial subscription (price per turn unknown)` | A stopped turn on a subscription. |
+| `Partial usage · Subscription (at API rates) ~$x` or `Partial subscription (price per turn unknown)` | A stopped turn on a subscription. |
 | `1 turn unreported` or `N turns unreported` | Added when a turn made a provider request whose usage was never reported, for example because its process exited mid-turn. |
 | `Usage and cost unknown` | No turn's usage was reported at all. |
 | `cost unknown` | No cost basis has been seen yet. |

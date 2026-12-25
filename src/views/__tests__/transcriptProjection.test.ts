@@ -39,7 +39,9 @@ describe('S4 revisioned transcript', () => {
   it('preserves approval nodes, typed deny note and Allow focus across live frames', () => {
     const h = host();
     const page = h.open('sidebar');
-    const shell = { ...h.shell(), runningAgentIds: [agent],
+    const shell = { ...h.shell(), runningAgentIds: [agent], inspectorOpen: true,
+      changedFileGroups: [{ agentId: agent, agentName: 'Dev',
+        files: [{ path: 'notes.md', checkpointId: 'checkpoint-1', ts: Date.now() }] }],
       pendingApprovals: [{ id: 'pending-qa', agentId: 'qa', agentName: 'QA', kind: 'command', command: 'echo review' }] };
     const initial = projectionFixture(page, shell, [row(1, 'Committed reply')]);
     if (initial.command !== 'transcriptSnapshot') throw new Error('Expected snapshot');
@@ -58,6 +60,10 @@ describe('S4 revisioned transcript', () => {
     const transcriptEl = page.elements.get('transcript')!;
     const committedNode = all(transcriptEl).find(node => node.dataset.projectionIds === '["msg:1"]');
     expect(committedNode).toBeDefined();
+    const inspectorFiles = page.elements.get('inspectorFiles')!;
+    expect(page.body.classList.contains('rail-open')).toBe(true);
+    expect(textOf(inspectorFiles)).toContain('notes.md');
+    const beforeFrames = page.mutations.length;
     const first = renderMarkdown('First paragraph.\n\n');
     const second = renderMarkdown('New tail.');
     const { blocks: _blocks, ...start } = { ...row(2, ''), live: true };
@@ -75,6 +81,8 @@ describe('S4 revisioned transcript', () => {
     expect(transcript(page)).toContain('New tail.');
     expect(all(transcriptEl).find(node => node.dataset.projectionIds === '["msg:1"]')).toBe(committedNode);
     expect(liveRoot.children[0]).toBe(settledBlock);
+    expect(page.mutations.slice(beforeFrames).filter(record =>
+      record.type === 'childList' && page.observedUnder(record, inspectorFiles))).toEqual([]);
     expect(dock.children).toHaveLength(children.length);
     expect(dock.children[0]).toBe(children[0]);
     expect(all(dock.children[0]).find(node => node.className === 'appr-note')).toBe(note);

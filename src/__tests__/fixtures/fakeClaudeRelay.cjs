@@ -32,6 +32,24 @@ const entry = path.join(dictionary, sessionId + '.jsonl');
 if (resume >= 0 && !fs.existsSync(entry)) process.exit(3);
 fs.appendFileSync(entry, JSON.stringify({ argv: args, sessionId, model }) + '\n');
 
+function fixtureSources() {
+  const userHome = process.env.CLAUDE_CONFIG_DIR;
+  if (!userHome) return undefined;
+  const fixture = path.join(userHome, 'alias-source-fixture.json');
+  if (!fs.existsSync(fixture)) return undefined;
+  const { projectRoot } = JSON.parse(fs.readFileSync(fixture, 'utf8'));
+  const physicalCwd = fs.realpathSync.native(process.cwd());
+  const relative = path.relative(projectRoot, physicalCwd);
+  if (relative === '..' || relative.startsWith('..' + path.sep) || path.isAbsolute(relative)) throw Error('Claude alias left its fixture project');
+  const sourceFlag = args.indexOf('--setting-sources');
+  const names = sourceFlag >= 0 ? args[sourceFlag + 1].split(',') : ['user', 'project', 'local'];
+  const sentinel = file => JSON.parse(fs.readFileSync(file, 'utf8')).fixtureSentinel;
+  return { physicalCwd, names,
+    ...(names.includes('user') ? { user: sentinel(path.join(userHome, 'settings.json')) } : {}),
+    ...(names.includes('project') ? { project: sentinel(path.join(projectRoot, '.claude', 'settings.json')) } : {}),
+  };
+}
+
 // Same command runner as the measured CLI in fakeClaudeLaunch.cjs.
 async function runHook(event, input) {
   for (const group of settings.hooks[event]) {
@@ -61,7 +79,7 @@ async function start() {
   await runHook('SessionStart', { session_id: sessionId, source: 'startup' });
   const socket = net.connect(Number(port), '127.0.0.1');
   socket.setNoDelay(true);
-  socket.write(`${JSON.stringify({ hello: { pid: process.pid, argv: args, cwd: process.cwd(), sessionId, model } })}\n`);
+  socket.write(`${JSON.stringify({ hello: { pid: process.pid, argv: args, cwd: process.cwd(), sessionId, model, sources: fixtureSources() } })}\n`);
   let received = '';
   let initialized = false;
   // Test-owned session dictionary: record each exact packet UUID, and affirm only the selected native ID/model.

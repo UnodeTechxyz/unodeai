@@ -84,8 +84,16 @@ describe('reply suggestion in the activated window', () => {
     const httpBefore = requests.length;
     await host.commands.get('unode.openSettings')!('providers');
     const panel = panels.filter(p => p.viewType === 'unodeSettings').at(-1)!;
-    const row = () => (panel.posted as any[]).findLast(message => message.command === 'providerSections')
-      ?.sections.find((section: any) => section.key === cardId);
+    const row = (key = cardId) => (panel.posted as any[]).findLast(message => message.command === 'providerSections' &&
+      message.sections.some((section: any) => section.key === key))?.sections.find((section: any) => section.key === key);
+    const transcription = () => row('default:transcription').html;
+    const transcriptionDefault = config.inspect('transcriptionDefault').globalValue;
+    const saveUnavailable = async (value: string, clickId: string) => {
+      await panel.receive?.({ command: 'providerAction', action: 'saveNewWorkDefault', cardId: 'default:transcription',
+        value, revision: row('default:transcription').version, clickId });
+      expect(panel.posted.findLast((message: any) => message.clickId === clickId)).toMatchObject({ kind: 'stale' });
+      expect(config.inspect('transcriptionDefault').globalValue).toEqual(transcriptionDefault);
+    };
     const refresh = async () => panel.receive?.({ command: 'refreshReplySuggestionChoices' });
     const save = async (value: string, clickId: string) => panel.receive?.({
       command: 'providerAction', action: 'saveNewWorkDefault', cardId, value, revision: row().version, clickId,
@@ -95,11 +103,15 @@ describe('reply suggestion in the activated window', () => {
       await panel.receive?.({ command: 'providersReady' });
       expect(row().html).not.toContain('>Claude CLI</option>');
       expect(row().html).not.toContain('>Codex CLI</option>');
+      expect(transcription()).not.toMatch(/Claude Code|Codex CLI/);
       writeFileSync(claude, 'synthetic CLI identity', { mode: 0o700 });
       await config.update('claudeCliPath', claude);
       await refresh();
       expect(row().html).toMatch(/<option [^>]*title="Uses your Claude plan quota\. Each suggestion is one CLI request\."[^>]*>Claude CLI<\/option>/);
       expect(row().html).not.toContain('>Codex CLI</option>');
+      expect(transcription()).toContain('send audio files to Claude Code for transcription');
+      expect(transcription()).not.toContain('Codex CLI');
+      await saveUnavailable(pick('claude-cli', 'haiku'), 'transcription-claude-cli');
       await save(pick('claude-cli', 'haiku'), 'choose-claude-cli');
       expect(panel.posted.findLast((message: any) => message.clickId === 'choose-claude-cli')).toMatchObject({ kind: 'ok' });
       expect(config.inspect('replySuggestions.model').globalValue).toEqual({ connectionId: 'claude-cli', modelId: 'haiku' });
@@ -108,10 +120,16 @@ describe('reply suggestion in the activated window', () => {
       await refresh();
       expect(row().html).toContain('>Claude CLI</option>');
       expect(row().html).toMatch(/<option [^>]*title="Uses your ChatGPT plan quota\. Each suggestion is one CLI request that includes Codex's own instructions and your personal Codex instructions\."[^>]*>Codex CLI<\/option>/);
+      expect(transcription()).toContain('send audio files to Claude Code or Codex CLI for transcription');
+      expect(transcription()).toContain('Choose a speech-to-text provider');
+      expect(transcription()).not.toMatch(/<option[^>]*(?:claude-cli|codex-cli)/);
+      await saveUnavailable(pick('codex-cli', 'codex-cli-default'), 'transcription-codex-cli');
       unlinkSync(claude);
       await refresh();
       expect(row().html).not.toContain('>Claude CLI</option>');
       expect(row().html).toContain('>Codex CLI</option>');
+      expect(transcription()).toContain('send audio files to Codex CLI for transcription');
+      expect(transcription()).not.toContain('Claude Code');
       expect(row().html).toContain('Try again or pick another model.');
       await save(pick('codex-cli', 'codex-cli-default'), 'choose-codex-cli');
       expect(panel.posted.findLast((message: any) => message.clickId === 'choose-codex-cli')).toMatchObject({ kind: 'ok' });
@@ -120,6 +138,7 @@ describe('reply suggestion in the activated window', () => {
       await save(pick('codex-cli', 'codex-cli-default'), 'stale-codex-cli');
       expect(panel.posted.findLast((message: any) => message.clickId === 'stale-codex-cli')).toMatchObject({ kind: 'stale' });
       expect(row().html).not.toContain('>Codex CLI</option>');
+      expect(transcription()).not.toMatch(/Claude Code|Codex CLI/);
       expect(row().html).toContain('get suggestions from Codex CLI. Try again or pick another model.');
       expect(config.inspect('replySuggestions.model').globalValue).toEqual({ connectionId: 'codex-cli', modelId: 'codex-cli-default' });
       writeFileSync(codex, 'synthetic CLI identity', { mode: 0o700 });
@@ -224,8 +243,10 @@ describe('reply suggestion in the activated window', () => {
       await screen.sendBox();
       await pumpWhile(() => !replies('pm').includes('The parser is fixed.'), screen.pump);
       const page = screen.page();
-      const box = page.elements.get('replySuggestion') as any;
-      const ghost = () => (box.hidden === false ? String((page.elements.get('replySuggestionText') as any).textContent ?? '') : '');
+      const accept = page.elements.get('replySuggestionAccept') as any;
+      const announcement = page.elements.get('replySuggestionText') as any;
+      const ghost = () => accept.hidden === false && announcement.textContent
+        ? String((page.elements.get('input') as any).placeholder ?? '') : '';
       await pumpWhile(() => ghost() === '', screen.pump);
 
       // The offer came after the state that shows the PM idle, and exactly one suggestion request was made.

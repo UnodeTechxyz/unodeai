@@ -76,6 +76,19 @@ function visibleText(node: EmittedNode): string {
   return [node.textContent, ...node.children.map(visibleText)].filter(Boolean).join('\n');
 }
 
+it('renders context sources as text in the task details', () => {
+  const h = harness();
+  const render = emittedDelegationRenderer(h.workbenchHtml());
+  const longName = '<fixture>-' + 'long-name-'.repeat(30);
+  const text = visibleText(render({ coordinatorName: 'Coordinator', working: 0, done: 1, items: [{
+    id: 'attempt', agentName: 'Dev', status: 'done', instruction: 'Complete the task.',
+    contextSources: [{ kind: 'user-attachment', label: longName, location: 'Chat attachment', bytes: 15 }],
+  }] }));
+  expect(text).toContain('Show details');
+  expect(text).toContain('Context supplied');
+  expect(text).toContain(`user attachment · ${longName} · Chat attachment · 15 bytes`);
+});
+
 function harness() {
   const store = new Map<string, unknown>();
   let replyTo: ((reply: ChatReply) => void) | undefined;

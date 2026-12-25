@@ -148,10 +148,11 @@ const SHARED_PROOF_INPUTS = [
   /^vitest\.config\.[cm]?[jt]s$/,
   /^tsconfig[^/]*\.json$/,
   /^src\/testing\//,
-  // The runners and what they judge with: the warm engine, its worker, the classifier, and the cold runner.
-  /^scripts\/mutation-(runtime|focused-runtime|focused-main|warm-engine|warm-worker|changed-selection)\.mjs$/,
-  /^scripts\/run-mutation-[a-z-]+\.mjs$/,
 ];
+
+export function mutationProofFile(entry) {
+  return entry.proof.kind === 'vitest' ? entry.proof.testFile : entry.proof.script;
+}
 
 function comparable(value) {
   return JSON.stringify(value, (_key, item) => {
@@ -163,25 +164,31 @@ function comparable(value) {
 
 /**
  * Choose the cases a change can affect: the case's source file or proof file changed, or its own definition or
- * proof entry differs from the base. Paths are repository-relative. `changedPaths` were added or modified; a path
- * ending in `/` is an untracked directory and covers everything under it. `removedPaths` were deleted, renamed away,
- * changed type or left unmerged. A removed path, or a changed input every proof shares (a test helper, the package
- * manifest or lockfile, the Vitest or TypeScript config, the runner itself), selects every case in the group.
+ * proof entry differs from the base. Paths are repository-relative. `changedPaths` contains added or modified
+ * tracked paths. `untrackedPaths` can still match mapped sources and proofs. A path ending in `/` covers everything
+ * under it. `removedPaths` were deleted, renamed away, changed type or left unmerged. An unexplained removal, changed
+ * tracked test support, or a changed shared config or manifest selects every case in the group.
  * `unmapped` lists changed `src/` paths that no case names as its source or proof: a change there, like any change
  * to a mapped file's imports, is not selected. The complete population in CI covers both.
  */
-export function affectedMutationCases({ mutations, proofById, basePopulation, baseProofById, changedPaths, removedPaths = [] }) {
+export function affectedMutationCases({
+  mutations, proofById, basePopulation, baseProofById, changedPaths, untrackedPaths = [], removedPaths = [],
+  knownRemovals = new Set(),
+}) {
   const normalize = (path) => path.replaceAll('\\', '/');
-  const removed = removedPaths.map(normalize).find(Boolean);
+  const removedFiles = new Set(removedPaths.map(normalize).filter(Boolean));
+  const removed = [...removedFiles].find((path) => !knownRemovals.has(path));
   if (removed) return { full: true, reason: `${removed} was deleted or renamed` };
+  const normalizeChanged = (path) => normalize(path).replace(/\/__snapshots__\/([^/]+)\.snap$/, '/$1');
+  const tracked = new Set(changedPaths.map(normalizeChanged));
   const files = new Set();
   const directories = [];
-  for (const path of changedPaths.map(normalize)) {
+  for (const path of new Set([...tracked, ...untrackedPaths.map(normalizeChanged)])) {
     if (path.endsWith('/')) directories.push(path);
-    else files.add(path.replace(/\/__snapshots__\/([^/]+)\.snap$/, '/$1'));
+    else files.add(path);
   }
   for (const path of [...files, ...directories]) {
-    const testSupport = /(^|\/)__tests__\//.test(path) && !/\.test\.[cm]?[jt]s$/.test(path);
+    const testSupport = tracked.has(path) && /(^|\/)__tests__\//.test(path) && !/\.test\.[cm]?[jt]s$/.test(path);
     if (testSupport || SHARED_PROOF_INPUTS.some((pattern) => pattern.test(path))) {
       return { full: true, reason: `${path} is shared by every proof` };
     }
@@ -191,9 +198,10 @@ export function affectedMutationCases({ mutations, proofById, basePopulation, ba
   const mapped = new Set();
   for (const mutation of mutations) {
     const entry = proofById.get(mutation.id);
-    const proofFile = entry.proof.kind === 'vitest' ? entry.proof.testFile : entry.proof.script;
+    const proofFile = mutationProofFile(entry);
     mapped.add(mutation.file).add(proofFile);
     if (changed(mutation.file) || changed(proofFile)
+        || removedFiles.has(mutation.file) || removedFiles.has(proofFile)
         || comparable(basePopulation.get(mutation.id)) !== comparable(mutation)
         || comparable(baseProofById.get(mutation.id)) !== comparable(entry)) {
       ids.push(mutation.id);

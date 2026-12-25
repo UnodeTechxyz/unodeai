@@ -33,6 +33,7 @@ export class AgentCommandPolicy extends CommandPolicy {
   }
 
   override get revocationRevision(): number { return this.globalPolicy.revocationRevision; }
+  override get approvalRevision(): number { return this.globalPolicy.approvalRevision; }
 
   override check(command: string, options: CommandCheckOptions): CommandVerdict {
     return this.decide(command, options, this.blockNotice);

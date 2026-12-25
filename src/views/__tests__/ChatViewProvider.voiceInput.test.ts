@@ -352,7 +352,7 @@ describe('voice composer', () => {
     expect(el('voiceStart').title).toContain('Stop dictation (Esc to cancel)');
     expect(el('voiceStart').title).toContain('1 / 60 s');
     expect(h.html).toMatch(/<button class="voice-icon" id="voiceStart"[^>]*>\s*<svg/);
-    expect(h.html).toMatch(/\.voice-accessible \{[^}]*position: absolute;[^}]*clip-path: inset\(50%\)/);
+    expect(h.html).toMatch(/^[ \t]*\.voice-accessible\s*(?:,[^{}]+)?\{[^}]*position: absolute;[^}]*clip-path: inset\(50%\)/m);
     expect(h.html).toMatch(/<div class="composer-actions">[\s\S]*?<button class="voice-icon" id="voiceStart"[\s\S]*?<button class="send"/);
     expect(h.html).not.toMatch(/id="voiceControls"|id="voiceStop"|id="voiceCancel"|>Start dictation<|>Stop dictation</);
     composer.preview?.(sessionId, '<b>partial</b>');

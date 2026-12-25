@@ -5,6 +5,10 @@
  *  proves exactly what a start requires.
  *--------------------------------------------------------------------------------------------*/
 
+import * as path from 'node:path';
+import { samePath } from './folderAccess';
+import { fileToolReachesAnotherComputer } from '../host/namedOutsidePaths';
+import { physicalOrResolved } from '../security/RepositoryCliConfig';
 import {
   codexProjectTrustKeys, codexLaunchTrustRoots, codexProtocolPermissionSettings, isSafeCodexMcpOverrideName,
   type CodexRepositoryLaunchMode,
@@ -38,6 +42,7 @@ export interface CodexEffectiveConfigExpectation {
   disabledNativeMcpServers?: readonly string[];
   /** The project trust override the argv carried; undefined when it carried none. */
   repository?: CodexRepositoryLaunchMode;
+  restrictedAncestorConfig?: string;
   platform?: NodeJS.Platform;
 }
 
@@ -136,6 +141,23 @@ export function assertCodexEffectiveProcessConfig(response: unknown, expectation
       throw new CodexProjectTrustUnverified('Codex refused to start: it could not confirm the host-owned project trust setting.');
     }
     const projectLayers = answer.layers.map(asObject).filter(layer => asObject(layer.name).type === 'project');
+    if (expectation.restrictedAncestorConfig) {
+      const expected = path.dirname(expectation.restrictedAncestorConfig);
+      const names = answer.layers.map(layer => asObject(asObject(layer).name));
+      if (mode !== 'user-only' || names.some(name => typeof name.type !== 'string' || !name.type.trim())) {
+        throw new CodexProjectTrustUnverified('Codex did not report valid configuration layer names.');
+      }
+      for (const layer of projectLayers) {
+        const folder = asObject(layer.name).dotCodexFolder;
+        if (typeof folder !== 'string' || !path.isAbsolute(folder) || fileToolReachesAnotherComputer(folder)) {
+          throw new CodexProjectTrustUnverified('Codex did not identify every project configuration folder.');
+        }
+        if (samePath(expected, physicalOrResolved(folder))
+          && !stringValue(layer.disabledReason).trim()) {
+          throw new CodexProjectTrustUnverified('Codex reported the unreadable ancestor configuration as active.');
+        }
+      }
+    }
     if (mode === 'native' && projectLayers.some(layer => typeof layer.disabledReason === 'string')) {
       throw new Error('Codex refused to start: Trust and load did not enable the project configuration layer.');
     }

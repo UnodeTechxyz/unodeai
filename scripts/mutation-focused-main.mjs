@@ -2,7 +2,7 @@
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
-  cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, rmdirSync, symlinkSync, unlinkSync, writeFileSync,
+  existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, rmdirSync, symlinkSync, unlinkSync, writeFileSync,
 } from 'node:fs';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -11,7 +11,7 @@ import { ALL_MUTATIONS as MAIN_MUTATIONS } from './mutation-check.mjs';
 import { ALL_MUTATIONS as TERMINAL_OUTCOME_MUTATIONS } from './mutation-check-v0973.mjs';
 import {
   compiledWorkersWarning,
-  createMutationCopyFilter,
+  copyMutationTree,
   mutationResult,
   parseMutationSelection,
   replaceExactlyOnce,
@@ -228,7 +228,7 @@ async function main() {
     }
 
     sandbox = mkdtempSync(join(process.env.RUNNER_TEMP?.trim() || tmpdir(), `unode-${config.key}-focused-`));
-    cpSync(ROOT, sandbox, { recursive: true, filter: createMutationCopyFilter(ROOT) });
+    copyMutationTree(ROOT, sandbox);
     const nodeModules = resolveNodeModules(ROOT);
     symlinkSync(nodeModules, join(sandbox, 'node_modules'), 'junction');
     const vitest = join(sandbox, 'node_modules', 'vitest', 'vitest.mjs');

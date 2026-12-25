@@ -210,6 +210,7 @@ import { ChatRepairState, ChatViewProvider, type ChatContainer } from './views/C
 import { ChatDraftMirror } from './views/chatDraftMirror';
 import { parseChatTurnTrigger, parseChatVerbatim, parseDelegationCounts } from './views/chatHistory';
 import { ApprovalDecisionBroker, ApprovalRequest, ParticipantOutcome, settleOnAbort, showRequestLimitCard, toolApprovalLabel } from './views/approvals';
+import { TeamApprovalTiming } from './observability/TeamApprovalTiming';
 import {
   AttentionSignal,
   attentionAppearance,
@@ -364,6 +365,7 @@ import type { CommandPreparationFailure, PreparedDirectCommand } from './backend
 import { trustedExecutionProvider } from './backend/trustedExecution';
 import { createDirectCommandPreparer, directChildren, resolveDeclaredDirectShell } from './backend/DirectCommandExecution';
 import { prepareOwnedPythonCache, pythonCacheEnvironment, terminalPythonCacheEnvironment, type OwnedPythonCache } from './backend/PythonCache';
+import { createCodexSessionTemp } from './backend/CodexSessionTemp';
 import { sanitizedCommandEnv } from './backend/commandEnv';
 import { WorktreePanel, WorktreeReview } from './views/WorktreePanel';
 import { confirmWorktreeMerge } from './views/confirmWorktreeMerge';
@@ -639,7 +641,7 @@ import {
   readReplySuggestionModel,
   readTranscriptionDefault, readVoiceDictation,
   readUnodeSetting, readExplicitUserAuthoritySetting, inspectSettingSlot,
-  installAdminPolicy, refreshAdminPolicy, ensureAdminPolicyRead, adminPolicyIdentity, effectiveAdminWebAccess, adminPolicyStatus, activeAdminPolicy,
+  installAdminPolicy, refreshAdminPolicy, ensureAdminPolicyRead, adminPolicyIdentity, effectiveAdminPermission, effectiveAdminWebAccess, adminPolicyStatus, activeAdminPolicy,
 } from './settings/AuthoritySettings';
 import { managedPolicyPresentation, managedPolicyLines, managedPolicyNotice, autonomyChoiceManagedRefusal, MANAGED_LABEL, SAVED_CHOICE } from './settings/ManagedPolicyPresentation';
 import { AdminPolicyLoader, createAdminPolicyAdapter } from './settings/AdminPolicyLoader';
@@ -647,9 +649,9 @@ import { ReplySuggestionService, type SuggestionConnection } from './suggestions
 import { CLI_TEXT_MODELS, cliTextProvider, curatedTextModels, TEXT_MODEL_REQUIRED, TEXT_MODEL_UNAVAILABLE,
   textModelProblem, type TextModelCatalog } from './suggestions/CuratedTextModels';
 import { runReplySuggestionCli } from './suggestions/ReplySuggestionCli';
-import { codexReviewDetails, defaultCodexReviewer, reviewCodexCommand,
+import { codexReviewDetails, reviewCodexCommand,
   type CodexReviewer } from './security/CodexAutomaticReview';
-import type { CodexReviewRequest } from './backend/CodexReview';
+import { attemptCommandReview, reviewWritesInScope, type CodexReviewRequest } from './backend/CodexReview';
 import { codexReviewEnabled } from './settings/AuthoritySettings';
 import { ProjectCommandApprovals } from './settings/ProjectCommandApprovals';
 import { CodexCommandApprovals } from './settings/CodexCommandApprovals';
@@ -835,6 +837,9 @@ let dashboardSpendRequested = false;
  * each prompt once, lets a stopped session leave, and reports which sessions are waiting on a person.
  */
 const approvalBroker = new ApprovalDecisionBroker({ attention: requireAttention });
+const teamApprovalTiming = new TeamApprovalTiming();
+const approvalTimingWaits = new Set<string>();
+const approvalTimingItems = new Map<string, string | undefined>();
 /** The v0.9.88 attention signal; installed at activation so every blocking prompt reaches it. */
 let attentionSignal: AttentionSignal | undefined;
 
@@ -2167,10 +2172,12 @@ async function repositoryCliLaunchApproval(
   const workspaceTrusted = vscode.workspace.isTrusted;
   let mode: RepositoryAutomationMode = workspaceTrusted ? 'native' : 'user-only';
   let unreadablePath: string | undefined;
+  let restrictedAncestorConfig: string | undefined;
   const restrictUnreadable = (result: Extract<ReturnType<typeof inspect>, { kind: 'unreadable' }>) => {
     const refusal = repositoryCliUnreadableRefusal(result);
     if (refusal) throw new Error(refusal);
     unreadablePath = result.path;
+    restrictedAncestorConfig = result.restrictedAncestorConfig;
     mode = 'user-only';
   };
   const inspection = initial.kind === 'complete' ? initial.inspection : undefined;
@@ -2231,8 +2238,15 @@ async function repositoryCliLaunchApproval(
   return {
     get mode() { return mode; },
     get unreadablePath() { return unreadablePath; },
+    get restrictedAncestorConfig() { return restrictedAncestorConfig; },
     projectRoot: initial.kind === 'complete' ? initial.inspection.workspaceRoot : initial.projectRoot,
     assertCurrent: () => {
+      if (restrictedAncestorConfig) {
+        const current = inspect();
+        if (current.kind === 'unreadable') restrictUnreadable(current);
+        else { unreadablePath = undefined; restrictedAncestorConfig = undefined; }
+        return;
+      }
       // v0.9.99: with project automation off nothing of the repository's configuration is loaded, so a change to
       // it cannot matter to this start. With Trust and load, only a change to what the configuration can do (not
       // Claude Code's own permission-list rewrites or reformatting) stops the start; the next start asks once.
@@ -3207,6 +3221,7 @@ async function activateWithAdminPolicy(
   });
   // One process-lifetime gate is shared by every backend and bridge. It deliberately does not use the
   // persistent egress-grant registry: approvals are session-only and declines are request-recoverable.
+  let nativePathAccessRevision = 0;
   localReadScopeConsent = new SessionLocalReadScopeConsent(
     requestLocalReadScopeConsent,
     (root, grant) => {
@@ -3233,8 +3248,12 @@ async function activateWithAdminPolicy(
     // v0.9.102 (R4a): a change of them is also when a running Codex turn's started sandbox can outlive a grant.
     {
       map: accessTable.grantRows.map,
-      changed: () => { accessTable.grantRows.changed(); noticeCodexGrantBoundaries(); recheckNativeRenderAuthorities(); SecurityPanel.refreshIfOpen(); },
+      changed: () => {
+        nativePathAccessRevision++;
+        accessTable.grantRows.changed(); noticeCodexGrantBoundaries(); recheckNativeRenderAuthorities(); SecurityPanel.refreshIfOpen();
+      },
       changedLater: () => {
+        nativePathAccessRevision++;
         accessTable.grantRows.changedLater();
         queueMicrotask(() => { noticeCodexGrantBoundaries(); recheckNativeRenderAuthorities(); });
         SecurityPanel.refreshIfOpen();
@@ -3817,7 +3836,6 @@ async function activateWithAdminPolicy(
   type ReviewPreference = { enabled?: boolean; model?: MediaModel; binding?: string };
   let reviewPreference = rootWorkspaceState.get<ReviewPreference>(reviewPreferenceKey) ?? {};
   let reviewNoticeShown = rootWorkspaceState.get<boolean>(reviewNoticeKey) === true;
-  let reviewCredentialEpoch = 0;
   const reviewOperations = new Set<AbortController>();
   const reviewWorkspaceCurrent = () => !!firstWorkspaceRoot() && !workspaceBinding.isStale()
     && vscode.workspace.isTrusted && !hostShutdown.started;
@@ -3844,58 +3862,24 @@ async function activateWithAdminPolicy(
       label: CLI_TEXT_MODELS[provider].label, destination, current, route: { kind: 'cli' as const, provider },
       binding: JSON.stringify([provider, program.executable, program.stamp]) };
   };
-  const httpReviewers = async (connectionId: string) => {
-    const epoch = reviewCredentialEpoch;
-    const connection = suggestionConnection(connectionId);
-    if (!connection?.textApi || !connection.endpointBase || !connection.apiKeySecretName) return [];
-    const key = await secrets.get(connection.apiKeySecretName);
-    if (!key) return [];
-    const target = canonicalDestination(connection.endpointBase);
-    if (!target) return [];
-    const current = () => {
-      const live = suggestionConnection(connectionId);
-      return epoch === reviewCredentialEpoch && live?.endpointBase === connection.endpointBase && live?.revision === connection.revision
-        && live?.apiKeySecretName === connection.apiKeySecretName
-        && consentGrants.hasModel(connectionId, target.destination, connection.revision);
-    };
-    return curatedTextModels(connectionId, suggestionCatalog(connection, key)).map(model => ({
-      model, label: model.modelId, destination: target.destination, current,
-      route: { kind: 'http' as const, url: connection.endpointBase + '/chat/completions', revision: connection.revision, key },
-      binding: JSON.stringify([connectionId, connection.endpointBase, connection.revision, model.modelId]),
-    }));
-  };
-  const chooseDefaultReviewRoute = () => defaultCodexReviewer<CodexReviewer & { binding: string }>(() => {
-    const cli = cliReviewer('codex-cli');
-    return cli?.current() ? cli : undefined;
-  }, async () => {
-    for (const { id } of effectiveConnectionRegistry.profiles) {
-      const [first] = await httpReviewers(id);
-      if (first) return first;
-    }
-    return undefined;
-  });
   const reviewRoute = async () => {
     const selected = reviewPreference.model;
-    if (!selected) return chooseDefaultReviewRoute();
+    if (!selected) {
+      const codex = cliReviewer('codex-cli');
+      return codex?.current() ? codex : undefined;
+    }
     const cli = cliTextProvider(selected.connectionId);
-    const result = cli ? cliReviewer(cli) : (await httpReviewers(selected.connectionId)).find(row => row.model.modelId === selected.modelId);
-    return result?.binding === reviewPreference.binding && result?.model.modelId === selected.modelId ? result : undefined;
+    const result = cli && cliReviewer(cli);
+    return result && result.binding === reviewPreference.binding && result.model.modelId === selected.modelId
+      ? result : undefined;
   };
   const reviewSpendRoute = (reviewer: CodexReviewer) => ({
     connectionId: reviewer.model.connectionId,
     connectionName: displayNameForProviderId(reviewer.model.connectionId, effectiveConnectionRegistry),
-    route: reviewer.route.kind === 'cli' ? 'subscription' as const : 'gateway' as const,
+    route: 'subscription' as const,
   });
-  const reviewEstimate = (reviewer: CodexReviewer, input: number, output: number) => {
-    if (reviewer.route.kind === 'cli') return reviewer.route.provider === 'codex-cli'
-      ? 'Uses one short request from your ChatGPT plan quota' : 'Uses one short request from your Claude plan quota';
-    // The curated picker can show custom gateways. The host cannot assume that a custom endpoint
-    // binds this output field to all billed output.
-    const profile = BUILTIN_CONNECTION_REGISTRY.connectionProfile(reviewer.model.connectionId);
-    if (!profile || reviewer.route.url !== profile.presentation.endpointDefault + '/chat/completions') return undefined;
-    const usd = spendHost?.coordinator.estimateAuxiliaryUsd(reviewSpendRoute(reviewer), reviewer.model.modelId, input, output);
-    return usd === undefined ? undefined : 'Estimated $' + usd.toFixed(8) + ' per review';
-  };
+  const reviewEstimate = (reviewer: CodexReviewer) => reviewer.route.provider === 'codex-cli'
+    ? 'Uses one short request from your ChatGPT plan quota' : 'Uses one short request from your Claude plan quota';
   const automaticReview = async (agentId: string, request: CodexReviewRequest) => {
     const requestId = sessionManager.currentRequestId(agentId);
     const chat = chatViewProvider;
@@ -3907,15 +3891,16 @@ async function activateWithAdminPolicy(
     const signal = AbortSignal.any([request.signal, controller.signal]);
     const pin = ceiling.pinAuxiliaryParent(requestId);
     let closeChoice: (() => void) | undefined;
+    let dispatchedAt: number | undefined;
     try {
       return await reviewCodexCommand({ ...request, signal }, {
         reviewer: reviewRoute,
         current: () => preference === reviewPreference && reviewEnabled() && reviewWorkspaceCurrent()
           && sessionManager.currentRequestId(agentId) === requestId,
         estimate: reviewEstimate,
-        fetch: oneTextRequestFetch,
         runCli: runTextCli,
         started: (reviewer, cost) => {
+          dispatchedAt = Date.now();
           if (!reviewNoticeShown && chat.postRuntimeNoticeOnce(agentId, 'codex-review:intro',
             `Commands are checked by ${reviewer.label} before they run.`, {
               codexReview: { kind: 'notice', help: codexReviewDetails({ destination: reviewer.destination, cost }) },
@@ -3959,6 +3944,7 @@ async function activateWithAdminPolicy(
         },
       });
     } finally {
+      if (dispatchedAt !== undefined) teamApprovalTiming.reviewed(Date.now() - dispatchedAt);
       closeChoice?.();
       controller.signal.removeEventListener('abort', request.chooseManually);
       reviewOperations.delete(controller);
@@ -4386,7 +4372,33 @@ async function activateWithAdminPolicy(
       coordinatorRecoveryTools.set(scopedConfig.id, () => sessionManager.isCurrentBackendLaunch(scopedConfig.id, launchId) ? tools : undefined);
       return tools;
     };
-    const approveForAgent: CommandApprover = (command, context) => requestCommandApproval(command, scopedConfig.name, context, approvalOrigin);
+    const approveForAgent: CommandApprover = async (command, context) => {
+      const fallback = (reason?: string) => requestCommandApproval(command, scopedConfig.name,
+        reason ? { ...context, warning: [reason, context.warning].filter(Boolean).join('\n\n') } : context, approvalOrigin);
+      const scope = context.reviewScope;
+      const cwd = context.cwd;
+      if (!scope || !cwd || context.dangerous || context.outward || context.outwardUnknownReason || context.installNote
+        || context.singleUse && !scope.verifiedTargets || context.forcePrompt) return fallback();
+      const turn = sessionManager.currentTurnId(scopedConfig.id);
+      const authority = fullFileAccessRevision();
+      const policy = agentCommandPolicy.revocationRevision;
+      const current = () => !!turn && sessionManager.isCurrentBackendLaunch(scopedConfig.id, launchId)
+        && turn === sessionManager.currentTurnId(scopedConfig.id) && authority === fullFileAccessRevision()
+        && currentAutonomy().requested === 'workspace' && agentCommandPolicy.revocationRevision === policy
+        && agentCommandPolicy.approvalMode !== 'none' && agentCommandPolicy.approvalMode !== 'ask'
+        && activeAdminPolicy()?.commands?.mode !== 'ask' && !context.signal?.aborted;
+      const reviewed = await attemptCommandReview({ command, cwd, current, reason: scope.reason ?? '',
+        scope: { writableRoots: scope.writeRoots, sandbox: scope.sandbox,
+          namedPaths: [], verifiedTargets: scope.verifiedTargets ?? [] } },
+      request => automaticReview(scopedConfig.id, request), Date.now() + HUMAN_APPROVAL_WINDOW_MS, context.signal);
+      if (reviewed && 'receipt' in reviewed && current() && reviewed.current()
+        && reviewWritesInScope(reviewed.writeLocations ?? [], scope.writeRoots)) {
+        chatViewProvider?.postCodexReviewReceipt(scopedConfig.id, reviewed.receipt);
+        return { allow: true, approvalCurrent: () => current() && reviewed.current()
+          && reviewWritesInScope(reviewed.writeLocations ?? [], scope.writeRoots) };
+      }
+      return fallback(reviewed && 'ask' in reviewed ? reviewed.ask : undefined);
+    };
     // A write is asked for in the agent's name too. Without the origin the card belongs to no agent, and the
     // person's wait counts as that agent's tool time.
     const approveWriteForAgent: WriteApprover = (request) => requestWriteApproval(request, scopedConfig.name, approvalOrigin);
@@ -4710,6 +4722,11 @@ async function activateWithAdminPolicy(
         disableNativeSearch: () => publicWebPolicy() !== 'allow' || memberSearchOff(scopedConfig.id),
         integrationGrantRevision: persistence.codexIntegrationRevision(scopedConfig.id),
         pythonCache: () => currentPythonCache(scopedConfig.id),
+        sessionTemp: (workspace) => createCodexSessionTemp(() => [
+          workspace,
+          ...(vscode.workspace.workspaceFolders?.filter(folder => isFileBackedStorageScheme(folder.uri.scheme))
+            .map(folder => folder.uri.fsPath) ?? []),
+        ]),
         onPythonCache: (root) => {
           const native = codexNativePolicySnapshots.get(config.id);
           if (native) { native.pythonCache = root; SecurityPanel.refreshIfOpen(); }
@@ -4822,10 +4839,14 @@ async function activateWithAdminPolicy(
         // The list belongs to the program that returned it (v0.9.96).
         onModels: (models, cliVersion, program) => (cliVersion ? rememberCodexAccountModels(models, program.executable, cliVersion) : undefined),
         commandApprovals: codexCommandApprovals,
-        automaticReviewAllowed: (command, shell) => {
+        commandWorkspaceRoots: () => vscode.workspace.workspaceFolders?.filter(folder => isFileBackedStorageScheme(folder.uri.scheme))
+          .map(folder => folder.uri.fsPath) ?? [],
+        automaticReviewAllowed: (command, shell, ordinaryDelete, opaque) => {
           if (agentCommandPolicy.approvalMode === 'ask' || agentCommandPolicy.approvalMode === 'none') return false;
-          const verdict = agentCommandPolicy.check(command, { shell });
-          return verdict.allowed && !verdict.ask && !verdict.dangerous && !verdict.organizationDenied;
+          const verdict = agentCommandPolicy.check(command, { shell, ordinaryDelete });
+          return (verdict.allowed && !verdict.ask || opaque === true && verdict.opaque === true
+            && effectiveAdminPermission('commands', 'allow') === 'allow')
+            && !verdict.dangerous && !verdict.organizationDenied;
         },
         automaticReview: request => automaticReview(scopedConfig.id, request),
         recordAutomaticReview: (receipt, activity) =>
@@ -5031,7 +5052,6 @@ async function activateWithAdminPolicy(
   });
   context.subscriptions.push(spendHost, ...spendHost.registerCommands());
   spendHost.start();
-  context.subscriptions.push(context.secrets.onDidChange(() => { reviewCredentialEpoch++; }));
   // A key stored, replaced or cleared in any window invalidates that connection's account prices here too.
   context.subscriptions.push(context.secrets.onDidChange((event) => {
     const owners = effectiveConnectionRegistry.profiles
@@ -5073,6 +5093,10 @@ async function activateWithAdminPolicy(
       recoveryNotices: recoveryNoticePort(() => taskHistory, (agentId, physical) => recoveryNoticeReadable(agentId, physical),
         async () => { await (await taskRecovery())?.settle(); }),
       leaveApprovals: (sessionId) => { approvalBroker.leave(sessionId); },
+      nativeCommandAuthorityRevision: (agentId) => [nativePathAccessRevision, autonomyPolicyGeneration,
+        agentAutonomyGenerations.get(agentId), autonomyDefaults?.revision, vscode.workspace.isTrusted,
+        sessionManager.get(agentId)?.config.folderAccess, sessionManager.get(agentId)?.config.allowedTools,
+        chatViewProvider?.getAgentMode(agentId)],
       endDetachedCoordinator: (id, cause, reason) => orchestrationHost.endDetachedCoordinator(id, cause, reason),
       logRequestComposition: (line) => outputChannel.info(line),
       // Every restart and removal, from any surface, resets the agent's command lane after its session stopped.
@@ -5659,7 +5683,24 @@ async function activateWithAdminPolicy(
   messageLogProvider = new MessageLogProvider(messageBus, resolveAgentName, sessionPresentation, reportDisplayedClock, handleTrustedInteraction);
   // Waiting on a person is reported from the broker, which knows a prompt is really open, on every route.
   context.subscriptions.push({
-    dispose: approvalBroker.subscribe({ onWaitChange: (sessionId, waiting) => sessionManager.noteApprovalWait(sessionId, waiting) }),
+    dispose: approvalBroker.subscribe({
+      onWaitChange: (sessionId, waiting) => {
+        if (waiting) approvalTimingWaits.add(sessionId);
+        else approvalTimingWaits.delete(sessionId);
+        teamApprovalTiming.working(sessionId, !waiting && sessionManager.get(sessionId)?.status === 'running', Date.now());
+        sessionManager.noteApprovalWait(sessionId, waiting);
+      },
+      onEvent: (event) => {
+        if (event.type === 'pending') {
+          approvalTimingItems.set(event.approval.id, sessionManager.approvalTimingItem(event.approval.sessionId));
+          return;
+        }
+        const now = Date.now();
+        approvalTimingItems.delete(event.approvalId);
+        teamApprovalTiming.answered(event.approvalId, now);
+        outputChannel.info(`[approval timing] ${JSON.stringify(teamApprovalTiming.read(now))}`);
+      },
+    }),
   });
   context.subscriptions.push({ dispose: () => approvalBroker.disposeAll() });
   // v0.9.94: one list of request closeout records per agent, in workspace state. A change is shown through the
@@ -5765,6 +5806,13 @@ async function activateWithAdminPolicy(
   let cardLedgerRevision = runLedger.delegationPresentationRevision;
   let cardPolicyState = adminPolicyStatus();
   chatViewProvider = new ChatViewProvider(context.extensionUri, {
+    approvalCardsVisible: cards => {
+      const now = Date.now();
+      for (const card of cards) {
+        if (card.kind === 'request-limit') continue;
+        teamApprovalTiming.shownCard(card.id, approvalTimingItems.get(card.id), now);
+      }
+    },
     readPmReminderResult: (id, ref) => resultDeliveryHost.readSavedReminderResult(id, ref),
     codexReviewEnabled: reviewEnabled,
     turnOffCodexReview: () => saveReviewPreference({ ...reviewPreference, enabled: false }),
@@ -6414,14 +6462,11 @@ async function activateWithAdminPolicy(
     actions: {
       setCodexReviewEnabled: (enabled: boolean) => saveReviewPreference({ ...reviewPreference, enabled }),
       pickCodexReviewer: async () => {
-        const rows = [
-          ...(['codex-cli', 'claude-cli'] as const).flatMap(provider => cliReviewer(provider) ?? []),
-          ...(await Promise.all(effectiveConnectionRegistry.profiles.map(({ id }) => httpReviewers(id)))).flat(),
-        ];
+        const rows = (['codex-cli', 'claude-cli'] as const).flatMap(provider => cliReviewer(provider) ?? []);
         const picked = await vscode.window.showQuickPick([
           { label: 'Default', index: undefined },
           ...rows.map((reviewer, index) => ({ label: reviewer.label, description: reviewer.destination,
-            detail: reviewEstimate(reviewer, 600, 64) ?? 'Uses the approval card when cost cannot be estimated', index })),
+            detail: reviewEstimate(reviewer), index })),
         ], { placeHolder: 'Choose a reviewer for Codex commands' });
         if (!picked) return;
         const reviewer = picked.index === undefined ? undefined : rows[picked.index];
@@ -6435,7 +6480,7 @@ async function activateWithAdminPolicy(
       return {
         enabled: reviewEnabled(), label: reviewer?.label ?? 'No reviewer available',
         help: reviewer ? codexReviewDetails({ destination: reviewer.destination,
-          cost: reviewEstimate(reviewer, 600, 64) ?? 'Cost could not be estimated' }) : 'Commands use the approval card',
+          cost: reviewEstimate(reviewer) }) : 'Commands use the approval card',
       };
     },
   };
@@ -7503,8 +7548,8 @@ async function requestCommandApproval(
   }
   if (context.dangerous) {
     if (context.signal?.aborted) return { allow: false, withdrawn: true };
-    const allow = await confirmDangerousCommand(command, context.cwd, attentionAppearance('dangerous-command'), pausingTurnClock(origin),
-      context.installNote);
+    const allow = await confirmDangerousCommand(command, agentName, context.cwd, attentionAppearance('dangerous-command'), pausingTurnClock(origin),
+      context.installNote, context.signal);
     return { allow: allow && !context.signal?.aborted };
   }
   const template = CommandPolicy.commandTemplate(command);
@@ -7544,16 +7589,19 @@ async function requestCommandApproval(
     ...(persistedGrammar ? {} : { singleUseOnly: true }),
     ...origin,
   };
-  const { startedAtMs: approvalStartedAt, outcome } = await timedApproval(origin, () => abortableBrokeredApproval(
-    request, HUMAN_APPROVAL_WINDOW_MS,
-    () => nativeCommandApprovalChoice(command, template, warning, hasSafeCommandOffer, shell.label, !persistedGrammar),
-    context.signal));
+  let native: ReturnType<typeof openNativeCommandApproval>;
+  const { startedAtMs: approvalStartedAt, outcome } = await timedApproval(origin, () => {
+    native = openNativeCommandApproval(request, HUMAN_APPROVAL_WINDOW_MS, context.nativeReissue);
+    return native?.outcome ?? abortableBrokeredApproval(request, HUMAN_APPROVAL_WINDOW_MS,
+      () => nativeCommandApprovalChoice(command, template, warning, hasSafeCommandOffer, shell.label, !persistedGrammar), context.signal);
+  });
   if (outcome.settledBy === 'host-disposed' && context.signal?.aborted) {
     // The host closed the card because the command can no longer run. Nobody decided anything.
     sessionManager.recordApprovalOutcome(origin.sessionId ?? origin.agentId, Date.now() - approvalStartedAt, true);
     return { allow: false, withdrawn: true };
   }
   recordBrokeredApproval(origin, approvalStartedAt, outcome, 'command-approval');
+  if (native?.continued(outcome)) return { allow: false, withdrawn: true, noteOrigin: 'host' };
   // Only a contemporaneous human decision can allow the command or persist an approval. An expired,
   // withdrawn or disposed prompt never reaches the side effects in applyCommandApproval.
   if (outcome.settledBy !== 'human') {
@@ -7683,7 +7731,7 @@ async function applyCommandApproval(
   grammar: PersistedCommandShellGrammar | undefined,
 ): Promise<CommandApprovalDecision> {
   if (action === 'once') {
-    return { allow: true };
+    return { allow: true, nativeOnce: true };
   }
   if (!grammar && (action === 'session' || action === 'project' || action === 'safe')) {
     // The card offers only a one-use approval for an unverified shell; any other allow is used once.
@@ -8498,6 +8546,30 @@ async function requestClaudeToolApproval(
   };
 }
 
+function openNativeCommandApproval(request: Omit<ApprovalRequest, 'id'>, timeout: number,
+  claim: import('./backend/NativeCommandReissue').NativeCommandReissue | undefined) {
+  const sessionId = request.sessionId ?? request.agentId;
+  const chat = chatViewProvider;
+  if (!claim || !sessionId || !chat?.canPromptApproval()) return undefined;
+  const withdrawn = new AbortController();
+  let id: string | undefined;
+  if (!sessionManager.trackNativeCommandApproval(sessionId, claim, () => {
+    if (id) approvalBroker.markNativeCommandPaused(id);
+  }, () => withdrawn.abort())) return undefined;
+  const opened = chat.openApproval(request, timeout, withdrawn.signal);
+  id = opened.approvalId;
+  const detach = claim.onOriginalEnd(() => approvalBroker.markNativeCommandPaused(opened.approvalId));
+  return {
+    outcome: opened.outcome.finally(detach),
+    continued: (outcome: ParticipantOutcome) => {
+      const once = outcome.settledBy === 'human' && outcome.action === 'once';
+      const live = claim.originalLive();
+      const original = sessionManager.answerNativeCommandApproval(claim, once);
+      return !live || once && !original;
+    },
+  };
+}
+
 /** Codex App Server approvals are deliberately single-use and webview-only. Closing the approval surface,
  * timing out, or returning an unfamiliar action all decline; no command/path parsing can create a grant. */
 async function requestCodexApproval(
@@ -8507,12 +8579,15 @@ async function requestCodexApproval(
   lasting: { grantFolder?: (folder: string) => Promise<boolean>; allowNetwork?: (expected: number) => number | undefined } = {},
 ): Promise<CodexApprovalDecision> {
   if (chatViewProvider?.canPromptApproval() !== true) return { allow: false };
-  const { startedAtMs: approvalStartedAt, outcome: resolution } = await timedApproval(origin, () => chatViewProvider!.requestApproval(
-    codexApprovalPresentation(agentName, request, origin),
-    request.timeoutMs,
-  ));
+  const card = codexApprovalPresentation(agentName, request, origin);
+  let native: ReturnType<typeof openNativeCommandApproval>;
+  const { startedAtMs: approvalStartedAt, outcome: resolution } = await timedApproval(origin, () => {
+    native = openNativeCommandApproval(card, request.timeoutMs, request.reissue);
+    return native?.outcome ?? chatViewProvider!.requestApproval(card, request.timeoutMs);
+  });
   recordBrokeredApproval(origin, approvalStartedAt, resolution,
     request.kind === 'command' ? 'command-approval' : request.kind === 'file-change' ? 'write-approval' : 'tool-approval');
+  if (native?.continued(resolution)) return { allow: false, noteOrigin: 'host' };
   const human = resolution.settledBy === 'human';
   const noteOrigin = human ? 'human' as const : 'host' as const;
   // v0.9.102 (R2): a lasting choice is put in place first; the command runs only if it succeeded, and only the option
@@ -13323,7 +13398,8 @@ function wireEvents(): void {
     const { headline, guidance } = queuedStartNotice(queued);
     void vscode.window.showInformationMessage(`${name}: ${headline} ${guidance}`);
   });
-  sessionManager.on('session.status', () => {
+  sessionManager.on('session.status', (event) => {
+    teamApprovalTiming.working(event.sessionId, event.data?.status === 'running' && !approvalTimingWaits.has(event.sessionId), Date.now());
     teamViewProvider?.refresh();
     chatViewProvider?.refresh();
     updateStopBadgeTooltip(sessionManager.getAll());
@@ -13550,7 +13626,7 @@ function wireEvents(): void {
   sessionManager.on('session.contextManifest', (e) => {
     if (e.sessionId && e.data) {
       runLedger.recordContextManifest(e.sessionId, e.data.manifest, e.data.correlationId);
-      chatViewProvider?.setContextManifest(e.sessionId, e.data.manifest, e.data.epoch);
+      chatViewProvider?.setContextManifest(e.sessionId, e.data.manifest, e.data.epoch, e.data.delegation);
     }
   });
   sessionManager.on('session.taskScopeApplied', (e) => {
@@ -18182,6 +18258,8 @@ async function newWorkDefaultsView(providers: readonly ProviderStatus[]): Promis
     catalogs.set(connection.connectionId, suggestionCatalog(connection, key));
   }));
   const media = readAuthorityDefaultSnapshot(settings, defaultKeys);
+  const transcriptionUnavailable = ([['claude-cli', 'Claude Code'], ['codex-cli', 'Codex CLI']] as const)
+    .flatMap(([provider, name]) => suggestionCliProgram(provider) ? [name] : []);
   const rows: NewWorkDefaultRow[] = [];
   for (const [id, label, selected, off, offHelp, configured] of [
     ['image', 'Image generation', selectedImage, 'Off', 'No image generation.', DEFAULT_ROWS.image.some(key => media[key]?.present)],
@@ -18213,7 +18291,10 @@ async function newWorkDefaultsView(providers: readonly ProviderStatus[]): Promis
     } else if (replyStatus?.problem) hint = replyStatus.problem;
     else if (provider && !provider.hasApiKey) hint = `No key on ${provider.name} - add one above.`;
     const note = id === 'replies' && selected
-      ? 'Suggestions send visible chat and quoted files to the selected model and may be billed.' : undefined;
+      ? 'Suggestions send visible chat and quoted files to the selected model and may be billed.'
+      : id === 'transcription' && transcriptionUnavailable.length
+        ? `UnodeAi can’t send audio files to ${transcriptionUnavailable.join(' or ')} for transcription. Choose a speech-to-text provider for audio files, or use your computer’s dictation to type in Chat.`
+        : undefined;
     rows.push({ id, label, selected: value, options, hint, note, keySettingsProvider: environmentOnly ? provider.providerId : undefined });
   }
   const voice = readVoiceDictation(settings);

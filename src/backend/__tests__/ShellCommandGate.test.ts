@@ -60,7 +60,7 @@ describe('gateShellCommand under the prepared shell (v0.9.96)', () => {
 
     const underPowerShell = await gateShellCommand({ command: 'Copy-Item a b', roots: ROOT, cwd: ROOT, source: 'model', shell: WINDOWS_POWERSHELL_SHELL, commandPolicy: policy, requestApproval });
     expect(underPowerShell).toMatchObject({ ok: true, revalidate: expect.any(Function) });
-    expect(requestApproval).toHaveBeenCalledWith('Copy-Item a b', { shell: WINDOWS_POWERSHELL_SHELL });
+    expect(requestApproval).toHaveBeenCalledWith('Copy-Item a b', expect.objectContaining({ shell: WINDOWS_POWERSHELL_SHELL }));
   });
 
   it('refuses && in Windows PowerShell before approval, and lets pwsh ask for it', async () => {
@@ -94,6 +94,8 @@ describe('gateShellCommand under the prepared shell (v0.9.96)', () => {
     });
     expect(seen).toEqual([{
       shell: CMD_SHELL,
+      cwd: ROOT,
+      reviewScope: { writeRoots: [ROOT], sandbox: 'No filesystem sandbox' },
       warning: 'The selected terminal profile could not prove shell integration and cwd. This invocation will use the declared direct fallback: cmd.exe.',
       signal,
     }]);

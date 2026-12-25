@@ -1,3 +1,4 @@
+import { resolve } from 'node:path';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const showInformationMessage = vi.hoisted(() => vi.fn());
@@ -29,12 +30,34 @@ describe('single-use destructive command confirmation', () => {
   });
   it.each([undefined, "Don't run", 'Cancel', 'Run it'])('runs only on the affirmative answer: %s', async (answer) => {
     showWarningMessage.mockResolvedValue(answer);
-    await expect(confirmDangerousCommand('rm -rf output', 'C:/project', 'test', (open) => open()))
+    const cwd = resolve('project');
+    await expect(confirmDangerousCommand('rm -rf output', 'Architect', cwd, 'test', open => open()))
       .resolves.toBe(answer === 'Run it');
     expect(showWarningMessage).toHaveBeenLastCalledWith(
-      expect.stringContaining('Run this potentially destructive command in C:/project?\nrm -rf output'),
-      { modal: true }, "Don't run", 'Run it',
+      'Architect wants to run a potentially destructive command in ' + cwd + '.',
+      { modal: true, detail: expect.stringContaining('only deletes authorized files') }, "Don't run", 'Run it', 'Show command',
     );
+  });
+  it('names the requesting teammate on each destructive command confirmation', async () => {
+    showWarningMessage.mockReset().mockResolvedValueOnce('Run it').mockResolvedValueOnce("Don't run");
+    expect(await confirmDangerousCommand('rm -rf output', 'Architect', undefined, 'first', open => open())).toBe(true);
+    expect(await confirmDangerousCommand('rm -rf output', 'Reviewer', undefined, 'second', open => open(), 'Fixture note')).toBe(false);
+    expect(showWarningMessage, 'first modal identifies Architect').toHaveBeenNthCalledWith(1,
+      expect.stringContaining('Architect wants to run'), { modal: true, detail: expect.any(String) }, "Don't run", 'Run it', 'Show command');
+    expect(showWarningMessage).toHaveBeenNthCalledWith(2,
+      expect.stringContaining('Reviewer wants to run'), { modal: true, detail: expect.stringContaining('Fixture note') }, "Don't run", 'Run it', 'Show command');
+  });
+
+  it.each([undefined, "Don't run", 'Run it'])('reveals the exact command and requires Run it after Show command: %s', async answer => {
+    showWarningMessage.mockReset().mockResolvedValueOnce('Show command').mockResolvedValueOnce(answer);
+    const wait = vi.fn((open: () => Promise<unknown>) => open());
+    expect(await confirmDangerousCommand('rm -rf output', 'Architect', undefined, 'show', wait)).toBe(answer === 'Run it');
+    expect(wait).toHaveBeenCalledTimes(2);
+    const first = showWarningMessage.mock.calls[0];
+    const second = showWarningMessage.mock.calls[1];
+    expect(first[1].detail).not.toContain('rm -rf output');
+    expect(second[0]).toBe(first[0]);
+    expect(second[1].detail).toContain('rm -rf output');
   });
 });
 

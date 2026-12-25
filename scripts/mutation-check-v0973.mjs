@@ -1,13 +1,13 @@
 #!/usr/bin/env node
 /* Re-runnable cross-layer terminal-outcome invariant gate. Mutates a temporary copy only. */
-import { cpSync, existsSync, readFileSync, rmSync, rmdirSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, rmSync, rmdirSync, symlinkSync, writeFileSync } from 'node:fs';
 import { execSync } from 'node:child_process';
 import { dirname, join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { assertReleaseRunnerIntegrity } from './release-runner-integrity.mjs';
 import {
-  createMutationCopyFilter,
+  copyMutationTree,
   mutationCases,
   parseMutationSelection,
   replaceExactlyOnce,
@@ -52,7 +52,7 @@ export const MUTATIONS = [
   },
   {
     name: 'task-attempt terminal observation is disconnected', file: SESSION,
-    from: '          this.deps.onTaskAttemptTerminal?.(origin.payload.taskAttempt.attemptId);',
+    from: '          if (!waitingForCommand) this.deps.onTaskAttemptTerminal?.(origin.payload.taskAttempt.attemptId);',
     to: '          // terminal observer disconnected',
   },
   {
@@ -301,7 +301,7 @@ assertReleaseRunnerIntegrity({
 });
 console.log(`${SELECTION.complete ? 'COMPLETE' : 'PARTIAL'} terminal-outcome invariant run: ${SELECTION.label}; ${SELECTION.cases.length}/${ALL_MUTATIONS.length} cases`);
 console.log(`sandbox: ${SANDBOX}`);
-cpSync(ROOT, SANDBOX, { recursive: true, filter: createMutationCopyFilter(ROOT) });
+copyMutationTree(ROOT, SANDBOX);
 symlinkSync(resolveNodeModules(ROOT), join(SANDBOX, 'node_modules'), 'junction');
 
 const files = [...new Set(MUTATIONS.map((mutation) => mutation.file))];

@@ -2,7 +2,7 @@
   "name": "unodeai",
   "displayName": "UnodeAi - Accountable AI Teams for Office Work and Coding",
   "description": "AI teams in VS Code. Analyze Excel and CSV data, draft Word and PDF reports, and build PowerPoint slides. Add a review step to vibe coding.",
-  "version": "1.0.6",
+  "version": "1.0.7",
   "publisher": "unode",
   "license": "MIT",
   "icon": "images/icon.png",

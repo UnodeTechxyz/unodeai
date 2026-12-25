@@ -79,6 +79,7 @@ import { parseTodos } from '../backend/Todos';
 import type { BackendStopOutcome, TurnContext, TurnResponseOutcome, TurnResult, TurnVerbatim } from '../backend/AgentBackend';
 import type { PreparedRecoveryNotice, RecoveryNoticePort } from '../history/RecoveryNotice';
 import type { CoordinatorTaskStatus, DelegationExecutionObservation, CoordinatorCancellationProvenance } from '../backend/TeamTools';
+import type { NativeCommandReissue } from '../backend/NativeCommandReissue';
 import type { InterruptedWork } from '../backend/InterruptedWork';
 
 import {
@@ -100,6 +101,7 @@ import {
   DelegationContentSource,
   insertDeliveredContextSources,
   TurnContextManifest,
+  type DelegatedContextTurn,
   type TurnManifestOptions,
 } from './TurnContextManifest';
 import { attachmentSizeLabel, userAttachmentManifestSource } from '../attachments';
@@ -209,7 +211,7 @@ export interface SessionEventData {
   'session.approvalReview': { phase: 'started' | 'completed'; action: string; status?: string; rationale?: string };
   'session.context': TurnContext;
   /** A read-only inventory of what this exact turn received; independent of provider usage reporting. */
-  'session.contextManifest': { manifest: TurnContextManifest; epoch: number; correlationId?: string };
+  'session.contextManifest': { manifest: TurnContextManifest; epoch: number; correlationId?: string; delegation?: DelegatedContextTurn };
   /** A temporary delegation scope survived host intersection and is now active for this task turn. */
   'session.taskScopeApplied': { handle: string; scope: DelegationTaskScope };
   /** v0.9.90: a host notice about automatic compaction for this agent's chat. Never model input. */
@@ -705,6 +707,7 @@ const ACTIONABLE_INBOUND: ReadonlySet<MessageType> = new Set<MessageType>([
 ]);
 
 export interface SessionManagerDeps {
+  nativeCommandAuthorityRevision?: (agentId: string) => unknown;
   showResultNotice?: (message: string) => void;
   /** Existing local host logger only. Not a transcript, ledger, portable record, or telemetry sink. */
   logRequestComposition?: (line: string) => void;
@@ -1090,6 +1093,16 @@ export class SessionManager {
   private readonly exchanges = new TaskExchanges();
   /** v0.9.103 slice 2 (G3): the attempts whose turn ended while an exchange was owed, by attempt id. */
   private readonly waitingCheckpoints = new Map<string, WaitingCheckpoint>();
+  private readonly nativeApprovalWaits = new Map<NativeCommandReissue, {
+    sessionId: string;
+    origin: Message;
+    requestId: string;
+    paused(): void;
+    withdraw?(): void;
+    approved: boolean;
+    held?: { taskId: string; metadata: Record<string, unknown> };
+  }>();
+  private readonly nativeCommandContinuations = new WeakMap<Message, NativeCommandReissue>();
   /** An answer offered into a running turn, by exchange id: the turn epoch it was offered to. Its turn's end voids it. */
   private readonly answerSteers = new Map<string, number>();
   /** Sessions whose start was deferred by the concurrency cap; drained FIFO as slots free. */
@@ -2560,7 +2573,14 @@ export class SessionManager {
   ): void {
     attachments.contextManifest = manifest;
     this.requestCloseouts.get(sessionId)?.contextAttached(manifest.sourceCount, manifest.estimatedTextTokens);
-    this.fire('session.contextManifest', sessionId, 'message', { manifest, epoch, correlationId });
+    const origin = this.pendingOrigin.get(sessionId);
+    const attempt = origin?.payload.taskAttempt;
+    const delegation = origin && attempt && this.activeTurnEpochs.get(sessionId) === epoch
+      && correlationId === origin.correlationId && this.isTeamDelegation(origin)
+      && !origin.payload.metadata?.taskContinuation && origin.to === sessionId && origin.correlationId
+      ? { handle: origin.correlationId, coordinatorId: origin.from, attemptId: attempt.attemptId, turnId: origin.id }
+      : undefined;
+    this.fire('session.contextManifest', sessionId, 'message', { manifest, epoch, correlationId, delegation });
   }
 
   /**
@@ -3089,6 +3109,113 @@ export class SessionManager {
       false,
       waiting ? 'host-wait' : 'host-wait-ended',
     );
+  }
+
+  trackNativeCommandApproval(sessionId: string, claim: NativeCommandReissue, paused: () => void, withdraw?: () => void): boolean {
+    const origin = this.pendingOrigin.get(sessionId);
+    const requestId = this.turnRequestIds.get(sessionId);
+    if (!origin || !requestId) return false;
+    for (const [approval, wait] of this.nativeApprovalWaits) {
+      if (wait.origin === origin && (claim.sameItemAs(approval) || !approval.waiting())) {
+        this.closeNativeCommandApproval(approval, '');
+      }
+    }
+    this.nativeApprovalWaits.set(claim, { sessionId, origin, requestId, paused, withdraw, approved: false });
+    return true;
+  }
+
+  approvalTimingItem(sessionId: string): string | undefined {
+    const origin = this.pendingOrigin.get(sessionId);
+    const parked = [...this.nativeApprovalWaits.values()].find(wait => wait.sessionId === sessionId && wait.held);
+    return origin?.payload.taskAttempt?.attemptId ?? parked?.origin.payload.taskAttempt?.attemptId
+      ?? parked?.requestId ?? this.currentRequestId(sessionId);
+  }
+
+  /** True only when this click can answer the original transport. A queued decision is spent by a new native request. */
+  answerNativeCommandApproval(claim: NativeCommandReissue, allowOnce: boolean): boolean {
+    const wait = this.nativeApprovalWaits.get(claim);
+    if (!wait) return false;
+    if (!allowOnce) {
+      this.closeNativeCommandApproval(claim, 'The command approval ended. The task stopped at that command.');
+      return false;
+    }
+    wait.approved = true;
+    claim.answerOnce();
+    if (claim.originalLive()) return true;
+    if (wait.held) this.flushInbox(wait.sessionId);
+    return false;
+  }
+
+  private closeNativeCommandApproval(claim: NativeCommandReissue, text: string): void {
+    const wait = this.nativeApprovalWaits.get(claim);
+    this.nativeApprovalWaits.delete(claim);
+    claim.cancel();
+    wait?.withdraw?.();
+    if (!wait?.held) return;
+    if ([...this.nativeApprovalWaits.values()].some(other => other.held === wait.held)) return;
+    const { origin, sessionId } = wait;
+    const finished = this.taskTokens.cancelPending(wait.held.taskId);
+    if (finished) this.fire('session.taskTokens', sessionId, 'message', { taskId: finished.id });
+    const attemptId = origin.payload.taskAttempt?.attemptId;
+    if (attemptId) {
+      this.closeOwedExchanges(this.exchanges.owedOf(attemptId), 'task-ended', text);
+      this.deps.onTaskAttemptTerminal?.(attemptId);
+    }
+    this.bus.send(sessionId, origin.from, 'task.partial', { instruction: text,
+      metadata: { ...wait.held.metadata, completionState: 'partial', unfinishedActivity: text } },
+    'normal', origin.correlationId ?? origin.id);
+  }
+
+  private stopNativeCommandApprovals(sessionId: string): void {
+    for (const [claim, wait] of this.nativeApprovalWaits) {
+      if (wait.sessionId === sessionId) this.closeNativeCommandApproval(claim, 'The agent stopped while waiting for command approval.');
+    }
+  }
+
+  private pausedNativeCommands(sessionId: string, handle: string) {
+    return [...this.nativeApprovalWaits].filter(([, wait]) => wait.held && wait.sessionId === sessionId
+      && (wait.origin.correlationId ?? wait.origin.id) === handle);
+  }
+
+  private sendNativeCommandContinuation(sessionId: string): boolean {
+    for (const [claim, wait] of this.nativeApprovalWaits) {
+      if (wait.sessionId !== sessionId || !wait.held || !wait.approved) continue;
+      if (!claim.queue()) {
+        this.closeNativeCommandApproval(claim, 'This command approval no longer applies. The task stopped at that command.');
+        continue;
+      }
+      const { origin, held, requestId } = wait;
+      this.nativeApprovalWaits.delete(claim);
+      const { instruction: _instruction, userAttachments: _attachments, files: _files, metadata: _metadata,
+        delegationContentSources: _sources, ...carried } = origin.payload;
+      const attemptId = origin.payload.taskAttempt?.attemptId;
+      const message = { ...origin, id: randomUUID(), from: origin.from === 'user' ? 'unode' : origin.from,
+        correlationId: origin.correlationId ?? origin.id, timestamp: new Date().toISOString(),
+        payload: { ...carried, instruction: 'Reissue the exact native shell command that was waiting for approval, then continue this task using the CLI result.',
+          metadata: { ...workflowDispatchMetadata(origin), ...(attemptId ? { taskContinuation: { attemptId, exchangeIds: [] } } : {}) } },
+      } as Message;
+      // The continuation takes the task's held slot. Its other command cards still belong to that task.
+      const remaining = [...this.nativeApprovalWaits].filter(([, other]) => other.held === held);
+      for (const [, other] of remaining) {
+        other.origin = message;
+        other.held = undefined;
+      }
+      this.nativeCommandContinuations.set(message, claim);
+      const changes = this.delegatedFileChanges.get(origin);
+      if (changes) this.delegatedFileChanges.set(message, changes);
+      this.pendingMsgRequest.set(message.id, requestId);
+      this.pendingMsgTask.set(message.id, held.taskId);
+      this.deliverTurn(sessionId, message);
+      if (this.pendingOrigin.get(sessionId) === message) return true;
+      this.pendingMsgRequest.delete(message.id);
+      if (this.pendingMsgTask.delete(message.id)) {
+        const finished = this.taskTokens.cancelPending(held.taskId);
+        if (finished) this.fire('session.taskTokens', sessionId, 'message', { taskId: finished.id });
+      }
+      claim.cancel();
+      for (const [other] of remaining) this.closeNativeCommandApproval(other, '');
+    }
+    return false;
   }
 
   /** The reply a late delegation-receipt change belongs to, by TeamTools' turn sequence. */
@@ -3709,6 +3836,7 @@ export class SessionManager {
     }
     // Withdraw this session's open approvals before anything releases its tool. The broker settles the card
     // and the worker's denial together, so no card for a stopped agent stays clickable (v0.9.88).
+    this.stopNativeCommandApprovals(sessionId);
     this.deps.leaveApprovals?.(sessionId);
     // v0.9.97: the stopped turn's task attempt loses its effect authority before its process is told anything, so a
     // tool call it still makes while that process is being stopped is refused. A process outliving its stop must find
@@ -3741,6 +3869,11 @@ export class SessionManager {
     // its launch, which is the host's stop and interrupts. A stop the host makes cancels nothing here.
     if (personStop) {
       try { backend?.cancelDelegations?.(PERSON_STOP_DELEGATION_REASON); } catch { /* The stop goes on; the close interrupts what is left. */ }
+      if (isCoordinator(info.config, this.coordinatorId())) {
+        for (const [claim, wait] of this.nativeApprovalWaits) {
+          if (wait.held && wait.origin.from === sessionId) this.closeNativeCommandApproval(claim, PERSON_STOP_DELEGATION_REASON);
+        }
+      }
     }
     // Invariant: backend.abort() must not synchronously emit content deltas. Late async events are
     // dropped by the backend identity guard after deletion below; sync abort deltas would otherwise
@@ -3943,13 +4076,14 @@ export class SessionManager {
     if (before.state === 'stopped') return 'stopped';
     const origin = this.pendingOrigin.get(sessionId);
     const active = origin && (origin.correlationId ?? origin.id) === handle;
-    if (!active && before.state !== 'queued' && before.state !== 'waiting-for-answer') return 'unconfirmed';
+    const paused = this.pausedNativeCommands(sessionId, handle).length > 0;
+    if (!active && !paused && before.state !== 'queued' && before.state !== 'waiting-for-answer') return 'unconfirmed';
     try {
       if (!this.cancelDelegation(sessionId, handle, reason)) return 'failed';
     } catch {
       return 'unconfirmed';
     }
-    if (!active) return before.state === 'queued' ? 'not-started' : 'stopped';
+    if (!active) return before.state === 'queued' && !paused ? 'not-started' : 'stopped';
     await this.stopRecords.get(sessionId)?.settled;
     return this.delegationExecution(sessionId, handle).state === 'stopped' ? 'stopped' : 'unconfirmed';
   }
@@ -3968,6 +4102,11 @@ export class SessionManager {
      */
     disposition: DelegationStopDisposition = 'cancel',
   ): boolean {
+    const paused = this.pausedNativeCommands(sessionId, handle);
+    if (paused.length) {
+      for (const [claim] of paused) this.closeNativeCommandApproval(claim, reason);
+      return true;
+    }
     const origin = this.pendingOrigin.get(sessionId);
     if (origin && (origin.correlationId ?? origin.id) === handle) {
       this.interrupt(sessionId, reason, INTERRUPT_FORCE_STOP_MS, undefined, disposition);
@@ -6566,7 +6705,17 @@ export class SessionManager {
         reason: 'host settings in a trusted workspace; say where the file tools reach and grant nothing',
       });
     }
+    const nativeCommandReissue = this.nativeCommandContinuations.get(msg);
     const attachments: TurnAttachments = {
+      ...(nativeCommandReissue ? { nativeCommandReissue } : {}),
+      ...(hostCountedTurn ? { nativeCommandRequest: {
+        sessionId, requestId, taskId: this.openTaskOf(sessionId, requestId),
+        attemptId: taskAttempt?.attemptId, mode: normalizeChatMode(msg.payload.mode),
+        authorityRevision: () => this.deps.nativeCommandAuthorityRevision?.(sessionId),
+        // A queued continuation reaches the existing turn-start prompt when the request is at its limit.
+        available: stage => this.backends.get(sessionId) === backend
+          && (stage === 'queue' || this.limitsCall(limits => limits.wouldHold(requestId)) !== true),
+      } } : {}),
       mode: normalizeChatMode(msg.payload.mode),
       files: msg.payload.files,
       userAttachments: msg.payload.userAttachments,
@@ -7112,6 +7261,7 @@ export class SessionManager {
     const info = this.sessions.get(sessionId);
     if (info && backend) this.noticeRestrictedWorkspace(info, backend);
     const awaitingNativeResume = this.awaitsOrdinaryNativeResume(backend);
+    if (!awaitingNativeResume && this.sendNativeCommandContinuation(sessionId)) return;
     if (!awaitingNativeResume && this.sendGrantContinuation(sessionId)) return;
     // v0.9.103 slice 2 (G3): an answer queued for a waiting attempt continues it before other queued work starts.
     if (!awaitingNativeResume && this.sendTaskContinuation(sessionId)) return;
@@ -7707,12 +7857,23 @@ export class SessionManager {
         }
         // v0.9.100: before the task is settled and the reply goes out, each decided by this: see G4 of the design.
         const turnOrigin = this.pendingOrigin.get(info.id);
-        const continuesInTurn = this.settleGrantNoticesAtTurnEnd(info, turnOrigin,
+        const pendingApprovals = [...this.nativeApprovalWaits].filter(([, wait]) => wait.origin === turnOrigin);
+        const canContinue = backend.isAlive() && evt.result.stop?.state !== 'stopped' && evt.result.responseOutcome?.kind !== 'stopped';
+        const nativeApprovals = pendingApprovals.filter(([claim]) => {
+          if (canContinue && claim.waiting()) return true;
+          this.closeNativeCommandApproval(claim, '');
+          return false;
+        });
+        const waitingForCommand = nativeApprovals.length > 0;
+        const commandTask = waitingForCommand ? this.openTaskOf(info.id, nativeApprovals[0][1].requestId) : undefined;
+        if (commandTask) this.taskTokens.markPending(commandTask);
+        const grantContinues = this.settleGrantNoticesAtTurnEnd(info, turnOrigin,
           evt.result.isError || !!evt.result.unresolvedReason || evt.result.stop?.state === 'stopped');
+        const continuesInTurn = grantContinues || waitingForCommand;
         // v0.9.103 slice 2 (G3): with an exchange of its attempt owed, a teammate's turn end is a waiting checkpoint; an
         // error, a stop or a budget limit stays terminal and closes those exchanges undelivered. The waiting attempt keeps
         // its task slot: reserved again before this turn's own slot is released below.
-        const exchangeEnd = this.exchangeTurnEnd(turnOrigin, evt.result);
+        const exchangeEnd = waitingForCommand ? { waiting: false, undelivered: [] } : this.exchangeTurnEnd(turnOrigin, evt.result);
         const waitingTaskId = exchangeEnd.waiting ? this.taskTokens.taskIdOf(info.id) : undefined;
         if (waitingTaskId) this.taskTokens.markPending(waitingTaskId);
         const waitingRequestId = exchangeEnd.waiting && turnOrigin
@@ -7762,21 +7923,25 @@ export class SessionManager {
         this.publishTurnEnded(info.id, origin, turnEndingOf(evt.result), timing, usageUnitId, turnOutcome, evt.result.codexForegroundObservations);
         // v0.9.94: frozen before the terminal message below, which carries it, and before the origin is forgotten.
         const terminalFact = requestTerminalOf(evt.result.responseOutcome, turnEndingOf(evt.result));
-        const requestCloseout = this.finishRequestCloseout(
+        if (waitingForCommand) {
+          this.releaseTurnReservation(info.id);
+          this.requestCloseouts.delete(info.id);
+        }
+        const requestCloseout = waitingForCommand ? undefined : this.finishRequestCloseout(
           info.id,
           origin,
           terminalFact,
           { turnOutcome, timing, eventsCut: false, ...(interruption ? { interruption } : {}) },
         );
         // v0.9.99: the automatic review turn is scheduled as the turn closes; v0.9.102: no status is written into the reply.
-        const closing = this.closeCoordinatorTurn(info, terminalFact.kind, this.coordinatorTurnSpan(info.id));
+        const closing = waitingForCommand ? undefined : this.closeCoordinatorTurn(info, terminalFact.kind, this.coordinatorTurnSpan(info.id));
         this.pendingOrigin.delete(info.id);
         const launchId = this.backendLaunchIds.get(backend);
         const completedRequestId = this.turnRequestIds.get(info.id);
         if (closing?.waitingForAccess && origin && completedRequestId) {
           try { this.deps.waitingStatusShown?.(info.config.id, completedRequestId, origin.id); } catch { /* The status as it closed still shows. */ }
         }
-        if (origin && launchId && completedRequestId && !evt.result.isError && !evt.result.unresolvedReason
+        if (origin && launchId && completedRequestId && !waitingForCommand && !evt.result.isError && !evt.result.unresolvedReason
           && evt.result.stop?.state !== 'stopped' && !this.incompletePlanActivity.get(info.id)) {
           this.completedWorkOwners.set(info.id, { requestId: completedRequestId, turnId: origin.id, launchId,
             hasTaskScope: origin.payload.taskScope !== undefined, epoch });
@@ -7805,7 +7970,7 @@ export class SessionManager {
           ? this.interruptedWorkMetadata(origin, 'observed-end') : undefined;
         // A waiting checkpoint is not the attempt's terminal outcome (G3).
         if (origin?.payload.taskAttempt && !exchangeEnd.waiting) {
-          this.deps.onTaskAttemptTerminal?.(origin.payload.taskAttempt.attemptId);
+          if (!waitingForCommand) this.deps.onTaskAttemptTerminal?.(origin.payload.taskAttempt.attemptId);
         }
         // The receipt travels with the reply it belongs to, so the chat shows it in that reply's footer; the
         // reply text itself stays byte-exact.
@@ -7864,6 +8029,16 @@ export class SessionManager {
           this.holdAtCheckpoint(info.id, origin, replyType === 'task.partial'
             ? { type: 'task.partial', payload: partialPayload() }
             : { type: 'task.complete', payload: { instruction: terminalText, metadata: terminalMetadata } }, waitingTaskId, waitingRequestId);
+        } else if (waitingForCommand && commandTask && origin) {
+          const held = { taskId: commandTask, metadata: terminalMetadata };
+          for (const [, wait] of nativeApprovals) wait.held = held;
+          for (const [, wait] of nativeApprovals) wait.paused();
+          const attemptId = origin.payload.taskAttempt?.attemptId;
+          this.bus.send(info.id, origin.from, 'task.status', {
+            instruction: 'Waiting for command approval.',
+            metadata: { turnId: origin.id, turnEpoch: epoch,
+              ...(attemptId ? { taskWaiting: { attemptId, exchangeIds: [] } } : {}) },
+          }, 'normal', origin.correlationId ?? origin.id);
         } else if (replyType === 'task.partial') {
           this.bus.send(
             info.id,
@@ -7885,7 +8060,7 @@ export class SessionManager {
         }
         this.fire('session.status', info.id, 'status_change', { status: 'idle' });
         // Worktree fan-out: let the host merge this agent's worktree now that its turn is done.
-        if (!postTurn) void Promise.resolve(this.deps.onTurnComplete?.(info.id, true)).catch(() => undefined);
+        if (!postTurn && !waitingForCommand) void Promise.resolve(this.deps.onTurnComplete?.(info.id, true)).catch(() => undefined);
         this.flushInbox(info.id);
         // A teammate result that landed while this coordinator was mid-turn was retained rather than
         // dropped; this is where it gets its second chance. AFTER flushInbox on purpose — a queued user
@@ -7957,6 +8132,7 @@ export class SessionManager {
         this.firstActionTurnIds.delete(info.id);
         this.firstActionGuards.get(info.id)?.turnEnded(false);
         // A process that died can no longer act on an approval; withdraw its open ones.
+        this.stopNativeCommandApprovals(info.id);
         this.deps.leaveApprovals?.(info.id);
         const interruptedOrigin = wasUnexpected ? this.pendingOrigin.get(info.id) : undefined;
         // v0.9.97 (D11): no stop of this host ended the process, so nothing watched what it had started end. Unless its

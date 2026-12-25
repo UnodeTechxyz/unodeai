@@ -1,0 +1,142 @@
+import * as path from 'node:path';
+import { captureCwdIdentity, sameCwdIdentity, type CwdIdentityResult } from './commandStartCheck';
+import { fileToolReachesAnotherComputer } from '../host/namedOutsidePaths';
+
+export interface NativeCommandRequest {
+  sessionId: string;
+  requestId: string;
+  taskId: string;
+  attemptId?: string;
+  mode: 'plan' | 'act';
+  authorityRevision?(): unknown;
+  /** Check request ownership at both stages and current limits before reissue. */
+  available(stage: 'queue' | 'reissue'): boolean;
+}
+
+export interface NativeCommandInvocation {
+  owner: object;
+  turn: object;
+  itemId: string;
+  command: string;
+  shell: string;
+  cwd: string;
+  request: NativeCommandRequest;
+  authority(): string;
+  live(): boolean;
+  ended?: AbortSignal;
+}
+
+export const NATIVE_COMMAND_OUTCOME_UNKNOWN = 'UnodeAi did not receive the command result. The command may have run. Check its effects before trying again.';
+
+type State = 'waiting' | 'queued' | 'sent' | 'finished' | 'cancelled' | 'unknown';
+
+function localDirectory(cwd: string): boolean {
+  return path.isAbsolute(cwd) && !fileToolReachesAnotherComputer(cwd) && !fileToolReachesAnotherComputer(path.resolve(cwd));
+}
+
+/** A process-local decision for one native operation. The CLI alone executes it and reports its result. */
+export class NativeCommandReissue {
+  private state: State = 'waiting';
+  private delivered?: { turn: object; itemId: string };
+  private approvedAt?: number;
+
+  private constructor(
+    private readonly original: NativeCommandInvocation,
+    private readonly directory: CwdIdentityResult,
+    private readonly deadline: number,
+    private readonly authority: string,
+  ) {}
+
+  static async capture(invocation: NativeCommandInvocation, deadline: number): Promise<NativeCommandReissue | undefined> {
+    if (!invocation.command || !invocation.shell || !invocation.itemId || !localDirectory(invocation.cwd)) return undefined;
+    const authority = NativeCommandReissue.authorityOf(invocation);
+    const directory = await captureCwdIdentity(invocation.cwd);
+    if (directory.kind !== 'physical' || !invocation.live() || NativeCommandReissue.authorityOf(invocation) !== authority) return undefined;
+    return new NativeCommandReissue(invocation, directory, deadline, authority);
+  }
+
+  originalLive(): boolean { return this.original.live(); }
+
+  onOriginalEnd(paused: () => void): () => void {
+    const signal = this.original.ended;
+    if (signal?.aborted || !this.original.live()) paused();
+    else signal?.addEventListener('abort', paused, { once: true });
+    return () => signal?.removeEventListener('abort', paused);
+  }
+
+  waiting(): boolean { return this.state === 'waiting'; }
+
+  sameItemAs(other: NativeCommandReissue): boolean {
+    return this.original.owner === other.original.owner && this.original.turn === other.original.turn
+      && this.original.itemId === other.original.itemId;
+  }
+
+  answerOnce(): void { this.approvedAt ??= Date.now(); }
+
+  private static authorityOf(invocation: NativeCommandInvocation): string {
+    return JSON.stringify([invocation.authority(), invocation.request.authorityRevision?.()]);
+  }
+
+  private current(invocation: NativeCommandInvocation): boolean {
+    const original = this.original.request;
+    const request = invocation.request;
+    return invocation.owner === this.original.owner && request.sessionId === original.sessionId
+      && request.requestId === original.requestId && request.taskId === original.taskId
+      && request.attemptId === original.attemptId && request.mode === original.mode
+      && request.available('reissue') && NativeCommandReissue.authorityOf(invocation) === this.authority;
+  }
+
+  /** The original reply and the resumed reply draw on the same decision. */
+  prepareOriginal(): () => boolean {
+    return () => {
+      if (this.state !== 'waiting' || !this.original.live()) return false;
+      this.markSent(this.original);
+      return true;
+    };
+  }
+
+  queue(): boolean {
+    if (this.state !== 'waiting' || this.original.live() || this.approvedAt === undefined || this.approvedAt >= this.deadline
+      || !this.original.request.available('queue')) return false;
+    this.state = 'queued';
+    return true;
+  }
+
+  cancel(): void {
+    if (this.state === 'waiting' || this.state === 'queued') this.state = 'cancelled';
+  }
+
+  finishWait(): void {
+    if (this.state === 'waiting' && this.approvedAt === undefined) this.state = 'cancelled';
+  }
+
+  /** Check the directory asynchronously, then return a synchronous, one-use commit for the reply boundary. */
+  async prepare(invocation: NativeCommandInvocation): Promise<(() => boolean) | undefined> {
+    if (invocation.command !== this.original.command || invocation.shell !== this.original.shell || !localDirectory(invocation.cwd)) return undefined;
+    const same = await sameCwdIdentity(this.directory, invocation.cwd) === 'same';
+    const usable = () => same && this.state === 'queued' && invocation.turn !== this.original.turn
+      && invocation.itemId !== this.original.itemId && invocation.live() && this.current(invocation);
+    if (!usable()) return undefined;
+    return () => {
+      if (!usable()) return false;
+      this.markSent(invocation);
+      return true;
+    };
+  }
+
+  observe(turn: object | undefined, itemId: string): void {
+    if (this.state === 'sent' && this.delivered?.turn === turn && this.delivered?.itemId === itemId) this.state = 'finished';
+  }
+
+  /** A send may have caused the command even if the native result never made it back. */
+  end(turn: object | undefined): boolean {
+    if (this.state !== 'sent' || this.delivered?.turn !== turn) return false;
+    this.state = 'unknown';
+    return true;
+  }
+
+  private markSent(invocation: NativeCommandInvocation): void {
+    this.delivered = { turn: invocation.turn, itemId: invocation.itemId };
+    this.state = 'sent';
+  }
+}

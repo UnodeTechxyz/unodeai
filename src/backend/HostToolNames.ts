@@ -24,7 +24,7 @@ export const HOST_WORKSPACE_TOOL_NAMES = [
   // v0.9.108
   'edit_pdf', 'view_pdf_pages',
   // v0.9.110: read-only language-service navigation.
-  'go_to_definition', 'find_references',
+  'go_to_definition', 'find_references', 'file_outline',
   // v0.9.111: a workspace image file, decoded and sent to the current model.
   'read_image',
 ] as const;
@@ -48,7 +48,7 @@ const HOST_WORK_CATEGORIES: Partial<Record<(typeof HOST_WORKSPACE_TOOL_NAMES)[nu
   read_task_document: 'read', read_file: 'read', read_workbook: 'read', transform_workbook: 'read',
   inspect_office: 'read', list_dir: 'read', inspect_git_tag: 'read', fetch_url: 'read',
   read_extracted_content: 'read', read_conversation_log: 'read', view_office_images: 'read',
-  view_pdf_pages: 'read', render_office: 'read', go_to_definition: 'read', read_image: 'read',
+  view_pdf_pages: 'read', render_office: 'read', go_to_definition: 'read', read_image: 'read', file_outline: 'read',
   search_files: 'search', web_search: 'search', search_extracted_content: 'search',
   search_conversation_log: 'search', find_references: 'search',
   write_file: 'write', apply_edit: 'write', apply_patch: 'write', delete_file: 'write', delete_dir: 'write',

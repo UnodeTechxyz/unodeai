@@ -3,6 +3,7 @@
  *  Full webview dashboard showing team overview, message stats, workflow status, and mission lanes.
  *--------------------------------------------------------------------------------------------*/
 
+import { SUBSCRIPTION_REFERENCE_COST_LABEL } from '../models/spend/CostLabels';
 import { ROAM_DISPLAY_NAME, spendConnectionId } from '../routes/connectionNames';
 import * as vscode from 'vscode';
 import { SessionManager, TaskTokenRecord } from '../session/SessionManager';
@@ -71,13 +72,13 @@ export class DashboardProvider {
     const costSummary = [
       hasBilledCost ? `$${billedCost.toFixed(2)} billed` : '',
       hasEstimatedCost ? `~$${estimatedCost.toFixed(2)} estimated` : '',
-      hasApiEquivalentCost ? `~$${apiEquivalentCost.toFixed(2)} API-equivalent` : '',
+      hasApiEquivalentCost ? `~$${apiEquivalentCost.toFixed(2)} ${SUBSCRIPTION_REFERENCE_COST_LABEL}` : '',
       hasUnknownCost ? 'cost unknown' : '',
     ].filter(Boolean).join(' + ') || 'cost unknown';
     const costTitle = hasUnknownCost
       ? 'At least one completed turn has no observed cost basis; it is not represented as $0.'
       : hasApiEquivalentCost || hasEstimatedCost
-        ? 'Estimated and API-equivalent figures are not a billed per-token invoice. Dashboard → Spend lists each source and date.'
+        ? 'See Dashboard > Spend for estimates and their price sources.'
         : 'Billed cost.';
     const totalTokens = sessions.reduce(
       (sum, s) => sum + (s.usage?.inputTokens ?? 0) + (s.usage?.outputTokens ?? 0),
@@ -117,7 +118,7 @@ export class DashboardProvider {
     // A bounded timeline has no per-sample cost basis. Never present a mixed
     // billed/API-equivalent history as one dollar-denominated "spend" trend.
     const trendSvg = hasApiEquivalentCost || hasUnknownCost || hasEstimatedCost
-      ? '<div class="empty">Cost trend is available only when every completed turn has a billed cost basis. API-equivalent and unknown costs remain separate above.</div>'
+      ? '<div class="empty">Cost trend is available only when every completed turn has a billed cost basis. Other cost sources are listed above.</div>'
       : this._renderCostTrend();
     const ranking = this._renderAgentRanking(sessions);
     const providerDist = this._renderProviderDistribution(sessions);
@@ -133,12 +134,13 @@ export class DashboardProvider {
     * { margin: 0; padding: 0; box-sizing: border-box; }
     body {
       padding: 24px;
+      overflow-wrap: anywhere;
     }
     h1 { font-size: 22px; margin-bottom: 4px; }
     .subtitle { color: var(--vscode-descriptionForeground); margin-bottom: 24px; font-size: 13px; }
     .stats-grid {
       display: grid;
-      grid-template-columns: repeat(5, 1fr);
+      grid-template-columns: repeat(5, minmax(0, 1fr));
       gap: 12px;
       margin-bottom: 24px;
     }
@@ -156,6 +158,7 @@ export class DashboardProvider {
     .savings-pct { color: var(--vscode-descriptionForeground); font-weight: 600; }
     .savings-detail { margin-top: 4px; font-size: 12px; color: var(--vscode-descriptionForeground); }
     .stat-card {
+      min-width: 0;
       background: var(--vscode-input-background);
       border: 1px solid var(--vscode-panel-border);
       border-radius: 8px;
@@ -189,7 +192,7 @@ export class DashboardProvider {
       font-size: 12px;
       font-weight: 700;
       text-decoration: none;
-      white-space: nowrap;
+      max-width: 100%;
     }
     .cmd-link:hover { background: var(--vscode-button-hoverBackground); }
     .cmd-link.secondary {
@@ -202,7 +205,7 @@ export class DashboardProvider {
        measured against. */
     .lane-board {
       display: grid;
-      grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
+      grid-template-columns: repeat(auto-fill, minmax(min(100%, 230px), 1fr));
       gap: 12px;
       margin-bottom: 24px;
     }
@@ -274,8 +277,9 @@ export class DashboardProvider {
     }
     .lane-empty a { color: var(--vscode-textLink-foreground); text-decoration: none; font-weight: 700; }
     .lane-empty a:hover { text-decoration: underline; }
-    .panels { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-bottom: 24px; }
+    .panels { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; margin-bottom: 24px; }
     .panel {
+      min-width: 0;
       background: var(--vscode-input-background);
       border: 1px solid var(--vscode-panel-border);
       border-radius: 8px;
@@ -284,26 +288,42 @@ export class DashboardProvider {
     .panel.wide { grid-column: 1 / -1; }
     .panel h3 { font-size: 13px; margin-bottom: 12px; }
     .panel .empty { padding: 8px; text-align: left; }
-    .bar-row { display: grid; grid-template-columns: 130px 1fr 70px; align-items: center; gap: 8px; margin-bottom: 6px; font-size: 12px; }
+    .bar-row { display: grid; grid-template-columns: minmax(0, min(130px, 38%)) minmax(0, 1fr) auto; align-items: center; gap: 8px; margin-bottom: 6px; font-size: 12px; }
     .bar-label { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .bar-track { background: var(--vscode-panel-border); border-radius: 4px; height: 10px; overflow: hidden; }
-    .bar-fill { height: 100%; background: var(--vscode-charts-purple); border-radius: 4px; }
+    .bar-fill { display: block; height: 100%; background: var(--vscode-charts-purple); border-radius: 4px; }
     .bar-fill.tok { background: var(--vscode-charts-green); }
     .bar-value { text-align: right; color: var(--vscode-descriptionForeground); font-variant-numeric: tabular-nums; }
     .trend-meta { font-size: 11px; color: var(--vscode-descriptionForeground); margin-top: 6px; }
     .task-ctl { float: right; font-size: 11px; font-weight: 400; color: var(--vscode-descriptionForeground); }
     .task-ctl a { color: var(--vscode-textLink-foreground); text-decoration: none; }
     .task-ctl b { color: var(--vscode-foreground); }
-    .task-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 12px; }
+    .task-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 320px), 1fr)); gap: 12px; }
     .task-card { border: 1px solid var(--vscode-panel-border); border-radius: 6px; padding: 10px 12px; }
     .task-head { display: flex; justify-content: space-between; gap: 8px; align-items: baseline; margin-bottom: 8px; }
     .task-title { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-    .task-total { white-space: nowrap; color: var(--vscode-descriptionForeground); font-size: 11px; font-variant-numeric: tabular-nums; }
+    .task-total { color: var(--vscode-descriptionForeground); font-size: 11px; font-variant-numeric: tabular-nums; }
+    .task-total span { display: inline-block; white-space: nowrap; }
     .task-approval { margin: -2px 0 7px; color: var(--vscode-descriptionForeground); font-size: 11px; font-variant-numeric: tabular-nums; }
     @media (max-width: 980px) {
-      .stats-grid { grid-template-columns: repeat(2, 1fr); }
-      .panels { grid-template-columns: 1fr; }
+      .stats-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .panels { grid-template-columns: minmax(0, 1fr); }
       .mission-header { align-items: flex-start; flex-direction: column; }
+    }
+    @media (max-width: 480px) {
+      body { padding: 12px; }
+      .stats-grid { grid-template-columns: minmax(0, 1fr); }
+      .stat-card, .panel { padding: 10px; }
+      .stat-value { font-size: 20px; }
+      .task-ctl { float: none; display: block; margin-top: 4px; }
+      .task-head { flex-wrap: wrap; gap: 4px; }
+      .task-title, .files-list, .agent-name, .agent-role { white-space: normal; }
+      .metric { white-space: normal; }
+      .metric::before, .files-cell::before { display: block; min-width: 0; }
+      .bar-row { grid-template-columns: minmax(0, 1fr) auto; }
+      .bar-label { grid-column: 1 / -1; white-space: normal; }
+      .bar-value, .task-total { font-size: 10px; }
+      .bar-value { white-space: nowrap; }
     }
     .footer { margin-top: 24px; font-size: 11px; color: var(--vscode-descriptionForeground); text-align: center; }
 `,
@@ -466,7 +486,7 @@ export class DashboardProvider {
       return /* html */`<div class="task-card">
         <div class="task-head">
           <span class="task-title" title="${escAttr(t.title)}">${esc(t.title)}</span>
-          <span class="task-total">${t.totalTokens.toLocaleString()} tok &bull; $${t.totalCostUsd.toFixed(4)}</span>
+          <span class="task-total"><span>${t.totalTokens.toLocaleString()} tok</span> &bull; <span>$${t.totalCostUsd.toFixed(4)}</span></span>
         </div>
         <div class="task-approval">${esc(approvalStats)}</div>
         ${bars}
@@ -597,6 +617,7 @@ function laneCostLabel(usage: SessionInfo['usage']): string {
   if (!usage || usage.turns <= 0 || !usage.costBasis) {
     return 'cost unknown';
   }
+  if (usage.costBasis === 'api-equivalent') return `~$${usage.costUsd.toFixed(2)} ${SUBSCRIPTION_REFERENCE_COST_LABEL}`;
   return `${usage.costBasis === 'billed' ? '' : '~'}$${usage.costUsd.toFixed(2)}`;
 }
 

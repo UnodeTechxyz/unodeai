@@ -2,6 +2,7 @@ import { rmSync, writeFileSync } from 'node:fs';
 import * as os from 'node:os';
 import * as fsp from 'node:fs/promises';
 import { SessionLocalReadScopeConsent } from '../../backend/localReadScope';
+import { NativeCommandReissue } from '../../backend/NativeCommandReissue';
 import { CheckpointStore, deleteRestorePoint } from '../../backend/Checkpoints';
 import { PreChangeCheckpoints } from '../../backend/PreChangeCheckpoints';
 import { RawCheckpointStore } from '../../backend/RawCheckpointStore';
@@ -174,6 +175,267 @@ describe('SessionManager <-> MessageBus routing', () => {
 
     expect(backends.get('dev')!.turns).toEqual(['build X']);
     expect(mgr.get('dev')!.status).toBe('running');
+  });
+
+  it.each(['answer after turn end', 'answer races turn end', 'deny', 'stop'] as const)(
+    'keeps one native item paused while its teammate works with %s', async scenario => {
+      mgr.create({ ...makeConfig('dev', 'senior-dev'), backend: 'claude' });
+      mgr.create(makeConfig('other', 'tester'));
+      for (const name of ['dev', 'other']) {
+        await mgr.start(name, { pin: 'take' });
+        backends.get(name)!.emit({ kind: 'ready' });
+      }
+      const results: Message[] = [];
+      bus.onType('task.complete', result => { results.push(result); });
+      bus.send('user', 'dev', 'task.assign', { instruction: 'Produce a report.' });
+      const backend = backends.get('dev')!;
+      const original = backend.attachments[0]!.nativeCommandRequest!;
+      let connected = true;
+      const claim = await NativeCommandReissue.capture({ owner: backend, turn: {}, itemId: 'old',
+        command: 'echo report', cwd: os.tmpdir(), shell: 'fixture shell', request: original,
+        authority: () => 'fixture authority', live: () => connected }, Date.now() + 60_000);
+      expect(claim).toBeDefined();
+      const paused = vi.fn();
+      expect(mgr.trackNativeCommandApproval('dev', claim!, paused)).toBe(true);
+      if (scenario === 'answer races turn end') expect(mgr.answerNativeCommandApproval(claim!, true)).toBe(true);
+      connected = false;
+      backend.emit({ kind: 'turn_complete', result: { text: 'Waiting for a decision.', isError: false } });
+      expect(paused).toHaveBeenCalledOnce();
+      expect(results).toHaveLength(0);
+      bus.send('user', 'other', 'task.assign', { instruction: 'Check the input.' });
+      backends.get('other')!.emit({ kind: 'turn_complete', result: { text: 'Input checked.', isError: false } });
+      expect(results.map(result => result.from)).toEqual(['other']);
+      if (scenario === 'stop') await mgr.stop('dev');
+      else if (scenario !== 'answer races turn end') {
+        expect(mgr.answerNativeCommandApproval(claim!, scenario === 'answer after turn end')).toBe(false);
+      }
+      if (scenario === 'deny' || scenario === 'stop') {
+        expect(mgr.answerNativeCommandApproval(claim!, true)).toBe(false);
+        expect(backend.turns).toHaveLength(1);
+        expect(claim!.waiting()).toBe(false);
+        return;
+      }
+      expect(mgr.answerNativeCommandApproval(claim!, true)).toBe(false);
+      expect(backend.turns).toHaveLength(2);
+      expect(backend.attachments[1]?.nativeCommandReissue).toBe(claim);
+      expect(backend.attachments[1]?.nativeCommandRequest).toMatchObject({ requestId: original.requestId, taskId: original.taskId });
+      backend.emit({ kind: 'turn_complete', result: { text: 'Native report finished.', isError: false } });
+      expect(results.map(result => result.payload.instruction)).toEqual(['Input checked.', 'Native report finished.']);
+    });
+
+  it('honors a timely Run and continue while the same agent is busy past the deadline', async () => {
+    let now = Date.now();
+    const clock = vi.spyOn(Date, 'now').mockImplementation(() => now);
+    try {
+      mgr.create({ ...makeConfig('dev', 'senior-dev'), backend: 'claude' });
+      await mgr.start('dev', { pin: 'take' });
+      const dev = backends.get('dev')!;
+      dev.emit({ kind: 'ready' });
+      bus.send('user', 'dev', 'task.assign', { instruction: 'Make the report.' });
+      const invocation = { owner: dev, turn: {}, itemId: 'old', command: 'echo report', cwd: os.tmpdir(),
+        shell: 'fixture shell', request: dev.attachments[0]!.nativeCommandRequest!, authority: () => 'fixture authority', live: () => connected };
+      let connected = true;
+      const claim = (await NativeCommandReissue.capture(invocation, now + 300))!;
+      expect(mgr.trackNativeCommandApproval('dev', claim, () => undefined)).toBe(true);
+      connected = false;
+      dev.emit({ kind: 'turn_complete', result: { text: 'Waiting on approval.', isError: false } });
+      bus.send('user', 'dev', 'task.assign', { instruction: 'Check the input in the meantime.' });
+      expect(dev.turns).toHaveLength(2);
+      now += 200;
+      expect(mgr.answerNativeCommandApproval(claim, true)).toBe(false);
+      expect(dev.turns).toHaveLength(2);
+      now += 200;
+      dev.emit({ kind: 'turn_complete', result: { text: 'Input checked.', isError: false } });
+      expect(dev.turns).toHaveLength(3);
+      const resumed = dev.attachments[2]!;
+      expect(resumed.nativeCommandReissue).toBe(claim);
+      const consume = await claim.prepare({ ...invocation, turn: {}, itemId: 'fresh', request: resumed.nativeCommandRequest!, live: () => true });
+      expect(consume?.()).toBe(true);
+    } finally { clock.mockRestore(); }
+  });
+
+  it('rejects Run and continue clicked at the approval deadline', async () => {
+    let now = Date.now();
+    const clock = vi.spyOn(Date, 'now').mockImplementation(() => now);
+    try {
+      mgr.create({ ...makeConfig('dev', 'senior-dev'), backend: 'claude' });
+      await mgr.start('dev', { pin: 'take' });
+      const dev = backends.get('dev')!;
+      dev.emit({ kind: 'ready' });
+      bus.send('user', 'dev', 'task.assign', { instruction: 'Make the report.' });
+      let connected = true;
+      const deadline = now + 300;
+      const claim = (await NativeCommandReissue.capture({ owner: dev, turn: {}, itemId: 'old', command: 'echo report',
+        cwd: os.tmpdir(), shell: 'fixture shell', request: dev.attachments[0]!.nativeCommandRequest!,
+        authority: () => 'fixture authority', live: () => connected }, deadline))!;
+      const paused = vi.fn();
+      const withdraw = vi.fn();
+      expect(mgr.trackNativeCommandApproval('dev', claim, paused, withdraw)).toBe(true);
+      connected = false;
+      dev.emit({ kind: 'turn_complete', result: { text: 'Waiting for approval.', isError: false } });
+      expect(paused).toHaveBeenCalledOnce();
+
+      now = deadline;
+      expect(mgr.answerNativeCommandApproval(claim, true)).toBe(false);
+      expect(dev.turns).toHaveLength(1);
+      expect(withdraw).toHaveBeenCalledOnce();
+      expect(bus.query({ type: 'task.partial' }).map(message => message.payload.instruction))
+        .toEqual(['This command approval no longer applies. The task stopped at that command.']);
+    } finally { clock.mockRestore(); }
+  });
+
+  it('tracks each native command item and withdraws the previous card for a retried item', async () => {
+    mgr.create({ ...makeConfig('dev', 'senior-dev'), backend: 'claude' });
+    await mgr.start('dev', { pin: 'take' });
+    const dev = backends.get('dev')!;
+    dev.emit({ kind: 'ready' });
+    const assignment = bus.send('pm', 'dev', 'task.assign', { instruction: 'Make the report.' });
+    const invocation = { owner: dev, turn: {}, cwd: os.tmpdir(), shell: 'fixture shell',
+      request: dev.attachments[0]!.nativeCommandRequest!, authority: () => 'fixture authority' };
+    let originalLive = true;
+    let currentLive = true;
+    const track = async (itemId: string, live: () => boolean) => {
+      const claim = (await NativeCommandReissue.capture({ ...invocation, itemId, command: `echo ${itemId}`, live }, Date.now() + 60_000))!;
+      const paused = vi.fn();
+      const withdraw = vi.fn();
+      expect(mgr.trackNativeCommandApproval('dev', claim, paused, withdraw)).toBe(true);
+      return { claim, paused, withdraw };
+    };
+    const old = await track('first', () => originalLive);
+    const other = await track('second', () => currentLive);
+    originalLive = false;
+    const retry = await track('first', () => currentLive);
+    expect(old.withdraw).toHaveBeenCalledOnce();
+    expect(mgr.answerNativeCommandApproval(old.claim, true)).toBe(false);
+
+    currentLive = false;
+    dev.emit({ kind: 'turn_complete', result: { text: 'Waiting for two commands.', isError: false } });
+    expect(other.paused).toHaveBeenCalledOnce();
+    expect(retry.paused).toHaveBeenCalledOnce();
+    mgr.answerNativeCommandApproval(retry.claim, true);
+    expect(dev.attachments[1]?.nativeCommandReissue).toBe(retry.claim);
+    mgr.answerNativeCommandApproval(other.claim, true);
+    expect(dev.turns).toHaveLength(2);
+    dev.emit({ kind: 'turn_complete', result: { text: 'First command returned.', isError: false } });
+    expect(dev.attachments[2]?.nativeCommandReissue).toBe(other.claim);
+    dev.emit({ kind: 'turn_complete', result: { text: 'Both commands returned.', isError: false } });
+    expect(bus.query({ type: 'task.complete' }).filter(message => message.correlationId === (assignment.correlationId ?? assignment.id)))
+      .toEqual([expect.objectContaining({ to: 'pm', payload: expect.objectContaining({ instruction: 'Both commands returned.' }) })]);
+  });
+
+  it.each(['stopped turn', 'backend exit'] as const)('withdraws the native card on %s', async ending => {
+    mgr.create({ ...makeConfig('dev', 'senior-dev'), backend: 'claude' });
+    await mgr.start('dev', { pin: 'take' });
+    const dev = backends.get('dev')!;
+    dev.emit({ kind: 'ready' });
+    bus.send('user', 'dev', 'task.assign', { instruction: 'Make the report.' });
+    let live = true;
+    const claim = (await NativeCommandReissue.capture({ owner: dev, turn: {}, itemId: 'old', command: 'echo report',
+      cwd: os.tmpdir(), shell: 'fixture shell', request: dev.attachments[0]!.nativeCommandRequest!,
+      authority: () => 'fixture authority', live: () => live }, Date.now() + 60_000))!;
+    const withdraw = vi.fn();
+    expect(mgr.trackNativeCommandApproval('dev', claim, () => undefined, withdraw)).toBe(true);
+    live = false;
+    if (ending === 'backend exit') dev.emit({ kind: 'exit', code: 1 });
+    else dev.emit({ kind: 'turn_complete', result: { text: 'Stopped.', isError: false, responseOutcome: { kind: 'stopped' } } });
+    expect(withdraw).toHaveBeenCalledOnce();
+    expect(mgr.answerNativeCommandApproval(claim, true)).toBe(false);
+    expect(dev.turns).toHaveLength(1);
+  });
+
+  it.each(['PM stop tool', 'PM cancel tool', 'person stops PM'] as const)(
+    'closes a paused native command, including its card and held task slot, on %s', async action => {
+      mgr.create(makeConfig('pm', 'pm'));
+      mgr.create({ ...makeConfig('dev', 'senior-dev'), backend: 'claude' });
+      for (const id of ['pm', 'dev']) {
+        await mgr.start(id, { pin: 'take' });
+        backends.get(id)!.emit({ kind: 'ready' });
+      }
+      bus.send('user', 'pm', 'ask.question', { instruction: 'Get the fixture report.' });
+      const requestId = mgr.currentRequestId('pm');
+      const assignment = bus.send('pm', 'dev', 'task.assign', { instruction: 'Make the report.' });
+      const handle = assignment.correlationId ?? assignment.id;
+      const dev = backends.get('dev')!;
+      let connected = true;
+      const claim = (await NativeCommandReissue.capture({ owner: dev, turn: {}, itemId: 'old',
+        command: 'echo report', cwd: os.tmpdir(), shell: 'fixture shell', request: dev.attachments[0]!.nativeCommandRequest!,
+        authority: () => 'fixture authority', live: () => connected }, Date.now() + 60_000))!;
+      const withdraw = vi.fn();
+      expect(mgr.trackNativeCommandApproval('dev', claim, () => undefined, withdraw)).toBe(true);
+      connected = false;
+      dev.emit({ kind: 'turn_complete', result: { text: 'Waiting for approval.', isError: false, usage: { inputTokens: 2, outputTokens: 1 } } });
+      backends.get('pm')!.emit({ kind: 'turn_complete', result: { text: 'The report is underway.', isError: false } });
+      expect(mgr.getRecentTaskTokens()).toEqual([]);
+
+      if (action === 'PM stop tool') expect(await mgr.stopPmDelegation('dev', handle, 'PM stopped the report.')).toBe('stopped');
+      else if (action === 'PM cancel tool') expect(mgr.cancelDelegation('dev', handle, 'PM cancelled the report.')).toBe(true);
+      else await mgr.stop('pm');
+
+      expect(withdraw).toHaveBeenCalledOnce();
+      expect(claim.waiting()).toBe(false);
+      expect(mgr.answerNativeCommandApproval(claim, true)).toBe(false);
+      expect(dev.turns).toHaveLength(1);
+      expect(mgr.getRecentTaskTokens()).toEqual([expect.objectContaining({ id: requestId, totalTokens: 3 })]);
+    });
+
+  it.each(['denying one card', 'the PM cancels'] as const)('accounts for the task slot with two paused commands when %s', async action => {
+    mgr.create(makeConfig('pm', 'pm'));
+    mgr.create({ ...makeConfig('dev', 'senior-dev'), backend: 'claude' });
+    for (const id of ['pm', 'dev']) {
+      await mgr.start(id, { pin: 'take' });
+      backends.get(id)!.emit({ kind: 'ready' });
+    }
+    bus.send('user', 'pm', 'ask.question', { instruction: 'Get the fixture report.' });
+    const requestId = mgr.currentRequestId('pm');
+    const assignment = bus.send('pm', 'dev', 'task.assign', { instruction: 'Make the report.' });
+    const handle = assignment.correlationId ?? assignment.id;
+    const dev = backends.get('dev')!;
+    let connected = true;
+    const invocation = { owner: dev, turn: {}, cwd: os.tmpdir(), shell: 'fixture shell',
+      request: dev.attachments[0]!.nativeCommandRequest!, authority: () => 'fixture authority', live: () => connected };
+    const track = async (itemId: string) => {
+      const claim = (await NativeCommandReissue.capture({ ...invocation, itemId, command: `echo ${itemId}` }, Date.now() + 60_000))!;
+      const withdraw = vi.fn();
+      expect(mgr.trackNativeCommandApproval('dev', claim, () => undefined, withdraw)).toBe(true);
+      return { claim, withdraw };
+    };
+    const first = await track('first');
+    const second = await track('second');
+    connected = false;
+    dev.emit({ kind: 'turn_complete', result: { text: 'Waiting for two commands.', isError: false, usage: { inputTokens: 2, outputTokens: 1 } } });
+    backends.get('pm')!.emit({ kind: 'turn_complete', result: { text: 'The report is underway.', isError: false } });
+    const partials = () => bus.query({ type: 'task.partial' }).filter(message => message.correlationId === handle && message.from === 'dev');
+    const releases = vi.fn();
+    mgr.on('session.taskTokens', releases);
+    expect(mgr.getRecentTaskTokens()).toEqual([]);
+
+    if (action === 'denying one card') {
+      expect(mgr.answerNativeCommandApproval(first.claim, false)).toBe(false);
+      expect(first.withdraw).toHaveBeenCalledOnce();
+      expect(second.withdraw).not.toHaveBeenCalled();
+      expect(second.claim.waiting()).toBe(true);
+      expect(partials()).toHaveLength(0);
+      expect(releases).not.toHaveBeenCalled();
+      expect(mgr.getRecentTaskTokens()).toEqual([]);
+
+      expect(mgr.answerNativeCommandApproval(second.claim, true)).toBe(false);
+      expect(dev.turns).toHaveLength(2);
+      expect(dev.attachments[1]?.nativeCommandReissue).toBe(second.claim);
+      dev.emit({ kind: 'turn_complete', result: { text: 'The second command returned.', isError: false } });
+      expect(bus.query({ type: 'task.complete' }).filter(message => message.correlationId === handle)
+        .map(message => message.payload.instruction)).toEqual(['The second command returned.']);
+      expect(partials()).toHaveLength(0);
+    } else {
+      expect(mgr.cancelDelegation('dev', handle, 'PM cancelled the report.')).toBe(true);
+      expect(first.withdraw).toHaveBeenCalledOnce();
+      expect(second.withdraw).toHaveBeenCalledOnce();
+      expect(mgr.answerNativeCommandApproval(first.claim, true)).toBe(false);
+      expect(mgr.answerNativeCommandApproval(second.claim, true)).toBe(false);
+      expect(dev.turns).toHaveLength(1);
+      expect(partials()).toEqual([expect.objectContaining({ to: 'pm' })]);
+    }
+    expect(releases).toHaveBeenCalledOnce();
+    expect(mgr.getRecentTaskTokens()).toEqual([expect.objectContaining({ id: requestId, totalTokens: 3 })]);
   });
 
   // v0.9.88 (§5.10): Stop withdraws the session's open approvals before anything releases its tool.

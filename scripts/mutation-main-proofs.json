@@ -128,6 +128,124 @@
   },
   "cases": [
     {
+      "id": "main-v107-codex-keep-live-session-temp",
+      "boundary": "Clean Codex session temp before its process tree is known stopped",
+      "sourceFile": "src/backend/CodexSessionTemp.ts",
+      "proof": {
+        "kind": "vitest",
+        "testFile": "src/backend/__tests__/CodexBackend.test.ts",
+        "testName": "Codex session temporary folders keeps the session temp folder until the process tree is confirmed stopped"
+      }
+    },
+    {
+      "id": "main-v106-cli-walk-required-config-directory",
+      "boundary": "Walk a directory where Codex expects its required configuration file",
+      "sourceFile": "src/security/RepositoryCliConfig.ts",
+      "proof": {
+        "kind": "vitest",
+        "testFile": "src/security/__tests__/RepositoryCliConfig.test.ts",
+        "testName": "repository CLI configuration boundary reports a directory at a codex file location .codex/config.toml"
+      }
+    },
+    {
+      "id": "main-v107-subscription-cost-label",
+      "boundary": "Replace the common subscription reference cost label",
+      "sourceFile": "src/models/spend/CostLabels.ts",
+      "proof": {
+        "kind": "vitest",
+        "testFile": "src/observability/__tests__/JobOutcome.test.ts",
+        "testName": "projectJobOutcome shares the subscription estimate label across the job headline, usage row and Markdown copy",
+        "expectedFailure": "the priced job headline names the subscription estimate"
+      }
+    },
+    {
+      "id": "main-v107-spend-token-scroller",
+      "boundary": "Add a horizontal scroller to the Spend token cell",
+      "sourceFile": "src/views/spendDashboard.ts",
+      "proof": {
+        "kind": "vitest",
+        "testFile": "src/views/__tests__/spendDashboard.test.ts",
+        "testName": "Dashboard Spend section keeps token counts on one line without a horizontal scroller",
+        "expectedFailure": "the token cell has no horizontal scroller"
+      }
+    },
+    {
+      "id": "main-v107-stop-malformed-systemroot",
+      "boundary": "Accept any rooted SystemRoot for the process list executable",
+      "sourceFile": "src/host/windowsPowerShellPath.ts",
+      "proof": {
+        "kind": "vitest",
+        "testFile": "src/backend/__tests__/processTreeHostTool.test.ts",
+        "testName": "uses only the checked PATH lookup for a rooted malformed SystemRoot",
+        "expectedFailure": "a nested rooted override must reach the checked fallback"
+      }
+    },
+    {
+      "id": "main-v107-stop-ignore-workspace",
+      "boundary": "Resolve the standalone stop executable without the workspace roots",
+      "sourceFile": "src/backend/WorkspaceTools.ts",
+      "proof": {
+        "kind": "vitest",
+        "testFile": "src/backend/__tests__/processTreeHostTool.test.ts",
+        "testName": "standalone kill_command refuses workspace-owned stop executables and their physical aliases",
+        "expectedFailure": "standalone stop forwards workspace roots"
+      }
+    },
+    {
+      "id": "main-v107-dashboard-task-width",
+      "boundary": "Restore the fixed minimum width on Dashboard task cards",
+      "sourceFile": "src/views/DashboardProvider.ts",
+      "proof": {
+        "kind": "vitest",
+        "testFile": "src/views/__tests__/DashboardProvider.test.ts",
+        "testName": "Dashboard agent lanes lets Dashboard task cards shrink to the available width",
+        "expectedFailure": "the latest-task grid can shrink below 320 pixels"
+      }
+    },
+    {
+      "id": "main-v107-suggestion-placeholder",
+      "boundary": "Leave the normal placeholder in place when a reply suggestion arrives",
+      "sourceFile": "src/views/ChatViewProvider.ts",
+      "proof": {
+        "kind": "vitest",
+        "testFile": "src/views/__tests__/ChatViewProvider.replySuggestion.test.ts",
+        "testName": "reply suggestion: host offer to composer and back asks the port once for the shown answer, shows the suggestion, and Tab fills the draft without sending",
+        "expectedFailure": "the empty composer placeholder shows the reply suggestion"
+      }
+    },
+    {
+      "id": "main-v107-approval-refresh-remounts",
+      "boundary": "Replace a pending approval action whenever chat state refreshes",
+      "sourceFile": "src/views/ChatViewProvider.ts",
+      "proof": {
+        "kind": "vitest",
+        "testFile": "src/views/__tests__/ChatViewProvider.approvalDraft.test.ts",
+        "testName": "a mounted approval action keeps the sidebar action mounted between press and decision",
+        "expectedFailure": "the pending action stays mounted"
+      }
+    },
+    {
+      "id": "main-v107-destructive-requester",
+      "boundary": "Omit the requesting teammate from the destructive command prompt",
+      "sourceFile": "src/backend/CommandApprovalPrompter.ts",
+      "proof": {
+        "kind": "vitest",
+        "testFile": "src/backend/__tests__/CommandApprovalPrompter.test.ts",
+        "testName": "single-use destructive command confirmation names the requesting teammate on each destructive command confirmation",
+        "expectedFailure": "first modal identifies Architect"
+      }
+    },
+    {
+      "id": "main-v107-copy-prunes-untracked-gates",
+      "boundary": "Copy untracked root gate directories into mutation sandboxes",
+      "sourceFile": "scripts/mutation-runtime.mjs",
+      "proof": {
+        "kind": "checker",
+        "script": "scripts/mutation-runtime.selftest.mjs",
+        "expectedFinding": "copied an untracked root gate"
+      }
+    },
+    {
       "id": "main-mutation-retry-ineligible",
       "boundary": "Retry a proof that is ineligible",
       "sourceFile": "scripts/mutation-runtime.mjs",

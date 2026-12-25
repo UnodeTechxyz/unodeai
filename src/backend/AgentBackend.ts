@@ -754,6 +754,9 @@ export interface HandoffTransportInput {
 }
 
 export interface TurnAttachments {
+  /** Host-only identity and one-use approval carried by a continued native turn. */
+  nativeCommandRequest?: import('./NativeCommandReissue').NativeCommandRequest;
+  nativeCommandReissue?: import('./NativeCommandReissue').NativeCommandReissue;
   /** Exact, approved block and typed per-transport receipt sink. */
   handoff?: HandoffTransportInput;
   /** Host recovery note preceding a native handoff block, not part of the approved block. */

@@ -33,7 +33,7 @@ export const SPEND_DASHBOARD_STYLES = /* css */`
   .spend-usage-row { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px min(6px, 2%); }
   .spend-usage-row > * { min-width: 0; max-width: 100%; }
   .spend-usage-row .spend-label { flex: 0 0 100%; }
-  .spend-usage-row .spend-token { white-space: nowrap; overflow-x: auto; }
+  .spend-usage-row .spend-token { white-space: nowrap; }
   .spend-usage-row .spend-cost { margin-inline-start: auto; text-align: end; }
   .spend-counter .meta { font-size: 11px; color: var(--vscode-descriptionForeground); margin-top: 6px; }
 `;

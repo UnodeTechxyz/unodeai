@@ -5,19 +5,20 @@ network. Use the source at the public release tag to review its security
 controls. The release record links the source commit to the SHA-256 of the
 extension package.
 
-**Latest completed release review (1.0.6, 2026-12-24).** See the [audit log](#audit-log).
+**Latest completed release review (1.0.7, 2026-12-24).** See the [audit log](#audit-log).
 
 ## Supported versions
 
 | Version | Security support |
 | --- | --- |
-| 1.0.6 | Current release |
-| 1.0.5 | Update to 1.0.6 |
-| 1.0.4 | Update to 1.0.6 |
-| 1.0.3 | Update to 1.0.6 |
-| 1.0.2 | Update to 1.0.6 |
-| 1.0.1 | Update to 1.0.6 |
-| 1.0.0 | Update to 1.0.6 |
+| 1.0.7 | Current release |
+| 1.0.6 | Update to 1.0.7 |
+| 1.0.5 | Update to 1.0.7 |
+| 1.0.4 | Update to 1.0.7 |
+| 1.0.3 | Update to 1.0.7 |
+| 1.0.2 | Update to 1.0.7 |
+| 1.0.1 | Update to 1.0.7 |
+| 1.0.0 | Update to 1.0.7 |
 
 **Command permission fix in 1.0.0.** From 0.9.97 through 0.9.116, foreground commands from OpenAI-compatible
 agents missed a final check before they started. The initial policy and consent checks still ran. If the working
@@ -415,11 +416,8 @@ and the agent's read permission still apply.
 Automatic review is on by default for eligible **Approve for me** requests. UnodeAi applies existing approvals and
 permission checks first. The reviewer can allow an eligible command outside the sandbox or leave the decision to you.
 If review cannot run, an eligible request goes to the ordinary approval card. The default uses Codex CLI if it
-already has permission to send data. Otherwise UnodeAi tries the first recommended model it finds on a connection
-with a saved key and uses it only if that connection is approved and a price estimate is available.
-**Choose reviewer** can also select Claude CLI. The first review notice names the CLI or gateway model used for
-review. Hover to see the command, folder and reason it sends, the destination, and the plan quota or estimated
-price. Use **Turn off** on the notice or receipt, or **Turn off automatic review** in **Security**.
+already has permission to send data. In **Security**, use **Choose reviewer** to select Codex CLI or Claude CLI. The
+first notice names the CLI. Hover to see what is sent, where it goes, and the plan quota. Use **Turn off** on the notice or receipt, or **Turn off automatic review** in **Security**.
 
 **A delegated task keeps its grants until it ends (v0.9.102, the Owner's decision of 2026-11-12).** Before, a task's
 grants ended ten minutes after its coordinator's wait for it ended, although the task could still be running, and a
@@ -3799,6 +3797,9 @@ packaged recorder for your platform. See the [payload inventory](#payload-invent
 
 ## 8. Dependency audit
 
+**1.0.7 (2026-12-24).** Dependencies keep the versions and integrity hashes of 1.0.6. On 2026-12-24, `npm audit` and
+`npm audit --omit=dev` both reported zero vulnerabilities.
+
 **1.0.6 (2026-12-24).** Dependencies keep the versions and integrity hashes of 1.0.5. On 2026-12-24, `npm audit` and
 `npm audit --omit=dev` both reported zero vulnerabilities.
 
@@ -4117,6 +4118,7 @@ otherwise the owner uploads the same file by hand.
 
 | Version | Source tag and commit | Canonical VSIX |
 | --- | --- | --- |
+| 1.0.7 | Tag `v1.0.7` | SHA-256 checked by the release workflow |
 | 1.0.6 | Tag `v1.0.6` | SHA-256 checked by the release workflow |
 | 1.0.5 | Tag `v1.0.5` | SHA-256 checked by the release workflow |
 | 1.0.4 | Tag `v1.0.4` | SHA-256 checked by the release workflow |
@@ -4149,6 +4151,48 @@ in a security advisory.
 ---
 
 ## Audit log
+
+- **2026-12-24. 1.0.7 release security review (offline).** Reviewed product changes since 1.0.6.
+
+  - **Approve for me.** An eligible command under Approve for me can be checked by the reviewer of your existing Claude Code or Codex CLI plan. No separate API key or new paid
+    route is used.
+    - The reviewer receives the full command, the teammate's stated purpose, the working folder, the actual sandbox and
+      write scope, and the screened path and delete facts.
+    - A check that errors or times out can retry once. When the reviewer names a risk or is unsure, the person decides
+      on a card that shows the reviewer's reason. When the check fails again, the card says the reviewer could
+      not finish checking the command.
+    - When UnodeAi or the reviewer identifies credentials, personal CLI settings, network use or an unverified delete,
+      the command follows the existing approval or block rules. Catastrophic deletes stay blocked. An approved script
+      can run outside the Codex sandbox. UnodeAi checks the write locations the reviewer lists.
+  - **Deletes UnodeAi can prove.** A delete runs under the ordinary command setting when UnodeAi verifies it. Among
+    the checks: every target is a literal path that resolves inside both the agent's write scope and either the
+    workspace or the session's own temporary folder, with no links and no protected or secret-named entries.
+    Destructive-command dialogs name the teammate and offer the exact command behind **Show command**.
+  - **Native command approvals.** An eligible native command card that stays open after its CLI turn ended can resume
+    the task once with **Run and continue**. If the resumed turn asks again for the same command as a new item while the
+    older card is still open, approving both cards runs the command twice (known limit, accepted for this release). A late click is refused. When the result is lost, Chat says the command may have run.
+  - **Codex sessions that can write** can get a private temporary folder. UnodeAi tries to remove it after it confirms the session has stopped; it can remain if that stop can’t be confirmed or removal fails.
+  - **Codex settings.**
+    - If the only unreadable required Codex configuration file is above the Git root, Codex can start with project
+      automation off after it confirms that the file is excluded.
+    - It refuses, and says how to fix it, when one folder holds both personal settings and more project configuration
+      than UnodeAi can review.
+  - **`file_outline`** is read-only, follows the agent's read scope, and can offer **Grant access** for an eligible file outside that scope.
+  - **Transcription** explains why installed CLI programs aren't used for audio files.
+
+  Offline Windows checks on the installed code candidate and the file-outline follow-up used local stand-ins. The version stamp still read 1.0.6
+  until the release bump. The checks covered:
+  - the live approval button across Chat updates, the destructive dialog and its **Show command** step, a verified
+    workspace folder deleted through the direct Windows command shell (the Git Bash attempt stopped before
+    execution), and a junction left untouched after the user declined;
+  - the approval card shown after local review attempts failed without a reviewer reply, with the stated purpose and
+    named locations;
+  - **Run and continue** with a result and with a lost result;
+  - the private temporary folder and its removal on Stop;
+  - restricted and refused Codex starts;
+  - `file_outline` inside and outside the read scope;
+  - the Transcription explanation.
+  Signed-in CLI runs, a live reviewer and native timing were outside the installed checks.
 
 - **2026-12-24. 1.0.6 release security review (offline).** Reviewed product changes since 1.0.5. When UnodeAi
   reviews project settings, it skips known Codex runtime entries at the top of a project's `.codex` folder. Helpers

@@ -345,6 +345,79 @@ describe('audit F1: authority is live through the provider wait and every delive
   });
 });
 
+describe('file outline read admission', () => {
+  function addOutline(service: FakeLanguageService) {
+    const symbols = vi.fn(async () => ({ roots: [{ name: 'useIt', kind: 'function',
+      range: { startLine: 0, startCharacter: 0, endLine: 0, endCharacter: 5 } }] }));
+    Object.assign(service, { outline: { symbols } });
+    return symbols;
+  }
+
+  it('delivers outline guidance when the file disappears after the language provider runs', async () => {
+    const f = await fixture(['useIt();']);
+    const symbols = addOutline(f.service);
+    symbols.mockImplementationOnce(async () => {
+      await fs.rename(f.file, path.join(f.parent, 'moved.ts'));
+      return { roots: [{ name: 'useIt', kind: 'function',
+        range: { startLine: 0, startCharacter: 0, endLine: 0, endCharacter: 5 } }] };
+    });
+    const result = await f.tools.run('file_outline', { path: 'src/a.ts' });
+    expect(symbols).toHaveBeenCalledOnce();
+    expect(result.status).toBe('failed');
+    expect(JSON.parse(result.output)).toMatchObject({
+      status: 'refused', reason: 'input-no-longer-readable', symbols: [], complete: false,
+      message: 'You may no longer read the queried file, or it is no longer the same file. No outline was returned.',
+    });
+  });
+
+  it('uses one discovery decision and the same read scope as positional navigation', async () => {
+    const prompt = vi.fn(async () => true);
+    const f = await siblingFixture(new SessionLocalReadScopeConsent(prompt));
+    const symbols = addOutline(f.service);
+    f.service.answer = () => [at(f.external, 0, 16, 5)];
+    const response = await f.tools.run('file_outline', { file_path: f.external });
+    expect(JSON.parse(response.output)).toMatchObject({ status: 'ok', returned: 1, complete: true });
+    expect((await nav(f.tools, 'find_references', { path: f.external, line: 1, symbol: 'useIt' })).run.status).toBe('success');
+    expect(prompt).toHaveBeenCalledOnce();
+    expect(symbols).toHaveBeenCalledOnce();
+    const conflict = await f.tools.run('file_outline', { path: f.input, file_path: f.external });
+    expect(conflict.status).toBe('failed');
+    expect(symbols).toHaveBeenCalledOnce();
+  });
+
+  it('offers existing access on a refused outline and admits only the exact granted file', async () => {
+    const f = await siblingFixture(undefined);
+    const symbols = addOutline(f.service);
+    const offer = vi.fn();
+    f.tools.setOutsideRootObserver(offer);
+    const refused = await f.tools.run('file_outline', { path: f.external });
+    expect(refused.status).toBe('refused');
+    expect(offer).toHaveBeenCalledWith(f.external, 'read');
+    expect(symbols).not.toHaveBeenCalled();
+    f.tools.setLivePathAccess(() => [{ id: 'fixture-grant', permission: 'read', lifetime: 'session', current: () => true,
+      target: { kind: 'file', permission: 'read', lexicalPath: f.external, realPath: f.external, realParent: f.sibling } }]);
+    expect((await f.tools.run('file_outline', { path: f.external })).status).toBe('success');
+    expect(symbols).toHaveBeenCalledOnce();
+    expect(offer).toHaveBeenCalledOnce();
+    const missing = path.join(f.sibling, 'other.ts');
+    expect((await f.tools.run('file_outline', { path: missing })).status).toBe('refused');
+    expect(offer).toHaveBeenLastCalledWith(missing, 'read');
+    expect(symbols).toHaveBeenCalledOnce();
+  });
+
+  it('never gives the provider an escaped symlink or a refused discovery root', async () => {
+    const prompt = vi.fn(async () => false);
+    const f = await siblingFixture(new SessionLocalReadScopeConsent(prompt));
+    const symbols = addOutline(f.service);
+    const link = path.join(f.root, 'escaped');
+    await fs.symlink(f.sibling, link, process.platform === 'win32' ? 'junction' : 'dir');
+    expect((await f.tools.run('file_outline', { path: path.join(link, 'lib.ts') })).status).toBe('refused');
+    expect((await f.tools.run('file_outline', { path: f.external })).status).toBe('refused');
+    expect(prompt).toHaveBeenCalledOnce();
+    expect(symbols).not.toHaveBeenCalled();
+  });
+});
+
 describe('audit F2: an ended origin gets no page and no cursor', () => {
   it("Stop during the first page's target checks (101 locations) returns cancelled, no locations, no cursor", async () => {
     const { tools, service, file } = await fixture(['useIt();', ...Array.from({ length: 120 }, () => 'useIt();')]);

@@ -375,7 +375,9 @@ for (const container of ['sidebar', 'workbench'] as const) {
         rows: [{ displayClass: 'api-equivalent', inputTokens: 15, cachedInputTokens: 0, outputTokens: 5, nanoUsd: '22100000000' }],
       }) });
       const h = setup([{ kind: 'requestSummary', id: 'request', renderKey: 'request', view }]);
-      expect(h.copy('Copy request summary')).toContain('\\~$22.10 at API rates (subscription)');
+      const copy = h.copy('Copy request summary');
+      expect(copy).toContain('\\~$22.10 Subscription (at API rates)');
+      expect(copy).toContain('$22.10 for 20 tokens');
     });
 
     it('copies PM text and current running/quiet facts without prompts or controls; reports resolved and rejected writes', async () => {

@@ -1,4 +1,5 @@
-import { adminPolicyInstalled, refreshAdminPolicy, watchNativeAdminRestrictions, effectiveAdminPermission } from '../settings/AuthoritySettings';
+import { adminPolicyIdentity, adminPolicyInstalled, refreshAdminPolicy, watchNativeAdminRestrictions, effectiveAdminPermission } from '../settings/AuthoritySettings';
+import { NativeCommandReissue, NATIVE_COMMAND_OUTCOME_UNKNOWN, type NativeCommandInvocation } from './NativeCommandReissue';
 import { taskTiming } from '../observability/TaskTiming';
 import { hostToolSucceeded } from './toolSummary';
 import { formatClaudeToolCheck, parseClaudeToolCheck, type ClaudeToolCheck } from '../observability/ClaudeToolCheck';
@@ -162,7 +163,7 @@ import type { ContentAssetStore } from '../content/ContentAssetStore';
 import { shortenedResultText, TOOL_RESULT_CONTINUATION_RESERVE } from './boundToolResultForModel';
 import type { ContentReceiptObservation } from '../content/ContentReceipt';
 import { PATH_GRANT_LIFETIME_GUIDANCE, type LocalReadScopeConsentGate } from './localReadScope';
-import { CODE_NAVIGATION_TOOL_SPECS, codeNavigationHost, type CodeNavigationToolSpec } from '../navigation/CodeNavigation';
+import { codeNavigationHost, codeNavigationToolSpecsForHost, type CodeNavigationToolSpec } from '../navigation/CodeNavigation';
 import { formatTaskAttemptCard, isOutsideContractPath, type TaskAttemptCard, type TaskInputResolver } from './TaskContract';
 import { SAVE_TASK_CHECKPOINT_DESCRIPTION, SAVE_TASK_CHECKPOINT_TOOL, saveTaskCheckpointParameters } from './TaskCheckpoints';
 import type { MessageBus } from '../bus/MessageBus';
@@ -636,7 +637,7 @@ export interface ClaudeToolApprovalRequest {
  * result can be reported as that refusal. `note` is the prose Claude receives; it is never read back.
  */
 type ClaudeGateDecision =
-  | { allow: true; note?: string }
+  | { allow: true; note?: string; commitApproval?: () => boolean; resumedApproval?: boolean }
   | { allow: false; refusal: HostToolRefusalReason; note?: string; userNote?: string };
 
 function endedClaudeToolCheck(): ClaudeGateDecision {
@@ -982,6 +983,9 @@ export class ClaudeHeadlessBackend implements AgentBackend {
   private closedTurnRun?: object;
   /** v0.9.94: aborted when the turn ends or the process is stopped, so no request-limit wait outlives its turn. */
   private turnBoundaryAbort: AbortController | undefined;
+  private nativeCommandRequest?: TurnAttachments['nativeCommandRequest'];
+  private nativeCommandReissue?: NativeCommandReissue;
+  private readonly sentCommandReissues = new Set<NativeCommandReissue>();
   /** The host ids of this turn's tool calls, found again from Claude's tool_use_id. */
   private readonly toolCallIds = new TurnToolCallIds();
   // Partial blocks are not complete uses. Keep only the observed parent identity for their full block.
@@ -1214,7 +1218,9 @@ export class ClaudeHeadlessBackend implements AgentBackend {
     this.assertSafeCliArguments();
     const toolGateScript = this.assertToolGateScript();
     const cwd = this.workspaceRoot;
-    const launchEnvironment = mergeEnvironment(process.platform, env, compactionEnvironment.env);
+    const launchEnvironment = mergeEnvironment(process.platform, env, compactionEnvironment.env, {
+      CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1',
+    });
     this.repositoryLaunchApproval = await this.deps.onBeforeRepositoryConfig?.({
       cwd, effectiveHome: repositoryCliEffectiveHome('claude', cwd, launchEnvironment),
     });
@@ -1569,6 +1575,8 @@ export class ClaudeHeadlessBackend implements AgentBackend {
       if (entry.turnRun !== this.turnRun) this.packetLedger.delete(uuid);
     }
     this.activeTurnMode = attachments?.mode === 'plan' ? 'plan' : 'act';
+    this.nativeCommandRequest = attachments?.nativeCommandRequest;
+    this.nativeCommandReissue = attachments?.nativeCommandReissue;
     this.activeVerificationPlan = attachments?.verificationPlan;
     this.activeTaskAttempt = attachments?.taskAttempt;
     this.gateLaunch?.checkTimings.clear();
@@ -1866,6 +1874,7 @@ export class ClaudeHeadlessBackend implements AgentBackend {
   private enforcementStopped = false;
 
   async stop(forceTimeoutMs = 10000, reason?: TeamBridgeStop): Promise<BackendStopOutcome> {
+    this.endCommandReissues();
     if (reason) this.enforcementStopped = true;
     this.stopAdminRestrictionWatch?.(); this.stopAdminRestrictionWatch = undefined;
     // v0.9.103 §3.7: a turn with held segments has confirmed usage. One usage-only terminal carries it, with its
@@ -2663,7 +2672,7 @@ export class ClaudeHeadlessBackend implements AgentBackend {
 
   /** v0.9.110 (N2): the shared navigation declaration, with Read, where this editor registered a language service. */
   private codeNavigationSpecs(): readonly CodeNavigationToolSpec[] {
-    return this.hasReadCapability() && codeNavigationHost() ? CODE_NAVIGATION_TOOL_SPECS : [];
+    return this.hasReadCapability() ? codeNavigationToolSpecsForHost(codeNavigationHost()) : [];
   }
 
   private workflowBranchTool(tools: WorkspaceTools): LocalMcpTool {
@@ -3322,6 +3331,7 @@ export class ClaudeHeadlessBackend implements AgentBackend {
         const decision = await this.awaitHumanDecision(decideCommandPermission(toolName, input, {
           policy: gate?.policy,
           cwd: this.workspaceRoot,
+          roots: this.deps.writeRoots, ordinaryDeleteScope: this.nativeDeleteScope(),
           resourceScopes: this.deps.skillRegistry?.resourceScopes(() => this.config.playbooks),
           signal: this.turnBoundaryAbort?.signal,
           onCommandDisabled: text => this.emit({ kind: 'runtime_notice', text }),
@@ -3362,8 +3372,17 @@ export class ClaudeHeadlessBackend implements AgentBackend {
         this.recordGateRefusal(body.tool_use_id, 'safety-limit');
         return { allow: false, reason: 'Malformed Claude PreToolUse request was denied.' };
       }
-      const decision = await this.decidePreToolUse(toolName, input, isClaudeToolUseId(body.tool_use_id) ? body.tool_use_id : undefined, signal);
+      const toolUseId = isClaudeToolUseId(body.tool_use_id) ? body.tool_use_id : undefined;
+      const invocation = this.commandInvocation(toolName, input, toolUseId, body.cwd, active, signal);
+      let decision = await this.decidePreToolUse(toolName, input, toolUseId, signal, invocation);
       if (!active()) return { allow: false, reason: REQUEST_LIMIT_STOPPED_REFUSAL };
+      if (decision.allow && decision.commitApproval && !decision.commitApproval()) {
+        decision = decision.resumedApproval
+          ? await this.decidePreToolUse(toolName, input, toolUseId, signal, invocation, true)
+          : endedClaudeToolCheck();
+        if (!active()) return { allow: false, reason: REQUEST_LIMIT_STOPPED_REFUSAL };
+        if (decision.allow && decision.commitApproval && !decision.commitApproval()) decision = endedClaudeToolCheck();
+      }
       if (!decision.allow) this.recordGateRefusal(body.tool_use_id, decision.refusal, decision.note);
       const message = [decision.note, !decision.allow ? quotedHumanDeclineNote(decision.userNote) : ''].filter(Boolean).join('\n\n');
       return { allow: decision.allow, ...(message ? { reason: message } : {}) };
@@ -3481,8 +3500,39 @@ export class ClaudeHeadlessBackend implements AgentBackend {
     }
   }
 
+  private nativeDeleteScope() {
+    const workspaceRoots = this.deps.toolGateWorkspaceRoots?.();
+    return workspaceRoots && { workspaceRoots, writeRoots: this.deps.writeRoots ?? workspaceRoots };
+  }
+
+  private commandInvocation(toolName: string, input: Record<string, unknown>, itemId: string | undefined, cwd: unknown,
+    active: () => boolean, ended?: AbortSignal): NativeCommandInvocation | undefined {
+    const request = this.nativeCommandRequest;
+    const turn = this.turnRun;
+    const launch = this.gateLaunch;
+    if (toolName !== 'Bash' || !request || !turn || !itemId || !launch?.session || typeof cwd !== 'string'
+      || typeof input.command !== 'string' || !input.command.trim()) return undefined;
+    const options = Object.keys(input).filter(key => key !== 'command' && key !== 'description').sort();
+    return { owner: this, turn, itemId, cwd, request, command: input.command, ended,
+      shell: JSON.stringify([toolName, options.map(key => [key, input[key]])]),
+      authority: () => JSON.stringify([this.config.id, this.gateLaunch?.session, this.activeTurnMode,
+        this.nativeDeleteScope(), this.deps.commandPermission?.policy?.approvalRevision,
+        this.deps.commandPermission?.policy?.approvalMode, this.disallowedNativeTools(), adminPolicyIdentity()]),
+      live: () => active() && this.turnOpen && this.turnRun === turn && this.gateLaunch === launch
+        && this.activeTurnMode === 'act' && !this.hostHookBlockReason && !this.isNoWriteScope()
+        && this.deps.commandPermission?.isTrusted?.() !== false,
+    };
+  }
+
+  private endCommandReissues(): void {
+    for (const approval of this.sentCommandReissues) {
+      if (approval.end(this.turnRun)) this.emit({ kind: 'runtime_notice', text: NATIVE_COMMAND_OUTCOME_UNKNOWN });
+    }
+    this.sentCommandReissues.clear();
+  }
+
   private async decidePreToolUse(toolName: string, input: Record<string, unknown>, toolUseId?: string,
-    signal = this.turnBoundaryAbort?.signal): Promise<ClaudeGateDecision> {
+    signal = this.turnBoundaryAbort?.signal, invocation?: NativeCommandInvocation, skipReissue = false): Promise<ClaudeGateDecision> {
     if (this.hostHookBlockReason) {
       return { allow: false, refusal: 'execution-hook', note: this.hostHookBlockReason };
     }
@@ -3555,13 +3605,42 @@ export class ClaudeHeadlessBackend implements AgentBackend {
     if ((CLAUDE_SHELL_TOOLS as readonly string[]).some((tool) => tool.toLowerCase() === normalized)) {
       const gate = this.deps.commandPermission;
       const turn = this.turnBoundaryAbort?.signal;
+      const reissue = skipReissue ? undefined : this.nativeCommandReissue;
+      const resume = invocation && reissue && await reissue.prepare(invocation);
+      const deadline = Date.now() + this.humanApprovalTimeoutMs();
+      let commitApproval: (() => boolean) | undefined;
+      let resumedApproval = false;
+      const bindReply = (claim: NativeCommandReissue, consume: () => boolean) => () => {
+        if (!consume()) return false;
+        this.sentCommandReissues.add(claim);
+        return true;
+      };
+      if (resume && reissue) {
+        commitApproval = bindReply(reissue, resume);
+        resumedApproval = true;
+      }
       const permission = await this.awaitHumanDecision(decideCommandPermission(toolName, input, {
         policy: gate?.policy,
         cwd: this.workspaceRoot,
+        roots: this.deps.writeRoots, ordinaryDeleteScope: this.nativeDeleteScope(),
         resourceScopes: this.deps.skillRegistry?.resourceScopes(() => this.config.playbooks),
         signal,
         onCommandDisabled: text => this.emit({ kind: 'runtime_notice', text }),
-        requestApproval: gate?.requestApproval,
+        requestApproval: gate?.requestApproval && (async (command, context) => {
+          // Native Bash outward effects already stop in the shell gate when the environment cannot be verified.
+          // The destructive native modal is separate from the command cards that carry a paused decision.
+          if (resume && !context.dangerous) return { allow: true };
+          if (resume) {
+            commitApproval = undefined;
+            resumedApproval = false;
+          }
+          const pending = invocation && !context.dangerous
+            ? await NativeCommandReissue.capture(invocation, deadline) : undefined;
+          const answer = await gate.requestApproval!(command, pending ? { ...context, nativeReissue: pending } : context);
+          if (pending && answer.allow && answer.nativeOnce) commitApproval = bindReply(pending, pending.prepareOriginal());
+          else pending?.finishWait();
+          return answer;
+        }),
         isTrusted: gate?.isTrusted ? gate.isTrusted() : undefined,
         readOnly: this.isNoWriteScope(),
         readOnlyRefusal: this.noWriteScopeRefusal(),
@@ -3577,7 +3656,7 @@ export class ClaudeHeadlessBackend implements AgentBackend {
         refusal: this.isWorkspaceUntrusted() ? 'trust' : this.activeTurnMode === 'plan' ? 'capability' : this.noWriteScopeRefusal(),
         note: 'The current Plan, trust or file/tool scope no longer permits this command. Nothing was run.' };
       return permission.behavior === 'allow'
-        ? { allow: true }
+        ? { allow: true, commitApproval, resumedApproval }
         : { allow: false, refusal: permission.reason, note: permission.message, ...(permission.userNote ? { userNote: permission.userNote } : {}) };
     }
     if (CLAUDE_WRITE_TOOLS.some((tool) => tool.toLowerCase() === normalized)) {
@@ -4883,6 +4962,8 @@ export class ClaudeHeadlessBackend implements AgentBackend {
   private emitTurnComplete(result: LiveTurnResult): void {
     if (this.turnRun && this.closedTurnRun === this.turnRun) return;
     this.closedTurnRun = this.turnRun;
+    this.endCommandReissues();
+    this.nativeCommandReissue?.cancel();
     this.streamedParents.clear();
     const workflowDispatch = this.workflowDispatch;
     this.filesBridgeTools?.setWorkflowBranchLabels(undefined);
@@ -5422,6 +5503,7 @@ export class ClaudeHeadlessBackend implements AgentBackend {
       void this.settleNativeFileEvidence(id, outcome.status);
       const backgroundDetail = 'The command started in the background. Check its status for the result.';
       const liveResult = liveObservation && this.turnOpen && !this.startCancelled && observationRun === this.turnRun && observationProc === this.proc && !!id;
+      if (liveResult && !replay) for (const approval of this.sentCommandReissues) approval.observe(observationRun, id);
       const hostWorkCategory = liveResult && succeeded && disposition?.kind === 'joined' && bridgeFact.fact?.qualifiedName === name
         && outcome.status === 'success' && outcome.observedBy === 'host' ? bridgeFact.fact.hostWorkCategory : undefined;
       this.emit({

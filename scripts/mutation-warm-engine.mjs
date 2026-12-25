@@ -8,10 +8,10 @@
 // it, ends the worker's epoch: the controller is discarded and a new one starts.
 import { fork, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, rmdirSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, rmdirSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { createMutationCopyFilter, mutationResult, replaceExactlyOnce, shouldRetryMutation } from './mutation-runtime.mjs';
+import { copyMutationTree, mutationResult, replaceExactlyOnce, shouldRetryMutation } from './mutation-runtime.mjs';
 import { classifyCheckerProof, classifyVitestProof, escapeTestName, runCheckerProof } from './mutation-focused-runtime.mjs';
 
 export const WARM_ENGINE = 'warm-vitest-v2';
@@ -38,7 +38,7 @@ export function resolveNodeModules(root) {
 // into the copy only: planted fixtures never exist in the repository.
 export function createSandbox(root, label, files = {}) {
   const sandbox = mkdtempSync(join(process.env.RUNNER_TEMP?.trim() || tmpdir(), `unode-warm-${label}-`));
-  cpSync(root, sandbox, { recursive: true, filter: createMutationCopyFilter(root) });
+  copyMutationTree(root, sandbox);
   symlinkSync(resolveNodeModules(root), join(sandbox, 'node_modules'), 'junction');
   for (const [file, text] of Object.entries(files)) {
     mkdirSync(join(sandbox, dirname(file)), { recursive: true });

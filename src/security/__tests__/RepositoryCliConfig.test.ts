@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { lstatSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
+import { openWindowsCliAlias } from '../../__tests__/support/windowsCliAliasFixture';
 import * as path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -38,6 +39,47 @@ afterEach(() => {
 });
 
 describe('repository CLI configuration boundary', () => {
+  it.each(['above', 'worktree-marker', 'optional-first', 'inside', 'without-marker', 'second-required', 'dual-role'] as const)(
+    'selects restricted readback only for a sole required configuration above the Git root (%s)', scenario => {
+      const boundary = fixture();
+      const parent = path.join(boundary, 'parent');
+      const gitRoot = path.join(parent, 'project');
+      const cwd = path.join(gitRoot, 'nested');
+      mkdirSync(cwd, { recursive: true });
+      if (scenario === 'worktree-marker') writeFileSync(path.join(gitRoot, '.git'), 'gitdir: ../.git/worktrees/project\r\n');
+      else if (scenario !== 'without-marker') mkdirSync(path.join(gitRoot, '.git'));
+      const first = path.join(scenario === 'inside' ? gitRoot : parent, '.codex', 'config.toml');
+      const second = path.join(boundary, '.codex', 'config.toml');
+      const broken = new Set(scenario === 'second-required' ? [first, second] : [first]);
+      if (scenario === 'optional-first') broken.add(path.join(cwd, '.codex', 'hooks.json'));
+      for (const file of broken) {
+        mkdirSync(path.dirname(file), { recursive: true });
+        writeFileSync(file, 'fixture = true');
+      }
+      const read = vi.mocked(readFileSync).getMockImplementation()!;
+      const attempted: string[] = [];
+      vi.mocked(readFileSync).mockImplementation(((file: string, ...args: unknown[]) => {
+        if (broken.has(file)) { attempted.push(file); throw Object.assign(new Error('fixture lock'), { code: 'EBUSY' }); }
+        return Reflect.apply(read, undefined, [file, ...args]);
+      }) as typeof readFileSync);
+      try {
+        const result = inspectRepositoryCliLaunch('codex', scenario === 'dual-role' ? parent : gitRoot, cwd, {
+          ancestorBoundary: boundary, homeDirectory: path.dirname(boundary),
+          effectiveHome: scenario === 'dual-role' ? path.dirname(first) : undefined,
+        });
+        expect(result).toMatchObject({ kind: 'unreadable', requiredForCodex: true });
+        if (result.kind !== 'unreadable') throw new Error('Synthetic unreadable file did not reach inspection');
+        if (scenario === 'above' || scenario === 'worktree-marker' || scenario === 'optional-first') {
+          expect(result.restrictedAncestorConfig).toBe(first);
+          expect(repositoryCliUnreadableRefusal(result)).toBeUndefined();
+        } else {
+          expect(result.restrictedAncestorConfig).toBeUndefined();
+          expect(repositoryCliUnreadableRefusal(result)).toContain('Make the file readable');
+        }
+        if (scenario === 'second-required') expect(new Set(attempted)).toEqual(new Set([first, second]));
+      } finally { vi.mocked(readFileSync).mockImplementation(read); }
+    });
+
   it.each([false, true])('skips reserved paths with or without an ancestor configuration (%s)', (withConfig) => {
     const boundary = fixture();
     const workspace = path.join(boundary, 'workspace');
@@ -156,6 +198,25 @@ describe('repository CLI configuration boundary', () => {
     const before = inspect('codex', workspace, workspace);
     writeFileSync(helper, 'second version');
     expect(inspect('codex', workspace, workspace).digest).not.toBe(before.digest);
+  });
+
+  it('keeps reachable cache bytes in the dual-role Codex home review limit', () => {
+    const workspace = fixture();
+    const effectiveHome = path.join(workspace, '.codex');
+    const cache = path.join(effectiveHome, 'plugins', 'cache');
+    mkdirSync(cache, { recursive: true });
+    const dependency = path.join(cache, 'project-helper');
+    const options = { ancestorBoundary: workspace, homeDirectory: path.dirname(workspace), effectiveHome };
+    writeFileSync(dependency, 'first helper');
+    const initial = inspectRepositoryCliConfig('codex', workspace, workspace, options);
+    writeFileSync(dependency, 'changed helper');
+    const edited = inspectRepositoryCliConfig('codex', workspace, workspace, options);
+    expect(repositoryCliTrustMatches(repositoryCliTrustRecord(initial, 'native'), edited)).toBe(false);
+    writeFileSync(dependency, Buffer.alloc(5 * 1024 * 1024 + 1));
+    expect(() => inspectRepositoryCliLaunch('codex', workspace, workspace, options))
+      .toThrow('Reduce the project configuration or point CODEX_HOME to a separate Codex settings folder');
+    expect(() => inspectRepositoryCliLaunch('codex', workspace, workspace, { ...options, effectiveHome: undefined }))
+      .toThrow('CLI repository configuration is too large to review safely.');
   });
 
   it.each(['tmp', '.tmp'])('binds helper bytes and rejects native approval when a helper in %s is locked', (directory) => {
@@ -457,6 +518,37 @@ describe('repository CLI configuration boundary', () => {
     // A link inside the workspace that leads out of it does not make its target part of the workspace.
     expect(workspaceRootForCliCwd([opened], path.join(opened, 'escape'))).toBeUndefined();
   });
+
+  it.runIf(process.platform === 'win32').each(['junction', 'subst'] as const)(
+    'binds native review to content and to the physical target of a %s workspace alias', kind => {
+      const boundary = fixture();
+      const first = path.join(boundary, 'first');
+      const second = path.join(boundary, 'second');
+      for (const target of [first, second]) {
+        mkdirSync(path.join(target, '.git'), { recursive: true });
+        mkdirSync(path.join(target, 'nested'));
+        mkdirSync(path.join(target, '.codex'));
+        writeFileSync(path.join(target, '.codex', 'config.toml'), 'fixture_sentinel = "original"');
+      }
+      const firstAlias = openWindowsCliAlias(kind, first, boundary, 'inspection');
+      let approved: ReturnType<typeof repositoryCliTrustRecord>;
+      try {
+        const source = inspect('codex', firstAlias.opened, path.join(firstAlias.opened, 'nested'), boundary);
+        approved = repositoryCliTrustRecord(source, 'native');
+        expect(source.cwd).toBe(path.join(first, 'nested'));
+        writeFileSync(path.join(first, '.codex', 'config.toml'), 'fixture_sentinel = "changed"');
+        expect(repositoryCliTrustMatches(approved, inspect('codex', firstAlias.opened,
+          path.join(firstAlias.opened, 'nested'), boundary))).toBe(false);
+      } finally { firstAlias.dispose(); }
+      const secondAlias = openWindowsCliAlias(kind, second, boundary, 'inspection');
+      try {
+        expect(secondAlias.opened).toBe(firstAlias.opened);
+        const moved = inspect('codex', secondAlias.opened, path.join(secondAlias.opened, 'nested'), boundary);
+        expect(moved.cwd).toBe(path.join(second, 'nested'));
+        expect(repositoryCliTrustMatches(approved!, moved)).toBe(false);
+      } finally { secondAlias.dispose(); }
+    },
+  );
 });
 
 describe('v0.9.99 B4: ask once for what the configuration can do, not for benign rewrites', () => {

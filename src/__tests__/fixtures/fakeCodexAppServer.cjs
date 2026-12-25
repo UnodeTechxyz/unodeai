@@ -18,6 +18,42 @@ const readControl = () => JSON.parse(fs.readFileSync(controlFile, 'utf8'));
 const log = (event) => fs.appendFileSync(readControl().log, `${JSON.stringify({ pid: process.pid, t: Date.now(), ...event })}\n`);
 log({ event: 'start', argv: args });
 
+function aliasLayerReadback(proof, projects) {
+  const physicalCwd = fs.realpathSync.native(process.cwd());
+  const fixtureRoot = fs.realpathSync.native(proof.projectRoot);
+  const relative = path.relative(fixtureRoot, physicalCwd);
+  if (relative === '..' || relative.startsWith('..' + path.sep) || path.isAbsolute(relative)) {
+    // The extension also starts a separate model-list probe in its own storage.
+    return undefined;
+  }
+  let projectRoot = physicalCwd;
+  while (!fs.existsSync(path.join(projectRoot, '.git'))) {
+    if (!path.relative(fixtureRoot, projectRoot)) throw new Error('Fixture Git marker was not selected');
+    projectRoot = path.dirname(projectRoot);
+  }
+  const folder = path.join(projectRoot, '.codex');
+  const userHome = fs.realpathSync.native(proof.userHome);
+  if (path.relative(userHome, fs.realpathSync.native(process.env.CODEX_HOME))) {
+    throw new Error('Alias App Server did not use its fixture settings folder');
+  }
+  const readSentinel = directory => /^fixture_sentinel = "([^"]+)"$/m.exec(
+    fs.readFileSync(path.join(directory, 'config.toml'), 'utf8'),
+  )?.[1];
+  const userSentinel = readSentinel(userHome);
+  const projectSentinel = readSentinel(folder);
+  // The fixture selects the effective key from its actual CWD. An argv override alone does not select a layer.
+  const key = Object.keys(projects).find(candidate => path.relative(projectRoot, candidate) === '');
+  const disabled = projects[key]?.trust_level === 'untrusted' && proof.mode !== 'active';
+  if (proof.mode === 'missing-key') delete projects[key];
+  const effective = { userSentinel, ...(disabled ? {} : { projectSentinel }) };
+  const layers = [
+    { name: { type: 'user', file: path.join(userHome, 'config.toml') } },
+    { name: { type: 'project', dotCodexFolder: folder }, ...(disabled ? { disabledReason: 'Untrusted' } : {}) },
+  ];
+  log({ event: 'alias-effective', cwd: process.cwd(), physicalCwd, key, layers, ...effective });
+  return { effective, layers };
+}
+
 if (args[0] === '--version') {
   if (readControl().scenario.holdVersion) setInterval(() => undefined, 1000);
   else process.stdout.write('codex-cli 0.165.0\n');
@@ -208,10 +244,11 @@ if (args[0] === '--version') {
     const decision = result && result.decision;
     log({ event: 'answer', id, decision });
     const ran = decision === 'accept';
+    const scenario = readControl().scenario;
     notify('item/completed', { threadId: THREAD, turnId: TURN, item: {
       id: escape.itemId, type: 'commandExecution', command: escape.command,
-      status: ran ? 'completed' : 'declined', exitCode: ran ? 0 : null, aggregatedOutput: '' } });
-    const scenario = readControl().scenario;
+      status: ran ? 'completed' : 'declined', exitCode: ran ? 0 : null,
+      aggregatedOutput: ran && scenario.pauseNative ? 'Output from the exact native fixture command.' : '' } });
     escapeIndex += 1;
     if (escapeIndex >= scenario.escapes.length) {
       if (replyAfterDecline) {
@@ -269,15 +306,16 @@ if (args[0] === '--version') {
     } },
   });
 
-  // Measured on App Server: a process holds the sandbox of its first thread request. A thread/start reports no extra
-  // writable roots (its working folder covers the workspace); a thread/resume in a new process applies the requested
-  // workspace roots. Network is what the process was started with.
+  // Model the sandbox held from the first thread request. Use explicitly configured writable roots when supplied.
+  // Without them, thread/start has no extra roots and thread/resume applies the requested runtime workspace roots.
+  // Network is what the process was started with.
   let held;
   const threadResponse = (method, params) => {
     if (!held) {
       held = {
         sandbox: params.sandbox,
-        writableRoots: method === 'thread/resume' ? [...(params.runtimeWorkspaceRoots || [])] : [],
+        writableRoots: params.config?.sandbox_workspace_write?.writable_roots
+          ?? (method === 'thread/resume' ? [...(params.runtimeWorkspaceRoots || [])] : []),
       };
     }
     return {
@@ -322,10 +360,19 @@ if (args[0] === '--version') {
           reply({ userAgent: 'fake/0.165.0', codexHome: process.env.CODEX_HOME || null });
           break;
         case 'initialized': break;
-        case 'config/read':
-          reply({ config: { ...config(), projects: fakeCodexProjectTrust(args), ...readControl().scenario.effectiveConfig },
-            origins: {}, layers: readControl().scenario.effectiveLayers ?? [] });
+        case 'config/read': {
+          const scenario = readControl().scenario;
+          if (scenario.effectiveConfigReadFailure === 'exit') process.exit(1);
+          if (scenario.effectiveConfigReadFailure === 'error') {
+            send({ jsonrpc: '2.0', id: message.id, error: { code: -32603, message: 'Synthetic config readback failed.' } });
+            break;
+          }
+          const projects = fakeCodexProjectTrust(args);
+          const alias = scenario.aliasReadback ? aliasLayerReadback(scenario.aliasReadback, projects) : undefined;
+          reply({ config: { ...config(), projects, ...scenario.effectiveConfig, ...alias?.effective },
+            origins: {}, layers: alias?.layers ?? scenario.effectiveLayers ?? [] });
           break;
+        }
         case 'hooks/list': reply({ data: [{ cwd: process.cwd(), hooks: [], warnings: [], errors: [] }] }); break;
         case 'model/list': reply({ data: [{ id: 'gpt-test', displayName: 'GPT Test', isDefault: true, hidden: false, inputModalities: ['text'] }] }); break;
         case 'skills/extraRoots/set':
@@ -380,6 +427,23 @@ if (args[0] === '--version') {
           }
           reply({ turn: { id: TURN, status: 'inProgress' } });
           notify('turn/started', { threadId: THREAD, turn: { id: TURN, status: 'inProgress' } });
+          if (readControl().scenario.pauseNative) {
+            const resumed = message.params.input.some(item => item.type === 'text' && item.text.includes('Reissue the exact native shell command'));
+            escapeIndex = resumed ? 1 : 0;
+            setTimeout(() => sendEscape(), 20);
+            if (!resumed) {
+              const poll = setInterval(() => {
+                const state = readControl().scenario.pauseNative;
+                if (state === 'waiting') return;
+                clearInterval(poll);
+                if (state !== 'end') return;
+                pendingAnswers.delete('escape-1');
+                notify('serverRequest/resolved', { threadId: THREAD, requestId: 'escape-1' });
+                finishTurn('The native wait ended.');
+              }, 20);
+            }
+            break;
+          }
           if (readControl().scenario.exitDuringTurn) process.exit(71);
           const documentTask = readControl().scenario.taskDocument;
           if (documentTask) {

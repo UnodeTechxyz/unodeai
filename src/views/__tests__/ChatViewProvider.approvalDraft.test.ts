@@ -1,19 +1,19 @@
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ChatViewProvider, type ChatViewDeps } from '../ChatViewProvider';
 import { bootWebviewScript, type WebviewBootResult } from './support/webviewBoot';
 import { projectionFixture } from './support/transcriptFixture';
 import { renderMarkdown } from '../markdown';
 
 vi.mock('vscode', () => ({}));
+beforeEach(() => vi.stubGlobal('getComputedStyle', () => ({ display: 'block' })));
+afterEach(() => vi.unstubAllGlobals());
 
 /*
- * v0.9.114: every full state rebuilds the approval cards. A Deny note the person typed is unsent text: it must survive a
- * rebuild on the card of the same approval, and only there. Before the fix a state arriving between typing and Deny
- * wiped the note, so the agent got a bare Deny (the intermittent ActivatedCodex 17c failure under load).
+ * A pending card preserves its active button and the person's draft while other chat state updates.
  */
 
 const agent = 'dev';
-function host(hasFocus: () => boolean = () => true) {
+function host(hasFocus: () => boolean = () => true, container: 'sidebar' | 'workbench' = 'sidebar') {
   const store = new Map<string, unknown>();
   const provider = new ChatViewProvider({} as never, {
     listAgents: () => [{ id: agent, name: 'Dev', role: 'developer' }, { id: 'qa', name: 'QA', role: 'developer' }],
@@ -23,8 +23,9 @@ function host(hasFocus: () => boolean = () => true) {
   } as ChatViewDeps);
   provider.selectAgent(agent);
   const shell = () => (provider as any).currentState();
-  const page = bootWebviewScript((provider as any).getHtml({ cspSource: 'test:' }, 'sidebar'), {
-    liveRows: true, focusModel: { hasFocus }, selection: true, window: { matchMedia: () => ({ matches: true, addEventListener() {} }) },
+  const page = bootWebviewScript((provider as any).getHtml({ cspSource: 'test:' }, container), {
+    liveRows: true, focusModel: { hasFocus }, selection: true, mutations: true,
+    bodyClasses: container === 'workbench' ? ['container-workbench'] : [], window: { matchMedia: () => ({ matches: true, addEventListener() {} }) },
   });
   return { shell, page };
 }
@@ -34,7 +35,7 @@ const command = (id: string, text: string) => ({ id, agentId: 'qa', agentName: '
 const tool = (id: string) => ({ id, agentId: 'qa', agentName: 'QA', kind: 'tool', toolName: 'Fetch', toolDetail: 'https://example.test' });
 function deliver(page: WebviewBootResult, data: unknown) { for (const listener of page.listeners.message ?? []) listener({ data }); }
 const all = (node: any): any[] => [node, ...(node?.children ?? []).flatMap(all)];
-const cardOf = (page: WebviewBootResult, id: string) => (page.elements.get('approvals')!.children as any[]).find((card) => card.id === 'approval-' + id);
+const cardOf = (page: WebviewBootResult, id: string) => all(page.elements.get('approvals')).find((card) => card?.id === 'approval-' + id);
 const noteOf = (page: WebviewBootResult, id: string) => all(cardOf(page, id)).find((node) => node.className === 'appr-note');
 const buttonOf = (page: WebviewBootResult, id: string, label: string) => all(cardOf(page, id)).find((node) => node.textContent === label);
 const decisions = (page: WebviewBootResult) => page.postedMessages.filter((message: any) => message.command === 'approvalDecision');
@@ -62,7 +63,7 @@ describe('a typed Deny note across approval re-renders', () => {
       show(h, [approval], 'A different reply arrives');
 
       const after = noteOf(h.page, 'a1');
-      expect(after).not.toBe(before);
+      expect(after).toBe(before);
       expect(after.value).toBe('Wait for the review');
       expect(h.page.activeElement()).toBe(after);
       expect([after.selectionStart, after.selectionEnd, after.selectionDirection]).toEqual([5, 8, 'backward']);
@@ -131,6 +132,85 @@ describe('a typed Deny note across approval re-renders', () => {
     focused = false;
     show(h, [command('a1', 'echo one')], 'Another reply');
     expect(noteOf(h.page, 'a1').value).toBe('typed, then switched windows');
-    expect(h.page.activeElement()).not.toBe(noteOf(h.page, 'a1'));
+    expect(h.page.activeElement()).toBe(before);
+  });
+});
+
+describe('a mounted approval action', () => {
+  it.each(['sidebar', 'workbench'] as const)('keeps the %s action mounted between press and decision', container => {
+    const h = host(undefined, container);
+    const first = { ...command('a1', 'echo one'), singleUseOnly: true,
+      codexCommand: { crossing: 'Outside the sandbox', summary: 'One command' } };
+    show(h, [first], 'Initial state');
+    const button = buttonOf(h.page, 'a1', 'Allow once');
+    button.focus();
+    h.page.dispatchElementEvent(button, 'pointerdown');
+    const size = h.page.mutations.length;
+
+    show(h, [command('a0', 'echo new'), { ...first, warning: 'Refreshed information' }], 'Another reply');
+    expect(buttonOf(h.page, 'a1', 'Allow once'), 'the pending action stays mounted').toBe(button);
+    expect(h.page.activeElement()).toBe(button);
+    expect(h.page.mutations.slice(size).flatMap(record => record.removedNodes)).not.toContain(cardOf(h.page, 'a1'));
+    expect(all(cardOf(h.page, 'a1')).some(node => node.textContent === 'Refreshed information')).toBe(true);
+
+    h.page.dispatchElementEvent(button, 'pointerup');
+    h.page.dispatchElementEvent(button, 'click');
+    expect(decisions(h.page)).toEqual([expect.objectContaining({ id: 'a1', action: 'once' })]);
+  });
+
+  it('keeps both pending commands mounted when grouping changes and rejects withdrawn buttons', () => {
+    const h = host();
+    const first = { ...command('a1', 'echo one'), singleUseOnly: true,
+      codexCommand: { crossing: 'Outside the sandbox', summary: 'One command' } };
+    const second = { ...first, id: 'a2', command: 'echo two' };
+    show(h, [first], 'One command');
+    const old = buttonOf(h.page, 'a1', 'Allow once');
+    show(h, [first, second], 'Two commands', { codexApprovalGroup: ['a1', 'a2'] });
+    expect(buttonOf(h.page, 'a1', 'Allow once')).toBe(old);
+    const survivor = buttonOf(h.page, 'a2', 'Allow once');
+    show(h, [second], 'The first command withdrew');
+    expect(buttonOf(h.page, 'a2', 'Allow once')).toBe(survivor);
+    h.page.dispatchElementEvent(old, 'click');
+    expect(decisions(h.page)).toEqual([]);
+  });
+
+  it('keeps a Codex card mounted across a refresh while its group stays visible', () => {
+    const h = host();
+    const first = { ...command('a1', 'echo one'), singleUseOnly: true,
+      codexCommand: { crossing: 'Outside the sandbox', summary: 'One command' } };
+    const second = { ...first, id: 'a2', command: 'echo two' };
+    const group = { codexApprovalGroup: ['a1', 'a2'] };
+    show(h, [first, second], 'Initial state', group);
+    const card = cardOf(h.page, 'a1');
+    const section = card.parentNode;
+    expect(section?.getAttribute('aria-label')).toBe('Commands waiting for approval (2)');
+    expect(section.parentNode).toBe(h.page.elements.get('approvals'));
+    const size = h.page.mutations.length;
+
+    show(h, [{ ...first, warning: 'Refreshed information' }, second], 'Another reply', group);
+
+    expect(cardOf(h.page, 'a1')).toBe(card);
+    expect(card.parentNode).toBe(section);
+    const removed = h.page.mutations.slice(size).flatMap(record => record.removedNodes);
+    expect(removed).not.toContain(card);
+    expect(removed).not.toContain(section);
+  });
+
+  it('invalidates replaced actions and old actions from another agent or host', () => {
+    const h = host();
+    const first = command('a1', 'echo one');
+    show(h, [first], 'Initial state');
+    const previous = buttonOf(h.page, 'a1', 'Allow for project');
+    show(h, [{ ...first, singleUseOnly: true }], 'The available actions changed');
+    h.page.dispatchElementEvent(previous, 'click');
+    const beforeSwitch = buttonOf(h.page, 'a1', 'Allow once');
+    show(h, [{ ...first, singleUseOnly: true }], 'Switched agent', { selectedAgentId: 'qa' });
+    h.page.dispatchElementEvent(beforeSwitch, 'click');
+    const beforeRestart = buttonOf(h.page, 'a1', 'Allow once');
+    show(h, [{ ...first, singleUseOnly: true }], 'Restarted host', { selectedAgentId: 'qa', hostInstanceId: 'next-host' });
+    h.page.dispatchElementEvent(beforeRestart, 'click');
+    expect(decisions(h.page)).toEqual([]);
+    h.page.dispatchElementEvent(buttonOf(h.page, 'a1', 'Allow once'), 'click');
+    expect(decisions(h.page)).toEqual([{ command: 'approvalDecision', id: 'a1', action: 'once', note: '' }]);
   });
 });

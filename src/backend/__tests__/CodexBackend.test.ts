@@ -1,9 +1,13 @@
 import { AdminPolicyLoader } from '../../settings/AdminPolicyLoader';
 import type { PolicyRead } from '../../settings/AdminPolicyAdapter';
-import { effectiveAdminWebAccess, installAdminPolicy, refreshAdminPolicy } from '../../settings/AuthoritySettings';
+import { effectiveAdminPermission, effectiveAdminWebAccess, installAdminPolicy, refreshAdminPolicy } from '../../settings/AuthoritySettings';
+import { evaluateWiring, extensionWiring } from '../../views/__tests__/support/extensionWiring';
 import ts from 'typescript';
 import { assertA3Schemas } from './a3SchemaFixture';
 import { handoffFixture } from './handoffFixture';
+import { ordinaryDeleteFixture, removeTemporaryFolders, temporaryFolder } from './pathSafetyFixtures';
+import { NativeCommandReissue } from '../NativeCommandReissue';
+import { commandNamesCliHome, commandReviewNamedPaths } from '../CodexReview';
 import { EventEmitter } from 'events';
 import { MCPHub } from '../../mcp/MCPHub';
 import { normalizeMcpToolResult } from '../../mcp/RealMcpClient';
@@ -12,15 +16,17 @@ import * as fs from 'node:fs';
 import nativeFs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { CommandPolicy } from '../CommandPolicy';
 import nativePath from 'node:path';
 import { syncBuiltinESMExports } from 'node:module';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
 import { AgentConfig } from '../../types';
 import {
   CODEX_BANNED_FLAGS,
   CODEX_CLI_DEFAULT_MODEL,
   CodexApprovalRequest,
   CodexBackend,
+  type CodexBackendDeps,
   type CodexDelegatedSourceReader,
   CodexRuntimeAccess,
   codexCommandForPolicy,
@@ -44,6 +50,8 @@ import { RawCheckpointStore } from '../RawCheckpointStore';
 import { SkillRegistry } from '../../skills/SkillRegistry';
 import { installedSkillFixture } from '../../skills/__tests__/skillResourceFixtures';
 import { prepareOwnedPythonCache, type OwnedPythonCache } from '../PythonCache';
+import { createCodexSessionTemp, type CodexSessionTemp } from '../CodexSessionTemp';
+import { environmentValue } from '../../host/mergeEnvironment';
 import { pythonCacheHost } from './pythonCacheHostFixture';
 import { classifyDelegationEvidence, TeamTools } from '../TeamTools';
 import { TeamMcpBridge } from '../../mcp/TeamMcpBridge';
@@ -86,6 +94,12 @@ import type { SessionPathAccessGrant } from '../localReadScope';
 
 vi.mock('vscode', () => ({}));
 
+import { offlineWorkspaceFixture } from '../../__tests__/support/offlineWorkspaceFixture';
+
+const offline = offlineWorkspaceFixture('unode-codex-workspace-');
+fs.writeFileSync(path.join(offline.workspace, 'package.json'), '{}');
+afterAll(offline.dispose);
+
 it('observes only real Codex reasoning/plan output, without publishing hidden content or executing tools', () => {
   const backend = new CodexBackend(config());
   const events: unknown[] = [];
@@ -110,7 +124,7 @@ function config(overrides: Partial<AgentConfig> = {}): AgentConfig {
     id: 'codex-1', name: 'Codex Reviewer', role: 'reviewer', skill: '',
     provider: { providerId: 'codex', apiKeySecretName: 'CODEX_CLI_AUTH' }, model: CODEX_CLI_DEFAULT_MODEL,
     systemPrompt: 'Review the project.', autoApprove: true, allowedTools: ['read', 'search', 'write', 'execute'], backend: 'codex',
-    workingDirectory: process.cwd(), codexPermissionProfile: 'ask-for-approval', ...overrides,
+    workingDirectory: offline.workspace, codexPermissionProfile: 'ask-for-approval', ...overrides,
   };
 }
 
@@ -118,8 +132,8 @@ function access(overrides: Partial<CodexRuntimeAccess> = {}): CodexRuntimeAccess
   return {
     trusted: true,
     restricted: false,
-    readRoots: [process.cwd()],
-    writeRoots: [process.cwd()],
+    readRoots: [offline.workspace],
+    writeRoots: [offline.workspace],
     ...overrides,
   };
 }
@@ -271,7 +285,7 @@ function fakeAppServer(options: {
           });
           else if (message.method === 'hooks/list') emit({
             jsonrpc: '2.0', id: message.id,
-            result: options.hooksResponse ?? { data: [{ cwd: process.cwd(), hooks: [], warnings: [], errors: [] }] },
+            result: options.hooksResponse ?? { data: [{ cwd: offline.workspace, hooks: [], warnings: [], errors: [] }] },
           });
           else if (message.method === 'model/list') emit({
             jsonrpc: '2.0', id: message.id,
@@ -283,7 +297,7 @@ function fakeAppServer(options: {
           } else if (message.method === 'skills/list') {
             const result = options.skillsResponse?.(extraSkillRoots) ?? {
               data: extraSkillRoots.length === 0 ? [] : [{
-                cwd: process.cwd(),
+                cwd: offline.workspace,
                 skills: extraSkillRoots.flatMap((root) => fs.readdirSync(root, { withFileTypes: true })
                   .filter((entry) => entry.isDirectory())
                   .map((entry) => {
@@ -363,6 +377,8 @@ async function startedBackend(opts: {
   onModels?: (models: readonly any[], cliVersion?: string) => void;
   skillRegistry?: SkillRegistry;
   pythonCache?: () => OwnedPythonCache | undefined;
+  sessionTemp?: () => CodexSessionTemp | undefined;
+  terminateProcessTree?: NonNullable<ConstructorParameters<typeof CodexBackend>[2]>['terminateProcessTree'];
   onPythonCache?: (root: string | undefined) => void;
   onNativeWriteScope?: (scope: any) => void;
   env?: NodeJS.ProcessEnv;
@@ -405,6 +421,7 @@ async function startedBackend(opts: {
     onModels: opts.onModels,
     skillRegistry: opts.skillRegistry,
     pythonCache: opts.pythonCache,
+    sessionTemp: opts.sessionTemp,
     onPythonCache: opts.onPythonCache,
     onNativeWriteScope: opts.onNativeWriteScope,
     teamMcpBridge: opts.teamMcpBridge,
@@ -423,7 +440,9 @@ async function startedBackend(opts: {
     fullFileAccessRevision: opts.fullFileAccessRevision,
     hostReadAccess: opts.hostReadAccess,
     ...(opts.taskInputResolver ? { taskInputResolver: opts.taskInputResolver } : {}),
-    killProcessTree: async () => undefined,
+    ...(opts.terminateProcessTree
+      ? { terminateProcessTree: opts.terminateProcessTree }
+      : { killProcessTree: async () => undefined }),
   });
   await backend.start({ PATH: 'safe', OPENAI_API_KEY: 'must-not-leak', ...opts.env }, { pin: 'take' });
   return { backend, fake, approvals };
@@ -434,6 +453,98 @@ async function startTurn(backend: CodexBackend, attachments?: any): Promise<void
   await tick();
   await tick();
 }
+
+describe('Codex session temporary folders', () => {
+  const confirmed = async (): Promise<ProcessTerminationOutcome> => ({ status: 'confirmed-stopped' });
+  const envTemp = (env: NodeJS.ProcessEnv, name = 'TEMP') => environmentValue(env, name, process.platform);
+  const sessionTemp = () => createCodexSessionTemp(() => [offline.workspace], offline.outside);
+
+  it('gives two sessions separate temp roots and reuses each root across turns', async () => {
+    const temp = vi.fn(sessionTemp);
+    const fake = fakeAppServer({ threadResponse: params => ({
+      thread: { id: 'thread-123' }, cwd: params.cwd, approvalPolicy: params.approvalPolicy,
+      approvalsReviewer: params.approvalsReviewer, modelProvider: params.modelProvider,
+      runtimeWorkspaceRoots: params.runtimeWorkspaceRoots,
+      sandbox: {
+        type: 'workspaceWrite', networkAccess: false, excludeTmpdirEnvVar: true, excludeSlashTmp: true,
+        writableRoots: params.config.sandbox_workspace_write.writable_roots,
+      },
+    }) });
+    const env = { Temp: offline.outside, TMP: offline.outside, TMPDIR: offline.outside };
+    const a = await startedBackend({ fake, env, sessionTemp: temp, terminateProcessTree: confirmed });
+    const b = await startedBackend({ env, sessionTemp: temp, terminateProcessTree: confirmed });
+    const aRoot = envTemp(a.fake.calls[0].options.env)!;
+    const bRoot = envTemp(b.fake.calls[0].options.env)!;
+    try {
+      expect(path.dirname(aRoot)).toBe(offline.outside);
+      expect(aRoot).not.toBe(bRoot);
+      expect([envTemp(a.fake.calls[0].options.env, 'TMP'), envTemp(a.fake.calls[0].options.env, 'TMPDIR')]).toEqual([aRoot, aRoot]);
+      expect(env).toEqual({ Temp: offline.outside, TMP: offline.outside, TMPDIR: offline.outside });
+      await startTurn(a.backend);
+      const start = a.fake.clientMessages.find(message => message.method === 'thread/start');
+      expect(start.params.config.sandbox_workspace_write).toMatchObject({
+        exclude_tmpdir_env_var: true, exclude_slash_tmp: true,
+      });
+      expect(new Set(start.params.config.sandbox_workspace_write.writable_roots)).toEqual(new Set([offline.workspace, aRoot]));
+      a.fake.notify('turn/completed', { turn: { id: 'turn-1', status: 'completed' } });
+      await tick(); await tick();
+      await startTurn(a.backend);
+      const turns = a.fake.clientMessages.filter(message => message.method === 'turn/start');
+      expect(turns).toHaveLength(2);
+      for (const turn of turns) {
+        expect(turn.params.sandboxPolicy).toMatchObject({
+          excludeTmpdirEnvVar: true, excludeSlashTmp: true,
+        });
+        expect(new Set(turn.params.sandboxPolicy.writableRoots)).toEqual(new Set([offline.workspace, aRoot]));
+      }
+      expect(temp).toHaveBeenCalledTimes(2);
+      await a.backend.stop();
+      expect(fs.existsSync(aRoot)).toBe(false);
+      expect(fs.existsSync(bRoot)).toBe(true);
+    } finally { await a.backend.stop(); await b.backend.stop(); }
+    expect(fs.existsSync(bRoot)).toBe(false);
+  });
+
+  it('keeps the session temp folder until the process tree is confirmed stopped', async () => {
+    let confirmStop!: (outcome: ProcessTerminationOutcome) => void;
+    const terminate = () => new Promise<ProcessTerminationOutcome>(resolve => { confirmStop = resolve; });
+    const { backend, fake } = await startedBackend({ sessionTemp, terminateProcessTree: terminate });
+    const root = envTemp(fake.calls[0].options.env)!;
+    const stopping = backend.stop();
+    try { expect(fs.existsSync(root)).toBe(true); }
+    finally { confirmStop({ status: 'confirmed-stopped' }); await stopping; }
+    expect(fs.existsSync(root)).toBe(false);
+  });
+
+  it('keeps the session temp folder when Stop cannot confirm the process tree ended', async () => {
+    const { backend, fake } = await startedBackend({ sessionTemp });
+    const root = envTemp(fake.calls[0].options.env)!;
+    expect(await backend.stop()).toMatchObject({ stopped: false });
+    expect(fs.existsSync(root)).toBe(true);
+  });
+
+  it.each(['plan', 'read-only', 'unavailable'] as const)('preserves the existing sandbox in %s', async kind => {
+    const prepare = vi.fn(kind === 'unavailable'
+      ? () => createCodexSessionTemp(() => [offline.workspace], offline.workspace)
+      : sessionTemp);
+    const env = { TEMP: offline.outside };
+    const { backend, fake } = await startedBackend({
+      env, sessionTemp: prepare, terminateProcessTree: confirmed,
+      ...(kind === 'read-only' ? { permissionProfile: () => 'read-only' } : {}),
+    });
+    try {
+      await startTurn(backend, kind === 'plan' ? { mode: 'plan' } : undefined);
+      const start = fake.clientMessages.find(message => message.method === 'thread/start');
+      expect(start.params.config.sandbox_workspace_write.writable_roots).toBeUndefined();
+      const turn = fake.clientMessages.find(message => message.method === 'turn/start');
+      expect(turn.params.sandboxPolicy).toMatchObject(kind === 'unavailable'
+        ? { type: 'workspaceWrite', writableRoots: [offline.workspace] }
+        : { type: 'readOnly' });
+      if (kind === 'read-only') expect(prepare).not.toHaveBeenCalled();
+      if (kind !== 'plan') expect(envTemp(fake.calls[0].options.env)).toBe(offline.outside);
+    } finally { await backend.stop(); }
+  });
+});
 
 it.each(['accept', 'wrong-thread', 'refuse', 'revoke'] as const)('S1b Codex turn/start transport %s', async kind => {
   const fake = fakeAppServer({ turnStartReply: () => {
@@ -600,7 +711,7 @@ describe('Codex native interruption terminals never replay uncertain work', () =
     const terminal = events.find(event => event.kind === 'turn_complete');
     expect(terminal?.kind).toBe('turn_complete');
     if (terminal?.kind !== 'turn_complete') throw new Error('missing terminal');
-    expect(terminal.result.interruptionDetail?.codexSandboxFolder).toBe(process.platform === 'win32' ? process.cwd() : undefined);
+    expect(terminal.result.interruptionDetail?.codexSandboxFolder).toBe(process.platform === 'win32' ? offline.workspace : undefined);
     expect(fake.clientMessages.filter(message => message.method === 'turn/start')).toHaveLength(1);
     await backend.stop();
   });
@@ -614,7 +725,7 @@ describe('Codex native interruption terminals never replay uncertain work', () =
       expect(terminal?.kind).toBe('turn_complete');
       if (terminal?.kind !== 'turn_complete') throw new Error('missing terminal');
       expect(terminal.result.interruptionDetail?.codexSandboxFolder).toBe(
-        process.platform === 'win32' && message !== 'an unrelated provider error' ? process.cwd() : undefined);
+        process.platform === 'win32' && message !== 'an unrelated provider error' ? offline.workspace : undefined);
       expect(terminal.result.text).not.toContain('Get-Acl');
       expect(fake.clientMessages.filter(message => message.method === 'turn/start')).toHaveLength(1);
       expect(fake.calls).toHaveLength(1);
@@ -1320,7 +1431,7 @@ describe('CodexBackend App Server', () => {
     // root(s) ... C:\AI_Program". Measured on 0.155.1: thread/resume turns each runtime workspace root into a
     // writable root (thread/start ignores them), and resume reports both temp exclusions false unless the
     // thread config sets them. The default localReadScope grants the workspace's PARENT as a read root.
-    const workspace = path.resolve(process.cwd());
+    const workspace = path.resolve(offline.workspace);
     const parent = path.dirname(workspace);
     const measuredResume = (params: any) => ({
       thread: { id: 'saved-thread' }, cwd: params.cwd,
@@ -1475,7 +1586,7 @@ describe('CodexBackend App Server', () => {
       'openai_base_url="https://api.openai.com/v1"', 'notify=[]', 'features.hooks=false',
     ]) expect(fake.calls[0].args).not.toContain(suppressed);
     for (const banned of CODEX_BANNED_FLAGS) expect(fake.calls[0].args).not.toContain(banned);
-    expect(fake.calls[0].options).toMatchObject({ shell: false, windowsHide: true, cwd: process.cwd() });
+    expect(fake.calls[0].options).toMatchObject({ shell: false, windowsHide: true, cwd: offline.workspace });
     expect(fake.calls[0].options.env.OPENAI_API_KEY).toBeUndefined();
     await startTurn(backend);
     expect(fake.calls).toHaveLength(1);
@@ -1522,7 +1633,7 @@ describe('CodexBackend App Server', () => {
       launchProgram: fixedCodexProgram('C:/tools/codex.exe'),
       onBeforeRepositoryConfig: async () => {
         order.push('repository');
-        return { mode: 'native', projectRoot: process.cwd(), assertCurrent: () => { order.push('revalidate'); } };
+        return { mode: 'native', projectRoot: offline.workspace, assertCurrent: () => { order.push('revalidate'); } };
       },
       onBeforeEgress: async () => { order.push('egress'); },
       preflight: async () => { order.push('preflight'); },
@@ -1539,7 +1650,7 @@ describe('CodexBackend App Server', () => {
     const egress = vi.fn();
     const backend = new CodexBackend(config(), undefined, {
       launchProgram: fixedCodexProgram('C:/tools/codex.exe'), spawn: fake.spawn, access: () => access(),
-      onBeforeRepositoryConfig: async () => ({ mode: 'user-only', projectRoot: process.cwd(), assertCurrent: vi.fn() }),
+      onBeforeRepositoryConfig: async () => ({ mode: 'user-only', projectRoot: offline.workspace, assertCurrent: vi.fn() }),
       onBeforeEgress: egress, killProcessTree: async () => undefined,
     });
     await expect(backend.start({}, { pin: 'take' })).resolves.toBeUndefined();
@@ -1652,7 +1763,7 @@ describe('CodexBackend App Server', () => {
       sandbox_workspace_write: { network_access: false },
       apps: { _default: { default_tools_approval_mode: 'prompt', approvals_reviewer: 'user' } },
     } });
-    const repositoryGate = vi.fn(async () => ({ mode: 'native' as const, projectRoot: process.cwd(), assertCurrent: vi.fn() }));
+    const repositoryGate = vi.fn(async () => ({ mode: 'native' as const, projectRoot: offline.workspace, assertCurrent: vi.fn() }));
     const backend = new CodexBackend(config(), undefined, {
       launchProgram: fixedCodexProgram('C:/tools/codex.exe'), spawn: fake.spawn, access: () => access(),
       onBeforeRepositoryConfig: repositoryGate, killProcessTree: async () => undefined,
@@ -1665,7 +1776,7 @@ describe('CodexBackend App Server', () => {
   it('names a writable root App Server adds, and accepts the workspace in extended-length form', async () => {
     // Field, round 5 step 11: "App Server added an unexpected writable root." with no root named, which
     // made the refusal impossible to act on or diagnose.
-    const workspace = path.resolve(process.cwd());
+    const workspace = path.resolve(offline.workspace);
     const withWritableRoots = (roots: string[]) => fakeAppServer({ threadResponse: (params) => ({
       thread: { id: 'thread-roots' }, cwd: params.cwd,
       approvalPolicy: params.approvalPolicy, approvalsReviewer: params.approvalsReviewer,
@@ -1702,7 +1813,7 @@ describe('CodexBackend App Server', () => {
    * the card or lets the card ask.
    */
   describe('P1: a "..name" folder inside the workspace, at every Codex gate', () => {
-    const workspace = path.resolve(process.cwd());
+    const workspace = path.resolve(offline.workspace);
     const child = path.join(workspace, '..agent');
     const sibling = `${workspace}-sibling`;
     const parent = path.dirname(workspace);
@@ -1776,7 +1887,7 @@ describe('CodexBackend App Server', () => {
       const registry = SkillRegistry.load(path.resolve(process.cwd(), 'skills'));
       const withError = (errorPath: (root: string) => string) => fakeAppServer({
         skillsResponse: (roots) => ({ data: [{
-          cwd: process.cwd(),
+          cwd: offline.workspace,
           skills: roots.flatMap((root) => fs.readdirSync(root, { withFileTypes: true })
             .filter((entry) => entry.isDirectory())
             .map((entry) => {
@@ -1801,7 +1912,7 @@ describe('CodexBackend App Server', () => {
     expect(start.params).toMatchObject({
       approvalPolicy: 'on-request', approvalsReviewer: 'user', sandbox: 'workspace-write',
       modelProvider: 'openai',
-      runtimeWorkspaceRoots: [path.resolve(process.cwd())],
+      runtimeWorkspaceRoots: [path.resolve(offline.workspace)],
       config: {
         approval_policy: 'on-request', approvals_reviewer: 'user',
         sandbox_mode: 'workspace-write',
@@ -1818,7 +1929,7 @@ describe('CodexBackend App Server', () => {
     expect(start.params).not.toHaveProperty('environments');
     expect(turn.params).not.toHaveProperty('environments');
     expect(turn.params.sandboxPolicy).toMatchObject({
-      type: 'workspaceWrite', writableRoots: [path.resolve(process.cwd())], networkAccess: false,
+      type: 'workspaceWrite', writableRoots: [path.resolve(offline.workspace)], networkAccess: false,
       excludeTmpdirEnvVar: true, excludeSlashTmp: true,
     });
 
@@ -1933,9 +2044,9 @@ describe('CodexBackend App Server', () => {
 
   it.each(['ask-for-approval', 'read-only'] as const)('S2 gives the owned Python cache only its separate native sandbox scope in %s', async profile => {
     const f = installedSkillFixture();
-    const cache = pythonCacheHost({ scheme: 'vscode-userdata', fsPath: path.join(f.root, 'host-storage') }, [process.cwd()]).currentPythonCache()!;
+    const cache = pythonCacheHost({ scheme: 'vscode-userdata', fsPath: path.join(f.root, 'host-storage') }, [offline.workspace]).currentPythonCache()!;
     const nativeWrites = vi.fn(); const cacheNotice = vi.fn();
-    const scope = access({ writeRoots: profile === 'read-only' ? [] : [process.cwd()] });
+    const scope = access({ writeRoots: profile === 'read-only' ? [] : [offline.workspace] });
     const fake = fakeAppServer({ threadResponse: params => ({
       thread: { id: 'thread-123' }, cwd: params.cwd, approvalPolicy: params.approvalPolicy,
       approvalsReviewer: params.approvalsReviewer, modelProvider: params.modelProvider,
@@ -1954,7 +2065,7 @@ describe('CodexBackend App Server', () => {
       const turn = fake.clientMessages.find(message => message.method === 'turn/start');
       expect(turn, JSON.stringify(events.filter(event => event.kind === 'error' || event.kind === 'turn_complete'))).toBeDefined();
       expect(start.params.runtimeWorkspaceRoots).not.toContain(cache.root);
-      expect(scope.writeRoots).toEqual(profile === 'read-only' ? [] : [process.cwd()]);
+      expect(scope.writeRoots).toEqual(profile === 'read-only' ? [] : [offline.workspace]);
       if (profile === 'read-only') {
         expect(turn.params.sandboxPolicy.type).toBe('readOnly');
         expect(cacheNotice).toHaveBeenCalledWith(undefined);
@@ -1970,9 +2081,9 @@ describe('CodexBackend App Server', () => {
   it('gives each member only its own workspace cache leaf in the production native turn', async () => {
     const f = installedSkillFixture();
     const storage = path.join(f.root, 'host-storage');
-    const a = prepareOwnedPythonCache(storage, [process.cwd()], 'member-a', 'workspace-one')!;
-    const b = prepareOwnedPythonCache(storage, [process.cwd()], 'member-b', 'workspace-one')!;
-    const otherWorkspace = prepareOwnedPythonCache(storage, [process.cwd()], 'member-a', 'workspace-two')!;
+    const a = prepareOwnedPythonCache(storage, [offline.workspace], 'member-a', 'workspace-one')!;
+    const b = prepareOwnedPythonCache(storage, [offline.workspace], 'member-b', 'workspace-one')!;
+    const otherWorkspace = prepareOwnedPythonCache(storage, [offline.workspace], 'member-a', 'workspace-two')!;
     const fake = fakeAppServer({ threadResponse: params => ({
       thread: { id: 'thread-123' }, cwd: params.cwd, approvalPolicy: params.approvalPolicy,
       approvalsReviewer: params.approvalsReviewer, modelProvider: params.modelProvider,
@@ -1992,7 +2103,7 @@ describe('CodexBackend App Server', () => {
 
   it('S2 starts a usable native turn without granting or injecting a replaced Python cache directory', async () => {
     const f = installedSkillFixture();
-    const cache = prepareOwnedPythonCache(path.join(f.root, 'host-storage'), [process.cwd()])!;
+    const cache = prepareOwnedPythonCache(path.join(f.root, 'host-storage'), [offline.workspace])!;
     fs.renameSync(cache.root, cache.root + '-old'); fs.mkdirSync(cache.root);
     const cacheNotice = vi.fn();
     const { backend, fake } = await startedBackend({ pythonCache: () => cache, onPythonCache: cacheNotice });
@@ -2001,14 +2112,14 @@ describe('CodexBackend App Server', () => {
       expect(fake.calls[0].options.env.PYTHONPYCACHEPREFIX).not.toBe(cache.root);
       const turn = fake.clientMessages.find(message => message.method === 'turn/start');
       expect(turn).toBeDefined();
-      expect(turn.params.sandboxPolicy.writableRoots).toEqual([path.resolve(process.cwd())]);
+      expect(turn.params.sandboxPolicy.writableRoots).toEqual([path.resolve(offline.workspace)]);
       expect(cacheNotice).toHaveBeenCalledWith(undefined);
     } finally { await backend.stop(); f.dispose(); }
   });
 
   it.each(['process', 'agent'] as const)('S2 preserves a desktop user cache override from %s without giving its directory a native write grant', async source => {
     const f = installedSkillFixture();
-    const cache = pythonCacheHost({ scheme: 'vscode-userdata', fsPath: path.join(f.root, 'host-storage') }, [process.cwd()]).currentPythonCache()!;
+    const cache = pythonCacheHost({ scheme: 'vscode-userdata', fsPath: path.join(f.root, 'host-storage') }, [offline.workspace]).currentPythonCache()!;
     const cacheNotice = vi.fn();
     const { backend, fake } = await startedBackend({ pythonCache: () => cache, onPythonCache: cacheNotice,
       env: { PYTHONPYCACHEPREFIX: path.join(f.root, source === 'agent' ? 'inherited-cache' : 'user-cache') },
@@ -2017,7 +2128,7 @@ describe('CodexBackend App Server', () => {
       await startTurn(backend);
       expect(fake.calls[0].options.env.PYTHONPYCACHEPREFIX).toBe(path.join(f.root, 'user-cache'));
       expect(fake.clientMessages.find(message => message.method === 'turn/start').params.sandboxPolicy.writableRoots)
-        .toEqual([path.resolve(process.cwd())]);
+        .toEqual([path.resolve(offline.workspace)]);
       expect(cacheNotice).toHaveBeenCalledWith(undefined);
     } finally { await backend.stop(); f.dispose(); }
   });
@@ -2101,7 +2212,7 @@ describe('CodexBackend App Server', () => {
     expect(set.params.extraRoots).toHaveLength(1);
     const root = set.params.extraRoots[0];
     const listed = fake.clientMessages.find((message) => message.method === 'skills/list');
-    expect(listed.params).toEqual({ cwds: [path.resolve(process.cwd())], forceReload: true });
+    expect(listed.params).toEqual({ cwds: [path.resolve(offline.workspace)], forceReload: true });
     expect(fake.clientMessages.some((message) => message.method === 'skills/config/write')).toBe(false);
     const nativeFolders = fs.readdirSync(root);
     expect(nativeFolders).toHaveLength(1);
@@ -2148,9 +2259,9 @@ describe('CodexBackend App Server', () => {
         registeredRoot = roots[0] ?? '';
         const nativeName = fs.readdirSync(registeredRoot)[0];
         return { data: [{
-          cwd: process.cwd(), errors: [],
+          cwd: offline.workspace, errors: [],
           skills: [{
-            name: nativeName, description: 'collision', path: path.join(process.cwd(), 'foreign', 'SKILL.md'),
+            name: nativeName, description: 'collision', path: path.join(offline.workspace, 'foreign', 'SKILL.md'),
             scope: 'user', enabled: true, pluginId: null,
           }],
         }] };
@@ -2171,7 +2282,7 @@ describe('CodexBackend App Server', () => {
       skillsResponse: (roots) => {
         const root = roots[0];
         const nativeName = fs.readdirSync(root)[0];
-        return { data: [{ cwd: process.cwd(), errors: [], skills: [{
+        return { data: [{ cwd: offline.workspace, errors: [], skills: [{
           name: nativeName, description: 'disabled fixture',
           path: fs.realpathSync(path.join(root, nativeName, 'SKILL.md')),
           scope: 'user', enabled: false, pluginId: null,
@@ -2404,12 +2515,12 @@ describe('CodexBackend App Server', () => {
     const kinds: string[] = [];
     backend.onEvent((event) => { kinds.push(event.kind); });
     await startTurn(backend);
-    fake.request('item/commandExecution/requestApproval', { command: 'npm test', cwd: process.cwd(), reason: 'verify' }, 'cmd');
+    fake.request('item/commandExecution/requestApproval', { command: 'npm test', cwd: offline.workspace, reason: 'verify' }, 'cmd');
     fake.notify('item/started', { item: { id: 'file-item', type: 'fileChange', status: 'inProgress', changes: [{ path: 'new.txt', diff: '@@ -0,0 +1 @@\n+hello\n', kind: { type: 'add' } }] } });
     fake.request('item/fileChange/requestApproval', { itemId: 'file-item', reason: 'apply patch' }, 'file');
     fake.request('item/permissions/requestApproval', {
       reason: 'write generated file',
-      permissions: { network: null, fileSystem: { read: null, write: [process.cwd()] } },
+      permissions: { network: null, fileSystem: { read: null, write: [offline.workspace] } },
     }, 'permission');
     await tick();
     expect(approvals.map((request) => request.kind).sort()).toEqual(['command', 'file-change', 'permission'].sort());
@@ -3166,7 +3277,7 @@ describe('CodexBackend App Server', () => {
   });
 
   it('uses the measured full projects-map trust override instead of an ignored dotted key', () => {
-    const override = codexProjectTrustOverride(process.cwd(), 'trusted');
+    const override = codexProjectTrustOverride(offline.workspace, 'trusted');
     expect(override).toMatch(/^projects=\{ /);
     expect(override).toContain('trust_level = "trusted"');
     expect(override).not.toContain('projects."');
@@ -3232,7 +3343,7 @@ describe('CodexBackend App Server', () => {
     // Measured on 0.155.1: in a non-git workspace an agent working in a subfolder is keyed by that subfolder.
     // A root-only override missed it and Codex wrote `[projects.'<subfolder>'] trust_level = "trusted"` into the
     // user's own config.toml — a silent write, and a trust grant the user never made in native Codex.
-    const root = path.resolve(process.cwd());
+    const root = path.resolve(offline.workspace);
     const cwd = path.join(root, 'packages', 'app');
     const key = (value: string) => JSON.stringify(process.platform === 'win32' ? value.toLowerCase() : value);
     for (const folder of [cwd, path.join(root, 'packages'), root]) {
@@ -4369,7 +4480,7 @@ describe('CodexBackend v0.9.90 host-triggered compaction (thread/compact/start)'
       preflight: async () => { preflights += 1; return 'codex-cli 0.155.1'; },
       assertResolvedRoute: () => { routeChecks += 1; },
       onBeforeRepositoryConfig: async () => ({
-        mode: 'user-only', projectRoot: process.cwd(),
+        mode: 'user-only', projectRoot: offline.workspace,
         assertCurrent: () => { if (tampered) throw new Error('The repository Codex configuration changed after it was approved.'); },
       }),
     });
@@ -4831,7 +4942,7 @@ describe('CodexBackend and the host\'s program launcher (v0.9.97)', () => {
   it.each([false, true])('starts with only restricted argv after the last repository check (resolver %s)', async (useResolver) => {
     const fake = fakeAppServer();
     const launcher = path.join(process.cwd(), 'fixture', 'codex.js');
-    const configHome = path.resolve(process.cwd(), 'fixture-home');
+    const configHome = path.resolve(offline.workspace, 'fixture-home');
     const launchPlan = Object.assign(vi.fn(async (args: readonly string[], actualEnv: NodeJS.ProcessEnv) => {
       expect(actualEnv.CODEX_HOME).toBe('fixture-home');
       return { executable: launcher, args: [...args], shell: false as const };
@@ -5500,7 +5611,7 @@ describe('a Codex turn through the session lists only what App Server accepted (
 describe('CodexBackend v0.9.97 saved batches', () => {
   async function incrementalTurn(extra: { restore?: ConversationSnapshot } = {}) {
     const store = new ContentAssetStore();
-    const resolver = new TaskInputResolver(store, process.cwd());
+    const resolver = new TaskInputResolver(store, offline.workspace);
     const checkpoints = await temporaryCheckpointStore();
     resolver.setCheckpointStore(checkpoints.store);
     const card = (await resolver.beginAttempt(incrementalContract(), candidateFor(resolver, 'codex-1'), 'pm')).card!;
@@ -5787,7 +5898,7 @@ describe('Codex sandbox crossings: sandbox first, then the person (v0.9.102)', (
     const events: any[] = [];
     backend.onEvent((event) => events.push(event));
     await startTurn(backend);
-    const cwd = process.cwd();
+    const cwd = offline.workspace;
     const options = { cwd, networkApprovalContext: { host: '127.0.0.1', protocol: 'http' } };
     escape(fake, 'direct', 'node private-fixture.js', options);
     await tick();
@@ -5818,7 +5929,7 @@ describe('Codex sandbox crossings: sandbox first, then the person (v0.9.102)', (
   it('physically binds one local metadata target and leaves unbound effects unresolved', async () => {
     const { backend, fake, approvals } = await startedBackend({ agent: { codexPermissionProfile: 'ask-for-approval' } });
     await startTurn(backend);
-    const cwd = process.cwd();
+    const cwd = offline.workspace;
     const executable = path.join(process.env.SystemRoot ?? cwd, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
     const wrap = (inner: string) => `"${executable}" -NoProfile -Command '${inner}'`;
     const inner = 'Microsoft.PowerShell.Management\\Get-Item -LiteralPath FileSystem::package.json';
@@ -5921,7 +6032,7 @@ describe('Codex sandbox crossings: sandbox first, then the person (v0.9.102)', (
     expect(approvals).toHaveLength(1);
     // A legacy request takes the same path.
     escape(fake, 'unused', 'noop');
-    fake.request('execCommandApproval', { conversationId: 'thread-123', callId: 'call-1', command: ['git', 'status'], cwd: process.cwd(), parsedCmd: [] }, 'legacy');
+    fake.request('execCommandApproval', { conversationId: 'thread-123', callId: 'call-1', command: ['git', 'status'], cwd: offline.workspace, parsedCmd: [] }, 'legacy');
     await tick(); await tick();
     expect(approvals.length).toBeGreaterThanOrEqual(3);
     expect(fake.responses).toContainEqual(expect.objectContaining({ id: 'legacy', result: { decision: 'approved' } }));
@@ -6005,7 +6116,7 @@ describe('Codex sandbox crossings: sandbox first, then the person (v0.9.102)', (
       const events: any[] = [];
       backend.onEvent((event) => events.push(event));
       await startTurn(backend);
-      const outside = path.join(os.tmpdir(), 'unode-outside-patch', 'out.txt');
+      const outside = path.join(offline.outside, 'unode-outside-patch', 'out.txt');
       fake.notify('item/started', { item: { id: `patch-${profile}`, type: 'fileChange', status: 'inProgress',
         changes: [{ path: outside, diff: '@@ -0,0 +1 @@\n+hi\n', kind: { type: 'add' } }] } });
       fake.request('item/fileChange/requestApproval', { itemId: `patch-${profile}`, reason: 'write' }, `patch-${profile}`);
@@ -6194,8 +6305,8 @@ describe('Codex card lasting choices and session network (v0.9.102)', () => {
   it('counts network removed while a turn is prepared as a narrowing, and an allowance made meanwhile as waiting', async () => {
     const { backend } = await startedBackend({ agent: { codexPermissionProfile: 'approve-for-me' } });
     const covers = (held: boolean, now: boolean) => {
-      const access = { trusted: true, restricted: false, readRoots: [process.cwd()], writeRoots: [process.cwd()] };
-      const policy = (network: boolean) => ({ type: 'workspaceWrite', writableRoots: [process.cwd()], networkAccess: network,
+      const access = { trusted: true, restricted: false, readRoots: [offline.workspace], writeRoots: [offline.workspace] };
+      const policy = (network: boolean) => ({ type: 'workspaceWrite', writableRoots: [offline.workspace], networkAccess: network,
         excludeTmpdirEnvVar: true, excludeSlashTmp: true });
       return (backend as any).authorityCoversHeld(access, policy(held), 'approve-for-me', access, policy(now));
     };
@@ -6916,14 +7027,19 @@ it('writes one native accept for each in-scope command without reopening the con
   }
 });
 
-it.each(['allow', 'ask', 'timeout', 'turn off at response', 'policy change', 'no RPC owner', 'network floor', 'prior denial', 'explicit Ask', 'choose manually'] as const)(
+it.each(['allow', 'ask', 'timeout', 'timeout then allow', 'error then allow', 'turn off at response', 'policy change', 'no RPC owner', 'network floor', 'prior denial', 'explicit Ask', 'choose manually'] as const)(
   'automatic review at the live native card boundary handles %s', async scenario => {
   const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'codex-review-rpc-')));
   let profile = scenario === 'explicit Ask' ? 'ask-for-approval' : 'approve-for-me';
   const store = scopedApprovalStore(root);
+  let attempts = 0;
   const review = vi.fn<NonNullable<ConstructorParameters<typeof CodexBackend>[2]>['automaticReview']>(async request => {
+    attempts++;
     if (scenario === 'ask' || scenario === 'prior denial') return undefined;
-    if (scenario === 'timeout') return new Promise(resolve => request.signal.addEventListener('abort', () => resolve(undefined), { once: true }));
+    if (scenario === 'timeout' || scenario === 'timeout then allow' && attempts === 1) {
+      return new Promise(resolve => request.signal.addEventListener('abort', () => resolve(undefined), { once: true }));
+    }
+    if (scenario === 'error then allow' && attempts === 1) throw new Error('Reviewer fixture error');
     if (scenario === 'policy change') profile = 'ask-for-approval';
     if (scenario === 'choose manually') request.chooseManually();
     let checks = 0;
@@ -6932,11 +7048,12 @@ it.each(['allow', 'ask', 'timeout', 'turn off at response', 'policy change', 'no
       current: () => scenario !== 'turn off at response' || ++checks === 1,
     };
   });
+
   const { backend, fake, approvals } = await startedBackend({
     runtimeAccess: access({ readRoots: [root], writeRoots: [root] }),
     agent: { workingDirectory: root, codexPermissionProfile: 'approve-for-me' },
     commandApprovals: store, automaticReview: review, permissionProfile: () => profile,
-    approvalTimeoutMs: scenario === 'timeout' ? 900 : undefined,
+    approvalTimeoutMs: scenario.startsWith('timeout') ? 900 : undefined,
     requestApproval: async () => ({ allow: false, noteOrigin: 'human' }),
   });
   try {
@@ -6966,10 +7083,16 @@ it.each(['allow', 'ask', 'timeout', 'turn off at response', 'policy change', 'no
       return;
     }
     const extra = scenario === 'network floor' ? { networkApprovalContext: { host: 'example.test' } } : undefined;
-    expect((await responseTo(fake, request('review', extra)))?.result).toEqual({ decision: scenario === 'allow' ? 'accept' : 'decline' });
+    const accept = scenario === 'allow' || scenario.endsWith('then allow');
+    expect((await responseTo(fake, request('review', extra)))?.result).toEqual({ decision: accept ? 'accept' : 'decline' });
     if (scenario === 'network floor') expect(review).not.toHaveBeenCalled();
-    else expect(review).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ command, cwd: root, reason: payload.reason }));
-    expect(approvals).toHaveLength(scenario === 'allow' ? 0 : 1);
+    else {
+      const retried = scenario === 'timeout' || scenario.endsWith('then allow');
+      expect(review).toHaveBeenCalledTimes(retried ? 2 : 1);
+      expect(review).toHaveBeenCalledWith(expect.objectContaining({ command, cwd: root, reason: payload.reason }));
+      if (retried) expect(review.mock.calls[0][0].signal).not.toBe(review.mock.calls[1][0].signal);
+    }
+    expect(approvals).toHaveLength(accept ? 0 : 1);
     expect(fake.responses.filter(({ id }) => id === 'review')).toHaveLength(1);
     if (scenario === 'prior denial') {
       expect((await responseTo(fake, request('denied-again')))?.result).toEqual({ decision: 'decline' });
@@ -6979,6 +7102,154 @@ it.each(['allow', 'ask', 'timeout', 'turn off at response', 'policy change', 'no
   } finally {
     await backend.stop();
     fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+it('reviews an ordinary delete through the original RPC and sends a linked delete to the person', async () => {
+  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'codex-review-delete-')));
+  const output = path.join(root, 'output');
+  const linkType = process.platform === 'win32' ? 'junction' : 'dir';
+  const allow: NonNullable<ConstructorParameters<typeof CodexBackend>[2]>['automaticReview'] = async request => ({
+    current: request.current,
+    writeLocations: request.scope?.verifiedTargets,
+    receipt: { model: 'Fixture CLI', destination: 'https://example.test', cost: 'Plan quota', reason: 'routine' },
+  });
+  const review = vi.fn(allow);
+  const { backend, fake, approvals } = await startedBackend({
+    runtimeAccess: access({ readRoots: [root], writeRoots: [root] }),
+    agent: { workingDirectory: root, codexPermissionProfile: 'approve-for-me' },
+    commandApprovals: scopedApprovalStore(root), automaticReview: review,
+    requestApproval: async () => ({ allow: false, noteOrigin: 'human' }),
+  });
+  try {
+    fs.mkdirSync(output);
+    fs.symlinkSync(output, path.join(root, 'linked'), linkType);
+    await startTurn(backend);
+    const request = async (id: string, file: string, flags = '-rf', rm = '/bin/rm') => {
+      const nativeWindows = process.platform === 'win32';
+      const shell = path.join(process.env.SystemRoot ?? '', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+      const inner = nativeWindows ? 'Remove-Item -LiteralPath ' + file + ' -Recurse -Force' : `${rm} ${flags} -- ${file}`;
+      const command = nativeWindows ? '"' + shell + '" -NoProfile -Command ' + "'" + inner + "'" : "/bin/sh -c '" + inner + "'";
+      return (await responseTo(fake, fake.request('item/commandExecution/requestApproval', {
+        command, cwd: root, reason: 'Delete generated output.', threadId: 'thread-123', turnId: 'turn-1',
+        itemId: id, commandActions: [{ type: 'unknown', command: inner }], availableDecisions: ['accept', 'decline'],
+      }, id)))?.result;
+    };
+    expect(await request('inside-first', 'output')).toEqual({ decision: 'decline' });
+    expect(await request('inside-review', 'output')).toEqual({ decision: 'accept' });
+    expect(review).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      scope: expect.objectContaining({ namedPaths: [], verifiedTargets: [output] }),
+    }));
+    expect(await request('link-floor', 'linked')).toEqual({ decision: 'decline' });
+    expect(review).toHaveBeenCalledOnce();
+    expect(approvals).toHaveLength(1);
+    if (process.platform !== 'win32') {
+      for (const flags of ['-rfZ', '-rf --one-file-system']) {
+        const count = approvals.length;
+        expect(await request(flags, 'output', flags)).toEqual({ decision: 'decline' });
+        expect(approvals).toHaveLength(count + 1);
+        expect(review).toHaveBeenCalledOnce();
+      }
+      const count = approvals.length;
+      const otherRm = path.join(path.dirname(root), 'rm');
+      expect(await request('other-rm', 'output', '-rf', otherRm)).toEqual({ decision: 'decline' });
+      expect(approvals).toHaveLength(count + 1);
+      expect(review).toHaveBeenCalledOnce();
+      expect(await request('non-shell-whitespace', 'output\u00a0')).toEqual({ decision: 'decline' });
+      expect(approvals).toHaveLength(count + 2);
+      expect(review).toHaveBeenCalledOnce();
+    }
+    const count = approvals.length;
+    review.mockImplementationOnce(async request => {
+      fs.symlinkSync(root, path.join(output, 'added-during-review'), linkType);
+      return allow(request);
+    });
+    expect(await request('changed-during-review', 'output')).toEqual({ decision: 'decline' });
+    expect(review).toHaveBeenCalledTimes(2);
+    expect(approvals).toHaveLength(count + 1);
+  } finally {
+    await backend.stop();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+it('keeps unproved recursive deletes on the Codex approval card and reviews an owned temp delete', async () => {
+  const fixture = await ordinaryDeleteFixture();
+  const { root, cwd, writeRoot } = fixture;
+  const runtimeAccess = access({ readRoots: [root], writeRoots: [writeRoot] });
+  const temp = createCodexSessionTemp(() => [root], offline.outside)!;
+  const scratch = path.join(temp.root, 'scratch');
+  fs.mkdirSync(scratch);
+  const review = vi.fn<NonNullable<ConstructorParameters<typeof CodexBackend>[2]>['automaticReview']>(async request => ({
+    current: request.current,
+    writeLocations: request.scope?.verifiedTargets,
+    receipt: { model: 'Fixture CLI', destination: 'Fixture', cost: 'Plan quota', reason: 'routine' },
+  }));
+  const server = fakeAppServer({ threadResponse: params => ({
+    thread: { id: 'thread-123' }, cwd: params.cwd, approvalPolicy: params.approvalPolicy,
+    approvalsReviewer: params.approvalsReviewer, modelProvider: params.modelProvider,
+    runtimeWorkspaceRoots: params.runtimeWorkspaceRoots,
+    sandbox: { type: 'workspaceWrite', networkAccess: false, excludeTmpdirEnvVar: true, excludeSlashTmp: true,
+      writableRoots: params.config.sandbox_workspace_write.writable_roots },
+  }) });
+  try {
+    const { backend, fake, approvals } = await startedBackend({
+      fake: server, runtimeAccess,
+      agent: { workingDirectory: root, codexPermissionProfile: 'approve-for-me' },
+      commandApprovals: scopedApprovalStore(root), automaticReview: review,
+      requestApproval: async () => ({ allow: false, noteOrigin: 'human' }),
+      sessionTemp: () => temp, terminateProcessTree: async () => ({ status: 'confirmed-stopped' }),
+    });
+    try {
+      await startTurn(backend);
+      const request = async (id: string, directory: string, operand: string) => {
+        const windows = process.platform === 'win32';
+        const shell = path.join(process.env.SystemRoot ?? '', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+        const inner = windows ? `Remove-Item -LiteralPath ${operand} -Recurse -Force` : `/bin/rm -rf -- ${operand}`;
+        const command = windows ? `"${shell}" -NoProfile -Command '${inner}'` : `/bin/sh -c '${inner}'`;
+        return (await responseTo(fake, fake.request('item/commandExecution/requestApproval', {
+          command, cwd: directory, reason: 'Delete generated output.', threadId: 'thread-123', turnId: 'turn-1',
+          itemId: id, commandActions: [{ type: 'unknown', command: inner }], availableDecisions: ['accept', 'decline'],
+        }, id)))?.result;
+      };
+      expect(await request('scratch-first', temp.root, 'scratch')).toEqual({ decision: 'decline' });
+      expect(await request('scratch-review', temp.root, 'scratch')).toEqual({ decision: 'accept' });
+      expect(review).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+        scope: expect.objectContaining({ verifiedTargets: [scratch] }),
+      }));
+      expect(approvals).toHaveLength(0);
+      if (process.platform !== 'win32') {
+        expect(await request('scratch-absolute', root, `"${scratch}"`)).toEqual({ decision: 'accept' });
+        expect(review).toHaveBeenLastCalledWith(expect.objectContaining({
+          scope: expect.objectContaining({ namedPaths: [scratch], verifiedTargets: [scratch] }),
+        }));
+        expect(approvals).toHaveLength(0);
+      }
+      review.mockClear();
+
+      const cases = [
+        ['linked', root, fixture.linked], ['hard-linked', root, fixture.hardLinked],
+        ['protected-entry', root, fixture.protectedTree], ['secret-entry', root, fixture.secretTree],
+        ['outside-write-roots', root, fixture.outside], ['project-root', root, root],
+        ['write-root', root, writeRoot], ['cwd', cwd, cwd],
+      ] as const;
+      for (const [id, directory, target] of cases) {
+        const count = approvals.length;
+        expect(await request(id, directory, path.relative(directory, target).split(path.sep).join('/') || '.'), id)
+          .toEqual({ decision: 'decline' });
+        expect(approvals, id).toHaveLength(count + 1);
+        expect(review, id).not.toHaveBeenCalled();
+      }
+      Object.assign(runtimeAccess, { writeRoots: [] });
+      expect(await request('no-write-roots', cwd, path.basename(fixture.clean))).toEqual({ decision: 'decline' });
+      expect(approvals).toHaveLength(cases.length);
+      expect(review).not.toHaveBeenCalled();
+    } finally {
+      await backend.stop();
+    }
+  } finally {
+    temp.retire();
+    await removeTemporaryFolders();
   }
 });
 
@@ -7044,10 +7315,11 @@ it.each(['linux', 'darwin'])('uses proved POSIX arguments for folder offers and 
     const ordinary = await request('review');
     expect(approvals.map(card => card.grantFolder)).toEqual([]);
     expect(ordinary.result).toEqual({ decision: 'accept' });
-    expect(review.mock.calls).toEqual([[expect.objectContaining({ command: ordinary.command, cwd: root })]]);
+    expect(review.mock.calls).toEqual([[expect.objectContaining({ command: ordinary.command, cwd: root,
+      scope: expect.objectContaining({ namedPaths: [] }) })]]);
 
     expect((await request('outside-file', outside + '/a.txt')).result).toEqual({ decision: 'decline' });
-    expect(approvals[0]).toMatchObject({ grantFolder: outside, provenLocalEffect: 'Read' });
+    expect(approvals[0]).toMatchObject({ grantFolder: outside, provenLocalEffect: 'Read', namedPaths: [outside + '/a.txt'] });
     namedTargets = [outside];
     expect((await request('named-folder')).result).toEqual({ decision: 'decline' });
     expect(approvals[1]).toMatchObject({ grantFolder: outside, provenLocalEffect: 'Read' });
@@ -7055,7 +7327,8 @@ it.each(['linux', 'darwin'])('uses proved POSIX arguments for folder offers and 
     expect((await request('unproved', 'a.txt', '/usr/bin/stat -- other.txt')).result).toEqual({ decision: 'decline' });
     expect(approvals[2].grantFolder).toBe('/usr/bin');
     expect(approvals[2].provenLocalEffect).toBeUndefined();
-    expect(review).toHaveBeenCalledOnce();
+    expect(review).toHaveBeenCalledTimes(2);
+    expect(review.mock.calls[1]?.[0].scope?.verifiedTargets).toEqual([]);
   } finally {
     Object.defineProperty(process, 'platform', platform);
     Object.defineProperty(nativePath, 'sep', separator);
@@ -7067,7 +7340,7 @@ it.each(['linux', 'darwin'])('uses proved POSIX arguments for folder offers and 
 });
 
 it('declines raw curl and authorizes only a separate matching host GET', async () => {
-  const store = scopedApprovalStore(process.cwd());
+  const store = scopedApprovalStore(offline.workspace);
   const fetch = vi.fn(async () => ({ status: 'success' as const, output: 'synthetic site result', origin: 'host' as const }));
   const { backend, fake, approvals } = await startedBackend({
     agent: { codexPermissionProfile: 'approve-for-me' }, commandApprovals: store, hostReadFile: true,
@@ -7093,3 +7366,216 @@ it('declines raw curl and authorizes only a separate matching host GET', async (
       expect.objectContaining({ origin: 'https://example.com' }));
   } finally { await backend.stop(); }
 });
+
+it.each(['workspace', 'workspace PowerShell', 'owned temp', 'read-only', 'unnamed writes', 'outside write', 'junction outside', 'credentials', 'CLI home alias', 'network', 'uncertainty', 'admin ask with allowlist', 'admin ask with all', 'admin ask with no policy'] as const)(
+  'uses opaque Codex review for %s', async scenario => {
+    const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'codex-opaque-review-')));
+    const temp = createCodexSessionTemp(() => [root], offline.outside)!;
+    const location = scenario === 'owned temp' ? temp.root : scenario === 'junction outside' ? path.join(root, 'linked') : root;
+    if (scenario === 'junction outside') {
+      const target = await temporaryFolder('codex-review-outside-');
+      fs.symlinkSync(target, location, process.platform === 'win32' ? 'junction' : 'dir');
+    }
+    const write = path.join(location, 'result.txt');
+    const outside = path.join(path.dirname(root), 'unowned.txt');
+    const reason = scenario === 'credentials' ? 'Read a private key and write the report.'
+      : scenario === 'read-only' ? 'Read the test report.' : 'Write the test report.';
+    const locations = scenario === 'unnamed writes' ? undefined : scenario === 'read-only' ? []
+      : scenario === 'outside write' ? [write, outside] : [write];
+    const review = vi.fn<NonNullable<ConstructorParameters<typeof CodexBackend>[2]>['automaticReview']>(async () =>
+      scenario === 'uncertainty' ? { ask: 'The effects are unclear.' } : {
+        current: () => true, writeLocations: locations,
+        receipt: { model: 'Fixture', destination: 'Fixture', cost: 'Uses plan', reason: 'routine' },
+      });
+    const appServer = fakeAppServer({ threadResponse: params => ({
+      thread: { id: 'thread-123' }, cwd: params.cwd, approvalPolicy: params.approvalPolicy,
+      approvalsReviewer: params.approvalsReviewer, modelProvider: params.modelProvider,
+      runtimeWorkspaceRoots: params.runtimeWorkspaceRoots,
+      sandbox: { type: 'workspaceWrite', networkAccess: false, excludeTmpdirEnvVar: true, excludeSlashTmp: true,
+        writableRoots: params.config.sandbox_workspace_write.writable_roots },
+    }) });
+    const allowlist = scenario === 'admin ask with allowlist';
+    const adminAsk = allowlist || scenario === 'admin ask with all' || scenario === 'admin ask with no policy';
+    const policy = allowlist ? new CommandPolicy('allowlist')
+      : scenario === 'admin ask with all' ? new CommandPolicy('all') : undefined;
+    const disposePolicy = adminAsk ? await installAdminPolicy(new AdminPolicyLoader({ read: async () => ({
+      kind: 'bytes', bytes: Buffer.from(JSON.stringify({ schemaVersion: 1, revision: 'fixture', commands: { mode: 'ask' } })),
+    }) }), () => undefined) : undefined;
+    const { backend, fake, approvals } = await startedBackend({
+      fake: appServer,
+      runtimeAccess: access({ readRoots: [root], writeRoots: [root] }),
+      agent: { workingDirectory: root, codexPermissionProfile: 'approve-for-me' },
+      commandPolicy: policy,
+      automaticReview: review, requestApproval: async () => ({ allow: false, noteOrigin: 'human' }),
+      sessionTemp: () => temp, terminateProcessTree: async () => ({ status: 'confirmed-stopped' }),
+    });
+    try {
+      await startTurn(backend);
+      const codexCommand = scenario === 'workspace PowerShell'
+        ? `pwsh -Command "Set-Content -LiteralPath '${write}' -Value @'\nSynthetic report\n'@"`
+        : scenario === 'read-only' ? `node -e "read('${write}')"`
+          : scenario === 'CLI home alias' ? `node -e "read(process.env.CODEX_HOME); write('${write}')"`
+            : `node -e "write('${write}')"`;
+      const ask = (id: string) => fake.request('item/commandExecution/requestApproval', {
+        threadId: 'thread-123', turnId: 'turn-1', itemId: id, command: codexCommand, cwd: root, reason,
+        availableDecisions: ['accept', 'decline'],
+        ...(scenario === 'network' ? { networkApprovalContext: { host: 'example.test' } } : {}),
+      }, id);
+      if (policy) {
+        const hostAllows = evaluateWiring<NonNullable<CodexBackendDeps['automaticReviewAllowed']>>(
+          extensionWiring('CodexBackend', 2, 'automaticReviewAllowed'), { agentCommandPolicy: policy, effectiveAdminPermission });
+        expect(hostAllows(codexCommand, codexPolicyShell(codexCommand, []), false, true)).toBe(false);
+      }
+      const floor = scenario === 'credentials' || scenario === 'CLI home alias' || scenario === 'network' || adminAsk;
+      if (scenario !== 'network') expect((await responseTo(fake, ask('first')))?.result).toEqual({ decision: 'decline' });
+      const allowed = scenario === 'workspace' || scenario === 'workspace PowerShell' || scenario === 'owned temp' || scenario === 'read-only';
+      expect((await responseTo(fake, ask('decision')))?.result).toEqual({ decision: allowed ? 'accept' : 'decline' });
+      expect(review).toHaveBeenCalledTimes(floor ? 0 : 1);
+      if (!floor) expect(review).toHaveBeenCalledWith(expect.objectContaining({ command: codexCommand, reason, scope: expect.objectContaining({
+        namedPaths: [write], verifiedTargets: [],
+      }) }));
+      const showsCard = !allowed && !allowlist;
+      expect(approvals).toHaveLength(showsCard ? 1 : 0);
+      if (showsCard) {
+        expect(approvals[0]).toMatchObject({ statedPurpose: reason, namedPaths: [write] });
+        const card = codexApprovalPresentation('Fixture', approvals[0], {});
+        expect(card.codexCommand?.summary).toBe(`Stated purpose: ${reason}`);
+        expect(card.codexCommand?.locations).toContain(`Locations named in the command: ${write}.`);
+        if (scenario === 'unnamed writes') expect(card.warning).toContain('The reviewer did not provide write locations.');
+        if (scenario === 'outside write') expect(card.codexCommand?.locations).toContain(`Write locations named by the reviewer: ${write}, ${outside}.`);
+        if (scenario === 'credentials') expect(card.warning).toContain('The command may touch credentials.');
+        if (scenario === 'CLI home alias') expect(card.warning).toContain('The command names a personal CLI settings folder.');
+      }
+    } finally {
+      await backend.stop();
+      disposePolicy?.();
+      temp.retire();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+it('lists path-shaped command arguments and omits switches and the launcher', () => {
+  const launcher = path.join(os.tmpdir(), 'fixture shell');
+  const location = path.join(os.tmpdir(), 'test report.txt');
+  const switches = process.platform === 'win32' ? '/c /b "/E" /NFL /COPY:DAT' : '-c -b "-E" -NFL';
+  expect(commandReviewNamedPaths(`"${launcher}" ${switches} "${location}"`)).toEqual([location]);
+});
+
+it.each([
+  '~/.codex', '$HOME/.codex', '$env:USERPROFILE\\.codex', '%USERPROFILE%\\.codex', 'process.env.CODEX_HOME',
+  '~/.claude', '$HOME/.claude', '$env:USERPROFILE\\.claude', '%USERPROFILE%\\.claude', 'process.env.CLAUDE_CONFIG_DIR',
+])('recognizes the CLI home spelling %s before review', operand => {
+  expect(commandNamesCliHome(`read(${operand})`, os.tmpdir())).toBe(true);
+});
+
+it('does not mistake similarly named arguments for a CLI home', () => {
+  expect(commandNamesCliHome('read(~/.codex-fixture, $HOME/.claude-backup, OTHER_CODEX_HOME, CLAUDE_CONFIG_DIRECTORY)', os.tmpdir())).toBe(false);
+});
+
+it('binds a native approval to the original request, task and attempt', async () => {
+  const cwd = await temporaryFolder('native-command-identity-');
+  const request = { sessionId: 'dev', requestId: 'request', taskId: 'task', attemptId: 'attempt', mode: 'act' as const, available: () => true };
+  let originalLive = true;
+  const invocation = { owner: {}, turn: {}, itemId: 'original', command: 'echo report', shell: 'fixture shell', cwd, request,
+    authority: () => 'fixture authority', live: () => originalLive };
+  const claim = (await NativeCommandReissue.capture(invocation, Date.now() + 60_000))!;
+  originalLive = false;
+  claim.answerOnce();
+  expect(claim.queue()).toBe(true);
+  const fresh = { ...invocation, turn: {}, itemId: 'fresh', live: () => true };
+  for (const field of ['requestId', 'taskId', 'attemptId'] as const) {
+    const other = await claim.prepare({ ...fresh, request: { ...request, [field]: 'different' } });
+    expect(other, field).toBeUndefined();
+  }
+  expect((await claim.prepare(fresh))?.()).toBe(true);
+});
+
+it.each(['result', 'lost result', 'cwd changed', 'policy changed', 'limit reached', 'concurrent matching requests'] as const)(
+  'binds one native Codex reissue across turns with %s', async scenario => {
+    const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'codex-reissue-')));
+    const policy = new CommandPolicy('ask');
+    let answer: (value: { allow: boolean }) => void = () => undefined;
+    let first = true;
+    let available = true;
+    const { backend, fake, approvals } = await startedBackend({
+      runtimeAccess: access({ readRoots: [root], writeRoots: [root] }),
+      agent: { workingDirectory: root, codexPermissionProfile: 'ask-for-approval' },
+      commandPolicy: policy,
+      requestApproval: async () => {
+        if (!first) return { allow: false };
+        first = false;
+        return new Promise(resolve => { answer = resolve; });
+      },
+    });
+    const events: BackendEvent[] = [];
+    backend.onEvent(event => events.push(event));
+    const identity = { threadId: 'thread-123', turnId: 'turn-1' };
+    const request = { sessionId: 'dev', requestId: 'request', taskId: 'task', attemptId: 'attempt', mode: 'act' as const, available: () => available };
+    const command = process.platform === 'win32' ? 'cmd.exe /d /c echo native' : '/bin/sh -c "echo native"';
+    const ask = (id: string, override = {}) => fake.request('item/commandExecution/requestApproval', {
+      ...identity, command, cwd: root, itemId: id, availableDecisions: ['accept', 'decline'], ...override,
+    }, id);
+    const end = () => {
+      fake.notify('item/agentMessage/delta', { ...identity, delta: 'End the fixture turn.' });
+      fake.notify('turn/completed', { threadId: identity.threadId, turn: { id: identity.turnId, status: 'completed' } });
+    };
+    try {
+      await startTurn(backend, { nativeCommandRequest: request });
+      ask('original');
+      await vi.waitFor(() => expect(approvals[0]?.reissue).toBeDefined(), SETTLED);
+      const claim = approvals[0].reissue!;
+      expect(claim.queue()).toBe(false);
+      end();
+      await vi.waitFor(() => expect(events.filter(event => event.kind === 'turn_complete')).toHaveLength(1), SETTLED);
+      claim.answerOnce();
+      expect(claim.queue()).toBe(true);
+      expect(claim.queue()).toBe(false);
+      answer({ allow: false });
+      expect((await responseTo(fake, 'original'))?.result).toEqual({ decision: 'decline' });
+      await startTurn(backend, { nativeCommandRequest: request, nativeCommandReissue: claim });
+      const other = path.join(root, 'other');
+      fs.mkdirSync(other);
+      expect((await responseTo(fake, ask('different', { command: 'echo different' })))?.result).toEqual({ decision: 'decline' });
+      expect(approvals).toHaveLength(2);
+      if (scenario === 'policy changed') policy.reload('ask', []);
+      if (scenario === 'limit reached') available = false;
+      const gotResult = scenario === 'result' || scenario === 'concurrent matching requests';
+      const accepted = gotResult || scenario === 'lost result';
+      if (scenario === 'concurrent matching requests') {
+        const prepared = Promise.withResolvers<boolean>();
+        const release = Promise.withResolvers<void>();
+        const prepare = claim.prepare.bind(claim);
+        vi.spyOn(claim, 'prepare').mockImplementationOnce(async invocation => {
+          const commit = await prepare(invocation);
+          prepared.resolve(commit !== undefined);
+          await release.promise;
+          return commit;
+        });
+        ask('duplicate');
+        try {
+          expect(await prepared.promise).toBe(true);
+          expect((await responseTo(fake, ask('fresh')))?.result).toEqual({ decision: 'accept' });
+        } finally {
+          release.resolve();
+        }
+        expect((await responseTo(fake, 'duplicate'))?.result).toEqual({ decision: 'decline' });
+      } else {
+        expect((await responseTo(fake, ask('fresh', scenario === 'cwd changed' ? { cwd: other } : {})))?.result)
+          .toEqual({ decision: accepted ? 'accept' : 'decline' });
+        expect((await responseTo(fake, ask('duplicate')))?.result)
+          .toEqual({ decision: scenario === 'cwd changed' ? 'accept' : 'decline' });
+      }
+      expect(approvals.slice(2).map(card => card.command)).toEqual(
+        accepted || scenario === 'cwd changed' ? [command] : [command, command]);
+      if (gotResult) fake.notify('item/completed', { ...identity,
+        item: { type: 'commandExecution', id: 'fresh', command, status: 'completed', exitCode: 0, aggregatedOutput: 'native fixture output' } });
+      end();
+      await vi.waitFor(() => expect(events.filter(event => event.kind === 'turn_complete')).toHaveLength(2), SETTLED);
+      expect(events.some(event => event.kind === 'tool_result' && event.detail === 'native fixture output')).toBe(gotResult);
+      expect(events.some(event => event.kind === 'runtime_notice' && /command may have run/.test(event.text)))
+        .toBe(scenario === 'lost result' || scenario === 'cwd changed');
+    } finally {
+      await backend.stop();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });

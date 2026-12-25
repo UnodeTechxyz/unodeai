@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
-import { existsSync } from 'node:fs';
-import { basename, join, relative, sep } from 'node:path';
+import { execFileSync } from 'node:child_process';
+import { cpSync, existsSync, mkdirSync, readdirSync, realpathSync } from 'node:fs';
+import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path';
 
 export function shouldRetryMutation({ verdict, registryError, proofVerdict }) {
   return verdict === 'invalid' && !registryError && proofVerdict !== 'survived';
@@ -101,12 +102,20 @@ export function replaceExactlyOnce(text, mutation) {
   if (first < 0) {
     return {
       kind: 'invalid',
+      matchCount: 0,
       reason: `anchor matches zero times in ${mutation.file ?? 'source'}`,
     };
   }
-  if (first !== text.lastIndexOf(from)) {
+  let matchCount = 1;
+  for (let match = first; match < text.length;) {
+    match = text.indexOf(from, match + 1);
+    if (match < 0) break;
+    matchCount += 1;
+  }
+  if (matchCount > 1) {
     return {
       kind: 'invalid',
+      matchCount,
       reason: `anchor matches more than once in ${mutation.file ?? 'source'}`,
     };
   }
@@ -215,16 +224,62 @@ export function compiledWorkersWarning(root) {
     : 'warning: out/ has no compiled workers; a proof that starts a Codex App Server cannot run in the sandboxes. Run npm run compile first.';
 }
 
-export function createMutationCopyFilter(root) {
+function gateName(name) {
+  return /^\.v\d+-(?:(?:claude-|codex-)?gates|codex)$/i.test(name);
+}
+
+function trackedGateEntries(root) {
+  if (!existsSync(join(root, '.git'))) return undefined;
+  try {
+    const files = execFileSync('git', ['ls-files', '-z'], { cwd: root, encoding: 'utf8' });
+    return [...new Set(files.split('\0').map(file => file.split('/')[0]).filter(gateName))];
+  } catch {
+    return undefined;
+  }
+}
+
+function outsideTree(rel) {
+  return rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel);
+}
+
+export function createMutationCopyFilter(root, destination) {
+  const trackedGates = trackedGateEntries(root);
+  const destinationRelative = destination && relative(root, destination);
   return (source) => {
     const rel = relative(root, source);
     if (!rel) return true;
-    if (rel === '..' || rel.startsWith(`..${sep}`)) return false;
-    const parts = rel.split(/[\\/]/);
+    if (outsideTree(rel) || (destinationRelative && relative(destinationRelative, rel) === '')) return false;
+    const parts = rel.split(sep);
     if (parts.some((part, index) => TREE_EXCLUDES.has(part.toLowerCase()) && !(index === 0 && ROOT_KEPT.has(part.toLowerCase())))) {
       return false;
     }
     if (isScratchRoot(parts[0])) return false;
+    if (gateName(parts[0]) && !trackedGates?.some((entry) => relative(entry, parts[0]) === '')) return false;
     return !basename(source).toLowerCase().endsWith('.vsix');
   };
+}
+
+// Node rejects cpSync(root, destination) itself when destination is below root, even with a pruning filter.
+export function copyMutationTree(root, destination) {
+  const source = realpathSync.native(root);
+  const target = join(realpathSync.native(dirname(destination)), basename(destination));
+  const rel = relative(source, target);
+  if (!rel) throw new Error('The mutation sandbox must differ from the source tree.');
+
+  const filter = createMutationCopyFilter(source, target);
+  const options = { recursive: true, filter };
+  if (outsideTree(rel)) {
+    cpSync(source, target, options);
+    return;
+  }
+
+  const targetEntry = join(source, rel.split(sep)[0]);
+  if (filter(targetEntry)) {
+    throw new Error('Put the mutation sandbox inside an excluded root gate directory or outside the checkout.');
+  }
+  mkdirSync(target, { recursive: true });
+  for (const name of readdirSync(source)) {
+    const entry = join(source, name);
+    if (filter(entry)) cpSync(entry, join(target, name), options);
+  }
 }

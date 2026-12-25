@@ -7,6 +7,7 @@
  *  figure, a stale account estimate and anything reconstructed stay display-only.
  *--------------------------------------------------------------------------------------------*/
 
+import { SUBSCRIPTION_REFERENCE_COST_LABEL } from './CostLabels';
 import { ROAM_DISPLAY_NAME } from '../../routes/connectionNames';
 import { billedUsdToNano, costNano, NanoRates, nanoToString, scaleNano, TokenCounts } from './Money';
 import {
@@ -243,7 +244,7 @@ export function costBasisLabel(basis: CostBasis, connectionName?: string): strin
     case 'gateway-published': return 'gateway published estimate';
     case 'unode-reference': return 'Unode reference estimate';
     case 'roam-reference': return `${ROAM_DISPLAY_NAME} reference estimate`;
-    case 'api-equivalent': return 'API-equivalent (subscription)';
+    case 'api-equivalent': return SUBSCRIPTION_REFERENCE_COST_LABEL;
     case 'unavailable': return 'price unavailable';
   }
 }

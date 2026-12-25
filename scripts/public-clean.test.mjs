@@ -128,6 +128,7 @@ describe('public source boundary', () => {
     const inputs = [
       'docs/mcp-example.cjs',
       'scripts/build-voice-native.mjs',
+      'scripts/check-mutation-anchors.mjs',
       'scripts/container-audio-worker-bundle.mjs',
       'scripts/doc-reader-tests.mjs',
       'scripts/doc-reader-tests.test.mjs',

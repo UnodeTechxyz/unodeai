@@ -12,6 +12,7 @@
 //   node scripts/check-flow-immediate-reads.mjs [--self-test]
 import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { checkMutationAnchors } from './check-mutation-anchors.mjs';
 
 const READERS = [/screen\.strip\(\)/, /reloadedStrip\(\)/];
 const IS_WAIT = /\bawait\s+(?:untilCurrent|waitFor|pumpWhile)\s*\(|\b(?:for|while)\s*\(.*\)\s*await\s+screen\.pump\(\)/;
@@ -107,4 +108,6 @@ if (!process.argv.includes('--self-test')) {
     process.exit(1);
   }
   console.log(`check:flow-immediate-reads passed (${files.length} activation flow files).`);
+  // Pretest checks the definitions that the activation and mutation suites run.
+  checkMutationAnchors(process.cwd());
 }

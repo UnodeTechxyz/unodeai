@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { renderReferenceSavings, renderSpendSection } from '../spendDashboard';
+import { renderReferenceSavings, renderSpendSection, SPEND_DASHBOARD_STYLES } from '../spendDashboard';
 import type { SpendViewModel } from '../../host/SpendCoordinator';
 
 describe('Dashboard savings (v0.9.89)', () => {
@@ -18,6 +18,16 @@ describe('Dashboard savings (v0.9.89)', () => {
 });
 
 describe('Dashboard Spend section', () => {
+  it('keeps token counts on one line without a horizontal scroller', () => {
+    expect(SPEND_DASHBOARD_STYLES).toContain('grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr));');
+    expect(SPEND_DASHBOARD_STYLES).toContain('.spend-counter { min-width: 0;');
+    expect(SPEND_DASHBOARD_STYLES).toContain('.spend-usage-row { display: flex; flex-wrap: wrap;');
+    expect(SPEND_DASHBOARD_STYLES).toContain('.spend-usage-row > * { min-width: 0; max-width: 100%; }');
+    const tokenRule = SPEND_DASHBOARD_STYLES.match(/\.spend-usage-row \.spend-token \{([^}]+)\}/)?.[1];
+    expect(tokenRule).toContain('white-space: nowrap;');
+    expect(tokenRule, 'the token cell has no horizontal scroller').not.toMatch(/\boverflow(?:-x)?\s*:/);
+  });
+
   const view: SpendViewModel = {
     folderless: false, trackedSince: '2026-09-27', controlState: 'ok', remindersPaused: false, diagnostics: [],
     referenceMode: 'unselected', catalogs: [{ provider: 'unode', catalogId: 'u', capturedAt: '2026-09-27T21:13:20.000Z', stale: false, models: 94 }],

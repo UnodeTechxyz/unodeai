@@ -44,6 +44,28 @@ export async function protectedFoldersIntact(root: string): Promise<boolean> {
   return await exists(path.join(root, '.git', 'HEAD')) && await exists(path.join(root, '.unode', 'marker.json'));
 }
 
+/** Synthetic trees for the ordinary-delete proof. No test executes a delete command against them. */
+export async function ordinaryDeleteFixture() {
+  const root = await fs.realpath(await temporaryFolder('unode-ordinary-delete-'));
+  const writeRoot = path.join(root, 'writable');
+  const cwd = path.join(writeRoot, 'current');
+  const clean = path.join(cwd, 'generated');
+  const linked = path.join(cwd, 'linked');
+  const hardLinked = path.join(cwd, 'hard-linked');
+  const protectedTree = path.join(cwd, 'protected');
+  const secretTree = path.join(cwd, 'secret-entry');
+  const outside = path.join(root, 'other');
+  await Promise.all([clean, linked, hardLinked, protectedTree, secretTree, outside].map(folder =>
+    fs.mkdir(folder, { recursive: true })));
+  const marker = path.join(root, 'marker.txt');
+  await fs.writeFile(marker, 'synthetic');
+  await fs.symlink(outside, path.join(linked, 'redirect'), process.platform === 'win32' ? 'junction' : 'dir');
+  await fs.link(marker, path.join(hardLinked, 'copy.txt'));
+  await fs.mkdir(path.join(protectedTree, '.git'));
+  await fs.writeFile(path.join(secretTree, '.env.test'), 'synthetic');
+  return { root, writeRoot, cwd, clean, linked, hardLinked, protectedTree, secretTree, outside };
+}
+
 /**
  * The 8.3 short name the volume gave the folder `longName` inside `dir`, or undefined when it has none. Whether a
  * volume makes short names is its own setting, so a test discovers the name and never assumes `GIT~1`.

@@ -21,9 +21,10 @@ import { READ_TASK_DOCUMENT, READ_TASK_DOCUMENT_SPEC, TASK_DOCUMENT_CHANGED, TAS
 import { HOST_WORKSPACE_TOOL_NAMES } from './HostToolNames';
 import { FileTargetBusyError } from '../history/FileWriterLeases';
 import {
-  CODE_NAVIGATION_TOOL_SPECS, CodeNavigationService, codeNavigationHost, formatNavigationResult, isCodeNavigationTool,
+  FILE_OUTLINE_TOOL, CodeNavigationService, codeNavigationHost, codeNavigationToolSpecsForHost, formatNavigationResult, isPositionalNavigationTool,
   type CodeNavigationHost, type CodeNavigationTool, type NavigationInput, type NavigationResult, type NavigationScope, type NavigationTargetDecision,
 } from '../navigation/CodeNavigation';
+import { emptyFileOutline, NO_OUTLINE_MESSAGE } from '../navigation/FileOutline';
 import { decodeUtf8Strict, describeSniffRefusal, sniffContent } from '../contentSniff';
 import type { McpToolImage } from '../mcp/MCPHub';
 import { mcpImagesForModel } from '../mcp/mcpImages';
@@ -1969,8 +1970,7 @@ export class WorkspaceTools {
           tag: { type: 'string', description: 'Exact Git tag to resolve, such as v0.9.8.' },
         }, ['repository_path', 'tag']),
         // v0.9.110 (N1): the shared declaration, offered only where an editor language service is registered.
-        ...(this.currentCodeNavigationHost() ? CODE_NAVIGATION_TOOL_SPECS.map((spec) => ({ type: 'function' as const,
-          function: { name: spec.function.name, description: spec.function.description, parameters: spec.function.parameters } })) : []),
+        ...codeNavigationToolSpecsForHost(this.currentCodeNavigationHost()),
       );
     }
     if (this.allowed.has('write')) {
@@ -2373,6 +2373,7 @@ export class WorkspaceTools {
         case 'inspect_git_tag': return await this.inspectGitTag(args.repository_path, args.tag);
         case 'go_to_definition':
         case 'find_references': return await this.navigateCode(name, args, signal);
+        case FILE_OUTLINE_TOOL: return await this.outlineFile(args, signal);
         // v0.9.97: each write gets the signal of its own call. A field shared by the instance was read after the
         // call's first wait, by when a concurrent call could have replaced it.
         // v0.9.111: content or content_ref. A caller that sends null for the field it leaves out has left it out.
@@ -2587,7 +2588,7 @@ export class WorkspaceTools {
       return result.status === 'ok' || result.status === 'not-available' ? succeeded(output)
         : result.status === 'cancelled' ? failed(output, { failureKind: 'cancelled' }) : failed(output);
     };
-    const host = isCodeNavigationTool(tool) ? this.currentCodeNavigationHost() : undefined;
+    const host = isPositionalNavigationTool(tool) ? this.currentCodeNavigationHost() : undefined;
     if (!this.allowed.has('read')) {
       return refused(formatNavigationResult({ status: 'refused', locations: [], returned: 0, withheld: 0, unsupported: 0,
         complete: false, reason: 'read-not-permitted', message: 'Error: read not permitted.' }), 'capability');
@@ -2597,6 +2598,20 @@ export class WorkspaceTools {
         reason: 'no-language-service', message: 'This editor surface has no language service to ask.' });
     }
     return finish(await this.navigationService(host).run(tool, args, signal));
+  }
+
+  private async outlineFile(args: Record<string, unknown>, signal?: AbortSignal): Promise<HostToolOutcome> {
+    if (!this.allowed.has('read')) return refused(JSON.stringify(emptyFileOutline('refused', {
+      reason: 'read-not-permitted', message: 'Error: read not permitted.',
+    })), 'capability');
+    const host = this.currentCodeNavigationHost();
+    const result = host?.outline ? await this.navigationService(host).runOutline(args, signal)
+      : emptyFileOutline('not-available', { reason: 'no-language-service', message: NO_OUTLINE_MESSAGE });
+    const output = JSON.stringify(result);
+    this.lastResult = { name: FILE_OUTLINE_TOOL, kind: 'unknown', output };
+    if (result.status === 'ok' || result.status === 'not-available') return succeeded(output);
+    if (result.status === 'cancelled') return failed(output, { failureKind: 'cancelled' });
+    return failed(output);
   }
 
   private selectWorkflowBranch(labelValue: unknown): HostToolOutcome {
@@ -8090,6 +8105,7 @@ export class WorkspaceTools {
       roots: [...this.storedWriteRoots, ...(this.fullAccessCommandCwd() ? this.liveScopeCeiling?.writeRoots ?? [] : []),
         // Under a scope with no writable folder, the folder the command runs in is the one it may name freely.
         ...(this.storedWriteRoots.length === 0 && this.commandDirectory !== undefined ? [this.commandDirectory] : [])],
+      ordinaryDeleteScope: { workspaceRoots: [this.configuredPathBase], writeRoots: this.storedWriteRoots },
       cwd: spawnCwd(this.commandCwd),
       source: 'model',
       shell,
@@ -9567,6 +9583,7 @@ const REQUIRED_PARAMS: Record<string, string[]> = {
   inspect_git_tag: ['repository_path', 'tag'],
   go_to_definition: ['path', 'line'],
   find_references: ['path', 'line'],
+  file_outline: ['path'],
   apply_edit: ['path', 'old_string'],
   apply_patch: ['patch'],
   // v0.9.111: content or content_ref; the dispatch refuses a call with neither, so no empty file is written.

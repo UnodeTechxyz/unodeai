@@ -14,6 +14,7 @@
  *  The projection is a pure function of the record and of the spend units it names. A coordinated job that has
  *  closed is shown by its Job outcome; this module never stands in for it.
  *--------------------------------------------------------------------------------------------*/
+import { SUBSCRIPTION_REFERENCE_COST_LABEL, isSubscriptionDisplayClass } from '../models/spend/CostLabels';
 import type { TurnTiming } from '../session/TurnTiming';
 import { parseDocumentReceipt, DOCUMENT_LAYOUT_WARNING_TEXT, type DocumentReceiptV1 } from '../content/document/DocumentWrite';
 import { parseTurnInterruption, type TurnInterruptionV1 } from '../backend/TurnInterruption';
@@ -1349,7 +1350,9 @@ function projectUsage(observed: RequestCloseoutRecordV1, lookup: JobUsageLookup)
   }
   if (byBasis.size === 0 && settled === 0) return empty;
   const rows = [...byBasis.entries()].map(([displayClass, basis]) => ({
-    label: USAGE_BASIS_LABEL[displayClass as keyof typeof USAGE_BASIS_LABEL] ?? displayClass,
+    label: isSubscriptionDisplayClass(displayClass)
+      ? (basis.nano !== undefined && !basis.unpriced ? SUBSCRIPTION_REFERENCE_COST_LABEL : USAGE_BASIS_LABEL['subscription-unpriced'])
+      : (USAGE_BASIS_LABEL[displayClass as keyof typeof USAGE_BASIS_LABEL] ?? displayClass),
     tokens: basis.tokens,
     // A basis with an unpriced part has no amount: part of a sum would read as the whole.
     ...(basis.nano !== undefined && !basis.unpriced ? { amount: formatUsd(basis.nano) } : {}),
@@ -1367,7 +1370,7 @@ function projectUsage(observed: RequestCloseoutRecordV1, lookup: JobUsageLookup)
 
 function singleUsageHeadline(basis: string | undefined, amount: string): string {
   if (basis === 'billed') return amount;
-  if (basis === 'api-equivalent' || basis === 'subscription-unpriced') return `~${amount} at API rates (subscription)`;
+  if (isSubscriptionDisplayClass(basis)) return `~${amount} ${SUBSCRIPTION_REFERENCE_COST_LABEL}`;
   if (basis === 'reported-partial') return `~${amount} estimated (partial usage)`;
   return `~${amount} estimated`;
 }

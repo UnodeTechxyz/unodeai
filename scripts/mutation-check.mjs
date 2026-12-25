@@ -22,15 +22,15 @@
  *  pipe's exit (tail's 0) and silently turns a real mutation failure green.
  *--------------------------------------------------------------------------------------------*/
 
-import { cpSync, readFileSync, writeFileSync, rmSync, rmdirSync, symlinkSync, existsSync } from 'node:fs';
-import { execSync } from 'node:child_process';
+import { readFileSync, writeFileSync, rmSync, rmdirSync, symlinkSync, existsSync } from 'node:fs';
+import { execFileSync, execSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join, resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { readMutationSupplement } from './mutation-focused-runtime.mjs';
 import { assertReleaseRunnerIntegrity } from './release-runner-integrity.mjs';
 import {
-  createMutationCopyFilter,
+  copyMutationTree,
   mutationCases,
   parseMutationSelection,
   replaceExactlyOnce,
@@ -70,6 +70,13 @@ const CONTENT_RECEIPT_READ = 'src/backend/contentReceiptRead.ts';
 const TEAM_VIEW = 'src/views/TeamViewProvider.ts';
 export const REFUSAL_DETAIL_GATE = 'scripts/check-refusal-detail-literals.mjs';
 export const SUITES = [
+  'src/observability/__tests__/JobOutcome.test.ts',
+  'src/views/__tests__/spendDashboard.test.ts',
+  'src/backend/__tests__/processTreeHostTool.test.ts',
+  'src/views/__tests__/DashboardProvider.test.ts',
+  'src/views/__tests__/ChatViewProvider.replySuggestion.test.ts',
+  'src/views/__tests__/ChatViewProvider.approvalDraft.test.ts',
+  'src/backend/__tests__/CommandApprovalPrompter.test.ts',
   'src/mcp/__tests__/DeveloperGuide.test.ts',
   'src/host/__tests__/mergeEnvironment.test.ts',
   'src/backend/__tests__/OpenAICompatBackend.test.ts',
@@ -100,6 +107,122 @@ export const SUITES = [
 
 /** Each mutant is a real bug this codebase actually shipped, or nearly shipped, during v0.9.29. */
 export const MUTATIONS = [
+  {
+    "id": "main-v107-codex-keep-live-session-temp",
+    "name": "Clean Codex session temp before its process tree is known stopped",
+    "file": "src/backend/CodexSessionTemp.ts",
+    "from": "if (retired && holders === 0 && stillOwned()) {",
+    "to": "if (retired && stillOwned()) {",
+    "testFile": "src/backend/__tests__/CodexBackend.test.ts",
+    "testName": "Codex session temporary folders keeps the session temp folder until the process tree is confirmed stopped",
+    "proof": {
+      "kind": "vitest"
+    }
+  },
+  {
+    "id": "main-v107-subscription-cost-label",
+    "name": "Replace the common subscription reference cost label",
+    "file": "src/models/spend/CostLabels.ts",
+    "from": "export const SUBSCRIPTION_REFERENCE_COST_LABEL = 'Subscription (at API rates)';",
+    "to": "export const SUBSCRIPTION_REFERENCE_COST_LABEL = 'API-equivalent (subscription)';",
+    "testFile": "src/observability/__tests__/JobOutcome.test.ts",
+    "testName": "projectJobOutcome shares the subscription estimate label across the job headline, usage row and Markdown copy",
+    "proof": {
+      "kind": "vitest"
+    }
+  },
+  {
+    "id": "main-v107-spend-token-scroller",
+    "name": "Add a horizontal scroller to the Spend token cell",
+    "file": "src/views/spendDashboard.ts",
+    "from": ".spend-usage-row .spend-token { white-space: nowrap; }",
+    "to": ".spend-usage-row .spend-token { white-space: nowrap; overflow-x: auto; }",
+    "testFile": "src/views/__tests__/spendDashboard.test.ts",
+    "testName": "Dashboard Spend section keeps token counts on one line without a horizontal scroller",
+    "proof": {
+      "kind": "vitest"
+    }
+  },
+  {
+    "id": "main-v107-stop-malformed-systemroot",
+    "name": "Accept any rooted SystemRoot for the process list executable",
+    "file": "src/host/windowsPowerShellPath.ts",
+    "from": "SYSTEM_ROOT_PATTERN.test(systemRoot)",
+    "to": "path.win32.isAbsolute(systemRoot)",
+    "testName": "uses only the checked PATH lookup for a rooted malformed SystemRoot",
+    "testFile": "src/backend/__tests__/processTreeHostTool.test.ts",
+    "proof": {
+      "kind": "vitest"
+    }
+  },
+  {
+    "id": "main-v107-stop-ignore-workspace",
+    "name": "Resolve the standalone stop executable without the workspace roots",
+    "file": "src/backend/WorkspaceTools.ts",
+    "from": "workspaceRoots: [this.configuredPathBase, this.pathBase],",
+    "to": "workspaceRoots: [],",
+    "testName": "standalone kill_command refuses workspace-owned stop executables and their physical aliases",
+    "testFile": "src/backend/__tests__/processTreeHostTool.test.ts",
+    "proof": {
+      "kind": "vitest"
+    }
+  },
+  {
+    "id": "main-v107-dashboard-task-width",
+    "name": "Restore the fixed minimum width on Dashboard task cards",
+    "file": "src/views/DashboardProvider.ts",
+    "from": "grid-template-columns: repeat(auto-fill, minmax(min(100%, 320px), 1fr));",
+    "to": "grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));",
+    "testFile": "src/views/__tests__/DashboardProvider.test.ts",
+    "testName": "Dashboard agent lanes lets Dashboard task cards shrink to the available width",
+    "proof": {
+      "kind": "vitest"
+    }
+  },
+  {
+    "id": "main-v107-suggestion-placeholder",
+    "name": "Leave the normal placeholder in place when a reply suggestion arrives",
+    "file": "src/views/ChatViewProvider.ts",
+    "from": "input.placeholder = text || input.getAttribute('aria-label') || 'Message the selected agent';",
+    "to": "input.placeholder = input.getAttribute('aria-label') || 'Message the selected agent';",
+    "testFile": "src/views/__tests__/ChatViewProvider.replySuggestion.test.ts",
+    "testName": "reply suggestion: host offer to composer and back asks the port once for the shown answer, shows the suggestion, and Tab fills the draft without sending",
+    "proof": {
+      "kind": "vitest"
+    }
+  },
+  {
+    "id": "main-v107-approval-refresh-remounts",
+    "name": "Replace a pending approval action whenever chat state refreshes",
+    "file": "src/views/ChatViewProvider.ts",
+    "from": "if (approvalScope !== scope) {",
+    "to": "if (true) {",
+    "testFile": "src/views/__tests__/ChatViewProvider.approvalDraft.test.ts",
+    "testName": "a mounted approval action keeps the sidebar action mounted between press and decision",
+    "proof": {
+      "kind": "vitest"
+    }
+  },
+  {
+    "id": "main-v107-destructive-requester",
+    "name": "Omit the requesting teammate from the destructive command prompt",
+    "file": "src/backend/CommandApprovalPrompter.ts",
+    "from": "${agentName} wants to run a potentially destructive command",
+    "to": "Run this potentially destructive command",
+    "testFile": "src/backend/__tests__/CommandApprovalPrompter.test.ts",
+    "testName": "single-use destructive command confirmation names the requesting teammate on each destructive command confirmation",
+    "proof": {
+      "kind": "vitest"
+    }
+  },
+  {
+    "id": "main-v107-copy-prunes-untracked-gates",
+    "name": "Copy untracked root gate directories into mutation sandboxes",
+    "file": "scripts/mutation-runtime.mjs",
+    "from": "    if (gateName(parts[0]) && !trackedGates?.some((entry) => relative(entry, parts[0]) === '')) return false;",
+    "to": "    // Treat gate directories as ordinary inputs.",
+    "testFile": "scripts/mutation-runtime.selftest.mjs"
+  },
 {
   "id": "main-mutation-retry-ineligible",
   "name": "Retry a proof that is ineligible",
@@ -548,8 +671,8 @@ export const MUTATIONS = [
   "id": "main-v09100-s2c-task-write-ceiling",
   "name": "a delegated task sends the whole workspace as a native writable root",
   "file": "src/backend/CodexBackend.ts",
-  "from": "writableRoots: uniquePaths([...access.writeRoots, ...(this.pythonCacheRoot() ? [this.pythonCacheRoot()!] : [])]),",
-  "to": "writableRoots: uniquePaths([this.workspaceRoot, ...(this.pythonCacheRoot() ? [this.pythonCacheRoot()!] : [])]),",
+  "from": "writableRoots: uniquePaths([...access.writeRoots, ...[this.pythonCacheRoot(), this.sessionTempRoot()].filter(root => root !== undefined)]),",
+  "to": "writableRoots: uniquePaths([this.workspaceRoot, ...[this.pythonCacheRoot(), this.sessionTempRoot()].filter(root => root !== undefined)]),",
   "testFile": "src/backend/__tests__/CodexBackend.test.ts",
   "testName": "CodexBackend coordinator read_file non-Full Workspace and Review delegated tasks send only their writable task folders to the native sandbox",
   "proof": {
@@ -5663,8 +5786,8 @@ export const MUTATIONS = [
     id: "main-v0990-claude-threshold-not-installed",
     name: "the agent's threshold never reaches Claude's environment",
     file: "src/backend/ClaudeHeadlessBackend.ts",
-    from: "const launchEnvironment = mergeEnvironment(process.platform, env, compactionEnvironment.env);",
-    to: "const launchEnvironment = mergeEnvironment(process.platform, env);",
+    from: "mergeEnvironment(process.platform, env, compactionEnvironment.env, {",
+    to: "mergeEnvironment(process.platform, env, {",
     testFile: "src/backend/__tests__/ClaudeNativeCompaction.backend.test.ts",
     testName: "Claude native compaction (v0.9.90 Slice 5) installs the agent's threshold in the child's environment only",
     proof: { kind: 'vitest' },
@@ -14381,8 +14504,8 @@ export const MUTATIONS = [
     "id": "main-v09115-s3-shell-current-Off",
     "name": "persistent Off at the final effect boundary is not rechecked",
     "file": "src/backend/ShellCommandGate.ts",
-    "from": "  if (opts.commandPolicy?.revocationRevision !== revocation) return { ok: false, reason: 'policy-changed',\n    message: 'Command not run: command execution was revoked while this action was waiting. A later enable cannot reuse this approval.' };\n  const current = opts.commandPolicy?.check(opts.command, { shell: opts.shell }) ?? noPolicyVerdict(opts.command, opts.shell);\n  if (current.organizationDenied || current.disabled || !current.allowed && !current.ask && !dangerous) return",
-    "to": "  const current = opts.commandPolicy?.check(opts.command, { shell: opts.shell }) ?? noPolicyVerdict(opts.command, opts.shell);\n  const ignoreCurrentOff = requireReview && current.disabled;\n  if (!ignoreCurrentOff && opts.commandPolicy?.revocationRevision !== revocation) return { ok: false, reason: 'policy-changed',\n    message: 'Command not run: command execution was revoked while this action was waiting. A later enable cannot reuse this approval.' };\n  if (current.organizationDenied || !ignoreCurrentOff && (current.disabled || !current.allowed && !current.ask && !dangerous)) return",
+    "from": "  if (opts.commandPolicy?.revocationRevision !== revocation) return { ok: false, reason: 'policy-changed',\n    message: 'Command not run: command execution was revoked while this action was waiting. A later enable cannot reuse this approval.' };\n  const current = opts.commandPolicy?.check(opts.command, { shell: opts.shell, ordinaryDelete }) ?? noPolicyVerdict(opts.command, opts.shell);\n  if (current.organizationDenied || current.disabled || !current.allowed && !current.ask && !dangerous) return",
+    "to": "  const current = opts.commandPolicy?.check(opts.command, { shell: opts.shell, ordinaryDelete }) ?? noPolicyVerdict(opts.command, opts.shell);\n  const ignoreCurrentOff = requireReview && current.disabled;\n  if (!ignoreCurrentOff && opts.commandPolicy?.revocationRevision !== revocation) return { ok: false, reason: 'policy-changed',\n    message: 'Command not run: command execution was revoked while this action was waiting. A later enable cannot reuse this approval.' };\n  if (current.organizationDenied || !ignoreCurrentOff && (current.disabled || !current.allowed && !current.ask && !dangerous)) return",
     "testFile": "src/backend/__tests__/ShellCommandGate.outward.test.ts",
     "testName": "the shared shell gate binds outward decisions to exact effects rechecks current Off and new Review choices at the final command effect boundary",
     "proof": {
@@ -22049,8 +22172,8 @@ export const MUTATIONS = [
     "id": "main-v09102-r4a-boundary-not-told",
     "name": "a grant change does not reach the running turn boundary notice",
     "file": "src/extension.ts",
-    "from": "      changed: () => { accessTable.grantRows.changed(); noticeCodexGrantBoundaries(); recheckNativeRenderAuthorities(); SecurityPanel.refreshIfOpen(); },\n",
-    "to": "      changed: () => { accessTable.grantRows.changed(); recheckNativeRenderAuthorities(); SecurityPanel.refreshIfOpen(); },\n",
+    "from": "        accessTable.grantRows.changed(); noticeCodexGrantBoundaries(); recheckNativeRenderAuthorities(); SecurityPanel.refreshIfOpen();\n",
+    "to": "        accessTable.grantRows.changed(); recheckNativeRenderAuthorities(); SecurityPanel.refreshIfOpen();\n",
     "testFile": "src/host/__tests__/CodexLiveGrants.test.ts",
     "testName": "revoking a folder a running Codex turn started with says so once (v0.9.102 R4a, T102-12a) tells the running turn's chat once, keeps the turn going, and the next turn starts without the folder",
     "proof": {
@@ -23159,8 +23282,8 @@ export const MUTATIONS = [
     "id": "main-v09102-esc-policy-accepts",
     "name": "an allowed policy result never accepts an escape by itself",
     "file": "src/backend/CodexBackend.ts",
-    "from": "      const verdict = policy.check(command, { shell });\n      if (!verdict.allowed) {",
-    "to": "      const verdict = policy.check(command, { shell });\n      if (verdict.allowed) return commandDecision(true, legacy);\n      if (!verdict.allowed) {",
+    "from": "      let verdict = policy.check(command, { shell });",
+    "to": "      let verdict = policy.check(command, { shell });\n      if (verdict.allowed) return commandDecision(true, legacy);",
     "testFile": "src/backend/__tests__/CodexBackend.test.ts",
     "testName": "Codex sandbox crossings: sandbox first, then the person (v0.9.102) an embedding policy that allows a command still sends its escape through the redirect and the card",
     "proof": {
@@ -23519,8 +23642,8 @@ export const MUTATIONS = [
     "id": "main-v09102-security-refresh-dropped",
     "name": "a grant change does not redraw the open Security page",
     "file": "src/extension.ts",
-    "from": "      changed: () => { accessTable.grantRows.changed(); noticeCodexGrantBoundaries(); recheckNativeRenderAuthorities(); SecurityPanel.refreshIfOpen(); },\n",
-    "to": "      changed: () => { accessTable.grantRows.changed(); noticeCodexGrantBoundaries(); recheckNativeRenderAuthorities(); },\n",
+    "from": "        accessTable.grantRows.changed(); noticeCodexGrantBoundaries(); recheckNativeRenderAuthorities(); SecurityPanel.refreshIfOpen();\n",
+    "to": "        accessTable.grantRows.changed(); noticeCodexGrantBoundaries(); recheckNativeRenderAuthorities();\n",
     "testFile": "src/host/__tests__/CodexLiveGrants.test.ts",
     "testName": "an open Security page follows a grant change (v0.9.102, the Owner, field 2026-11-12) the extension's grant-row change hook redraws an open Security page once per change",
     "proof": {
@@ -30590,7 +30713,7 @@ export const MUTATIONS = [
     "id": "main-v106-cli-restrict-unreadable-required-config",
     "name": "Offer restricted startup when Codex still needs to read the project file",
     "file": "src/security/RepositoryCliConfig.ts",
-    "from": "if (result.requiredForCodex) {",
+    "from": "if (result.requiredForCodex && !result.restrictedAncestorConfig) {",
     "to": "if (false) {",
     "testFile": "src/__tests__/ActivatedCodex.flows.test.ts",
     "testName": "Codex App Server startup through activate() names a required project config directory and refuses before launching Codex",
@@ -30681,6 +30804,18 @@ export const MUTATIONS = [
     "proof": {
       "kind": "vitest"
     }
+  },
+  {
+    "id": "main-v106-cli-walk-required-config-directory",
+    "name": "Walk a directory where Codex expects its required configuration file",
+    "file": "src/security/RepositoryCliConfig.ts",
+    "from": "else addConfigFile(absolute, configStat, true);",
+    "to": "else if (configStat.isDirectory()) walkConfigDirectory(absolute, entryNames(absolute), undefined);\n          else addConfigFile(absolute, configStat, true);",
+    "testFile": "src/security/__tests__/RepositoryCliConfig.test.ts",
+    "testName": "repository CLI configuration boundary reports a directory at a codex file location .codex/config.toml",
+    "proof": {
+      "kind": "vitest"
+    }
   }
 ];
 
@@ -30731,16 +30866,14 @@ assertReleaseRunnerIntegrity({
 });
 console.log(`${SELECTION.complete ? 'COMPLETE' : 'PARTIAL'} mutation run: ${SELECTION.label}; ${SELECTION.cases.length}/${ALL_MUTATIONS.length} cases`);
 console.log(`sandbox: ${SANDBOX}`);
-cpSync(ROOT, SANDBOX, { recursive: true, filter: createMutationCopyFilter(ROOT) });
+copyMutationTree(ROOT, SANDBOX);
 // The suites need dependencies; a junction shares the real node_modules without copying half a gigabyte.
 // Removing the sandbox unlinks the junction, never its target.
 symlinkSync(resolveNodeModules(ROOT), join(SANDBOX, 'node_modules'), 'junction');
 
 const inSandbox = (f) => join(SANDBOX, f);
 const read = (f) => readFileSync(inSandbox(f), 'utf8');
-const TASK_CONTRACT = 'src/backend/TaskContract.ts';
-const MESSAGE_BUS = 'src/bus/MessageBus.ts';
-const originals = new Map([SRC, TC, ROUTES, CODEX, CLAUDE, SESSION_MANAGER, EXTENSION, REGISTRY, PRICING, TEAM_TOOLS, WORKSPACE_TOOLS, TOOL_SUMMARY, TASK_CONTRACT, MESSAGE_BUS, REFUSAL_DETAIL_GATE, PERSISTENCE_MANAGER, SAVED_PERMISSION_REVIEW].map((f) => [f, read(f)]));
+const originals = new Map([...new Set(ALL_MUTATIONS.map(({ file }) => file))].map((file) => [file, read(file)]));
 const restore = () => originals.forEach((text, f) => writeFileSync(inSandbox(f), text, 'utf8'));
 
 function assertPopulationAnchorsAreUnique() {
@@ -30778,6 +30911,9 @@ function suitesPass() {
       stdio: 'pipe', cwd: SANDBOX, env: { ...process.env, NODE_OPTIONS },
     });
     execSync('node scripts/check-refusal-detail-literals.mjs', {
+      stdio: 'pipe', cwd: SANDBOX, env: { ...process.env, NODE_OPTIONS },
+    });
+    execFileSync(process.execPath, ['scripts/mutation-runtime.selftest.mjs'], {
       stdio: 'pipe', cwd: SANDBOX, env: { ...process.env, NODE_OPTIONS },
     });
     lastSuiteFailure = undefined;

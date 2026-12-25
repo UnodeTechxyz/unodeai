@@ -29,14 +29,26 @@ export function windowsCodexMetadataTarget(command: string, shell: CommandShellI
   return target && !/^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\.|$)/i.test(target) ? target : undefined;
 }
 
-/** Only the no-profile system shell is qualified to resolve these filesystem cmdlets. */
-export function windowsScopedCodexInvocation(command: string, make: (body: string) => readonly string[] | undefined) {
+function windowsScopedCodexWrapper(command: string) {
   const wrapper = /^"([^"]+)" -NoProfile -Command '([^'\r\n]+)'$/i.exec(command);
   if (!wrapper || !process.env.SystemRoot) return undefined;
   const executable = wrapper[1].replace(/\\\\/g, path.sep);
   const systemShell = path.join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
   if (!isPathInsideOrEqual(systemShell, executable) || !isPathInsideOrEqual(executable, systemShell)) return undefined;
-  const argv = make(wrapper[2]);
+  return { executable, body: wrapper[2] };
+}
+
+export function windowsScopedCodexBody(command: string, actionCommands: readonly string[]): string | undefined {
+  const wrapper = windowsScopedCodexWrapper(command);
+  return wrapper && actionCommands.length === 1 && wrapper.body === actionCommands[0] ? wrapper.body : undefined;
+}
+
+/** Only the no-profile system shell is qualified to resolve these filesystem cmdlets. */
+export function windowsScopedCodexInvocation(command: string, make: (body: string) => readonly string[] | undefined) {
+  const wrapper = windowsScopedCodexWrapper(command);
+  if (!wrapper) return undefined;
+  const { executable, body } = wrapper;
+  const argv = make(body);
   if (!argv) return undefined;
   const [program, option, operand, valueFlag, value] = argv;
   const cmdlet = /^Microsoft\.PowerShell\.Management\\(Get-Item|Set-Content|Remove-Item)$/i.exec(program)?.[1]?.toLowerCase();

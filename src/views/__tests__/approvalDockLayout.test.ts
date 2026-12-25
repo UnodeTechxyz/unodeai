@@ -5,6 +5,21 @@ import { describe, expect, it } from 'vitest';
 import { APPROVAL_DOCK_HYSTERESIS_PX, shouldInlineApprovalDock } from '../approvalDockLayout';
 
 describe('content-aware Workbench approval dock', () => {
+  it('reuses the one-time decision when a native command card changes to Run and continue', () => {
+    const source = readFileSync(join(process.cwd(), 'src/views/ChatViewProvider.ts'), 'utf8');
+    const start = source.indexOf('    function approvalActions(req) {');
+    const end = source.indexOf('\n    function ', start + 1);
+    expect(start).toBeGreaterThan(-1);
+    expect(end).toBeGreaterThan(start);
+    const actions = new Function(`${source.slice(start, end)}\nreturn approvalActions;`)();
+    const offer = { kind: 'command', singleUseOnly: true, codexGrantFolder: 'fixture folder' };
+    expect(actions(offer)[0]).toMatchObject({ action: 'once', label: 'Allow once' });
+    expect(actions({ ...offer, nativeCommandPaused: true })).toEqual([
+      { action: 'once', label: 'Run and continue', cls: 'primary' },
+      { action: 'deny', label: 'Deny', cls: 'danger' },
+    ]);
+  });
+
   it.each([
     { viewportHeight: 500, columnRequiredHeight: 689, expected: true },
     { viewportHeight: 540, columnRequiredHeight: 689, expected: true },

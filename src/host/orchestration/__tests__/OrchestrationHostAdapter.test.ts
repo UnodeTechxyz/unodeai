@@ -1,9 +1,9 @@
+import { offlineWorkspaceFixture } from '../../../__tests__/support/offlineWorkspaceFixture';
 import { asProvider } from '../../../backend/__tests__/shellFixtures';
 import { readFileSync } from 'fs';
 import * as fs from 'fs/promises';
-import * as os from 'os';
 import * as path from 'path';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
 import { ContentAssetStore } from '../../../content/ContentAssetStore';
 import { MessageBus } from '../../../bus/MessageBus';
 import { AgentCommandPolicy } from '../../../backend/AgentCommandPolicy';
@@ -30,6 +30,9 @@ import {
   OrchestrationHostAdapter,
   userTurnSources,
 } from '../OrchestrationHostAdapter';
+
+const offline = offlineWorkspaceFixture('unode-orchestration-');
+afterAll(offline.dispose);
 
 const stores: ContentAssetStore[] = [];
 
@@ -74,8 +77,8 @@ function runtimeFor(configs: AgentConfig[]): CoordinatorRuntimePort {
   }));
   return {
     workspace: () => ({
-      root: () => process.cwd(),
-      roots: () => [process.cwd()],
+      root: () => offline.workspace,
+      roots: () => [offline.workspace],
       isTrusted: () => true,
       fileNavigationLocation: () => 'local', additionalReadRoots: () => [],
     }),
@@ -86,7 +89,7 @@ function runtimeFor(configs: AgentConfig[]): CoordinatorRuntimePort {
     backendKindFor: (config) => config.backend ?? 'openai-compat',
     commandPolicyFor: () => ({}) as AgentCommandPolicy,
     verifyCommandFor: () => '',
-    workingDirectoryFor: () => process.cwd(),
+    workingDirectoryFor: () => offline.workspace,
     requestCommandApproval: async () => ({ allow: false }),
     routeNotice: () => undefined,
     verifyCommandOutsideRoot: () => undefined,
@@ -123,8 +126,8 @@ describe('OrchestrationHostAdapter', () => {
   it.each(['openai-compat', 'claude-headless', 'codex'] as const)(
     '%s uses the owning launch for cancellation and keeps it private from the model',
     async (kind) => {
-      const coordinator = { ...agent('pm', 'pm'), workingDirectory: process.cwd() };
-      const worker = { ...agent('worker'), workingDirectory: process.cwd() };
+      const coordinator = { ...agent('pm', 'pm'), workingDirectory: offline.workspace };
+      const worker = { ...agent('worker'), workingDirectory: offline.workspace };
       const bus = new MessageBus();
       const ledger = new RunLedger();
       const runtime = runtimeFor([coordinator, worker]);
@@ -632,7 +635,7 @@ describe('OrchestrationHostAdapter', () => {
     const tools = new TeamTools('pm', { list: () => [entry], resolve: () => ({ id: member.id }) }, bus);
     const dispatch = tools.specs().find((s) => s.function.name === 'dispatch_task')!.function;
     const admitted = adapter.resolveTaskWorkspaceAccess(member, {
-      folderAccess: [{ path: process.cwd(), permission: 'read' }],
+      folderAccess: [{ path: offline.workspace, permission: 'read' }],
     }, undefined);
     const supports = backend === 'openai-compat';
     expect(!!admitted.access).toBe(supports);
@@ -649,7 +652,7 @@ describe('OrchestrationHostAdapter', () => {
   });
 
   it.each(['claude', 'codex'] as const)('dispatches %s using unchanged read-only Folder Access, without asking for a scope grant', async backend => {
-    const member = { ...agent('member'), backend, folderAccess: [{ path: process.cwd(), permission: 'read' as const }] };
+    const member = { ...agent('member'), backend, folderAccess: [{ path: offline.workspace, permission: 'read' as const }] };
     const before = structuredClone(member);
     const runtime = runtimeFor([member]);
     runtime.teamEntries()[0].capabilities!.taskScope = taskScopeForBackend(backend);
@@ -665,9 +668,9 @@ describe('OrchestrationHostAdapter', () => {
     const assigned = vi.fn();
     bus.onType('task.assign', assigned);
     const tools = new TeamTools('pm', adapter.makeTeamView(), bus, {
-      cwd: process.cwd(), taskInputResolver: adapter.createTaskInputResolver(store), onDelegationRefused: refused, onDelegationDispatched: dispatched,
+      cwd: offline.workspace, taskInputResolver: adapter.createTaskInputResolver(store), onDelegationRefused: refused, onDelegationDispatched: dispatched,
     });
-    const scope = { folderAccess: [{ path: process.cwd(), permission: 'readwrite' as const }] };
+    const scope = { folderAccess: [{ path: offline.workspace, permission: 'readwrite' as const }] };
     // The direct enforcement API still cannot apply the boundary, even before sending the contract.
     expect(adapter.resolveTaskWorkspaceAccess(member, scope, undefined).access).toBeUndefined();
     const result = await tools.runOutcome('dispatch_task', { agent: 'member', instruction: 'Inspect and report.', contract: {
@@ -683,7 +686,7 @@ describe('OrchestrationHostAdapter', () => {
     expect(runtime.offerPathAccess).not.toHaveBeenCalled();
     expect(dispatched).toHaveBeenCalledTimes(1);
     expect(refused).not.toHaveBeenCalled();
-    const outside = path.join(os.tmpdir(), 'unode-fixed-scope-fixture-source.txt');
+    const outside = path.join(offline.outside, 'unode-fixed-scope-fixture-source.txt');
     const denied = await tools.run('dispatch_task', { agent: 'member', instruction: 'Inspect the required source.', contract: {
       version: 1, objective: 'Inspect the required source.', expected_deliverable: 'Report',
       effects: { read_files: [], expected_file_effect: 'none', write_scope: { folder_access: [{ path: outside, permission: 'read' }] } },
@@ -704,7 +707,7 @@ describe('OrchestrationHostAdapter', () => {
       root: string; notes: string; adapter: OrchestrationHostAdapter; coordinator: AgentConfig; worker: AgentConfig;
       runtime: CoordinatorRuntimePort;
     }> {
-      const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'unode-host-file-scope-')));
+      const root = await fs.realpath(await fs.mkdtemp(path.join(offline.outside, 'unode-host-file-scope-')));
       await fs.mkdir(path.join(root, 'docs'));
       const notes = path.join(root, 'docs', 'notes.md');
       await fs.writeFile(notes, 'first line\n', 'utf8');
@@ -764,7 +767,7 @@ describe('OrchestrationHostAdapter', () => {
       // v0.9.101 (H1, the Owner 2026-11-07): the task is no longer refused for a grant it lacks. It is dispatched with
       // the folder still needed, the grant is offered, and the coordinator is told the teammate can use it once granted.
       const { root, adapter, coordinator, runtime } = await scopedWorkspace();
-      const outside = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'unode-host-outside-')));
+      const outside = await fs.realpath(await fs.mkdtemp(path.join(offline.outside, 'unode-host-outside-')));
       const roster = runtime.teamEntries();
       runtime.teamEntries = () => roster.map((entry) => ({
         ...entry,
@@ -860,8 +863,8 @@ describe('OrchestrationHostAdapter', () => {
       // Field, 7fc21c4b T2: the summary's folder could be read but not written, the agreement not read at all. The
       // dispatch was admitted with no word of either, and the coordinator told the user the teammate had both.
       const { root, adapter, coordinator, runtime } = await scopedWorkspace();
-      const out = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'unode-host-narrowed-out-')));
-      const source = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'unode-host-narrowed-src-')));
+      const out = await fs.realpath(await fs.mkdtemp(path.join(offline.outside, 'unode-host-narrowed-out-')));
+      const source = await fs.realpath(await fs.mkdtemp(path.join(offline.outside, 'unode-host-narrowed-src-')));
       const agreement = path.join(source, 'agreement.docx');
       await fs.writeFile(agreement, 'agreement', 'utf8');
       const roster = runtime.teamEntries();

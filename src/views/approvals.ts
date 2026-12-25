@@ -48,8 +48,9 @@ export interface ApprovalRequest {
   template?: string;
   /** The bounded label of the shell that will interpret the command; never a path or arguments. */
   shellLabel?: string;
+  nativeCommandPaused?: true;
   /** Live Codex command card text. The approval decision and its record do not use these descriptions. */
-  codexCommand?: { summary: string; crossing: string; help: string; workingDirectory?: string };
+  codexCommand?: { summary: string; crossing: string; help: string; workingDirectory?: string; locations?: readonly string[] };
   /** write kind */
   path?: string;
   verb?: 'create' | 'overwrite' | 'delete';
@@ -254,6 +255,13 @@ export class ApprovalDecisionBroker {
   subscribe(listener: ApprovalBrokerListener): () => void {
     this.listeners.add(listener);
     return () => { this.listeners.delete(listener); };
+  }
+
+  markNativeCommandPaused(id: string): void {
+    const prompt = this.prompts.get(id);
+    if (!prompt || prompt.request.kind !== 'command' || prompt.request.nativeCommandPaused) return;
+    prompt.request = { ...prompt.request, nativeCommandPaused: true };
+    this.changed();
   }
 
   /**

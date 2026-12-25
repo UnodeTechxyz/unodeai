@@ -45,6 +45,7 @@ export interface CommandPermissionDeps {
   environment?: Readonly<NodeJS.ProcessEnv>;
   signal?: AbortSignal;
   roots?: string | string[];
+  ordinaryDeleteScope?: import('./ShellCommandGate').ShellCommandGateOptions['ordinaryDeleteScope'];
   resourceScopes?: readonly SkillResourceScope[];
   onCommandDisabled?: (notice: string) => void;
   /** 'ask'-mode approver (shows the approval card). Should already be bound to this agent's name. */
@@ -141,7 +142,8 @@ export async function decideCommandPermission(
   // Native shell commands keep their historical outside-path behavior while using the common effect gate.
   const cwd = deps.cwd ?? process.cwd();
   const gate = await gateShellCommand({ command, shell, cwd, roots: deps.roots ?? cwd, source: 'native',
-    resourceScopes: deps.resourceScopes,
+    resourceScopes: deps.resourceScopes, ordinaryDeleteScope: deps.ordinaryDeleteScope,
+    statedPurpose: typeof input.description === 'string' ? input.description : undefined,
     environment: deps.environment, signal: deps.signal, commandPolicy: deps.policy,
     requestApproval: deps.requestApproval, onCommandDisabled: deps.onCommandDisabled });
   if (!gate.ok) return nativeGateRefusal(gate, deps);

@@ -237,7 +237,7 @@ describe('an open Security page follows a grant change (v0.9.102, the Owner, fie
   it('the extension\'s grant-row change hook redraws an open Security page once per change', () => {
     let redraws = 0;
     const changed = evaluateWiring<() => void>(extensionWiring('SessionLocalReadScopeConsent', 3, 'changed'),
-      { recheckNativeRenderAuthorities, accessTable: { grantRows: { changed: () => undefined } }, noticeCodexGrantBoundaries: () => undefined,
+      { nativePathAccessRevision: 0, recheckNativeRenderAuthorities, accessTable: { grantRows: { changed: () => undefined } }, noticeCodexGrantBoundaries: () => undefined,
         SecurityPanel: { refreshIfOpen: () => { redraws += 1; } } });
     changed();
     expect(redraws).toBe(1);
@@ -255,7 +255,7 @@ function wiredBoundary() {
   const notices = boundaryNotices({ codexTurnWriteScopes: scopes, sessionManager, revokedDuringTurn, codexGrantBoundaryNotice,
     chatViewProvider: { postRuntimeNotice: (agentId: string, text: string) => posted.push({ agentId, text }) } });
   const changed = evaluateWiring<() => void>(extensionWiring('SessionLocalReadScopeConsent', 3, 'changed'),
-    { recheckNativeRenderAuthorities, accessTable: { grantRows: { changed: () => undefined } }, noticeCodexGrantBoundaries: notices, SecurityPanel: { refreshIfOpen: () => undefined } });
+    { nativePathAccessRevision: 0, recheckNativeRenderAuthorities, accessTable: { grantRows: { changed: () => undefined } }, noticeCodexGrantBoundaries: notices, SecurityPanel: { refreshIfOpen: () => undefined } });
   const owner = new SessionLocalReadScopeConsent(async () => false, undefined, undefined, { map: new Map(), changed, changedLater: () => undefined });
   const onNativeWriteScope = evaluateWiring<NonNullable<CodexBackendDeps['onNativeWriteScope']>>(
     extensionWiring('CodexBackend', 2, 'onNativeWriteScope'), { sessionManager, config: { id: 'codex-1' }, codexTurnWriteScopes: scopes });
@@ -815,7 +815,7 @@ describe('revoking a folder a running Codex turn started with says so once (v0.9
       chatViewProvider: { postRuntimeNotice: (agentId: string, text: string) => posted.push({ agentId, text }) } });
     // The extension's actual grant-row change hook, over the real grant store.
     const changed = evaluateWiring<() => void>(extensionWiring('SessionLocalReadScopeConsent', 3, 'changed'),
-      { recheckNativeRenderAuthorities, accessTable: { grantRows: { changed: () => undefined } }, noticeCodexGrantBoundaries: notices, SecurityPanel: { refreshIfOpen: () => undefined } });
+      { nativePathAccessRevision: 0, recheckNativeRenderAuthorities, accessTable: { grantRows: { changed: () => undefined } }, noticeCodexGrantBoundaries: notices, SecurityPanel: { refreshIfOpen: () => undefined } });
     const rows: PathGrantRows = { map: new Map(), changed, changedLater: () => undefined };
     const owner = new SessionLocalReadScopeConsent(async () => false, undefined, undefined, rows);
     const folderGrant = await grant(owner, granted);

@@ -1,7 +1,10 @@
 import { adminPolicyInstalled, refreshAdminPolicy } from '../settings/AuthoritySettings';
 import { promises as fs } from 'fs';
 import * as path from 'path';
-import { CommandPolicy, DESTRUCTIVE_PATTERN_REASON, literalCommandSegments, noPolicyVerdict, supportedDeleteTargets, type CommandVerdict } from './CommandPolicy';
+import { CommandPolicy, DESTRUCTIVE_PATTERN_REASON, literalCommandSegments, literalDeleteProofTargets, noPolicyVerdict, supportedDeleteTargets, type CommandVerdict } from './CommandPolicy';
+import { commandNamesCliHome } from './CodexReview';
+import { isPathInsideOrEqual, isPathStrictlyInside } from './pathContainment';
+import { reachesAnotherComputer } from '../host/namedOutsidePaths';
 import { type CommandShellIdentity, grammarOfShellKind, shellCompatibilityProblem } from './CommandShell';
 import { commandDisabledNotice } from './commandDisabledNotice';
 import type { BeforeCommandEffect, CommandPreparationFailure } from './CommandExecution';
@@ -19,6 +22,7 @@ export const BLOCKED_OUTSIDE_WORKDIR = 'BLOCKED_OUTSIDE_WORKDIR';
 
 export interface CommandApprovalDecision {
   allow: boolean;
+  nativeOnce?: true;
   /** Host-owned approvals may depend on which policy required the decision. */
   approvalCurrent?: () => boolean;
   note?: string;
@@ -29,6 +33,8 @@ export interface CommandApprovalDecision {
 }
 
 export interface CommandApprovalContext {
+  /** Host-only continuation of a native call. */
+  nativeReissue?: import('./NativeCommandReissue').NativeCommandReissue;
   /** The shell that will interpret this exact command. Approvals are remembered for its grammar only. */
   readonly shell: CommandShellIdentity;
   warning?: string;
@@ -41,6 +47,8 @@ export interface CommandApprovalContext {
   singleUse?: boolean;
   dangerous?: boolean;
   cwd?: string;
+  /** Host facts for a reviewer, supplied only from the execution gate. */
+  reviewScope?: { writeRoots: readonly string[]; sandbox: string; reason?: string; verifiedTargets?: readonly string[] };
   /** Aborted when the host disposes the agent before the command ran: the prompt closes at once. */
   signal?: AbortSignal;
   /** Exact human-facing proposal for this invocation only. No private fingerprints or environment values. */
@@ -93,6 +101,10 @@ export interface ShellCommandGateOptions {
   /** The actual host-owned prepared execution environment. Undefined means an unverified terminal environment. */
   environment?: Readonly<NodeJS.ProcessEnv>;
   commandPolicy?: CommandPolicy;
+  /** Workspace and owned session temp boundaries for a delete the execution gate can prove. */
+  ordinaryDeleteScope?: { workspaceRoots: readonly string[]; writeRoots: readonly string[] };
+  statedPurpose?: string;
+  verifiedDeleteTargets?: readonly string[];
   requestApproval?: CommandApprover;
   onOutsideRoot?: (attemptedPath: string) => void;
   onCommandDisabled?: (notice: string) => void;
@@ -239,6 +251,10 @@ export async function gateShellCommand(options: ShellCommandGateOptions): Promis
     opts.onCommandDisabled?.(message);
     return { ok: false, kind: 'policy', reason: verdict.reason, message };
   }
+  const proveDelete = () => opts.ordinaryDeleteScope && proveOrdinaryDelete(opts.command, opts.cwd, shell, opts.ordinaryDeleteScope);
+  const ordinaryDelete = verdict.dangerous ? await proveDelete() : undefined;
+  if (ordinaryDelete && opts.commandPolicy) verdict = opts.commandPolicy.check(opts.command, { shell, ordinaryDelete: true });
+  opts.verifiedDeleteTargets = ordinaryDelete;
   const problem = shellCompatibilityProblem(opts.command, shell);
   // Explicit Off and a policy hard denial win before filesystem or outward metadata probes.
   if (!verdict.allowed && !verdict.ask && supportedDeleteTargets(opts.command, shell).length === 0) {
@@ -288,7 +304,7 @@ export async function gateShellCommand(options: ShellCommandGateOptions): Promis
     };
   }
 
-  const beforePreparation = livePolicyRefusal(opts, false, false, revocation, verdict.dangerous === true);
+  const beforePreparation = livePolicyRefusal(opts, false, false, revocation, verdict.dangerous === true, !!ordinaryDelete);
   if (beforePreparation) return gateFromPreparationRefusal(beforePreparation);
   // S4.2 (C2): the physical folder this command is approved for, captured before outward preparation and before
   // any approval wait, for every command (an ordinary `npm test` as much as an outward one).
@@ -317,7 +333,7 @@ export async function gateShellCommand(options: ShellCommandGateOptions): Promis
 
   // After preparation waited, Off/denial/Stop may have replaced the original policy. A ready outward action
   // cannot be allowed by the dangerous-delete branch before its own destination/content has been checked.
-  const afterPreparation = livePolicyRefusal(opts, false, false, revocation, verdict.dangerous === true);
+  const afterPreparation = livePolicyRefusal(opts, false, false, revocation, verdict.dangerous === true, !!ordinaryDelete);
   if (afterPreparation) return gateFromPreparationRefusal(afterPreparation);
 
   const resources = new Map<SkillResourceScope, Set<string>>();
@@ -379,6 +395,9 @@ export async function gateShellCommand(options: ShellCommandGateOptions): Promis
   if (!gated.ok) return gated;
 
   const boundEffect: BeforeCommandEffect = async () => {
+    if (ordinaryDelete && JSON.stringify(await proveDelete()) !== JSON.stringify(ordinaryDelete)) return {
+      ok: false, reason: 'effect-changed', message: 'Command not run: its delete targets changed while it was waiting.',
+    };
     if ([...resources].some(([scope, paths]) => [...paths].some(target => !scope.current(target)))) return {
       ok: false, reason: 'policy-changed',
       message: SKILL_RESOURCE_CHANGED_MESSAGE,
@@ -390,7 +409,7 @@ export async function gateShellCommand(options: ShellCommandGateOptions): Promis
   };
   // Live policy/revocation/Stop, then the physical cwd identity, then the bound effect, then live policy again.
   const revalidateCurrent = composeCommandStartCheck(boundEffect, cwdIdentity,
-    () => livePolicyRefusal(opts, approved, true, revocation, verdict.dangerous === true) ?? (approvalCurrent?.() === false
+    () => livePolicyRefusal(opts, approved, true, revocation, verdict.dangerous === true, !!ordinaryDelete) ?? (approvalCurrent?.() === false
       ? { ok: false, reason: 'policy-changed', message: 'Command not run: command review was enabled while approval was pending. Send a new request to review this action.' }
       : undefined), opts.signal);
   const revalidate = async () => {
@@ -401,12 +420,13 @@ export async function gateShellCommand(options: ShellCommandGateOptions): Promis
   return changed ? gateFromPreparationRefusal(changed) : { ...gated, revalidate };
 }
 
-function livePolicyRefusal(opts: ShellCommandGateOptions, approved: boolean, requireReview: boolean, revocation: number | undefined, dangerous: boolean): CommandPreparationFailure | undefined {
+function livePolicyRefusal(opts: ShellCommandGateOptions, approved: boolean, requireReview: boolean, revocation: number | undefined,
+  dangerous: boolean, ordinaryDelete: boolean): CommandPreparationFailure | undefined {
   if (opts.signal?.aborted) return { ok: false, reason: 'disposed',
     message: 'Command not run: its approval was withdrawn because the agent was stopped, restarted or removed.' };
   if (opts.commandPolicy?.revocationRevision !== revocation) return { ok: false, reason: 'policy-changed',
     message: 'Command not run: command execution was revoked while this action was waiting. A later enable cannot reuse this approval.' };
-  const current = opts.commandPolicy?.check(opts.command, { shell: opts.shell }) ?? noPolicyVerdict(opts.command, opts.shell);
+  const current = opts.commandPolicy?.check(opts.command, { shell: opts.shell, ordinaryDelete }) ?? noPolicyVerdict(opts.command, opts.shell);
   if (current.organizationDenied || current.disabled || !current.allowed && !current.ask && !dangerous) return { ok: false, reason: 'policy-changed',
     message: 'Command not run: the current command policy no longer permits this action.' };
   if (requireReview && current.ask && !approved) return { ok: false, reason: 'policy-changed',
@@ -512,6 +532,58 @@ const DEFAULT_PHYSICAL_LIMITS: PhysicalDeleteGuardLimits = {
 };
 
 type PhysicalDeleteResult = 'protected' | 'clear' | 'uncertain';
+
+/** The recursive check uses the same bounded physical-query budget as the existing destructive guard. */
+export async function proveOrdinaryDelete(command: string, cwd: string, shell: CommandShellIdentity,
+  scope: NonNullable<ShellCommandGateOptions['ordinaryDeleteScope']>,
+): Promise<readonly string[] | undefined> {
+  const targets = literalDeleteProofTargets(command, shell);
+  const limits = DEFAULT_PHYSICAL_LIMITS;
+  if (commandNamesCliHome(command, cwd) || !targets?.length || targets.length > limits.maxTargets) return undefined;
+  if ([cwd, ...scope.workspaceRoots, ...scope.writeRoots].some(reachesAnotherComputer)) return undefined;
+  const deadline = limits.now() + limits.budgetMs;
+  const run = async () => {
+    const roots = await Promise.all(scope.workspaceRoots.map(root => fs.realpath(root)));
+    const writeRoots = await Promise.all(scope.writeRoots.map(root => fs.realpath(root)));
+    const realCwd = await fs.realpath(cwd);
+    const verified: string[] = [];
+    for (const operand of targets) {
+      const written = provenWrittenPath(operand, shell, grammarOfShellKind(shell.kind));
+      if (!written || written.split(/[\\/]/).includes('..')) return undefined;
+      const target = path.resolve(cwd, written);
+      const holdingRoot = roots.find(root => isPathStrictlyInside(root, target));
+      if (!holdingRoot || reachesAnotherComputer(target)) return undefined;
+      let cursor = holdingRoot;
+      for (const component of path.relative(holdingRoot, target).split(path.sep)) {
+        if (isProtectedSegmentName(component) || limits.now() >= deadline) return undefined;
+        cursor = path.join(cursor, component);
+        if ((await fs.lstat(cursor)).isSymbolicLink()) return undefined;
+      }
+      const physical = await fs.realpath(target);
+      if (!isPathInsideOrEqual(physical, target) || !isPathInsideOrEqual(target, physical)
+        || !writeRoots.some(root => isPathStrictlyInside(root, physical))
+        || [...roots, ...writeRoots, realCwd].some(root => isPathInsideOrEqual(physical, root))) return undefined;
+      if (!await hasLinkFreeDeleteTree(physical, deadline)) return undefined;
+      verified.push(physical);
+    }
+    return verified;
+  };
+  const result = await withinBudget(limits.queries.start(run).catch(() => undefined), limits.budgetMs);
+  return result.timedOut ? undefined : result.value;
+}
+
+async function hasLinkFreeDeleteTree(target: string, deadline: number): Promise<boolean> {
+  if (Date.now() >= deadline || isProtectedSegmentName(path.basename(target))
+    || /^(?:\.env(?:\.|$)|credentials?|secrets?|id_(?:rsa|ed25519))|\.(?:pem|key|pfx|p12)$/i.test(path.basename(target))) return false;
+  const entry = await fs.lstat(target);
+  if (entry.isFile()) return entry.nlink === 1;
+  if (!entry.isDirectory()) return false;
+  const children = await fs.opendir(target);
+  for await (const child of children) {
+    if (!await hasLinkFreeDeleteTree(path.join(target, child.name), deadline)) return false;
+  }
+  return true;
+}
 
 async function deletesProtectedTarget(
   command: string,
@@ -790,6 +862,9 @@ function approvalContext(opts: ShellCommandGateOptions, outsideWarning?: string,
   const warning = [installNote, outsideWarning, opaqueNote, opts.notice].filter((value): value is string => !!value).join('\n\n') || undefined;
   return {
     shell: opts.shell,
+    cwd: opts.cwd,
+    ...(opts.source !== 'config' ? { reviewScope: { writeRoots: Array.isArray(opts.roots) ? opts.roots : [opts.roots],
+      sandbox: 'No filesystem sandbox', reason: opts.statedPurpose, verifiedTargets: opts.verifiedDeleteTargets } } : {}),
     ...(warning ? { warning } : {}),
     ...(outsideWarning || singleUse || installNote ? { forcePrompt: true } : {}),
     ...(singleUse ? { singleUse: true } : {}),

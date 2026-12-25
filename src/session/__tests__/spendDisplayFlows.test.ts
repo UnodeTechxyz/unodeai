@@ -92,8 +92,8 @@ describe('S2 spend display through the real session and spend pipeline', () => {
   it('keeps the partial qualification on a stopped subscription turn, priced or not', async () => {
     const priced = await flow('codex', turn({ inputTokens: 12, outputTokens: 3, usageBasis: 'reported-partial', costUsd: 0.02, costBasis: 'api-equivalent' }, true), { stop: true });
     expect(priced.usage).toMatchObject({ partial: true, costBasis: 'api-equivalent' });
-    expect(priced.console).toBe('Partial subscription (about $0.0200 at API rates)');
-    expect(priced.header).toContain(' · Partial subscription (about $0.020 at API rates)');
+    expect(priced.console).toBe('Partial usage · Subscription (at API rates) ~$0.0200');
+    expect(priced.header).toContain(' · Partial usage · Subscription (at API rates) ~$0.020');
     expectSpendRow(priced.html, 'Partial usage (stopped early)', '~$0.02');
     const unpriced = await flow('codex', turn({ inputTokens: 12, outputTokens: 3, usageBasis: 'reported-partial', costBasis: 'api-equivalent' }, true), { stop: true });
     expect(unpriced.console).toBe('Partial subscription (price per turn unknown)');

@@ -28,6 +28,7 @@ import { DECLARED_PROTOCOL_LEAK_MODEL_HINTS } from '../../capabilities/Capabilit
 import { ContentAssetStore } from '../../content/ContentAssetStore';
 import { MediaCapabilityCache } from '../../media/MediaCapability';
 import { HostExecutionHooks } from '../ExecutionHooks';
+import { FILE_OUTLINE_SPEC, setCodeNavigationHost } from '../../navigation/CodeNavigation';
 import { compileTaskContract, TaskInputResolver } from '../TaskContract';
 import { CommandPolicy } from '../CommandPolicy';
 import { asProvider, directPreparer } from './shellFixtures';
@@ -731,6 +732,43 @@ async function runOneTurn(
 
 const noticesIn = (events: BackendEvent[]): string[] =>
   events.flatMap((e) => (e.kind === 'runtime_notice' && /images left out:|retrying without these images:/i.test(e.text) ? [e.text] : []));
+
+describe('HTTP file outline', () => {
+  it.each(['act', 'plan'] as const)('declares and dispatches the read-only outline in %s', async mode => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'unode-http-outline-'));
+    await fs.writeFile(path.join(dir, 'a.ts'), 'class File {}\n', 'utf8');
+    const symbols = vi.fn(async () => ({ roots: [{ name: 'File', kind: 'class',
+      range: { startLine: 0, startCharacter: 0, endLine: 0, endCharacter: 13 } }] }));
+    const locate = vi.fn(async () => []);
+    setCodeNavigationHost({ openDocument: async () => ({ version: 2, isDirty: true, lineCount: 1, lineText: () => 'class File {}' }),
+      locate, outline: { symbols } });
+    const { fetchFn, requests } = scriptedFetch([
+      { choices: [{ message: { role: 'assistant', content: '', tool_calls: [
+        { id: 'outline', type: 'function', function: { name: 'file_outline', arguments: '{"file_path":"a.ts"}' } },
+        { id: 'position', type: 'function', function: { name: 'find_references', arguments: '{"path":"a.ts","line":1,"symbol":"File"}' } },
+      ] } }] },
+      { choices: [{ message: { role: 'assistant', content: 'Outline reviewed.' } }] },
+    ]);
+    const backend = new OpenAICompatBackend(makeConfig({ allowedTools: ['read'], workingDirectory: dir }),
+      fetchFn, undefined, undefined, undefined, { retryBaseMs: 0 });
+    try {
+      await runOneTurn(backend, 'Outline the file.', { mode });
+      const outline = requests[0].tools.find((tool: any) => tool.function.name === 'file_outline');
+      expect(outline.function.description).toBe(FILE_OUTLINE_SPEC.function.description);
+      expect(outline.function.parameters.properties.file_path).toEqual({ type: 'string' });
+      const answer = requests[1].messages.find((message: any) => message.tool_call_id === 'outline');
+      expect(answer?.content).toMatch(/^\{/);
+      expect(JSON.parse(answer.content)).toMatchObject({ status: 'ok', documentVersion: 2, unsaved: true,
+        symbols: [{ name: 'File', kind: 'class', startLine: 1, endLine: 1 }] });
+      expect(symbols).toHaveBeenCalledOnce();
+      expect(locate).toHaveBeenCalledTimes(mode === 'act' ? 1 : 0);
+    } finally {
+      setCodeNavigationHost(undefined);
+      await backend.stop();
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+});
 
 async function exists(filePath: string): Promise<boolean> {
   try {

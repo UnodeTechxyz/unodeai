@@ -305,6 +305,25 @@ describe('Codex human decline notes on the supported protocol channels', () => {
       // A response attempted on closed stdin falls through to the unanswered-request log.
       expect(events.filter(event => event.kind === 'log' && String(event.line).includes('was not answered'))).toEqual([]);
     }
+
+    // File approvals still reach the shared response guard without the command RPC's liveness check.
+    const asked = deferred<void>();
+    const answer = deferred<OverwriteDecision>();
+    const h = await nativeFixture('codex', () => { asked.resolve(); return answer.promise; });
+    const messages = attachFakeAppServer(h);
+    const onEvent = vi.fn();
+    h.backend.onEvent(onEvent);
+    h.runtime.pendingFileChanges.set('change', [{ path: h.file, kind: { type: 'update' },
+      diff: `@@ -1 +1 @@\n-${before.trimEnd()}\n+${after.trimEnd()}\n` }]);
+    const pending = h.runtime.handleServerRequest('late-file-note', 'item/fileChange/requestApproval', { itemId: 'change' });
+    await asked.promise;
+    h.runtime.proc.stdin.writable = false;
+    answer.resolve({ action: 'deny', userNote: 'NEVER-STEER-THIS-LATE-FILE-NOTE' });
+    await pending;
+    expect(messages).toEqual([]);
+    expect(onEvent).not.toHaveBeenCalledWith(expect.objectContaining({
+      kind: 'log', line: expect.stringContaining('item/fileChange/requestApproval was not answered'),
+    }));
   });
 });
 function effective(layers: unknown[], profile: Parameters<typeof codexProtocolPermissionSettings>[0] = 'ask-for-approval') {

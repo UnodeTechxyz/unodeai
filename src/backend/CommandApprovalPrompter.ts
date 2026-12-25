@@ -43,13 +43,22 @@ export async function confirmFolderDelete(request: OverwriteDecisionRequest, key
 }
 
 /** Never a remembered grant. The negative button is first and is NOT a close affordance. */
-export async function confirmDangerousCommand(command: string, cwd: string | undefined, key: string, wait: PromptWait,
-  note?: string): Promise<boolean> {
+export async function confirmDangerousCommand(command: string, agentName: string, cwd: string | undefined, key: string, wait: PromptWait,
+  note?: string, signal?: AbortSignal): Promise<boolean> {
+  const title = `${agentName} wants to run a potentially destructive command${cwd ? ' in ' + cwd : ''}.`;
+  const reason = 'UnodeAi could not confirm that the command only deletes authorized files.';
+  const detail = [reason, note].filter(Boolean).join('\n');
   const choice = await blockingPrompt(key, () => vscode.window.showWarningMessage(
-    `Run this potentially destructive command${cwd ? ' in ' + cwd : ' (working folder unknown)'}?\n${command}${note ? '\n' + note : ''}`,
-    { modal: true }, "Don't run", 'Run it',
+    title, { modal: true, detail }, "Don't run", 'Run it', 'Show command',
   ), wait);
-  return choice === 'Run it';
+  if (choice !== 'Run it' && choice !== 'Show command') return false;
+  if (signal?.aborted) return false;
+  if (choice === 'Run it') return true;
+
+  const revealedChoice = await blockingPrompt(key, () => vscode.window.showWarningMessage(
+    title, { modal: true, detail: `${detail}\n\n${command}` }, "Don't run", 'Run it',
+  ), wait);
+  return revealedChoice === 'Run it' && !signal?.aborted;
 }
 
 export interface ProjectCommandApprovalWriter {

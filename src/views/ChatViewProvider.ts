@@ -76,7 +76,7 @@ import {
 import { WEBVIEW_STREAM_PACING_SOURCE } from './streamPacing';
 import { ChatTranscriptAgent } from './transcriptPort';
 import { TodoItem, parseTodos } from '../backend/Todos';
-import { TurnContextManifest } from '../session/TurnContextManifest';
+import { delegatedContextSources, type DelegatedContextSource, type DelegatedContextTurn, type TurnContextManifest } from '../session/TurnContextManifest';
 import { csp, esc, escAttr, nonce } from './webviewSecurity';
 import {
   ApprovalAttention,
@@ -291,6 +291,7 @@ export interface ChatReplySuggestionPort {
 export type ChatRepairState = 'no-team' | 'missing-connection' | 'missing-credential';
 
 export interface ChatViewDeps {
+  approvalCardsVisible?: (cards: readonly ApprovalRequest[]) => void;
   codexReviewEnabled?: () => boolean;
   turnOffCodexReview?: () => Promise<void>;
   delegationAttemptCard?: (item: DelegationProgressSummary['items'][number], viewer: string) => AttemptCard;
@@ -583,6 +584,8 @@ interface ChatDelegationItem extends DelegationProgressSummary {
   renderKey: string;
   items: Array<DelegationProgressSummary['items'][number] & {
     attemptCard?: AttemptCard; recoveryNotice?: string; recoveryPending?: boolean;
+    contextSources?: DelegatedContextSource[];
+    contextMissing?: string;
   }>;
 }
 
@@ -2452,7 +2455,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
   }
 
   /** Add the disclosure card beside the user turn it describes. It is a record, not prompt text. */
-  setContextManifest(agentId: string, manifest: TurnContextManifest, epoch: number): void {
+  setContextManifest(agentId: string, manifest: TurnContextManifest, epoch: number, delegation?: DelegatedContextTurn): void {
     this.syncAgents();
     if (!this.agentIds.has(agentId)) {
       return;
@@ -2462,9 +2465,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       return;
     }
     const current = this.loadContextManifests(agentId);
-    // v0.9.103 (6.2): one card per turn of this window. Turn numbers start again in a new window, so the card's id names
-    // this window too: a card kept from an earlier window with the same turn number is another card.
-    const id = `context-${agentId}-${this.hostInstanceId}-${turnEpoch}`;
+    // A delegated receipt follows its host-generated handle. Other turns keep their window-scoped identity.
+    const id = delegation ? delegationContextId(delegation.coordinatorId, agentId, delegation.handle)
+      : `context-${agentId}-${this.hostInstanceId}-${turnEpoch}`;
     if (current.some((item) => item.id === id)) {
       return;
     }
@@ -2483,7 +2486,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     this.contextManifests.set(agentId, kept);
     // v0.9.103 (6.2): kept with the chat, so a reload shows the card beside its turn again.
     void this.deps.state.update(chatContextManifestsKey(agentId), kept);
-    if (agentId === this.selectedAgentId) {
+    if (agentId === this.selectedAgentId || delegation?.coordinatorId === this.selectedAgentId) {
       this.postState();
     }
   }
@@ -5244,6 +5247,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       return;
     }
     const state = this.currentState();
+    if (state.pendingApprovals.length > 0 && this.isShowing()) this.deps.approvalCardsVisible?.(state.pendingApprovals);
     this.observeRepairState(state.repair, state.repairCopy);
     state.announcement = this.announcement;
     this.publishProjection(this.commitProjection(state), state);
@@ -6029,15 +6033,23 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
           const recoveryPending = this.pendingRecoveries.has(key);
           if (attemptCard && !this.attemptCardRevisions.has(attemptCard))
             this.attemptCardRevisions.set(attemptCard, ++this.nextAttemptCardRevision);
-          return { ...item, attemptCard, recoveryNotice, recoveryPending };
+          const maySeeContext = item.coordinatorId === summary.coordinatorId
+            && (agentId === item.coordinatorId || agentId === item.agentId);
+          const receipt = maySeeContext ? this.loadContextManifests(item.agentId).find(entry =>
+            entry.id === delegationContextId(item.coordinatorId, item.agentId, item.id)) : undefined;
+          const contextSources = receipt && delegatedContextSources(receipt.manifest);
+          const contextMissing = maySeeContext && !contextSources
+            ? item.status === 'not-started' ? 'This attempt did not receive context.' : 'Context sources unavailable for this attempt.'
+            : undefined;
+          return { ...item, attemptCard, recoveryNotice, recoveryPending, contextSources, contextMissing };
         });
         return {
           ...summary,
           kind: 'delegation',
           ts: summary.startedAt,
           seq: this.delegationSeq(agentId, summary),
-          renderKey: delegationRenderKey(summary) + items.map(({ attemptCard, recoveryNotice, recoveryPending }) =>
-            `|${attemptCard ? this.attemptCardRevisions.get(attemptCard) : 0}:${recoveryNotice ?? ''}:${recoveryPending}`).join(''),
+          renderKey: delegationRenderKey(summary) + items.map(({ attemptCard, recoveryNotice, recoveryPending, contextSources, contextMissing }) =>
+            `|${attemptCard ? this.attemptCardRevisions.get(attemptCard) : 0}:${recoveryNotice ?? ''}:${recoveryPending}:${JSON.stringify(contextSources ?? contextMissing)}`).join(''),
           items,
         };
       });
@@ -6919,6 +6931,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     .context-entry { border-left: 2px solid var(--vscode-panel-border); padding-left: 7px; display: grid; gap: 2px; overflow-wrap: anywhere; }
     .context-entry-title { color: var(--vscode-foreground); font-weight: 600; }
     .context-entry-meta { font-size: 10px; }
+    .delegation-scope .context-entry-meta { overflow-wrap: anywhere; }
     body.compact .context-manifest-body { display: none; }
     /* Job outcome card (v0.9.93): a host item, not a message. No bubble and no avatar. */
     .job-outcome {
@@ -7379,14 +7392,12 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     /* The editor gets its own full-width row. Insert, Send/Steer, and Stop live below it, so a long
        task does not compete with its controls; this applies to both the sidebar and Workbench. */
     .composer { display: grid; gap: 6px; }
-    /* v0.9.110: a reply suggestion is shown as dimmed text under the empty box, with its own Accept control. */
-    .reply-suggestion { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px; padding: 0 4px;
-      color: var(--vscode-input-placeholderForeground, var(--vscode-descriptionForeground)); font-style: italic; }
-    .reply-suggestion[hidden] { display: none; }
-    .reply-suggestion-label { font-style: normal; }
-    .reply-suggestion-text { overflow-wrap: anywhere; }
-    .reply-suggestion-accept { font-style: normal; color: var(--vscode-textLink-foreground); background: none;
-      border: none; padding: 0; cursor: pointer; font: inherit; text-decoration: underline; }
+    #input::placeholder { color: var(--vscode-input-placeholderForeground, var(--vscode-descriptionForeground));
+      white-space: pre-wrap; overflow-wrap: anywhere; }
+    .composer.has-reply-suggestion #input { padding-bottom: 2em; }
+    .reply-suggestion-accept { position: absolute; bottom: 6px; right: 8px; max-width: calc(100% - 16px);
+      color: var(--vscode-textLink-foreground); background: var(--vscode-input-background);
+      border: none; padding: 0 2px; cursor: pointer; font: inherit; text-decoration: underline; }
     /* Insert / Send / Stop now sit in the auto-approve row rather than owning one of their own (Owner,
        2026-08-02) — one control row instead of three, which is what fixed the ~300px sidebar pushing
        Stop off the edge behind a horizontal scrollbar. An auto left-margin holds them right while the
@@ -7623,7 +7634,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     .appr-card.request-limit.settled .appr-limit-line { margin-bottom: 0; }
 
     /* Footer auto-approve selector (à la Cline/Codex) */
-    .voice-accessible { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0; }
+    .voice-accessible, .reply-suggestion-status { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0; }
     .approval-bar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding: 4px 2px 6px;
       font-size: 11px; color: var(--vscode-descriptionForeground); border-top: 1px solid var(--vscode-panel-border); }
     .approval-bar .appr-bar-label { display: inline-flex; align-items: center; justify-content: center; width: 18px; font-weight: 600; }
@@ -8023,9 +8034,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
   <div class="attachment-chips" id="attachmentChips" hidden></div>
   <label id="firstUseOwnLabel" for="input" hidden>Your own task</label>
   <div class="composer" id="composer">
-    <textarea id="input" placeholder="Message the selected agent" aria-describedby="replySuggestion"></textarea>
+    <textarea id="input" placeholder="Message the selected agent" aria-describedby="replySuggestionText"></textarea>
     <div id="voiceDraftPreview" aria-hidden="true" hidden><span id="voiceDraftBefore"></span><span id="voiceDraftWords"></span><span id="voiceDraftAfter"></span></div>
-    <div id="replySuggestion" class="reply-suggestion" role="status" aria-live="polite" hidden><span class="reply-suggestion-label">Suggestion:</span> <span id="replySuggestionText" class="reply-suggestion-text"></span> <button type="button" id="replySuggestionAccept" class="reply-suggestion-accept">Accept suggestion (Tab)</button></div>
+    <span id="replySuggestionText" class="reply-suggestion-status" role="status" aria-live="polite"></span>
+    <button type="button" id="replySuggestionAccept" class="reply-suggestion-accept" aria-label="Accept suggested reply (Tab)" hidden>Tab to accept</button>
   </div>
   <div class="voice-accessible">
     <div id="voiceDescription"></div>
@@ -9335,6 +9347,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
         offered.push({ action: 'deny', label: 'Deny', cls: 'danger' });
         return offered;
       }
+      if (req.nativeCommandPaused) return [
+        { action: 'once', label: 'Run and continue', cls: 'primary' },
+        { action: 'deny', label: 'Deny', cls: 'danger' },
+      ];
       if (req.singleUseOnly) {
         const single = [{ action: 'once', label: 'Allow once', cls: 'primary' }];
         // v0.9.102 (R2): a Codex command card names the one lasting choice it can make, exactly.
@@ -9430,18 +9446,15 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
         if (a.cls) btn.className = a.cls;
         btn.textContent = a.label;
         if (a.help) btn.title = a.help;
-        btn.addEventListener('click', () => {
-          vscode.postMessage({ command: 'approvalDecision', id: req.id, action: a.action });
-        });
+        btn.setAttribute('data-approval-action', a.action);
+        btn.addEventListener('click', () => sendDockApproval(card, req, a.action));
         actions.appendChild(btn);
       }
       card.appendChild(actions);
-      return card;
+      return { card, actions };
     }
 
-    // Every full state rebuilds the approval cards. A note typed into a pending card is the person's unsent text, so it
-    // moves to the rebuilt card of the same approval id (with its focus and selection) and to no other card. A note
-    // from an earlier host instance is dropped: a restarted host may reuse an id for a different request.
+    // Preserve draft text and selection if the same approval needs new buttons. A restarted host may reuse an id.
     let approvalNotes = { host: '', inputs: new Map() };
     function captureApprovalNotes() {
       const drafts = new Map();
@@ -9462,11 +9475,206 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       // Never take focus while the person works in another window or editor: the note keeps its text either way.
       if (!focused || !document.hasFocus()) return;
       const el = approvalNotes.inputs.get(focused.id);
-      if (!el) return;
+      if (!el || document.activeElement === el) return;
       el.focus({ preventScroll: true });
       if (typeof focused.start === 'number' && typeof focused.end === 'number') {
         try { el.setSelectionRange(focused.start, focused.end, focused.direction || 'none'); } catch {}
       }
+    }
+
+    const approvalCards = new Map();
+    let approvalScope;
+    let approvalReviews = new Map();
+    let approvalGroup;
+    let pressedApproval;
+
+    approvalsEl.addEventListener('pointerdown', event => {
+      pressedApproval = event.target?.closest?.('.appr-card');
+    });
+    window.addEventListener('pointerup', () => { pressedApproval = undefined; });
+    window.addEventListener('pointercancel', () => { pressedApproval = undefined; });
+
+    function reconcileApprovalRows(parent, rows, anchor) {
+      for (const child of Array.from(parent.children)) {
+        if (!rows.includes(child)) parent.removeChild(child);
+      }
+      let before = null;
+      for (let index = rows.length - 1; index >= 0; index--) {
+        const node = rows[index];
+        const siblings = Array.from(parent.children);
+        const current = siblings.indexOf(node);
+        // Place siblings around the active card. Moving the card itself can cancel a pointer press or blur its input.
+        if ((node !== anchor || current < 0) && (current < 0 || (siblings[current + 1] || null) !== before)) {
+          parent.insertBefore(node, before);
+        }
+        before = node;
+      }
+    }
+
+    function sendDockApproval(card, req, action, note) {
+      const entry = approvalCards.get(req.id);
+      if (entry?.card !== card) return;
+      const text = action === 'deny' && note ? note.value : '';
+      if (note) note.value = '';
+      vscode.postMessage({
+        command: 'approvalDecision',
+        id: req.id,
+        action,
+        ...(note ? { note: text } : {}),
+        ...(req.codexCommand ? { page: initialProjection.page } : {}),
+      });
+    }
+
+    function commandApprovalCard(req, offered, grouped, expanded) {
+      const card = document.createElement('div');
+      card.className = 'appr-card';
+      card.id = 'approval-' + req.id;
+      if (grouped) card.setAttribute('data-codex-group-row', req.id);
+
+      const title = document.createElement('div');
+      title.className = 'appr-title';
+      const ico = document.createElement('span');
+      ico.className = 'ico';
+      ico.textContent = '⚠';
+      const titleText = document.createElement('span');
+      if (req.kind === 'write') {
+        titleText.textContent = req.agentName + ' wants to ' + (req.verb || 'write') + ' ' + req.path;
+      } else if (req.kind === 'tool') {
+        if (req.paidSessionWebSearch) titleText.textContent = req.agentName + ' wants to run paid web search';
+        else if (req.crewSessionWebAccess) titleText.textContent = req.agentName + ' wants to access the public web';
+        else titleText.textContent = req.agentName + ' wants to use ' + (req.toolName || 'a tool');
+      } else {
+        titleText.textContent = req.agentName + ' wants to run a command';
+      }
+      title.append(ico, titleText);
+      card.appendChild(title);
+
+      // Why this is being asked at all when policy would have let it through — e.g. the command names a
+      // path outside the agent's folder. The detector reports; the human decides.
+      if (req.warning) {
+        const warn = document.createElement('div');
+        warn.className = 'appr-warn';
+        warn.textContent = req.warning;
+        card.appendChild(warn);
+      }
+
+      const codexCommand = req.kind === 'command' ? req.codexCommand : undefined;
+      if (codexCommand) {
+        card.tabIndex = -1;
+        const crossing = document.createElement('div');
+        crossing.className = 'appr-sandbox';
+        crossing.textContent = codexCommand.crossing;
+        crossing.title = codexCommand.help;
+        card.appendChild(crossing);
+        const summary = document.createElement('div');
+        summary.className = 'appr-summary';
+        summary.textContent = codexCommand.summary;
+        card.appendChild(summary);
+        if (codexCommand.workingDirectory) {
+          const cwd = document.createElement('div');
+          cwd.className = 'appr-cwd';
+          cwd.textContent = 'Working directory: ' + codexCommand.workingDirectory;
+          card.appendChild(cwd);
+        }
+        for (const location of codexCommand.locations || []) {
+          const line = document.createElement('div');
+          line.className = 'appr-cwd';
+          line.textContent = location;
+          card.appendChild(line);
+        }
+      }
+
+      const body = document.createElement('pre');
+      if (req.kind === 'write') {
+        body.textContent = req.diff || '(no preview)';
+      } else if (req.kind === 'tool') {
+        body.className = 'appr-cmd';
+        body.textContent = req.toolDetail || req.toolName || 'Tool use';
+      } else {
+        body.className = 'appr-cmd';
+        // The shell is a host fact: the approval is for this command in this shell, and a remembered
+        // approval is kept for that shell's grammar only.
+        body.textContent = (req.command || '')
+          + (req.shellLabel ? '\\n\\nShell: ' + req.shellLabel : '')
+          + (req.template && !req.singleUseOnly
+            ? '\\n\\nAllow for project will save this pattern:\\n' + req.template
+            : '');
+      }
+      if (grouped) {
+        const details = document.createElement('details');
+        details.open = expanded;
+        const label = document.createElement('summary');
+        label.textContent = 'Raw command';
+        details.append(label, body);
+        card.appendChild(details);
+      } else card.appendChild(body);
+
+      const note = document.createElement('input');
+      note.type = 'text';
+      note.className = 'appr-note';
+      note.placeholder = 'Optional note to the agent if you deny';
+
+      const actions = document.createElement('div');
+      actions.className = 'appr-actions';
+      for (const a of offered) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        if (a.cls) btn.className = a.cls;
+        btn.textContent = a.label;
+        if (a.help) btn.title = a.help;
+        btn.setAttribute('data-approval-action', a.action);
+        btn.addEventListener('click', () => sendDockApproval(card, req, a.action, note));
+        actions.appendChild(btn);
+      }
+      if (req.kind === 'command' || req.kind === 'tool') {
+        card.appendChild(note);
+      }
+      card.appendChild(actions);
+      return { card, actions, note: note.parentElement === card ? note : undefined };
+    }
+
+    function renderApprovalEntry(req, grouped, drafts) {
+      const offered = approvalActions(req);
+      const identity = JSON.stringify([req.kind, req.agentId, req.sessionId, req.command, req.path, req.diff, req.toolName,
+        req.toolDetail, req.template, req.codexGrantFolder, req.codexSiteRead, req.codexCommand?.workingDirectory,
+        !!req.codexCommand, req.codexComputerUse?.app]);
+      const key = JSON.stringify([identity, offered.map(choice => choice.action)]);
+      const content = JSON.stringify([req, grouped]);
+      let entry = approvalCards.get(req.id);
+      if (entry?.content === content) return entry;
+
+      const expanded = entry?.card.querySelector('details')?.open === true;
+      const next = req.kind === 'request-limit'
+        ? requestLimitCard(req)
+        : commandApprovalCard(req, offered, grouped, expanded);
+      if (entry?.key === key) {
+        // The informational parts may change while the actions and the person's draft stay mounted.
+        const before = entry.note || entry.actions;
+        for (const child of Array.from(entry.card.children)) {
+          if (child === before) break;
+          child.remove();
+        }
+        for (const child of Array.from(next.card.children)) {
+          if (child === (next.note || next.actions)) break;
+          entry.card.insertBefore(child, before);
+        }
+        if (grouped) entry.card.setAttribute('data-codex-group-row', req.id);
+        else entry.card.removeAttribute('data-codex-group-row');
+        const buttons = Array.from(next.actions.children);
+        Array.from(entry.actions.children).forEach((button, index) => {
+          if (button.textContent !== buttons[index].textContent) button.textContent = buttons[index].textContent;
+          button.className = buttons[index].className;
+          button.title = buttons[index].title || '';
+        });
+        entry.content = content;
+      } else {
+        const keepDraft = !entry || entry.identity === identity;
+        entry?.card.remove();
+        entry = { ...next, identity, key, content };
+        if (keepDraft && entry.note && drafts.has(String(req.id))) entry.note.value = drafts.get(String(req.id));
+        approvalCards.set(req.id, entry);
+      }
+      return entry;
     }
 
     function renderApprovals() {
@@ -9478,9 +9686,20 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       const focusedId = oldFocus?.getAttribute('data-codex-group-row');
       const focusedIndex = oldFocus ? [...oldFocus.parentElement.children].indexOf(oldFocus) - 1 : 0;
       const pressedAction = document.activeElement?.getAttribute?.('data-approval-action');
-      const expandedCommands = new Set([...approvalsEl.querySelectorAll('[data-codex-group-row] details[open]')]
-        .map((details) => details.closest('[data-codex-group-row]').getAttribute('data-codex-group-row')));
-      approvalsEl.replaceChildren();
+      const scope = JSON.stringify([knownHostInstanceId, state.selectedAgentId]);
+      if (approvalScope !== scope) {
+        approvalScope = scope;
+        for (const entry of approvalCards.values()) entry.card.remove();
+        approvalCards.clear();
+        approvalReviews = new Map();
+        pressedApproval = undefined;
+      }
+      const pendingIds = new Set(pending.map(req => req.id));
+      for (const [id, entry] of approvalCards) {
+        if (pendingIds.has(id)) continue;
+        entry.card.remove();
+        approvalCards.delete(id);
+      }
       const selected = (state.agents || []).find((agent) => agent.id === state.selectedAgentId);
       const consentRequired = selected && selected.status === 'consent_required';
       const stillVisible = approvalReservationId === 'consent-required'
@@ -9490,17 +9709,25 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
         approvalReservationId = pending[0]?.id || (consentRequired ? 'consent-required' : '');
       }
       approvalsEl.hidden = pending.length === 0 && !consentRequired && reviews.length === 0;
+      const rows = [];
+      const nextReviews = new Map();
       for (const id of reviews) {
-        const row = fuText('div', 'Checking a command. ', 'appr-warn');
-        const button = fuText('button', 'Choose now', 'fu-button fu-secondary');
-        button.type = 'button';
-        button.addEventListener('click', () => {
-          button.disabled = true;
-          vscode.postMessage({ command: 'codexReviewAction', page: initialProjection.page, id });
-        });
-        row.append(button);
-        approvalsEl.append(row);
+        let row = approvalReviews.get(id);
+        if (!row) {
+          row = fuText('div', 'Checking a command. ', 'appr-warn');
+          const button = fuText('button', 'Choose now', 'fu-button fu-secondary');
+          button.type = 'button';
+          button.addEventListener('click', () => {
+            if (approvalReviews.get(id) !== row) return;
+            button.disabled = true;
+            vscode.postMessage({ command: 'codexReviewAction', page: initialProjection.page, id });
+          });
+          row.append(button);
+        }
+        nextReviews.set(id, row);
+        rows.push(row);
       }
+      approvalReviews = nextReviews;
 
       // Host egress consent is a distinct, waiting lifecycle state. It is visible in the same transcript
       // context as a tool approval, but it has no duplicate approve control: the host modal owns it.
@@ -9515,152 +9742,53 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
         detail.className = 'appr-warn';
         detail.textContent = selected.consentMessage || 'Answer the open network approval dialog to continue.';
         card.append(title, detail);
-        approvalsEl.appendChild(card);
+        rows.push(card);
       }
 
 
-      const group = groupIds.length > 1 ? document.createElement('section') : undefined;
-      if (group) {
-        group.setAttribute('aria-label', 'Commands waiting for approval (' + groupIds.length + ')');
-        const header = document.createElement('div');
-        header.className = 'appr-title';
-        const count = document.createElement('span');
-        count.textContent = 'Commands waiting for approval (' + groupIds.length + ')';
-        const show = document.createElement('button');
-        show.type = 'button';
-        show.textContent = 'Show commands';
-        show.addEventListener('click', () => {
-          revealApproval(groupIds[0]);
-          approvalTarget(groupIds[0])?.focus({ preventScroll: true });
-        });
-        header.append(count, show);
-        group.appendChild(header);
-      }
-
+      const groupedRows = [];
+      let groupPosition;
       for (const req of pending) {
-        if (req.kind === 'request-limit') {
-          approvalsEl.appendChild(requestLimitCard(req));
-          continue;
-        }
-        const card = document.createElement('div');
-        card.className = 'appr-card';
-        card.id = 'approval-' + req.id;
-        const grouped = group && groupIds.includes(req.id);
-        if (grouped) card.setAttribute('data-codex-group-row', req.id);
-
-        const title = document.createElement('div');
-        title.className = 'appr-title';
-        const ico = document.createElement('span');
-        ico.className = 'ico';
-        ico.textContent = '⚠';
-        const titleText = document.createElement('span');
-        if (req.kind === 'write') {
-          titleText.textContent = req.agentName + ' wants to ' + (req.verb || 'write') + ' ' + req.path;
-        } else if (req.kind === 'tool') {
-          if (req.paidSessionWebSearch) titleText.textContent = req.agentName + ' wants to run paid web search';
-          else if (req.crewSessionWebAccess) titleText.textContent = req.agentName + ' wants to access the public web';
-          else titleText.textContent = req.agentName + ' wants to use ' + (req.toolName || 'a tool');
-        } else {
-          titleText.textContent = req.agentName + ' wants to run a command';
-        }
-        title.append(ico, titleText);
-        card.appendChild(title);
-
-        // Why this is being asked at all when policy would have let it through — e.g. the command names a
-        // path outside the agent's folder. The detector reports; the human decides.
-        if (req.warning) {
-          const warn = document.createElement('div');
-          warn.className = 'appr-warn';
-          warn.textContent = req.warning;
-          card.appendChild(warn);
-        }
-
-        const codexCommand = req.kind === 'command' ? req.codexCommand : undefined;
-        if (codexCommand) {
-          card.tabIndex = -1;
-          const crossing = document.createElement('div');
-          crossing.className = 'appr-sandbox';
-          crossing.textContent = codexCommand.crossing;
-          crossing.title = codexCommand.help;
-          card.appendChild(crossing);
-          const summary = document.createElement('div');
-          summary.className = 'appr-summary';
-          summary.textContent = codexCommand.summary;
-          card.appendChild(summary);
-          if (codexCommand.workingDirectory) {
-            const cwd = document.createElement('div');
-            cwd.className = 'appr-cwd';
-            cwd.textContent = 'Working directory: ' + codexCommand.workingDirectory;
-            card.appendChild(cwd);
-          }
-        }
-
-        const body = document.createElement('pre');
-        if (req.kind === 'write') {
-          body.textContent = req.diff || '(no preview)';
-        } else if (req.kind === 'tool') {
-          body.className = 'appr-cmd';
-          body.textContent = req.toolDetail || req.toolName || 'Tool use';
-        } else {
-          body.className = 'appr-cmd';
-          // The shell is a host fact: the approval is for this command in this shell, and a remembered
-          // approval is kept for that shell's grammar only.
-          body.textContent = (req.command || '')
-            + (req.shellLabel ? '\\n\\nShell: ' + req.shellLabel : '')
-            + (req.template && !req.singleUseOnly
-              ? '\\n\\nAllow for project will save this pattern:\\n' + req.template
-              : '');
-        }
+        const grouped = groupIds.length > 1 && groupIds.includes(req.id);
+        const entry = renderApprovalEntry(req, grouped, noteDrafts.drafts);
+        if (entry.note) approvalNotes.inputs.set(String(req.id), entry.note);
         if (grouped) {
-          const details = document.createElement('details');
-          details.open = expandedCommands.has(req.id);
-          const label = document.createElement('summary');
-          label.textContent = 'Raw command';
-          details.append(label, body);
-          card.appendChild(details);
-        } else card.appendChild(body);
-
-        const note = document.createElement('input');
-        note.type = 'text';
-        note.className = 'appr-note';
-        note.placeholder = 'Optional note to the agent if you deny';
-        if (noteDrafts.drafts.has(String(req.id))) note.value = noteDrafts.drafts.get(String(req.id));
-
-        const actions = document.createElement('div');
-        actions.className = 'appr-actions';
-        for (const a of approvalActions(req)) {
-          const btn = document.createElement('button');
-          btn.type = 'button';
-          if (a.cls) btn.className = a.cls;
-          btn.textContent = a.label;
-          if (a.help) btn.title = a.help;
-          btn.setAttribute('data-approval-action', a.action);
-          btn.addEventListener('click', () => {
-            const text = a.action === 'deny' ? note.value : '';
-            // A decision ends the draft: a state still showing this card must not bring the note back.
-            note.value = '';
-            vscode.postMessage({
-              command: 'approvalDecision',
-              id: req.id,
-              action: a.action,
-              note: text,
-              ...(codexCommand ? { page: initialProjection.page } : {}),
-            });
-          });
-          actions.appendChild(btn);
-        }
-        if (req.kind === 'command' || req.kind === 'tool') {
-          card.appendChild(note);
-          approvalNotes.inputs.set(String(req.id), note);
-        }
-        card.appendChild(actions);
-        if (grouped) {
-          if (!group.parentElement) approvalsEl.appendChild(group);
-          group.appendChild(card);
-        } else approvalsEl.appendChild(card);
+          groupPosition ??= rows.length;
+          groupedRows.push(entry.card);
+        } else rows.push(entry.card);
       }
+
+      const active = pressedApproval || document.activeElement;
+      if (groupedRows.length) {
+        if (!approvalGroup) {
+          const section = document.createElement('section');
+          const title = document.createElement('div');
+          title.className = 'appr-title';
+          const count = document.createElement('span');
+          const show = document.createElement('button');
+          show.type = 'button';
+          show.textContent = 'Show commands';
+          show.addEventListener('click', () => {
+            const first = state.codexApprovalGroup?.[0];
+            revealApproval(first);
+            approvalTarget(first)?.focus({ preventScroll: true });
+          });
+          title.append(count, show);
+          approvalGroup = { section, title, count };
+        }
+        const { section, title, count } = approvalGroup;
+        const label = 'Commands waiting for approval (' + groupIds.length + ')';
+        section.setAttribute('aria-label', label);
+        if (count.textContent !== label) count.textContent = label;
+        reconcileApprovalRows(section, [title, ...groupedRows], groupedRows.find(row => row.contains(active)));
+        rows.splice(groupPosition, 0, section);
+      } else if (approvalGroup) {
+        // A group can disappear and later be reused. Its previous request nodes are already removed.
+        approvalGroup.section.remove();
+      }
+      reconcileApprovalRows(approvalsEl, rows, rows.find(row => row.contains(active)));
       restoreApprovalNoteFocus(noteDrafts.focused);
-      if (focusedId && document.hasFocus() && (!noteDrafts.focused || !approvalTarget(focusedId))) {
+      if (focusedId && !approvalTarget(focusedId)?.contains(document.activeElement) && document.hasFocus() && (!noteDrafts.focused || !approvalTarget(focusedId))) {
         const same = approvalTarget(focusedId);
         const survivors = groupIds.length ? groupIds : pending.filter((request) => request.codexCommand).map((request) => request.id);
         const next = same || approvalTarget(survivors[Math.min(Math.max(focusedIndex, 0), survivors.length - 1)]);
@@ -12386,6 +12514,39 @@ ${WEBVIEW_TRANSCRIPT_RENDERER_SOURCE}
         } else {
           row.append(agent, status, task, copyButton(() => delegationRowMarkdown(item), 'Copy task row'));
         }
+        if (item.contextSources || item.contextMissing) {
+          if (!details) {
+            details = document.createElement('details');
+            details.className = 'delegation-scope';
+            const toggle = document.createElement('summary');
+            toggle.textContent = 'Show details';
+            details.appendChild(toggle);
+            row.appendChild(details);
+          }
+          const context = document.createElement('div');
+          context.className = 'context-manifest-body';
+          const heading = document.createElement('div');
+          heading.className = 'context-entry-title';
+          heading.textContent = 'Context supplied';
+          heading.title = 'Sources supplied for the original turn of this task attempt.';
+          context.appendChild(heading);
+          const sources = document.createElement('ul');
+          sources.className = 'context-manifest-list';
+          for (const source of item.contextSources || []) {
+            const line = document.createElement('li');
+            line.className = 'context-entry-meta';
+            line.textContent = [source.kind.replaceAll('-', ' '), source.label, source.location,
+              source.bytes.toLocaleString() + ' bytes'].join(' · ');
+            sources.appendChild(line);
+          }
+          if (item.contextMissing) {
+            const line = document.createElement('li');
+            line.textContent = item.contextMissing;
+            sources.appendChild(line);
+          }
+          context.appendChild(sources);
+          details.appendChild(context);
+        }
         if (item.recoveryNotice) {
           const notice = document.createElement('div');
           notice.setAttribute('role', 'status');
@@ -13745,10 +13906,9 @@ ${WEBVIEW_TRANSCRIPT_RENDERER_SOURCE}
         : state.mode === 'plan'
         ? recipient + ' [PLAN] Discuss, analyze, and plan only — @file to attach'
         : recipient + ' — @path to attach a file';
-      if (input.placeholder !== placeholder) {
-        input.placeholder = placeholder;
-        input.setAttribute('aria-label', placeholder);
-      }
+      if (input.getAttribute('aria-label') !== placeholder) input.setAttribute('aria-label', placeholder);
+      const displayedPlaceholder = replySuggestion?.text || placeholder;
+      if (input.placeholder !== displayedPlaceholder) input.placeholder = displayedPlaceholder;
       planMode.disabled = disabled || running;
       actMode.disabled = disabled || running;
       agentSelect.disabled = state.agents.length === 0;
@@ -13837,8 +13997,7 @@ ${WEBVIEW_TRANSCRIPT_RENDERER_SOURCE}
       input.style.height = showPreview ? COMPOSER_MIN_H + 'px' : 'auto';
       const sh = (showPreview ? voiceDraftPreview.scrollHeight + 2 : input.scrollHeight) || 0;
       input.style.height = Math.max(Math.min(sh, max), COMPOSER_MIN_H) + 'px';
-      // An empty box has nothing to scroll: a wrapped placeholder in a box at its smallest gets no scrollbar.
-      input.style.overflowY = sh > max && input.value ? 'auto' : 'hidden';
+      input.style.overflowY = sh > max && (input.value || replySuggestion) ? 'auto' : 'hidden';
       if (showPreview && typeof voiceDraftWords.getClientRects === 'function') {
         voiceDraftPreview.scrollTop = 0;
         const rects = voiceDraftWords.getClientRects();
@@ -14451,7 +14610,6 @@ ${WEBVIEW_TRANSCRIPT_RENDERER_SOURCE}
     // v0.9.110: the reply suggestion of the latest answer. It is offered only to an empty composer, shown only at the
     // composer revision it was asked at, and becomes an ordinary draft on Tab. Nothing here sends a message. It is never
     // saved with the page's state, so a reload shows none.
-    const replySuggestionBox = document.getElementById('replySuggestion');
     const replySuggestionText = document.getElementById('replySuggestionText');
     const replySuggestionAccept = document.getElementById('replySuggestionAccept');
     let composerRevision = 0;
@@ -14459,9 +14617,12 @@ ${WEBVIEW_TRANSCRIPT_RENDERER_SOURCE}
     let replySuggestion = null;
     let replySuggestionOffer = null;
     function renderReplySuggestion() {
-      if (!replySuggestionBox) return;
-      replySuggestionBox.hidden = !replySuggestion;
-      if (replySuggestionText) replySuggestionText.textContent = replySuggestion ? replySuggestion.text : '';
+      const text = replySuggestion?.text || '';
+      composer.classList.toggle('has-reply-suggestion', !!text);
+      replySuggestionAccept.hidden = !text;
+      if (replySuggestionText.textContent !== text) replySuggestionText.textContent = text;
+      input.placeholder = text || input.getAttribute('aria-label') || 'Message the selected agent';
+      autoGrow();
     }
     function composerEmptyForSuggestion() {
       return input.value === '' && pendingAttachments.length === 0 && !composing && !voiceAttempt && !pendingSend && !waitingSend
@@ -15397,6 +15558,11 @@ interface OutcomeReport {
   seq?: number;
 }
 type ResultReport = SummaryReport | OutcomeReport;
+
+function delegationContextId(coordinatorId: string, agentId: string, handle: string): string {
+  const key = createHash('sha256').update(JSON.stringify([coordinatorId, agentId, handle])).digest('hex');
+  return `context-delegation-${key}`;
+}
 
 function digestOf(value: unknown): string {
   return createHash('sha256').update(JSON.stringify(value) ?? '', 'utf8').digest('hex').slice(0, 16);

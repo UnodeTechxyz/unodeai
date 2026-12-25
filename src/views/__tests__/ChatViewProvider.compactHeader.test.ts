@@ -32,7 +32,7 @@ describe('compact Workbench session information', () => {
   // v0.9.108 S2: the header names a subscription, a stopped turn's partial usage and unreported usage; never $0 or blank.
   it.each([
     [{ backend: 'codex', costUsd: 0, turns: 1 }, 'Subscription (price per turn unknown)'],
-    [{ backend: 'codex', costUsd: 0.02, turns: 1, costBasis: 'api-equivalent' }, 'Subscription (about $0.020 at API rates)'],
+    [{ backend: 'codex', costUsd: 0.02, turns: 1, costBasis: 'api-equivalent' }, 'Subscription (at API rates) ~$0.020'],
     [{ backend: 'openai', costUsd: 0.5, turns: 1, costBasis: 'estimated', costPartial: true }, 'Partial usage ~$0.500'],
     [{ backend: 'openai', costUsd: 0, turns: 1, costPartial: true }, 'Usage recorded, cost unknown'],
     [{ backend: 'openai', costUsd: 0, turns: 0, unknownTurns: 1 }, 'Usage and cost unknown'],

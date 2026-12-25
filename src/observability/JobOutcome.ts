@@ -12,6 +12,7 @@
  *  digests, usage from the spend units the run's turns name, approvals from permission receipts, and
  *  timing from the run's timestamps and its turn entries.
  *--------------------------------------------------------------------------------------------*/
+import { SUBSCRIPTION_REFERENCE_COST_LABEL, isSubscriptionDisplayClass } from '../models/spend/CostLabels';
 import type { TurnTimingPhases } from '../session/TurnTiming';
 import type { DisplayClass } from '../models/spend/SpendAggregate';
 import { formatUsd, nanoToString, parseNanoUsd } from '../models/spend/Money';
@@ -995,8 +996,8 @@ const COST_WORD: Record<DisplayClass, string> = {
   'selected-reference': 'estimated',
   reference: 'estimated',
   published: 'estimated',
-  'api-equivalent': 'API-equivalent',
-  'subscription-unpriced': 'subscription',
+  'api-equivalent': SUBSCRIPTION_REFERENCE_COST_LABEL,
+  'subscription-unpriced': SUBSCRIPTION_REFERENCE_COST_LABEL,
   'reported-partial': 'partial',
   reconstructed: 'reconstructed',
   unavailable: 'unpriced',
@@ -1008,7 +1009,7 @@ const COST_LABEL: Record<DisplayClass, string> = {
   'selected-reference': 'Estimate (selected reference)',
   reference: 'Estimate (reference, display only)',
   published: 'Estimate (gateway published, display only)',
-  'api-equivalent': 'API-equivalent (subscription)',
+  'api-equivalent': SUBSCRIPTION_REFERENCE_COST_LABEL,
   'subscription-unpriced': 'Subscription (no per-turn amount)',
   'reported-partial': 'Partial (stopped before completion)',
   reconstructed: 'Reconstructed (not reported)',
@@ -1113,9 +1114,10 @@ function costSegment(usage: JobUsageV1): JobOutcomeSegment {
     case 'mixed-basis': return { text: `cost on mixed basis${suffix}`, tone };
     case 'single-basis': {
       const nano = parseNanoUsd(usage.cost.nanoUsd);
+      const estimate = isSubscriptionDisplayClass(usage.cost.displayClass) ? '~' : '';
       return nano === undefined
         ? { text: `cost unavailable${suffix}`, tone: 'caution' }
-        : { text: `${formatUsd(nano)} ${COST_WORD[usage.cost.displayClass]}${suffix}`, tone };
+        : { text: `${estimate}${formatUsd(nano)} ${COST_WORD[usage.cost.displayClass]}${suffix}`, tone };
     }
     default: return unreachable(usage.cost);
   }
@@ -1368,7 +1370,9 @@ function usageSection(outcome: JobOutcomeProjectionV1): JobOutcomeSection {
   for (const row of usage.rows) {
     const nano = parseNanoUsd(row.nanoUsd);
     rows.push({
-      label: COST_LABEL[row.displayClass],
+      label: isSubscriptionDisplayClass(row.displayClass)
+        ? (nano === undefined ? COST_LABEL['subscription-unpriced'] : SUBSCRIPTION_REFERENCE_COST_LABEL)
+        : COST_LABEL[row.displayClass],
       value: nano === undefined ? `${count(row.tokens)} tokens, no price` : `${formatUsd(nano)} for ${count(row.tokens)} tokens`,
     });
   }

@@ -165,6 +165,11 @@ describe('v0.9.103 the extension through activate(): a teammate\'s message bound
     await screen.send('Please write the outline.');
     await reach(pmDispatched, 'the PM never dispatched the outline');
     await reach(devNoted, 'Dev never sent its two notes');
+    const attempt = chatProvider.transcriptItems('pm').filter((item: { kind: string }) => item.kind === 'delegation')
+      .flatMap((item: { items: Array<{ id: string }> }) => item.items).find((item: { id: string }) => item.id === handle);
+    expect(attempt?.contextSources).toContainEqual({
+      kind: 'user-request', label: 'Current task', location: 'chat / delegated instruction', bytes: expect.any(Number),
+    });
     // The PM is still in its turn: the notes wait for it, nothing is folded into that turn.
     expect(noteWakes).toEqual([]);
     expect(receipts).toEqual([

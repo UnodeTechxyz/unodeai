@@ -20,14 +20,22 @@ function describeCommand(request: CodexApprovalRequest): NonNullable<ApprovalReq
       : 'UnodeAi couldn’t verify why Codex asked.';
   const workingDirectory = request.workingDirectory && request.workingDirectory.length <= 1000
     && !/[\x00-\x1f\x7f]/.test(request.workingDirectory) ? redactDiagnosticText(request.workingDirectory) : undefined;
+  const purpose = request.statedPurpose && redactDiagnosticText(request.statedPurpose.trim()).slice(0, 400);
+  const named = (request.namedPaths ?? []).slice(0, 8).map(target => redactDiagnosticText(target).slice(0, 240));
+  const writes = (request.reviewWriteLocations ?? []).map(target => redactDiagnosticText(target));
+  const locations = [
+    named.length ? `Locations named in the command: ${named.join(', ')}.` : '',
+    writes.length ? `Write locations named by the reviewer: ${writes.join(', ')}.` : '',
+  ].filter(Boolean);
   return {
     summary: evidence?.localMetadataRead === true
       ? 'Reads file information in this folder.'
-      : 'UnodeAi couldn’t verify what this command does. Check the command below before allowing it.',
+      : purpose ? `Stated purpose: ${purpose}` : 'UnodeAi couldn’t verify what this command does. Check the command below before allowing it.',
     ...(request.provenLocalEffect ? { summary: LOCAL_EFFECT_SUMMARIES[request.provenLocalEffect] } : {}),
     ...(request.siteReadHost ? { summary: 'Can read ' + request.siteReadHost + ' through UnodeAi without running the command.' } : {}),
     crossing: 'Codex asked to run outside its sandbox.' + (networkOff ? '\nSandbox network is off.' : ''),
     help: `The sandbox limits what Codex can access. ${reason}`,
+    ...(locations.length ? { locations } : {}),
     ...(workingDirectory ? { workingDirectory } : {}),
   };
 }
@@ -46,7 +54,7 @@ export function codexApprovalPresentation(
         shellLabel: request.shellLabel || 'Codex provider shell (unverified)',
         codexCommand: describeCommand(request),
         // v0.9.102: a Codex command card is always a crossing of its sandbox; it says so, and says what is kept.
-        warning: CODEX_COMMAND_CARD_WARNING,
+        warning: [request.reviewReason && redactDiagnosticText(request.reviewReason), CODEX_COMMAND_CARD_WARNING].filter(Boolean).join('\n\n'),
         // The card's events name the program from the closed list only, never the command or its targets.
         recordTarget: `Codex command (${codexProgramLabel(request.command || '')})`,
         ...(request.grantFolder ? { codexGrantFolder: request.grantFolder } : {}),

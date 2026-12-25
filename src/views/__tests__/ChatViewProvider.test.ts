@@ -1681,7 +1681,11 @@ describe('ChatViewProvider interject UI', () => {
     const updateComposer = match![0].replace(/\r?\n\r?\n    function selectedIsRunning$/, '');
     const run = (runningAgentIds: string[], selectedAgent: ChatAgent = agent) => {
       const inputLabels: Record<string, string> = {};
-      const input: any = { setAttribute: (k: string, v: string) => { inputLabels[k] = v; }, labels: inputLabels };
+      const input: any = {
+        setAttribute: (k: string, v: string) => { inputLabels[k] = v; },
+        getAttribute: (k: string) => inputLabels[k] ?? null,
+        labels: inputLabels,
+      };
       const labels: Record<string, string> = {};
       const sendButton: any = { setAttribute: (k: string, v: string) => { labels[k] = v; }, labels };
       const stopButton: any = {};
@@ -1690,7 +1694,14 @@ describe('ChatViewProvider interject UI', () => {
       const ctxMeter: any = { classList: { remove: () => {}, toggle: () => {} } };
       const state = { selectedAgentId: agent.id, runningAgentIds, mode: 'act', agents: [selectedAgent] };
       const ringReading = () => ({ state: 'unknown', filled: 0, lead: '', detail: '' });
-      const fn = new Function('state', 'input', 'sendButton', 'firstUseOwnLabel', 'stopButton', 'steerHint', 'planMode', 'actMode', 'agentSelect', 'ctxCompact', 'ctxMeter', 'compactInFlight', 'COMPACT_GLYPH', 'ctxRingGlyph', 'ctxRingFill', 'ringReading', 'setMeterText', `const awaitingDraftState = false; const dictationHint = ''; const credentialRepair = {}; ${updateComposer}\nupdateComposer();`);
+      const fn = new Function('state', 'input', 'sendButton', 'firstUseOwnLabel', 'stopButton', 'steerHint', 'planMode', 'actMode', 'agentSelect', 'ctxCompact', 'ctxMeter', 'compactInFlight', 'COMPACT_GLYPH', 'ctxRingGlyph', 'ctxRingFill', 'ringReading', 'setMeterText', `
+        const awaitingDraftState = false;
+        const dictationHint = '';
+        const credentialRepair = {};
+        const replySuggestion = null;
+        ${updateComposer}
+        updateComposer();
+      `);
       fn(state, input, sendButton, {}, stopButton, steerHint, {}, {}, {}, ctxCompact, ctxMeter, false, '⤓', {}, { setAttribute: () => {} }, ringReading, () => {});
       return { input, sendButton, stopButton, steerHint };
     };
@@ -2165,6 +2176,45 @@ describe('ChatViewProvider Solo handoff', () => {
 });
 
 describe('ChatViewProvider context manifest card', () => {
+  it('shows only the matched first delegation receipt to the coordinator and that teammate', () => {
+    const coordinator = { ...agent, id: 'coordinator' };
+    const other = { ...agent, id: 'unrelated-teammate' };
+    const deps = depsFor([coordinator, agent, other]);
+    const provider = new ChatViewProvider({} as never, deps);
+    const startedAt = '2026-01-01T00:00:00.000Z';
+    const task = { id: 'handle', coordinatorId: coordinator.id, coordinatorName: coordinator.name,
+      agentId: agent.id, agentName: agent.name, instruction: 'Fixture task', scopeMode: 'fixed-session-permissions',
+      startedAt, stepCount: 1, status: 'working' } as const;
+    const summary = { id: 'run', coordinatorId: coordinator.id, coordinatorName: coordinator.name, startedAt,
+      blocked: 0, done: 0, partial: 0, total: 3, working: 2, items: [task,
+        { ...task, id: 'wrong-owner', agentId: other.id }, { ...task, id: 'unstarted', status: 'not-started' as const }] };
+    const view = (host: ChatViewProvider, viewer: string) => (host as any).transcriptItems(viewer)
+      .find((item: { kind: string }) => item.kind === 'delegation')?.items;
+    const receipt = { schemaVersion: 1, sourceCount: 1, totalBytes: 15, estimatedTextTokens: 4,
+      tokenEstimateLabel: 'Attached sources only — the conversation, system prompt, and tool definitions are not counted here. Estimated from text bytes (bytes / 4); non-text sources excluded',
+      entries: [{ kind: 'context-mention', label: 'credentials.ini', location: 'internal/credentials.ini', bytes: 15,
+        estimatedTokens: 4, tokenEstimate: 'bytes / 4', reason: 'private contents are not displayed',
+        staleness: 'unavailable', sensitivity: 'potentially-sensitive' }] } as const;
+    const initial = { handle: task.id, coordinatorId: coordinator.id, turnId: 'first-turn', attemptId: 'attempt' };
+    provider.setDelegationProgress([summary]);
+    const freshReceipt = () => ({ ...receipt, entries: [...receipt.entries] });
+    provider.setContextManifest(agent.id, freshReceipt(), 1, initial);
+    provider.setContextManifest(agent.id, { ...freshReceipt(), entries: [] }, 2,
+      { ...initial, turnId: 'follow-up' });
+    provider.setContextManifest(agent.id, freshReceipt(), 3, { ...initial, handle: 'wrong-owner' });
+
+    const expected = [{ kind: 'context-mention', label: 'Sensitive source', location: 'Private location', bytes: 15 }];
+    expect(view(provider, coordinator.id)[0].contextSources).toEqual(expected);
+    expect(view(provider, agent.id)[0].contextSources).toEqual(expected);
+    expect(view(provider, other.id)[0].contextSources).toBeUndefined();
+    expect(view(provider, coordinator.id)[1].contextMissing).toBe('Context sources unavailable for this attempt.');
+    expect(view(provider, coordinator.id)[2].contextMissing).toBe('This attempt did not receive context.');
+    const reopened = new ChatViewProvider({} as never, deps);
+    reopened.setDelegationProgress([{ ...summary, restored: true }]);
+    expect(view(reopened, coordinator.id)[0].contextSources).toEqual(expected);
+    expect(view(reopened, coordinator.id)[1].contextMissing).toBe('Context sources unavailable for this attempt.');
+  });
+
   it('places the estimated source summary beside its user turn and keeps unknown fields explicit', () => {
     const deps = depsFor();
     const provider = providerWith(deps);

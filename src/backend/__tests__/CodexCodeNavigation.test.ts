@@ -12,7 +12,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { CODEX_CLI_DEFAULT_MODEL, CodexBackend } from '../CodexBackend';
 import type { AgentConfig } from '../../types';
 import type { ConversationSnapshot } from '../AgentBackend';
-import { FIND_REFERENCES_SPEC, setCodeNavigationHost, type CodeNavigationHost } from '../../navigation/CodeNavigation';
+import { FILE_OUTLINE_SPEC, FIND_REFERENCES_SPEC, setCodeNavigationHost, type CodeNavigationHost } from '../../navigation/CodeNavigation';
 import { fixedCodexProgram } from './codexProgramFixture';
 
 const SETTLED = { timeout: 10_000, interval: 5 };
@@ -110,7 +110,7 @@ function languageService(file: () => string) {
   return { host, calls };
 }
 
-async function codexAgent(options: { hostReadFile?: boolean; restore?: ConversationSnapshot; dir?: string } = {}) {
+async function codexAgent(options: { hostReadFile?: boolean; restore?: ConversationSnapshot; dir?: string; mode?: 'act' | 'plan' } = {}) {
   const dir = options.dir ?? await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'unode-codex-nav-')));
   if (!options.dir) {
     await fs.writeFile(path.join(dir, 'a.ts'), 'const valid = id(input);\n', 'utf8');
@@ -137,7 +137,7 @@ async function codexAgent(options: { hostReadFile?: boolean; restore?: Conversat
   if (options.restore) backend.restore(options.restore);
   await backend.start({ PATH: 'safe' }, { pin: 'take' });
   cleanup.push(() => backend.stop());
-  backend.sendUserTurn('navigate');
+  backend.sendUserTurn('navigate', options.mode ? { mode: options.mode } : undefined);
   await vi.waitFor(() => {
     expect(fake.clientMessages.filter((message) => message.method === 'turn/start')).toHaveLength(1);
     expect((backend as any).turnId).toBe('turn-1');
@@ -204,5 +204,49 @@ describe('Codex dynamic tools: go_to_definition / find_references (v0.9.110 N2)'
     expect(noReader.offered()).not.toContain('go_to_definition');
     const refused = await noReader.call('find_references', { path: 'a.ts', line: 1, symbol: 'id' }, 'nav-none');
     expect(refused.success).toBe(false);
+  });
+});
+
+describe('Codex file outline tool', () => {
+  const symbols = () => vi.fn(async () => ({ roots: [
+    { name: 'id', kind: 'function', range: { startLine: 0, startCharacter: 14, endLine: 0, endCharacter: 16 } },
+  ] }));
+
+  it.each(['act', 'plan'] as const)('offers and dispatches the current file outline tool in %s', async mode => {
+    const provider = symbols();
+    setCodeNavigationHost({ ...languageService(() => '').host, outline: { symbols: provider } });
+    const agent = await codexAgent({ mode });
+    expect(agent.offered()).toContain('file_outline');
+    const thread = agent.fake.clientMessages.find(message => message.method === 'thread/start');
+    expect(thread.params.dynamicTools.find((tool: any) => tool.name === 'file_outline')).toMatchObject({
+      description: FILE_OUTLINE_SPEC.function.description,
+      inputSchema: { properties: { path: { type: 'string' }, file_path: { type: 'string' }, cursor: { type: 'string' } } },
+    });
+    const result = await agent.call('file_outline', { file_path: 'a.ts' }, 'outline-current');
+    expect(result.success).toBe(true);
+    expect(JSON.parse(result.text)).toMatchObject({ status: 'ok', symbols: [{ name: 'id', kind: 'function', startLine: 1, endLine: 1 }] });
+    expect(provider).toHaveBeenCalledOnce();
+  });
+
+  it.each(['act', 'plan'] as const)('requires its own installed signature on resumed positional threads in %s', async mode => {
+    let file = '';
+    const service = languageService(() => file);
+    setCodeNavigationHost(service.host);
+    const before = await codexAgent({ mode });
+    file = path.join(before.dir, 'a.ts');
+    expect(before.offered()).not.toContain('file_outline');
+    await before.finish();
+    const snapshot = { ...before.backend.snapshot()!, version: 3, backend: 'codex', hostTurnState: 'complete' } as ConversationSnapshot;
+    const provider = symbols();
+    setCodeNavigationHost({ ...service.host, outline: { symbols: provider } });
+    const resumed = await codexAgent({ restore: snapshot, dir: before.dir, mode });
+    expect(resumed.fake.clientMessages.some(message => message.method === 'thread/resume')).toBe(true);
+    expect(resumed.resets).toEqual([]);
+    const result = await resumed.call('file_outline', { path: 'a.ts' }, 'outline-old');
+    expect(result.success).toBe(false);
+    expect(JSON.parse(result.text)).toMatchObject({ reason: 'capability', symbols: [],
+      message: expect.stringContaining('New Model Conversation (keep chat)') });
+    expect(provider).not.toHaveBeenCalled();
+    expect((await resumed.call('find_references', { path: 'a.ts', line: 1, symbol: 'id' }, 'still-positional')).success).toBe(true);
   });
 });

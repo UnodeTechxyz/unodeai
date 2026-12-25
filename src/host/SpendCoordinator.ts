@@ -11,6 +11,7 @@
  *  VS Code-free: presentation, settings and credentials arrive through ports.
  *--------------------------------------------------------------------------------------------*/
 
+import { SUBSCRIPTION_REFERENCE_COST_LABEL } from '../models/spend/CostLabels';
 import { referenceProviderDisplayName } from '../routes/connectionNames';
 import { randomUUID } from 'crypto';
 import type { ImageGenerationPorts, ImageGenerationReceipt } from '../image/ImageGenerationHost';
@@ -256,8 +257,8 @@ const CLASS_LABELS: Record<DisplayClass, string> = {
   'selected-reference': 'Estimate (reference you chose)',
   'reference': 'Estimate (reference, for comparison)',
   'published': 'Estimate (gateway’s published price, for comparison)',
-  'api-equivalent': 'Subscription (at API rates)',
-  'subscription-unpriced': 'Subscription (at API rates)',
+  'api-equivalent': SUBSCRIPTION_REFERENCE_COST_LABEL,
+  'subscription-unpriced': SUBSCRIPTION_REFERENCE_COST_LABEL,
   'reported-partial': 'Partial usage (stopped early)',
   'reconstructed': 'Estimated usage (not reported)',
   'unavailable': 'Price source unknown',
@@ -1457,7 +1458,7 @@ export class SpendCoordinator {
       if (route.route === 'subscription') {
         return {
           agentId, connectionName, coverage: 'billed-when-reported',
-          detail: 'counts a cost the CLI reports as billed; subscription (API-equivalent) dollars never count, tokens always do',
+          detail: 'A billed CLI cost counts toward dollar reminders. Subscription estimates do not count toward dollars. Tokens still count.',
         };
       }
       const pin = this.pinFor(route, modelId);

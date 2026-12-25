@@ -2,9 +2,8 @@ import { spawn as realSpawn, type ChildProcess } from 'child_process';
 import { EventEmitter } from 'events';
 import { readFileSync } from 'fs';
 import * as fs from 'fs/promises';
-import * as os from 'os';
 import * as path from 'path';
-import { describe, expect, it } from 'vitest';
+import { afterAll, describe, expect, it } from 'vitest';
 import { TranscriptClaudeBackend as ClaudeHeadlessBackend } from './TranscriptClaudeBackend';
 import { CodexBackend } from '../CodexBackend';
 import { OpenAICompatBackend } from '../OpenAICompatBackend';
@@ -12,6 +11,11 @@ import { createLocalMcpServer } from '../../mcp/LocalMcpServer';
 import type { ProcessTerminationOutcome } from '../processTree';
 import type { AgentConfig } from '../../types';
 import { fixedCodexProgram } from './codexProgramFixture';
+
+import { offlineWorkspaceFixture } from '../../__tests__/support/offlineWorkspaceFixture';
+
+const offline = offlineWorkspaceFixture('unode-stop-workspace-');
+afterAll(offline.dispose);
 
 /*
  * v0.9.97 L0: a backend's stop reports what it observed of the process tree it started, and a launcher that exited is
@@ -62,7 +66,7 @@ async function until(check: () => boolean, ms: number): Promise<boolean> {
  * backend starts it; on POSIX a `sh -c` that stays the stand-in's parent. `node-root` is ROOT above.
  */
 async function launcherFixture(kind: 'shell-launcher' | 'node-root') {
-  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'unode-l0-stop-'));
+  const dir = await fs.mkdtemp(path.join(offline.outside, 'unode-l0-stop-'));
   const cli = path.join(dir, 'cli.js');
   const root = path.join(dir, 'root.js');
   const shim = path.join(dir, 'claude-shim.cmd');
@@ -98,7 +102,7 @@ function claudeConfig(): AgentConfig {
     id: 'writer', name: 'Content Strategist', role: 'custom', skill: '',
     provider: { providerId: 'anthropic', apiKeySecretName: 'ANTHROPIC_API_KEY' },
     model: 'claude-sonnet-4-5', systemPrompt: 'Write.', autoApprove: true, allowedTools: [], backend: 'claude',
-    workingDirectory: process.cwd(),
+    workingDirectory: offline.workspace,
   };
 }
 
@@ -106,7 +110,7 @@ function codexConfig(): AgentConfig {
   return {
     id: 'codex-1', name: 'Codex Reviewer', role: 'reviewer', skill: '',
     provider: { providerId: 'codex', apiKeySecretName: 'CODEX_CLI_AUTH' }, model: 'gpt-5-codex',
-    systemPrompt: 'Review.', autoApprove: true, allowedTools: ['read'], backend: 'codex', workingDirectory: process.cwd(),
+    systemPrompt: 'Review.', autoApprove: true, allowedTools: ['read'], backend: 'codex', workingDirectory: offline.workspace,
   };
 }
 
@@ -139,7 +143,7 @@ describe('a backend stop and the real process tree it started (real processes)',
     try {
       const backend = new CodexBackend(codexConfig(), undefined, {
         launchProgram: fixedCodexProgram('codex'),
-        access: () => ({ trusted: true, restricted: false, readRoots: [process.cwd()], writeRoots: [] }),
+        access: () => ({ trusted: true, restricted: false, readRoots: [offline.workspace], writeRoots: [] }),
       });
       (backend as any).proc = fixture.spawnLauncher();
       (backend as any).started = true;
@@ -181,7 +185,7 @@ describe('a backend stop after its root ended by itself, leaving a detached chil
       let root: ChildProcess | undefined;
       const backend = new CodexBackend(codexConfig(), undefined, {
         launchProgram: fixedCodexProgram('codex'),
-        access: () => ({ trusted: true, restricted: false, readRoots: [process.cwd()], writeRoots: [] }),
+        access: () => ({ trusted: true, restricted: false, readRoots: [offline.workspace], writeRoots: [] }),
         spawn: (() => { root = fixture.spawnLauncher(); return root; }) as any,
       });
       // The production spawn path, so the backend's own exit handling sees the root end and lets go of it.
@@ -210,7 +214,7 @@ describe('a backend stop after its root ended by itself, leaving a detached chil
       expect(alive(pid)).toBe(true);
       const backend = new CodexBackend(codexConfig(), undefined, {
         launchProgram: fixedCodexProgram('codex'),
-        access: () => ({ trusted: true, restricted: false, readRoots: [process.cwd()], writeRoots: [] }),
+        access: () => ({ trusted: true, restricted: false, readRoots: [offline.workspace], writeRoots: [] }),
       });
       (backend as any).proc = root;
       (backend as any).started = true;
@@ -370,14 +374,14 @@ describe('what a backend stop reports (injected)', () => {
 
   it('Codex: does not count a stop sent by process number, or one not observed, as confirmed', async () => {
     const byNumber = new CodexBackend(codexConfig(), undefined, {
-      launchProgram: fixedCodexProgram('codex'), access: () => ({ trusted: true, restricted: false, readRoots: [process.cwd()], writeRoots: [] }),
+      launchProgram: fixedCodexProgram('codex'), access: () => ({ trusted: true, restricted: false, readRoots: [offline.workspace], writeRoots: [] }),
       killProcessTree: async () => undefined,
     });
     (byNumber as any).proc = fakeProc();
     expect(await byNumber.stop()).toMatchObject({ stopped: false });
 
     const unobserved = new CodexBackend(codexConfig(), undefined, {
-      launchProgram: fixedCodexProgram('codex'), access: () => ({ trusted: true, restricted: false, readRoots: [process.cwd()], writeRoots: [] }),
+      launchProgram: fixedCodexProgram('codex'), access: () => ({ trusted: true, restricted: false, readRoots: [offline.workspace], writeRoots: [] }),
       terminateProcessTree: async () => ({ status: 'unknown', detail: 'process 99 was still running' }),
     });
     (unobserved as any).proc = fakeProc();
@@ -385,7 +389,7 @@ describe('what a backend stop reports (injected)', () => {
   });
 
   it('Codex: App Server that had ended before the stop is not confirmed, whichever way the stop finds it', async () => {
-    const access = () => ({ trusted: true, restricted: false, readRoots: [process.cwd()], writeRoots: [] });
+    const access = () => ({ trusted: true, restricted: false, readRoots: [offline.workspace], writeRoots: [] });
     // Still held when the stop starts: the tree stop reports only that the root had ended.
     const held = new CodexBackend(codexConfig(), undefined, {
       launchProgram: fixedCodexProgram('codex'), access, terminateProcessTree: async () => ({ status: 'already-stopped' }),
@@ -414,7 +418,7 @@ describe('what a backend stop reports (injected)', () => {
       { status: 'confirmed-stopped' },
     ];
     const backend = new CodexBackend(codexConfig(), undefined, {
-      launchProgram: fixedCodexProgram('codex'), access: () => ({ trusted: true, restricted: false, readRoots: [process.cwd()], writeRoots: [] }),
+      launchProgram: fixedCodexProgram('codex'), access: () => ({ trusted: true, restricted: false, readRoots: [offline.workspace], writeRoots: [] }),
       spawn: (() => fakeProc()) as any,
       terminateProcessTree: async () => outcomes.shift()!,
     });
@@ -429,7 +433,7 @@ describe('what a backend stop reports (injected)', () => {
   });
 
   it('Codex: a confirmed stop is stopped, also when asked again, and a backend that ran nothing is stopped', async () => {
-    const access = () => ({ trusted: true, restricted: false, readRoots: [process.cwd()], writeRoots: [] });
+    const access = () => ({ trusted: true, restricted: false, readRoots: [offline.workspace], writeRoots: [] });
     const proc = fakeProc();
     const backend = new CodexBackend(codexConfig(), undefined, {
       launchProgram: fixedCodexProgram('codex'), access, spawn: (() => proc) as any,

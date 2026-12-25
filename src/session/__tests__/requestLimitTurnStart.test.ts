@@ -1,8 +1,10 @@
+import * as os from 'node:os';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { REQUEST_LIMIT_STOP, SessionManager, type RequestLimitsPort, type SpendSessionPort } from '../SessionManager';
 import { meteredSpendPort } from '../meteredSpendPort';
 import { MessageBus } from '../../bus/MessageBus';
-import type { AgentBackend, BackendEvent, BackendEventHandler, LiveTurnResult } from '../../backend/AgentBackend';
+import type { AgentBackend, BackendEvent, BackendEventHandler, LiveTurnResult, TurnAttachments } from '../../backend/AgentBackend';
+import { NativeCommandReissue } from '../../backend/NativeCommandReissue';
 import { RequestCeilingGate, type RequestCeilingDecision, type RequestCeilingDecisionFacts, type RequestLimits } from '../../host/RequestCeiling';
 import { RequestLimitMeter } from '../../host/RequestLimitMeter';
 import type { RequestCloseoutRecordV1 } from '../../observability/RequestCloseout';
@@ -15,6 +17,7 @@ class FakeBackend implements AgentBackend {
   readonly agentId: string;
   pid = 1234;
   turns = 0;
+  attachments?: TurnAttachments;
   /** Present when the test wants this backend to be one whose context the host can compact. */
   contextControl?: AgentBackend['contextControl'];
   private handler?: BackendEventHandler;
@@ -25,7 +28,10 @@ class FakeBackend implements AgentBackend {
     return () => (this.handler = undefined);
   }
   async start(): Promise<void> { this.alive = true; }
-  sendUserTurn(): void { this.turns += 1; }
+  sendUserTurn(_instruction: string, attachments?: TurnAttachments): void {
+    this.turns += 1;
+    this.attachments = attachments;
+  }
   async stop(): Promise<void> {
     this.alive = false;
     this.emit({ kind: 'exit', code: 0 });
@@ -248,6 +254,53 @@ describe('a limited request and the start of its turns', () => {
     // The started turn is counted once: at its start, and not again when its packet is seen to leave.
     backend('cli').emit({ kind: 'model_request' });
     expect(gate.facts(requestId)?.providerTurns).toEqual({ ceiling: 2, observed: 2, hostCountedTurns: 1 });
+  });
+
+  it.each(['continue', 'stop'] as const)('offers the request limit decision when resuming a paused native command and respects %s', async decision => {
+    await startTeam();
+    bus.send('user', 'dev', 'ask.question', { instruction: 'Get the fixture report.', mode: 'act' });
+    await settle();
+    const requestId = manager.currentRequestId('dev')!;
+    backend('dev').emit({ kind: 'model_request' });
+    bus.send('dev', 'cli', 'task.assign', { instruction: 'Make the report.', mode: 'act' });
+    await settle();
+    const cli = backend('cli');
+    expect(cli.turns).toBe(1);
+    cli.emit({ kind: 'model_request' });
+    let connected = true;
+    const original = cli.attachments!.nativeCommandRequest!;
+    const invocation = { owner: cli, turn: {}, itemId: 'original', command: 'echo report', shell: 'fixture shell',
+      cwd: os.tmpdir(), request: original, authority: () => 'fixture authority', live: () => connected };
+    const claim = (await NativeCommandReissue.capture(invocation, Date.now() + 60_000))!;
+    expect(manager.trackNativeCommandApproval('cli', claim, () => undefined)).toBe(true);
+    connected = false;
+    cli.emit(reply({ text: 'Waiting for command approval.' }));
+    expect(gate.wouldHold(requestId)).toBe(true);
+    expect(prompts).toHaveLength(0);
+
+    expect(manager.answerNativeCommandApproval(claim, true)).toBe(false);
+    await settle();
+    expect(prompts).toHaveLength(1);
+    expect(prompts[0].facts).toMatchObject({ requestId, limits: { heldBoundary: 'turn-start', decision: 'awaiting' } });
+    expect(cli.turns).toBe(1);
+    expect(terminal('cli')).toEqual([]);
+
+    prompts[0].answer(decision);
+    await settle();
+    expect(prompts).toHaveLength(1);
+    if (decision === 'stop') {
+      expect(cli.turns).toBe(1);
+      expect(gate.facts(requestId)?.decision).toBe('stopped');
+      return;
+    }
+
+    expect(cli.turns).toBe(2);
+    expect(cli.attachments?.nativeCommandReissue).toBe(claim);
+    const request = cli.attachments!.nativeCommandRequest!;
+    expect(request).toMatchObject({ requestId, taskId: original.taskId, attemptId: original.attemptId });
+    const consume = await claim.prepare({ ...invocation, request, turn: {}, itemId: 'fresh', live: () => true });
+    expect(consume?.()).toBe(true);
+    expect(consume?.()).toBe(false);
   });
 
   it('asks again before the turn that follows its own compaction on a CLI route, and counts both', async () => {

@@ -66,13 +66,14 @@ const checker = { id: 'main-three', name: 'boundary three', file: 'src/three.ts'
 const checkerEntry = { id: checker.id, boundary: checker.name, sourceFile: checker.file, proof: { kind: 'checker', script: 'scripts/check-three.mjs', expectedFinding: 'THREE' } };
 const population = [{ ...mutation, from: 'x', to: 'y' }, two, checker];
 const entries = [{ ...manifest.cases[0] }, twoEntry, checkerEntry];
-const affected = (changedPaths, { basePopulation = population, baseEntries = entries, removedPaths } = {}) => affectedMutationCases({
+const affected = (changedPaths, { basePopulation = population, baseEntries = entries, removedPaths, knownRemovals } = {}) => affectedMutationCases({
   mutations: population,
   proofById: new Map(entries.map((entry) => [entry.id, entry])),
   basePopulation: new Map(basePopulation.map((item) => [item.id, item])),
   baseProofById: new Map(baseEntries.map((entry) => [entry.id, entry])),
   changedPaths,
   removedPaths,
+  knownRemovals,
 });
 assert.deepEqual(affected([]), { full: false, ids: [], unmapped: [] });
 assert.deepEqual(affected(['README.md', 'docs/x.md', 'CHANGELOG.md']), { full: false, ids: [], unmapped: [] });
@@ -90,11 +91,20 @@ assert.deepEqual(affected([], { basePopulation: [population[0], two] }).ids, ['m
 assert.deepEqual(affected([], { baseEntries: [entries[0], { ...twoEntry, proof: { ...twoEntry.proof, testName: 'old' } }, checkerEntry] }).ids,
   ['main-two'], 'a changed proof entry is selected');
 for (const shared of ['package.json', 'package-lock.json', 'vitest.config.ts', 'tsconfig.json', 'src/testing/fake.ts',
-  'src/views/__tests__/support/webviewBoot.ts', 'src/mcp/__tests__/fixtures/', 'scripts/mutation-runtime.mjs']) {
+  'src/views/__tests__/support/webviewBoot.ts', 'src/mcp/__tests__/fixtures/']) {
   const result = affected([shared]);
   assert.equal(result.full, true, `${shared} is shared by every proof`);
   assert.match(result.reason, /shared by every proof/);
 }
+assert.deepEqual(affected(['scripts/mutation-runtime.mjs', 'scripts/run-mutation-changed.mjs']).ids, [],
+  'runner-only edits use the contract self-tests');
+assert.deepEqual(affected(['scripts/mutation-runtime.mjs', 'src/two.ts']).ids, ['main-two'],
+  'runner edits keep ordinary case impact');
+assert.deepEqual(affected(['src/one.test.ts'], {
+  baseEntries: [{ ...entries[0], proof: { ...proof, testFile: 'src/old.test.ts' } }, twoEntry, checkerEntry],
+  removedPaths: ['src/old.test.ts'],
+  knownRemovals: new Set(['src/old.test.ts']),
+}).ids, ['main-one'], 'moving a registered proof selects its case');
 assert.deepEqual(affected(['src/two.ts'], { removedPaths: ['docs\\old.md'] }), { full: true, reason: 'docs/old.md was deleted or renamed' },
   'a deletion or rename anywhere selects every case');
 assert.deepEqual(affected(['src/two.ts', 'src/helper.ts', 'src/__tests__/other.test.ts', 'src/new/', 'docs/x.md']), {

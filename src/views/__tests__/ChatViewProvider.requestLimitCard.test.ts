@@ -198,8 +198,8 @@ function rendered(provider: ChatViewProvider, container: 'sidebar' | 'workbench'
       inputs: rest.filter((child) => child.className === 'appr-note').length,
     };
   };
-  const cards = kids(approvals).map(readCard);
   const descendants = (node: WebviewElement): WebviewElement[] => kids(node).flatMap(child => [child, ...descendants(child)]);
+  const cards = descendants(approvals).filter(node => String(node.className).split(' ').includes('appr-card')).map(readCard);
   const outcomes = descendants(boot.elements.get('transcript')!).filter(node => String(node.className).includes('outcome-repair')).map(readCard);
   // Every decision a click in this render could post, in the order the buttons were created.
   const decisions = (): unknown[] => {

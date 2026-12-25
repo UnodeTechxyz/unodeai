@@ -35,6 +35,11 @@ import { HOST_TEAM_TOOL_NAMES } from '../HostToolNames';
 import { runtimeSystemPrompt } from '../../session/SessionManager';
 import { pythonCacheHost } from './pythonCacheHostFixture';
 
+import { offlineWorkspaceFixture } from '../../__tests__/support/offlineWorkspaceFixture';
+
+const offline = offlineWorkspaceFixture('unode-claude-workspace-');
+afterAll(offline.dispose);
+
 it('does not obtain a native conversation UUID from ready alone', async () => {
   const backend = new ClaudeHeadlessBackend(makeConfig());
   const events: BackendEvent[] = [];
@@ -170,10 +175,40 @@ function makeConfig(overrides: Partial<AgentConfig> = {}): AgentConfig {
     autoApprove: true,
     allowedTools: [],
     backend: 'claude',
-    workingDirectory: process.cwd(),
+    workingDirectory: offline.workspace,
     ...overrides,
   };
 }
+
+describe('Claude auto memory launch environment', () => {
+  it.each(['pm', 'developer', 'solo'] as const)('disables personal auto memory for the %s role', async role => {
+    const spawn = fakeSpawn();
+    const backend = new ClaudeHeadlessBackend(makeConfig({ role }), undefined, undefined, { spawn: spawn.fn });
+    const inherited = Object.freeze({ CLAUDE_CODE_DISABLE_AUTO_MEMORY: '0' });
+
+    await backend.start(inherited);
+    try {
+      expect(spawn.calls[0].options?.env.CLAUDE_CODE_DISABLE_AUTO_MEMORY).toBe('1');
+    } finally {
+      await backend.stop();
+    }
+  });
+
+  it('uses Windows case-insensitive overrides and POSIX exact names', async () => {
+    const spawn = fakeSpawn();
+    const backend = new ClaudeHeadlessBackend(makeConfig(), undefined, undefined, { spawn: spawn.fn });
+    const inherited = Object.freeze({ claude_code_disable_auto_memory: '0' });
+
+    await backend.start(inherited);
+    try {
+      expect(spawn.calls[0].options?.env).toEqual(process.platform === 'win32'
+        ? { claude_code_disable_auto_memory: '1' }
+        : { claude_code_disable_auto_memory: '0', CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1' });
+    } finally {
+      await backend.stop();
+    }
+  });
+});
 
 const READ_ONLY_SCOPE_DISALLOWED_TOOLS = [
   'Write',
@@ -535,7 +570,7 @@ describe('ClaudeHeadlessBackend repository automation boundary', () => {
     const backend = new ClaudeHeadlessBackend(makeConfig(), undefined, undefined, {
       onBeforeRepositoryConfig: async () => {
         order.push('repository');
-        return { mode: 'user-only', projectRoot: process.cwd(), assertCurrent: () => { order.push('revalidate'); } };
+        return { mode: 'user-only', projectRoot: offline.workspace, assertCurrent: () => { order.push('revalidate'); } };
       },
       onBeforeEgress: async () => { order.push('egress'); },
       spawn: ((...args: any[]) => { order.push('spawn'); return (spawn.fn as any)(...args); }) as any,
@@ -552,7 +587,7 @@ describe('ClaudeHeadlessBackend repository automation boundary', () => {
   it('keeps native project features after Trust and load', async () => {
     const spawn = fakeSpawn();
     const backend = new ClaudeHeadlessBackend(makeConfig(), undefined, undefined, {
-      onBeforeRepositoryConfig: async () => ({ mode: 'native', projectRoot: process.cwd(), assertCurrent: vi.fn() }),
+      onBeforeRepositoryConfig: async () => ({ mode: 'native', projectRoot: offline.workspace, assertCurrent: vi.fn() }),
       spawn: spawn.fn as any,
     });
     await backend.start({}, { pin: 'take' });
@@ -595,7 +630,7 @@ describe('ClaudeHeadlessBackend repository automation boundary', () => {
 
 it.each(['owned', 'process', 'agent'] as const)('uses the desktop Python cache or retains the %s choice in the Claude child', async source => {
   const f = installedSkillFixture();
-  const cache = pythonCacheHost({ scheme: 'vscode-userdata', fsPath: path.join(f.root, 'host-storage') }, [process.cwd()]).currentPythonCache()!;
+  const cache = pythonCacheHost({ scheme: 'vscode-userdata', fsPath: path.join(f.root, 'host-storage') }, [offline.workspace]).currentPythonCache()!;
   const spawn = fakeSpawn();
   const userCache = path.join(f.root, 'user-cache');
   const backend = new ClaudeHeadlessBackend(makeConfig({
@@ -3216,7 +3251,7 @@ describe('ClaudeHeadlessBackend fail-closed PreToolUse gate', () => {
   it('uses the same public-web policy for Claude WebFetch, independent of folder write scope', async () => {
     const gate = fakeLocalServer();
     const backend = new ClaudeHeadlessBackend(
-      makeConfig({ allowedTools: ['read'], workingDirectory: process.cwd() }),
+      makeConfig({ allowedTools: ['read'], workingDirectory: offline.workspace }),
       undefined,
       undefined,
       {
@@ -3247,7 +3282,7 @@ describe('ClaudeHeadlessBackend fail-closed PreToolUse gate', () => {
     const spawn = fakeSpawn();
     let policyReads = 0;
     const backend = new ClaudeHeadlessBackend(
-      makeConfig({ allowedTools: ['read'], workingDirectory: process.cwd() }),
+      makeConfig({ allowedTools: ['read'], workingDirectory: offline.workspace }),
       undefined,
       undefined,
       {
@@ -3287,7 +3322,7 @@ describe('ClaudeHeadlessBackend fail-closed PreToolUse gate', () => {
   it('honours member search Off live while still allowing WebFetch under the global choice', async () => {
     const gate = fakeLocalServer();
     const spawn = fakeSpawn();
-    const backend = new ClaudeHeadlessBackend(makeConfig({ allowedTools: ['read'], workingDirectory: process.cwd() }),
+    const backend = new ClaudeHeadlessBackend(makeConfig({ allowedTools: ['read'], workingDirectory: offline.workspace }),
       undefined, undefined, {
         spawn: spawn.fn as any, toolGateServerFactory: () => gate, writeRoots: [],
         publicSearchOff: () => true,
@@ -3308,7 +3343,7 @@ describe('ClaudeHeadlessBackend fail-closed PreToolUse gate', () => {
   });
 
   it('attributes only structured search sources from Claude stream-json tool results', async () => {
-    const backend = new ClaudeHeadlessBackend(makeConfig({ allowedTools: ['read'], workingDirectory: process.cwd() }),
+    const backend = new ClaudeHeadlessBackend(makeConfig({ allowedTools: ['read'], workingDirectory: offline.workspace }),
       undefined, undefined, { spawn: fakeSpawn().fn as any });
     const events: BackendEvent[] = [];
     backend.onEvent(event => events.push(event));
@@ -3333,7 +3368,7 @@ describe('ClaudeHeadlessBackend fail-closed PreToolUse gate', () => {
   it('removes Claude web tools when the agent ceiling cannot grant read access', async () => {
     const spawn = fakeSpawn();
     const backend = new ClaudeHeadlessBackend(
-      makeConfig({ allowedTools: ['write'], workingDirectory: process.cwd() }),
+      makeConfig({ allowedTools: ['write'], workingDirectory: offline.workspace }),
       undefined,
       undefined,
       {
@@ -3358,7 +3393,7 @@ describe('ClaudeHeadlessBackend fail-closed PreToolUse gate', () => {
   it('returns a clean public-web denial when the human approval window lapses', async () => {
     const gate = fakeLocalServer();
     const backend = new ClaudeHeadlessBackend(
-      makeConfig({ allowedTools: ['read'], workingDirectory: process.cwd() }),
+      makeConfig({ allowedTools: ['read'], workingDirectory: offline.workspace }),
       undefined,
       undefined,
       {
@@ -3420,6 +3455,93 @@ describe('ClaudeHeadlessBackend fail-closed PreToolUse gate', () => {
         .resolves.toMatchObject({ allow: true });
       expect(writePreviews).toEqual([expect.objectContaining({ path: 'note.txt', before: null, after: 'approved', signal: expect.any(AbortSignal) })]);
       expect(commandApprovals).toEqual(['echo approved']);
+    } finally {
+      await backend.stop(50);
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it.each(['live', 'resumed', 'lost result', 'two matching requests overlap'] as const)('uses one native Claude Bash approval when %s', async scenario => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'unode-hook-reissue-'));
+    const gate = fakeLocalServer();
+    const native = { sessionId: 'dev', requestId: 'request', taskId: 'task', attemptId: 'attempt', mode: 'act' as const, available: () => true };
+    type Claim = import('../NativeCommandReissue').NativeCommandReissue;
+    let claim: Claim | undefined;
+    let answer: (value: { allow: boolean; nativeOnce?: true }) => void = () => undefined;
+    const approve = vi.fn<import('../ShellCommandGate').CommandApprover>(async (_command, context) => {
+      if (claim) return { allow: false };
+      claim = context.nativeReissue;
+      return new Promise(resolve => { answer = resolve; });
+    });
+    const backend = new ClaudeHeadlessBackend(makeConfig({ allowedTools: ['read', 'write', 'execute'], workingDirectory: dir }),
+      undefined, undefined, { spawn: fakeSpawn().fn as any, toolGateServerFactory: () => gate,
+        commandPermission: { policy: new CommandPolicy('ask'), requestApproval: approve } });
+    const events: BackendEvent[] = [];
+    backend.onEvent(event => events.push(event));
+    try {
+      await backend.start({}, { pin: 'take' });
+      const internal = backend as any;
+      const feed = async (line: unknown) => {
+        internal.proc.stdout.emit('data', `${JSON.stringify(line)}\n`);
+        await internal.eventChain;
+      };
+      const session = 'native-reissue';
+      await feed({ type: 'system', subtype: 'init', session_id: session, model: 'claude-sonnet-4-5' });
+      const route = gate.jsonEndpoints.find(endpoint => endpoint.path === '/gate')!;
+      const input = { command: 'echo native fixture output' };
+      const check = (id: string, toolInput = input) => route.handler({ tool_name: 'Bash', tool_input: toolInput,
+        tool_use_id: id, cwd: dir, session_id: session });
+      const end = () => feed({ type: 'result', subtype: 'success', is_error: false, session_id: session, result: 'Fixture reply.' });
+      backend.sendUserTurn('Run the fixture.', { nativeCommandRequest: native });
+      const original = check('toolu_original');
+      await vi.waitFor(() => expect(claim).toBeDefined());
+      expect(claim!.queue()).toBe(false);
+      const id = scenario === 'live' ? 'toolu_original' : 'toolu_fresh';
+      if (scenario === 'live') {
+        answer({ allow: true, nativeOnce: true });
+        await expect(original).resolves.toMatchObject({ allow: true });
+        expect(claim!.queue()).toBe(false);
+      } else {
+        await end();
+        claim!.answerOnce();
+        expect(claim!.queue()).toBe(true);
+        answer({ allow: false });
+        await expect(original).resolves.toMatchObject({ allow: false });
+        backend.sendUserTurn('Continue the fixture.', { nativeCommandRequest: native, nativeCommandReissue: claim });
+        await expect(check('toolu_different', { command: 'echo different' })).resolves.toMatchObject({ allow: false });
+        if (scenario === 'two matching requests overlap') {
+          const prepared = Promise.withResolvers<boolean>();
+          const release = Promise.withResolvers<void>();
+          const prepare = claim!.prepare.bind(claim);
+          vi.spyOn(claim!, 'prepare').mockImplementationOnce(async invocation => {
+            const commit = await prepare(invocation);
+            prepared.resolve(commit !== undefined);
+            await release.promise;
+            return commit;
+          });
+          const duplicate = check('toolu_duplicate');
+          try {
+            expect(await prepared.promise).toBe(true);
+            await expect(check(id)).resolves.toMatchObject({ allow: true });
+          } finally {
+            release.resolve();
+          }
+          await expect(duplicate).resolves.toMatchObject({ allow: false });
+        } else {
+          await expect(check(id)).resolves.toMatchObject({ allow: true });
+          await expect(check('toolu_duplicate')).resolves.toMatchObject({ allow: false });
+        }
+        expect(approve.mock.calls.map(([command]) => command)).toEqual([input.command, 'echo different', input.command]);
+      }
+      if (scenario !== 'lost result') {
+        await feed({ type: 'assistant', session_id: session, parent_tool_use_id: null,
+          message: { content: [{ type: 'tool_use', name: 'Bash', id, input }] } });
+        await feed({ type: 'user', session_id: session, parent_tool_use_id: null,
+          message: { content: [{ type: 'tool_result', tool_use_id: id, content: 'native fixture output' }] } });
+      }
+      await end();
+      expect(events.some(event => event.kind === 'tool_result' && event.detail === 'native fixture output')).toBe(scenario !== 'lost result');
+      expect(events.some(event => event.kind === 'runtime_notice' && /command may have run/.test(event.text))).toBe(scenario === 'lost result');
     } finally {
       await backend.stop(50);
       await fs.rm(dir, { recursive: true, force: true });
@@ -4756,9 +4878,49 @@ describe('v0.9.110 N2: Claude files bridge serves go_to_definition / find_refere
     setCodeNavigationHost({ openDocument: async () => { throw new Error('unused'); }, locate: async () => [] });
     try {
       const backend = new ClaudeHeadlessBackend(makeConfig({ role: 'developer', allowedTools: ['write'] } as any), undefined, undefined, { spawn: fakeSpawn().fn as any });
-      const tools = new WorkspaceTools(process.cwd(), new Set(['write']), 'developer');
+      const tools = new WorkspaceTools(offline.workspace, new Set(['write']), 'developer');
       expect((backend as any).filesBridgeToolNames()).not.toContain('find_references');
       expect((backend as any).buildFilesBridgeTools(tools).map((tool: { name: string }) => tool.name)).not.toContain('go_to_definition');
     } finally { setCodeNavigationHost(undefined); }
+  });
+
+  it.each(['act', 'plan'] as const)('serves file_outline through the private Claude bridge in %s mode', async mode => {
+    const { setCodeNavigationHost, FILE_OUTLINE_SPEC } = await import('../../navigation/CodeNavigation');
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'unode-claude-outline-'));
+    await fs.writeFile(path.join(dir, 'a.ts'), 'class Work {}\n', 'utf8');
+    const symbols = vi.fn(async () => ({ roots: [{ name: 'Work', kind: 'class',
+      range: { startLine: 0, startCharacter: 0, endLine: 0, endCharacter: 13 } }] }));
+    const host = { openDocument: async () => ({ version: 1, isDirty: false, lineCount: 1, lineText: () => 'class Work {}' }),
+      locate: async () => [], outline: { symbols } };
+    setCodeNavigationHost(host);
+    const spawn = fakeSpawn();
+    const hostFileTools = new WorkspaceTools(dir, new Set(['read', 'write']), 'developer');
+    const backend = new ClaudeHeadlessBackend(makeConfig({ role: 'developer', workingDirectory: dir, allowedTools: ['read', 'write'] }),
+      undefined, undefined, { spawn: spawn.fn as any, hostFileTools });
+    try {
+      await backend.start({} as NodeJS.ProcessEnv, { pin: 'take' });
+      backend.sendUserTurn('Outline the file.', { mode });
+      expect(spawn.calls[0].args).toContainEqual(expect.stringMatching(/^mcp__unode_files_[a-f0-9]{32}__file_outline$/));
+      const spec = await filesBridgeSpec(dir);
+      const list = await rpcSpec(spec, { jsonrpc: '2.0', id: 1, method: 'tools/list' });
+      expect(list.body.result.tools.find((tool: any) => tool.name === 'file_outline')).toMatchObject({
+        description: FILE_OUTLINE_SPEC.function.description, inputSchema: { properties: { file_path: { type: 'string' } } },
+      });
+      const call = await rpcSpec(spec, { jsonrpc: '2.0', id: 2, method: 'tools/call',
+        params: { name: 'file_outline', arguments: { file_path: 'a.ts' } } });
+      expect(call.body.result.isError).not.toBe(true);
+      expect(JSON.parse(call.body.result.content[0].text)).toMatchObject({ status: 'ok', symbols: [{ name: 'Work', kind: 'class' }] });
+      expect(symbols).toHaveBeenCalledOnce();
+      if (mode === 'plan') {
+        const write = await rpcSpec(spec, { jsonrpc: '2.0', id: 3, method: 'tools/call',
+          params: { name: 'write_file', arguments: { path: 'a.ts', content_ref: 'fixture-result' } } });
+        expect(write.body).toMatchObject({ result: { isError: true, content: [{ text: expect.stringMatching(/Plan mode/i) }] } });
+        expect(await fs.readFile(path.join(dir, 'a.ts'), 'utf8')).toBe('class Work {}\n');
+      }
+    } finally {
+      setCodeNavigationHost(undefined);
+      await backend.stop(50);
+      await fs.rm(dir, { recursive: true, force: true });
+    }
   });
 });

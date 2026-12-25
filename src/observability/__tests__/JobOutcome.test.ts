@@ -410,6 +410,38 @@ describe('projectJobOutcome', () => {
     expect(noWorkerTurn.usage).toMatchObject({ state: 'recorded', coverage: 'partial' });
   });
 
+  it('shares the subscription estimate label across the job headline, usage row and Markdown copy', () => {
+    const usage = { inputTokens: 10, cachedInputTokens: 0, outputTokens: 5 };
+    const withPrice = settled({ rows: [{ ...usage, displayClass: 'api-equivalent', nanoUsd: '110000000' }] });
+    const outcome = jobOutcomeView(project(closedRun(), { 'unit-pm': withPrice, 'unit-arch': withPrice }));
+    expect(outcome.headline.map(segment => segment.text), 'the priced job headline names the subscription estimate')
+      .toContain('~$0.22 Subscription (at API rates)');
+    expect(outcome.sections.find(section => section.title === 'Usage')?.rows)
+      .toContainEqual({ label: 'Subscription (at API rates)', value: '$0.22 for 30 tokens' });
+    const copied = renderJobOutcomeMarkdown(outcome, at(45));
+    expect(copied).toContain('Subscription (at API rates)');
+    expect(copied).toContain('**$0.22 for 30 tokens**');
+
+    const withoutPrice = settled({ rows: [{ ...usage, displayClass: 'subscription-unpriced' }] });
+    const unpriced = jobOutcomeView(project(closedRun(), { 'unit-pm': withoutPrice, 'unit-arch': withoutPrice }));
+    expect(unpriced.sections.find(section => section.title === 'Usage')?.rows)
+      .toContainEqual({ label: 'Subscription (no per-turn amount)', value: '30 tokens, no price' });
+    const unpricedCopy = renderJobOutcomeMarkdown(unpriced, at(45));
+    expect(unpricedCopy).not.toContain('Subscription (at API rates)');
+    expect(unpricedCopy).toContain('Subscription (no per-turn amount)');
+
+    const billed = settled({ rows: [{ ...usage, displayClass: 'billed', nanoUsd: '500000000' }] });
+    const mixed = jobOutcomeView(project(closedRun(), { 'unit-pm': withPrice, 'unit-arch': billed }));
+    expect(mixed.headline.map(segment => segment.text)).toContain('cost on mixed basis');
+    expect(mixed.sections.find(section => section.title === 'Usage')?.rows).toEqual(expect.arrayContaining([
+      { label: 'Billed', value: '$0.50 for 15 tokens' },
+      { label: 'Subscription (at API rates)', value: '$0.11 for 15 tokens' },
+    ]));
+    const mixedCopy = renderJobOutcomeMarkdown(mixed, at(45));
+    expect(mixedCopy).toContain('Billed: **$0.50 for 15 tokens**');
+    expect(mixedCopy).toContain('Subscription (at API rates): **$0.11 for 15 tokens**');
+  });
+
   it('never adds different cost bases into one amount, and never shows a missing price as zero', () => {
     const mixed = project(closedRun(), {
       'unit-pm': settled({ rows: [{ displayClass: 'billed', inputTokens: 10, cachedInputTokens: 0, outputTokens: 5, nanoUsd: '500000000' }] }),

@@ -8,6 +8,7 @@ import { classifyReleaseTestRun, fileDurationsOf, renderReleaseGateFailure, repo
 import { assertReleaseRunnerIntegrity, selfTestReleaseRunnerIntegrity } from './release-runner-integrity.mjs';
 import { mergeShardRecords, parseShardPart, SHARD_RECORD_SCHEMA, shardRecordName, writeShardRecord } from './release-test-shards.mjs';
 import { diagnosticsPath, formatDiagnosticsSummary, releaseTestReporterArgs } from './release-test-diagnostics-reporter.mjs';
+import { capLocalReleaseWorkers } from './release-test-workers.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const baseline = JSON.parse(readFileSync(join(root, 'scripts', 'release-test-baseline.json'), 'utf8'));
@@ -26,7 +27,8 @@ const option = (name) => {
 const shardPart = option('release-shard');
 const mergeDir = option('merge-shards');
 const mode = shardPart !== undefined ? 'shard' : mergeDir !== undefined ? 'merge' : 'complete';
-const forwarded = mode === 'complete' ? argv : [];
+const localWorkers = mode === 'complete' && !process.env.CI ? capLocalReleaseWorkers(argv) : undefined;
+const forwarded = mode === 'complete' ? localWorkers?.args ?? argv : [];
 if (mode !== 'complete') {
   const allowed = mode === 'shard' ? ['release-shard', 'shard-out'] : ['merge-shards', 'shards'];
   const stray = argv.filter((arg) => !allowed.some((name) => arg.startsWith(`--${name}=`)));
@@ -175,7 +177,7 @@ try {
           testIdentities: entries.map((entry) => reporterIdentityFromVitestList(entry.name)),
         },
         started,
-        extraEvidence: { diagnostics },
+        extraEvidence: { diagnostics, ...(localWorkers && { maxWorkers: localWorkers.maxWorkers }) },
       });
     }
   }

@@ -67,6 +67,8 @@ export interface CommandVerdict {
  */
 export interface CommandCheckOptions {
   readonly shell: CommandShellIdentity;
+  /** The execution gate proved the literal delete and will recheck before effect. */
+  readonly ordinaryDelete?: boolean;
 }
 
 /** The two sources of silent permission, kept apart because only the second is bound to a grammar. */
@@ -121,8 +123,12 @@ function everySegmentIsAllowlisted(segments: readonly string[], allowlist: reado
 }
 
 /** Catastrophic patterns blocked in every mode (defense in depth, not the primary control). */
-const CATASTROPHIC: RegExp[] = [
+const COARSE_DELETE_PATTERNS = [
   /\brm\s+-[a-z]*r[a-z]*f|\brm\s+-[a-z]*f[a-z]*r/i, // rm -rf / -fr (any flag order)
+  /\bdel\s+\/[sfq]/i,                                // Windows recursive/forced delete
+];
+
+const CATASTROPHIC: RegExp[] = [
   /\brm\s+-[rf]\w*\s+(\/|~|\.\.)(\s|$)/i,           // rm -r/-f targeting /, ~, ..
   /\bmkfs\b/i,
   /\bdd\b[^\n]*\bof=\/dev\//i,
@@ -131,7 +137,6 @@ const CATASTROPHIC: RegExp[] = [
   /\bsudo\b/i,
   /\b(curl|wget)\b[^\n]*\|\s*(sh|bash|zsh|powershell|pwsh|cmd)\b/i, // pipe-to-shell
   /\bformat\s+[a-z]:/i,                              // Windows format C:
-  /\bdel\s+\/[sfq]/i,                                // Windows recursive/forced delete
   />\s*\/dev\/(sd|nvme|disk)/i,
 ];
 
@@ -216,6 +221,7 @@ export class CommandPolicy {
 
   private _blockPrompted = false;
   private disabledGeneration = 0;
+  private policyGeneration = 0;
 
   constructor(
     private mode: CommandApprovalMode = 'all',
@@ -232,6 +238,8 @@ export class CommandPolicy {
 
   /** Turning Commands Off retires earlier pending uses, even if the mode is enabled again before they finish. */
   get revocationRevision(): number { return this.disabledGeneration; }
+
+  get approvalRevision(): number { return this.policyGeneration; }
 
   /**
    * The user's configured templates only. A project grant is bound to a grammar and is never part of this
@@ -252,6 +260,7 @@ export class CommandPolicy {
    * class stays testable in plain Node.js without the vscode module.
    */
   reload(mode: CommandApprovalMode, inputs: CommandPolicyInputs | readonly string[]): void {
+    this.policyGeneration++;
     if (mode === 'none' && this.mode !== 'none') this.disabledGeneration++;
     this.mode = mode;
     ({ configured: this.configured, project: this.project } = policyInputs(inputs));
@@ -279,7 +288,7 @@ export class CommandPolicy {
     // The bounded scanner classifies the command under the grammar that will run it: a recognised dangerous
     // delete (blocked, dominant in every mode), a simple literal command the scanner can read (supported), or
     // something it will not decode (opaque). It is the fact; the mode below is the authorisation.
-    const inspection = inspectCommand(command, options.shell);
+    const inspection = inspectCommand(command, options.shell, options.ordinaryDelete);
     if (this.mode === 'none') {
       // F2.3: fire the one-shot callback so the user sees a non-modal
       // "Enable Commands" button the first time an agent tries to run a command.
@@ -519,12 +528,14 @@ const REJECT_OUTSIDE_QUOTE: Readonly<Record<LexGrammar, RegExp>> = {
  * every mode. An unidentified shell, or anything outside the literal envelope, is opaque. Within the envelope a
  * recognised literal delete of a protected or unrecoverable target is blocked; everything else is supported.
  */
-export function inspectCommand(command: string, shell?: Pick<CommandShellIdentity, 'kind' | 'grammar'>): CommandInspection {
+export function inspectCommand(command: string, shell?: Pick<CommandShellIdentity, 'kind' | 'grammar'>,
+  ordinaryDelete = false): CommandInspection {
   const text = (command ?? '').trim();
   if (!text) {
     return { kind: 'opaque', reason: 'empty command' };
   }
-  if (CATASTROPHIC.some((pattern) => pattern.test(text))) {
+  if (CATASTROPHIC.some(pattern => pattern.test(text))
+    || !ordinaryDelete && COARSE_DELETE_PATTERNS.some(pattern => pattern.test(text))) {
     return { kind: 'blocked', reason: DESTRUCTIVE_PATTERN_REASON };
   }
   const grammar = lexGrammarOf(shell);
@@ -565,6 +576,27 @@ export function inspectCommand(command: string, shell?: Pick<CommandShellIdentit
     return { kind: 'opaque', reason: OPAQUE_REASONS.expandableTarget };
   }
   return { kind: 'supported', segments };
+}
+
+/** Exact simple operands for a delete whose coarse classification can be checked on disk. */
+export function literalDeleteProofTargets(command: string, shell: CommandShellIdentity): string[] | undefined {
+  const inspected = inspectCommand(command, shell, true);
+  if (inspected.kind !== 'supported' || inspected.segments.length !== 1) return undefined;
+  const [verb, ...args] = inspected.segments[0];
+  const name = deleteVerb(verb);
+  if (!RECURSIVE_DELETE_COMMANDS.has(name)) return undefined;
+  if (shell.grammar === 'posix' && (name === 'rm' || name === 'rmdir')) {
+    const separator = args.indexOf('--');
+    const before = separator === -1 ? args : args.slice(0, separator);
+    if (before.some(arg => arg.startsWith('-') && !/^(?:-[dfirRv]+|--force|--recursive|--dir|--verbose)$/.test(arg))) return undefined;
+    return [...before.filter(arg => !arg.startsWith('-')), ...(separator === -1 ? [] : args.slice(separator + 1))];
+  }
+  if (shell.grammar === 'cmd') {
+    if (args.some(arg => arg.startsWith('/') && !/^\/[sfq]$/i.test(arg))) return undefined;
+    return args.filter(arg => !arg.startsWith('/'));
+  }
+  if (shell.grammar !== 'powershell' || args.some(arg => arg.startsWith('-') && !/^-(?:r|recurse|force|literalpath|path)$/i.test(arg))) return undefined;
+  return args.filter(arg => !arg.startsWith('-')).flatMap(arg => arg.split(',').map(operand => operand.replace(/^FileSystem::/i, '')));
 }
 
 /** A delete target the delete tool or the shell may expand: a wildcard character anywhere, or a leading `~`. */
@@ -630,8 +662,8 @@ function withAdmin(rawCommand: string, shell: Pick<CommandShellIdentity, 'kind' 
 }
 
 
-export function noPolicyVerdict(command: string, shell?: Pick<CommandShellIdentity, 'kind' | 'grammar'>): CommandVerdict {
-  const inspection = inspectCommand(command, shell);
+export function noPolicyVerdict(command: string, shell?: Pick<CommandShellIdentity, 'kind' | 'grammar'>, ordinaryDelete = false): CommandVerdict {
+  const inspection = inspectCommand(command, shell, ordinaryDelete);
   if (inspection.kind === 'blocked') {
     return withAdmin(command, shell, { allowed: false, ask: true, dangerous: true, reason: DESTRUCTIVE_PATTERN_REASON });
   }

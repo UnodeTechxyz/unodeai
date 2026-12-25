@@ -104,10 +104,18 @@ describe('Dashboard agent lanes', () => {
 
   it('shows each agent as a portrait card, as many per row as fit (v0.9.89 field request)', async () => {
     const html = await dashboardFixture().getDashboardHtml({ cspSource: 'test:' } as never);
-    expect(html).toMatch(/\.lane-board \{[^}]*grid-template-columns: repeat\(auto-fill, minmax\(230px, 1fr\)\)/);
+    expect(html).toMatch(/\.lane-board \{[^}]*grid-template-columns: repeat\(auto-fill, minmax\(min\(100%, 230px\), 1fr\)\)/);
     expect(html).toMatch(/\.lane-row \{[^}]*grid-template-columns: 1fr;[^}]*border-radius: 8px;/);
     expect(html).not.toContain('class="lane-head"');
     expect(html).toMatch(/\.mission-header \{[^}]*margin: 28px 0 12px;/);
+  });
+
+  it('lets Dashboard task cards shrink to the available width', async () => {
+    const html = await dashboardFixture().getDashboardHtml({ cspSource: 'test:' } as never);
+    expect(html, 'the latest-task grid can shrink below 320 pixels')
+      .toContain('grid-template-columns: repeat(auto-fill, minmax(min(100%, 320px), 1fr));');
+    expect(html).toContain('.bar-row { grid-template-columns: minmax(0, 1fr) auto; }');
+    expect(html).toContain('.task-head { flex-wrap: wrap; gap: 4px; }');
   });
 
   it('keeps Dashboard script-free under one shared CSP', async () => {
@@ -182,6 +190,14 @@ describe('Dashboard agent lanes', () => {
     });
     expect(html).toContain('partial');
     expect(html).toContain('Core done; checks remain');
+  });
+
+  it('keeps billed and subscription figures separate in the Dashboard', async () => {
+    const billed = session();
+    const subscription = session({ id: 'cli', usage: { ...billed.usage!, costBasis: 'api-equivalent' } });
+    const html = await dashboardFixture([billed, subscription]).getDashboardHtml({ cspSource: 'test:' } as never);
+    expect(html).toContain('$0.42 billed + ~$0.42 Subscription (at API rates)');
+    expect(html).toContain('class="metric cost-cell">~$0.42 Subscription (at API rates)');
   });
 
   it('labels a lane cost as unknown until a completed turn establishes its billing basis', () => {

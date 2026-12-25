@@ -1,6 +1,6 @@
 /** The host's single-file tools; never rewrite directory, multi-file or nested paths. */
 const SINGLE_FILE_TOOLS = new Set([
-  'read_file', 'write_file', 'apply_edit', 'delete_file', 'go_to_definition', 'find_references',
+  'read_file', 'write_file', 'apply_edit', 'delete_file', 'go_to_definition', 'find_references', 'file_outline',
   'read_workbook', 'inspect_office', 'read_image', 'view_pdf_pages', 'save_attachment',
   'save_generated_asset', 'write_document', 'write_presentation', 'edit_office',
   'edit_workbook', 'write_workbook', 'recalculate_workbook',

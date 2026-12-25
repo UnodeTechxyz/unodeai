@@ -6,10 +6,17 @@
  * UTF-16 columns; whole identifiers match only at identifier boundaries, decoded by code point.
  */
 import { randomUUID } from 'node:crypto';
+import { samePath } from '../backend/folderAccess';
+import {
+  emptyFileOutline, NO_OUTLINE_MESSAGE, paginateFileOutline, snapshotOutlineDocument,
+  type FileOutlineResult, type RawOutline,
+} from './FileOutline';
 
 export const GO_TO_DEFINITION_TOOL = 'go_to_definition';
 export const FIND_REFERENCES_TOOL = 'find_references';
+export const FILE_OUTLINE_TOOL = 'file_outline';
 export type CodeNavigationTool = typeof GO_TO_DEFINITION_TOOL | typeof FIND_REFERENCES_TOOL;
+export type CodeNavigationToolName = CodeNavigationTool | typeof FILE_OUTLINE_TOOL;
 export const CODE_NAVIGATION_TOOLS: readonly CodeNavigationTool[] = [GO_TO_DEFINITION_TOOL, FIND_REFERENCES_TOOL];
 export const CODE_NAVIGATION_PAGE_SIZE = 100;
 export const NO_LOCATIONS_MESSAGE = 'No language-service locations are available here; this does not prove there are no references.';
@@ -21,8 +28,12 @@ export const IMPORT_NOT_FOLLOWED_MESSAGE = 'Every location is in this file, and 
   + 'follow the import to another file. It may not have loaded the project yet, or cannot resolve the module. Locations in '
   + 'other files may be missing; this does not prove there are none. Ask again shortly.';
 
-export function isCodeNavigationTool(name: string): name is CodeNavigationTool {
+export function isPositionalNavigationTool(name: string): name is CodeNavigationTool {
   return name === GO_TO_DEFINITION_TOOL || name === FIND_REFERENCES_TOOL;
+}
+
+export function isCodeNavigationTool(name: string): name is CodeNavigationToolName {
+  return name === FILE_OUTLINE_TOOL || isPositionalNavigationTool(name);
 }
 
 const SHARED_PROPERTIES: Record<string, unknown> = {
@@ -41,7 +52,7 @@ const RESULT_NOTE = 'The result is JSON: status, locations (1-based line/charact
 /** The one declaration every route advertises. Structural, so routes use it without importing a host type. */
 export interface CodeNavigationToolSpec {
   type: 'function';
-  function: { name: CodeNavigationTool; description: string; parameters: Record<string, unknown> };
+  function: { name: CodeNavigationToolName; description: string; parameters: Record<string, unknown> };
 }
 
 export const GO_TO_DEFINITION_SPEC: CodeNavigationToolSpec = {
@@ -66,6 +77,23 @@ export const FIND_REFERENCES_SPEC: CodeNavigationToolSpec = {
 };
 
 export const CODE_NAVIGATION_TOOL_SPECS: readonly CodeNavigationToolSpec[] = [GO_TO_DEFINITION_SPEC, FIND_REFERENCES_SPEC];
+
+export const FILE_OUTLINE_SPEC: CodeNavigationToolSpec = {
+  type: 'function',
+  function: {
+    name: FILE_OUTLINE_TOOL,
+    description: "Outline one file using this editor's language service. Read-only. Returns symbol names, kinds, "
+      + '1-based line ranges and available nesting. Use read_file for source text. To continue, send the same path with cursor set to nextCursor.',
+    parameters: { type: 'object', properties: { path: SHARED_PROPERTIES.path, cursor: SHARED_PROPERTIES.cursor }, required: ['path'] },
+  },
+};
+
+const OUTLINE_NAVIGATION_SPECS = [...CODE_NAVIGATION_TOOL_SPECS, FILE_OUTLINE_SPEC];
+
+export function codeNavigationToolSpecsForHost(host?: CodeNavigationHost): readonly CodeNavigationToolSpec[] {
+  if (!host) return [];
+  return host.outline ? OUTLINE_NAVIGATION_SPECS : CODE_NAVIGATION_TOOL_SPECS;
+}
 
 // ─── Result ─────────────────────────────────────────────────────────────
 
@@ -293,6 +321,7 @@ export interface NavigationDocument {
 export interface CodeNavigationHost {
   openDocument(physicalPath: string): Promise<NavigationDocument>;
   locate(tool: CodeNavigationTool, document: NavigationDocument, line0: number, character0: number): Promise<RawNavigationLocation[] | undefined>;
+  readonly outline?: { symbols(document: NavigationDocument): Promise<RawOutline | undefined> };
 }
 
 let registeredHost: CodeNavigationHost | undefined;
@@ -338,14 +367,17 @@ interface NavigationOrigin {
   signal?: AbortSignal;
 }
 
-interface CursorSnapshot {
-  tool: CodeNavigationTool;
+interface CursorIdentity {
   queryKey: string;
   physicalPath: string;
   documentVersion: number;
-  unsaved: boolean;
   authority: string;
   generation: number;
+}
+
+interface CursorSnapshot extends CursorIdentity {
+  tool: CodeNavigationTool;
+  unsaved: boolean;
   entries: Array<{ filePath?: string; range: RawRange }>;
   offset: number;
   resolvedPosition?: { line: number; character: number };
@@ -355,8 +387,19 @@ interface CursorSnapshot {
   importNotFollowed?: true;
 }
 
+interface OutlineCursorSnapshot extends CursorIdentity {
+  tool: typeof FILE_OUTLINE_TOOL;
+  pages: FileOutlineResult[];
+  offset: number;
+}
+
 function emptyResult(status: NavigationStatus, extra: Partial<NavigationResult> = {}): NavigationResult {
   return { status, locations: [], returned: 0, withheld: 0, unsupported: 0, complete: status === 'ok' || status === 'not-available', ...extra };
+}
+
+function expiredOutlineCursor(): FileOutlineResult {
+  return emptyFileOutline('failed', { reason: 'cursor-expired',
+    message: 'This outline cursor no longer continues. Run file_outline again without cursor.' });
 }
 
 function queryKey(args: NavigationArgs): string {
@@ -387,7 +430,7 @@ export function orderNavigationLocations(raw: readonly RawNavigationLocation[]):
 
 /** One navigation surface per tool instance. Cursors live in memory only and die with the instance or its turn. */
 export class CodeNavigationService {
-  private readonly cursors = new Map<string, CursorSnapshot>();
+  private readonly cursors = new Map<string, CursorSnapshot | OutlineCursorSnapshot>();
 
   constructor(private readonly host: CodeNavigationHost, private readonly scope: NavigationScope) {}
 
@@ -443,6 +486,86 @@ export class CodeNavigationService {
       ...(resolution.matchesOnLine !== undefined ? { matchesOnLine: resolution.matchesOnLine } : {}),
     };
     return await this.page(snapshot, origin);
+  }
+
+  async runOutline(raw: Record<string, unknown>, signal?: AbortSignal): Promise<FileOutlineResult> {
+    if (typeof raw.path !== 'string' || !raw.path.trim()
+      || (raw.cursor !== undefined && (typeof raw.cursor !== 'string' || !raw.cursor.length))) {
+      return emptyFileOutline('failed', { reason: 'invalid-argument', message: 'Use a nonblank path and, when continuing, a nonempty cursor.' });
+    }
+    const generation = this.scope.generation();
+    const cursor = raw.cursor as string | undefined;
+    if (this.stale(generation, signal)) {
+      if (cursor !== undefined) this.cursors.delete(cursor);
+      return emptyFileOutline('cancelled', { reason: 'cancelled' });
+    }
+    const outline = this.host.outline;
+    if (!outline) return emptyFileOutline('not-available', { reason: 'no-language-service', message: NO_OUTLINE_MESSAGE });
+    const key = raw.path;
+    const input = await this.scope.resolveInput(key).catch(error => {
+      if (cursor !== undefined) this.cursors.delete(cursor);
+      throw error;
+    });
+    const authority = this.scope.authorityRevision();
+    const origin: NavigationOrigin = { generation, authority, input, signal };
+    const failure = await this.outlineBoundary(origin) ?? this.outlineEnded(origin);
+    if (failure) {
+      if (cursor !== undefined) this.cursors.delete(cursor);
+      return failure;
+    }
+    let continuation: OutlineCursorSnapshot | undefined;
+    if (cursor !== undefined) {
+      const snapshot = this.cursors.get(cursor);
+      this.cursors.delete(cursor);
+      if (snapshot?.tool !== FILE_OUTLINE_TOOL || snapshot.queryKey !== key || !samePath(snapshot.physicalPath, input.physicalPath)
+        || snapshot.authority !== authority || snapshot.generation !== generation) {
+        return expiredOutlineCursor();
+      }
+      continuation = snapshot;
+    }
+    const document = await this.host.openDocument(input.physicalPath);
+    if (continuation) {
+      if (continuation.documentVersion !== document.version) return expiredOutlineCursor();
+      return await this.deliverOutline(continuation, origin);
+    }
+    const documentSnapshot = snapshotOutlineDocument(document);
+    const beforeProvider = await this.outlineBoundary(origin) ?? this.outlineEnded(origin);
+    if (beforeProvider) return beforeProvider;
+    let symbols: RawOutline | undefined;
+    try { symbols = await outline.symbols(document); }
+    catch {
+      return await this.outlineBoundary(origin) ?? emptyFileOutline('failed', {
+        reason: 'language-service-error', message: "The editor's language service could not return an outline.",
+      });
+    }
+    const pages = paginateFileOutline(symbols, documentSnapshot);
+    return await this.deliverOutline({ tool: FILE_OUTLINE_TOOL, queryKey: key, physicalPath: input.physicalPath,
+      documentVersion: documentSnapshot.facts.documentVersion, authority, generation, pages, offset: 0 }, origin);
+  }
+
+  private async outlineBoundary(origin: NavigationOrigin): Promise<FileOutlineResult | undefined> {
+    const current = !this.ended(origin) && await origin.input.current();
+    const ended = this.outlineEnded(origin);
+    if (ended) return ended;
+    if (!current) return emptyFileOutline('refused', { reason: 'input-no-longer-readable',
+      message: 'You may no longer read the queried file, or it is no longer the same file. No outline was returned.' });
+  }
+
+  private outlineEnded(origin: NavigationOrigin): FileOutlineResult | undefined {
+    const ended = this.ended(origin);
+    if (ended) return emptyFileOutline('cancelled', ended.reason === 'authority-changed' ? {
+      reason: 'authority-changed', message: 'File access changed while this query ran. Run the query again if you still may read the file.',
+    } : { reason: 'cancelled' });
+  }
+
+  private async deliverOutline(snapshot: OutlineCursorSnapshot, origin: NavigationOrigin): Promise<FileOutlineResult> {
+    const failure = await this.outlineBoundary(origin) ?? this.outlineEnded(origin);
+    if (failure) return failure;
+    const page = snapshot.pages[snapshot.offset];
+    if (page.nextCursor === undefined) return page;
+    const nextCursor = randomUUID();
+    this.cursors.set(nextCursor, { ...snapshot, offset: snapshot.offset + 1 });
+    return { ...page, nextCursor };
   }
 
   private stale(generation: number, signal?: AbortSignal): boolean {

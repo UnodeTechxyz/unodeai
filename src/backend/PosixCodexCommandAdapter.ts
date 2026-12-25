@@ -1,5 +1,25 @@
+import { literalCommandSegments } from './CommandPolicy';
+import type { CommandShellIdentity } from './CommandShell';
+
+function posixScopedCodexWrapper(command: string) {
+  return /^(\/(?:usr\/)?bin\/sh) -c '([^'\r\n]+)'$/.exec(command);
+}
+
+export function posixScopedCodexBody(command: string, actionCommands: readonly string[]): string | undefined {
+  const wrapper = posixScopedCodexWrapper(command);
+  return wrapper && actionCommands.length === 1 && wrapper[2] === actionCommands[0] ? wrapper[2] : undefined;
+}
+
+export function posixSystemRmArgv(body: string, shell: CommandShellIdentity): readonly string[] | undefined {
+  // The literal scanner trims JS whitespace. A POSIX shell treats whitespace such as NBSP as part of a word.
+  if (body.replace(/^[ \t]+|[ \t]+$/g, '') !== body.trim()) return undefined;
+  const segments = literalCommandSegments(body, shell);
+  const argv = segments?.length === 1 ? segments[0] : undefined;
+  return argv && /^\/(?:usr\/)?bin\/rm$/.test(argv[0]) ? argv : undefined;
+}
+
 export function posixScopedCodexInvocation(command: string, make: (body: string) => readonly string[] | undefined) {
-  const wrapper = /^(\/(?:usr\/)?bin\/sh) -c '([^'\r\n]+)'$/.exec(command);
+  const wrapper = posixScopedCodexWrapper(command);
   if (!wrapper) return undefined;
   const argv = make(wrapper[2]);
   if (!argv || argv.length !== 3 || argv[1] !== '--') return undefined;

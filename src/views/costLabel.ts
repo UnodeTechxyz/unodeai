@@ -5,6 +5,8 @@
  *  named as unknown: no surface shows $0 or leaves the cost blank for it.
  *--------------------------------------------------------------------------------------------*/
 
+import { SUBSCRIPTION_REFERENCE_COST_LABEL } from '../models/spend/CostLabels';
+
 export interface SessionCostFacts {
   costUsd: number;
   turns: number;
@@ -48,11 +50,13 @@ export function sessionCostLabel(facts: SessionCostFacts, digits = 4, plainSuffi
   if (facts.costBasis === 'api-equivalent' || (facts.subscription && !facts.costBasis)) {
     // A stopped subscription turn says both: it was partial, and it is a subscription.
     const priced = facts.costBasis === 'api-equivalent';
-    const subscription = priced ? `subscription (about ${amount('')} at API rates)` : 'subscription (price per turn unknown)';
+    const subscription = priced ? `${SUBSCRIPTION_REFERENCE_COST_LABEL} ${amount('~')}` : 'Subscription (price per turn unknown)';
     const title = priced ? API_EQUIVALENT_COST_TITLE : SUBSCRIPTION_NO_AMOUNT_TITLE;
-    if (facts.partial) return withUnknown({ label: `Partial ${subscription}`, title: priced
-      ? 'Estimated API cost for subscription usage before Stop.' : 'Subscription usage before Stop. Price per turn unknown.' });
-    return withUnknown({ label: subscription[0].toUpperCase() + subscription.slice(1), title });
+    if (facts.partial) return withUnknown({
+      label: priced ? `Partial usage · ${subscription}` : 'Partial subscription (price per turn unknown)',
+      title: priced ? 'Estimated API cost for subscription usage before Stop.' : 'Subscription usage before Stop. Price per turn unknown.',
+    });
+    return withUnknown({ label: subscription, title });
   }
   if (facts.partial) return withUnknown(facts.costBasis
     ? { label: `Partial usage ${amount('~')}`, title: PARTIAL_COST_TITLE }

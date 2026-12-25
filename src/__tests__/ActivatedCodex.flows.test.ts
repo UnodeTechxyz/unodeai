@@ -1,8 +1,13 @@
+import { assertOutsideWorkspace } from './support/offlineWorkspaceFixture';
+import { resolveHostExecutable } from '../security/HostExecutableResolver';
+import { codexProjectTrustKeys } from '../backend/CodexSpawnArgs';
 import { docxClauses, docxInputs, taskDocumentContract, writeTaskDocuments } from './support/taskDocumentFixture';
 import { configureActivatedCli, isolateActivatedCli, proveActivatedCliGuard } from './support/activatedCliIsolation';
+import { openWindowsCliAlias } from './support/windowsCliAliasFixture';
+import { deliveredProjectContext, writeSharedProjectContext } from './support/sharedProjectContextFixture';
+import { WorktreeCoordinator } from '../backend/WorktreeCoordinator';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import * as fs from 'fs';
-import * as os from 'os';
 import * as path from 'path';
 import { once } from 'node:events';
 import type { ChildProcess } from 'node:child_process';
@@ -42,13 +47,20 @@ const host = vi.hoisted(() => {
     });
   }
   // The Codex program the person chose: a real file in its own folder. Its starts are redirected below.
-  const binFolder = nodeFs.realpathSync.native(nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), 'unode-codex-bin-')));
+  const root = nodeFs.realpathSync.native(nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), 'unode-activated-codex-')));
+  const fixtureAncestors = new Set<string>();
+  for (let folder = nodePath.dirname(root); ; folder = nodePath.dirname(folder)) {
+    fixtureAncestors.add(folder);
+    if (nodePath.dirname(folder) === folder) break;
+  }
+  const binFolder = nodePath.join(root, 'bin');
+  nodeFs.mkdirSync(binFolder);
   const codexExe = nodePath.join(binFolder, process.platform === 'win32' ? 'codex.exe' : 'codex');
   nodeFs.writeFileSync(codexExe, 'not a real program: its starts run the scripted fake App Server', { mode: 0o700 });
   const control = nodePath.join(binFolder, 'control.json');
   const fakeScript = nodePath.join(process.cwd(), 'src', '__tests__', 'fixtures', 'fakeCodexAppServer.cjs');
   const panels = new Map<string, { webview: { html: string }; receive?: (message: unknown) => void }>();
-  return { overrides, commands, views, panels, warnings, infos, stub, codexExe, control, fakeScript, binFolder };
+  return { overrides, commands, views, panels, warnings, infos, stub, codexExe, control, fakeScript, binFolder, root, fixtureAncestors };
 });
 
 const blockedProjectRead = vi.hoisted(() => ({ path: '', attempts: 0 }));
@@ -61,7 +73,13 @@ vi.mock('node:fs', async original => {
     }
     return actual.readFileSync(file, options);
   }) as typeof actual.readFileSync;
-  return { ...actual, readFileSync };
+  const existsSync: typeof actual.existsSync = (file) => {
+    // The activation fixture models its own filesystem. Host Git markers above it are out of scope,
+    // including for the tools-off reviewer's neutral folder. Git markers inside the fixture still count.
+    if (typeof file === 'string' && path.basename(file) === '.git' && host.fixtureAncestors.has(path.dirname(file))) return false;
+    return actual.existsSync(file);
+  };
+  return { ...actual, readFileSync, existsSync };
 });
 
 
@@ -183,14 +201,18 @@ function memento() {
 /* ---------------------------------------------------------------------------------------------------------------------
  * The fake App Server's script and its log: what it received from the extension, and the answers it got.
  * ------------------------------------------------------------------------------------------------------------------- */
-type LogEntry = { pid: number; t?: number; event: string; argv?: string[]; message?: any; id?: string; decision?: unknown };
+type LogEntry = { pid: number; t?: number; event: string; argv?: string[]; message?: any; id?: string; decision?: unknown;
+  cwd?: string; physicalCwd?: string; key?: string; layers?: unknown; userSentinel?: string };
 const logFile = path.join(host.binFolder, 'log.jsonl');
 function setScenario(scenario: { escapes: string[]; sandboxAttemptBetween: boolean; reply: string;
   sandboxAttemptCommand?: string; sandboxAttemptOutput?: string; networkContext?: boolean; escapeBeforeTurnReply?: boolean;
   finishOnEarlySteer?: boolean; startupStderr?: string; unknownConfigField?: boolean; effectiveConfig?: Record<string, unknown>;
+  effectiveConfigReadFailure?: 'error' | 'exit';
   effectiveLayers?: Array<{ name: { type: 'project' }; disabledReason?: string }>;
+  aliasReadback?: { projectRoot: string; userHome: string; mode: 'disabled' | 'active' | 'missing-key' };
   computerUse?: { app: string; persist: string[] }; readFile?: { path: string };
   commandReview?: { inner: string; result: string };
+  pauseNative?: 'waiting' | 'end';
   taskDocument?: { marker: string; assignment: string; comparison: string; older: boolean; files: string[]; dispatch: Record<string, unknown> } }) {
   fs.writeFileSync(host.control, JSON.stringify({ log: logFile, scenario }));
 }
@@ -275,20 +297,25 @@ function chatScreen(provider: { resolveWebviewView(view: unknown, ...rest: unkno
 /* ---------------------------------------------------------------------------------------------------------------------
  * The window: a real temporary workspace, two Codex Solo agents saved there before the window opened, and activate().
  * ------------------------------------------------------------------------------------------------------------------- */
-const base = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'unode-activated-codex-')));
-const workspace = path.join(base, 'ws');
-const outside = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'unode-codex-outside-')));
+const base = host.root;
+const project = path.join(base, 'project');
+const workspace = path.join(project, 'ws');
+const ancestorCases = ['absent', 'disabled', 'active', 'malformed', 'load-failure', 'read-failure', 'read-exit', 'sandbox-downgrade', 'unrelated-exit'] as const;
+const outside = fs.mkdtempSync(path.join(base, 'unode-codex-outside-'));
 // Flow 3's own folder, and flow 5's folder whose name is itself sensitive (design test 20a).
-const granted = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'unode-codex-granted-')));
-const sensitive = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'privatevalue-')));
+const granted = fs.mkdtempSync(path.join(base, 'unode-codex-granted-'));
+const sensitive = fs.mkdtempSync(path.join(base, 'privatevalue-'));
 // Test 20b's crew folder, the grant-failure folder (deleted before the click), and the ceiling flow's named folder.
-const crewFolder = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'unode-codex-crew-')));
-const doomed = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'unode-codex-doomed-')));
-const ceilingNamed = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'unode-codex-ceiling-')));
+const crewFolder = fs.mkdtempSync(path.join(base, 'unode-codex-crew-'));
+const doomed = fs.mkdtempSync(path.join(base, 'unode-codex-doomed-'));
+const ceilingNamed = fs.mkdtempSync(path.join(base, 'unode-codex-ceiling-'));
 fs.mkdirSync(workspace, { recursive: true });
+const sharedContextFixture = writeSharedProjectContext(workspace);
+const extensionFolder = path.join(base, 'extension');
+fs.mkdirSync(extensionFolder);
 const context = {
   subscriptions: [] as { dispose(): void }[], globalState: memento(), workspaceState: memento(),
-  extensionUri: { fsPath: process.cwd() }, extensionPath: process.cwd(), globalStorageUri: { fsPath: path.join(base, '.global') },
+  extensionUri: { fsPath: extensionFolder }, extensionPath: extensionFolder, globalStorageUri: { fsPath: path.join(base, '.global') },
   storageUri: { fsPath: path.join(base, '.storage'), scheme: 'file' }, logUri: { fsPath: path.join(base, '.log') }, extensionMode: 3, extension: { packageJSON: {} },
   secrets: { get: async () => undefined, store: async () => {}, delete: async () => {}, onDidChange: () => ({ dispose() {} }) },
   asAbsolutePath: (value: string) => value, environmentVariableCollection: { replace() {}, clear() {} },
@@ -308,7 +335,21 @@ let workspaceAppServerStarts = 0;
 const history = (agentId: string): Array<{ role: string; text: string }> => chatProvider.loadHistory(agentId) as Array<{ role: string; text: string }>;
 const historyText = (agentId: string): string => history(agentId).map((message) => message.text).join('\n');
 
+it('admits the fake CLI only outside the workspace', () => {
+  const roots = { workspaceRoots: [workspace] };
+  const owned = path.join(workspace, path.basename(host.codexExe));
+  fs.copyFileSync(host.codexExe, owned);
+  try {
+    expect(resolveHostExecutable(host.codexExe, roots)).toBe(host.codexExe);
+    expect(() => resolveHostExecutable(owned, roots)).toThrow(/workspace/i);
+  } finally { fs.rmSync(owned, { force: true }); }
+});
+
 beforeAll(async () => {
+  const roots = [workspace, project, extensionFolder];
+  for (const candidate of [host.codexExe, outside, granted, sensitive, crewFolder, doomed, ceilingNamed]) {
+    assertOutsideWorkspace(candidate, roots);
+  }
   isolateActivatedCli(base);
   await context.globalState.update('unode.externalCliDiagnostics.v1', [{
     provider: 'codex-cli', detail: 'legacy fixture startup detail', startupFailure: 'legacy fixture startup excerpt',
@@ -359,7 +400,10 @@ beforeAll(async () => {
     { ...codexSolo('doc-codex-older', 'Existing document worker'), role: 'senior-dev' },
     codexSolo('solo', 'Solo'),
     codexSolo('review-demo', 'Automatic review fixture'),
+    codexSolo('context-codex-a', 'Shared context A'),
+    { ...codexSolo('context-codex-b', 'Shared context B'), workingDirectory: sharedContextFixture.nested },
     codexSolo('asker', 'Asker', 'ask-for-approval'),
+    codexSolo('approval-pause', 'Approval pause', 'ask-for-approval'),
     // One fresh agent per later flow, so each starts with no grant, no network and its own App Server.
     codexSolo('granter', 'Granter'),
     codexSolo('networker', 'Networker'),
@@ -377,6 +421,10 @@ beforeAll(async () => {
     codexSolo('startup-runtime-lock', 'Startup runtime lock'),
     codexSolo('startup-unreadable', 'Startup unreadable configuration'),
     codexSolo('startup-required-config', 'Startup required configuration'),
+    ...ancestorCases.map(outcome => codexSolo(`startup-ancestor-${outcome}`, `Startup ancestor ${outcome}`)),
+    codexSolo('startup-dual-role-limit', 'Startup dual-role review limit'),
+    ...(['junction', 'subst'] as const).map(kind => ({ ...codexSolo(`startup-alias-${kind}`, `Startup alias ${kind}`),
+      workingDirectory: path.join(workspace, `alias-nested-${kind}`) })),
     codexSolo('startup-active-project', 'Startup active project'),
     codexSolo('startup-unverified-keys', 'Startup unverified trust keys'),
     // An agent with a Folder Access ceiling: Read + Write to the workspace only.
@@ -394,7 +442,7 @@ beforeAll(async () => {
 afterAll(async () => {
   for (const sub of context.subscriptions.splice(0)) { try { sub.dispose(); } catch { /* ignore */ } }
   await flush(20);
-  for (const folder of [base, outside, granted, sensitive, crewFolder, doomed, ceilingNamed, host.binFolder]) { try { fs.rmSync(folder, { recursive: true, force: true }); } catch { /* a process may still hold it */ } }
+  try { fs.rmSync(base, { recursive: true, force: true }); } catch { /* a process may still hold it */ }
 });
 
 
@@ -473,7 +521,7 @@ describe('Codex App Server startup through activate()', () => {
     { id: 'startup-active-project', name: 'helper', succeeds: false, reserved: false, active: true },
     { id: 'startup-unverified-keys', name: 'helper', succeeds: false, reserved: false, missingKeys: true },
   ])('checks a locked ancestor input through the real start callback ($id)', async ({ id, name, succeeds, reserved, active, missingKeys }) => {
-    const directory = path.join(base, '.codex');
+    const directory = path.join(project, '.codex');
     const file = path.join(directory, name);
     fs.mkdirSync(directory);
     fs.writeFileSync(file, 'Nonempty synthetic input');
@@ -504,7 +552,7 @@ describe('Codex App Server startup through activate()', () => {
       const trust = launch.argv!.find(arg => arg.startsWith('projects='))!;
       if (reserved) expect(trust).toContain('trust_level = "trusted"');
       else {
-        const ancestorKey = process.platform === 'win32' ? base.toLowerCase() : base;
+        const [ancestorKey] = codexProjectTrustKeys([project]);
         expect(trust).toContain(`${JSON.stringify(ancestorKey)} = { trust_level = "untrusted" }`);
         expect(trust).not.toContain('trust_level = "trusted"');
       }
@@ -545,6 +593,151 @@ describe('Codex App Server startup through activate()', () => {
       fs.rmdirSync(directory);
     }
   });
+
+  it.each(ancestorCases)(
+    'requires restricted readback before using a locked configuration above the Git root (%s)', async outcome => {
+      const directory = path.join(project, '.codex');
+      const locked = path.join(directory, 'config.toml');
+      const git = path.join(workspace, '.git');
+      fs.mkdirSync(git);
+      fs.mkdirSync(directory);
+      fs.writeFileSync(locked, 'synthetic_setting = true');
+      blockedProjectRead.path = locked;
+      const before = fakeLog().length;
+      const id = `startup-ancestor-${outcome}`;
+      const reply = `Restricted ancestor ${outcome} completed.`;
+      const success = outcome === 'absent' || outcome === 'disabled';
+      const unreadable = 'Couldn’t read ../.codex/config.toml.';
+      const loadFailure = outcome === 'load-failure';
+      const unrelatedExit = outcome === 'unrelated-exit';
+      const unrelatedDiagnostic = 'Synthetic App Server runtime library failed to load.';
+      const downgrade = outcome === 'sandbox-downgrade';
+      const sandboxMessage = process.platform === 'win32' ? 'Codex downgraded workspace-write to read-only.'
+        : 'the host-owned sandbox profile did not win over local configuration.';
+      const expected = success ? reply : downgrade ? sandboxMessage : unrelatedExit ? 'Codex CLI could not start.' : unreadable;
+      setScenario({ escapes: [], reply,
+        effectiveLayers: outcome === 'absent' ? []
+          : [{ name: { type: 'project', ...(outcome === 'malformed' ? {} : { dotCodexFolder: directory }) },
+            ...(outcome === 'active' ? {} : { disabledReason: 'Untrusted' }) }],
+        ...(loadFailure ? { startupStderr: 'Could not load ../.codex/config.toml: permission denied.' } : {}),
+        ...(unrelatedExit ? { startupStderr: unrelatedDiagnostic } : {}),
+        ...(downgrade ? { effectiveConfig: { sandbox_mode: 'read-only' } } : {}),
+        ...(outcome === 'read-failure' ? { effectiveConfigReadFailure: 'error' } : {}),
+        ...(outcome === 'read-exit' ? { effectiveConfigReadFailure: 'exit' } : {}),
+      });
+      try {
+        await screen.select(id);
+        await screen.send(`Run the ${outcome} ancestor fixture.`);
+        await until(() => historyText(id).includes(expected));
+        const trace = fakeLog().slice(before);
+        const methods = trace.map(event => event.message?.method);
+        expect(methods.includes('thread/start')).toBe(success);
+        expect(methods.includes('turn/start')).toBe(success);
+        if (!loadFailure && !unrelatedExit) {
+          expect(trace.find(event => event.message?.method === 'config/read')?.message.params)
+            .toMatchObject({ cwd: workspace, includeLayers: true });
+        }
+        expect(historyText(id).includes(reply)).toBe(success);
+        if (downgrade || unrelatedExit) expect(historyText(id)).not.toContain(unreadable);
+        if (unrelatedExit) expect(chatProvider.transcriptItems(id).map((item: { text?: string }) => item.text).join('\n'))
+          .toContain(unrelatedDiagnostic);
+      } finally {
+        blockedProjectRead.path = '';
+        await host.commands.get('unode.stopAllAgents')!();
+        fs.unlinkSync(locked);
+        fs.rmdirSync(directory);
+        fs.rmdirSync(git);
+        setScenario({ escapes: [], sandboxAttemptBetween: false, reply: '' });
+      }
+    });
+
+  it('shows both recovery options for an oversized dual-role Codex home without spawning', async () => {
+    const id = 'startup-dual-role-limit';
+    const home = path.join(workspace, '.codex');
+    const directory = path.join(home, 'plugins', 'cache');
+    const helper = path.join(directory, 'project-helper');
+    const previousHome = process.env.CODEX_HOME;
+    fs.mkdirSync(directory, { recursive: true });
+    fs.writeFileSync(helper, Buffer.alloc(5 * 1024 * 1024 + 1));
+    const before = fakeLog().length;
+    const beforeWarnings = host.warnings.length;
+    vi.stubEnv('CODEX_HOME', home);
+    try {
+      await screen.select(id);
+      await screen.send('Run the synthetic oversized-home task.');
+      await until(() => historyText(id).includes('Reduce the project configuration or point CODEX_HOME to a separate Codex settings folder'));
+      expect(fakeLog().slice(before).some(entry => entry.argv?.[0] === 'app-server')).toBe(false);
+      expect(host.warnings.slice(beforeWarnings).some(text => text.includes('executable configuration'))).toBe(false);
+    } finally {
+      vi.stubEnv('CODEX_HOME', previousHome);
+      fs.unlinkSync(helper);
+      fs.rmdirSync(directory);
+      fs.rmdirSync(path.dirname(directory));
+      fs.rmdirSync(home);
+    }
+  });
+
+  it.runIf(process.platform === 'win32').each(['junction', 'subst'] as const)(
+    'uses the user Codex source through a real %s workspace alias', async kind => {
+      const nested = path.join(workspace, `alias-nested-${kind}`);
+      const directory = path.join(workspace, '.codex');
+      const git = path.join(workspace, '.git');
+      const userHome = process.env.CODEX_HOME!;
+      const projectConfig = path.join(directory, 'config.toml');
+      const userConfig = path.join(userHome, 'config.toml');
+      fs.mkdirSync(nested, { recursive: true });
+      fs.mkdirSync(git);
+      fs.mkdirSync(directory);
+      fs.writeFileSync(projectConfig, `fixture_sentinel = "project-${kind}"\n`);
+      fs.writeFileSync(userConfig, 'fixture_sentinel = "user-sentinel"\n');
+      const alias = openWindowsCliAlias(kind, workspace, base, 'extensionCodex');
+      const foldersKey = 'vscode.workspace.workspaceFolders';
+      const warningKey = 'vscode.window.showWarningMessage';
+      const previousFolders = host.overrides[foldersKey];
+      const previousWarning = host.overrides[warningKey] as (...args: unknown[]) => unknown;
+      const decision = 'Continue without project automation';
+      const choice = vi.fn(async (...args: unknown[]) => args.includes(decision) ? decision : previousWarning(...args));
+      host.overrides[foldersKey] = [{ uri: { fsPath: alias.opened, scheme: 'file', path: alias.opened,
+        toString: () => `file://${alias.opened}` }, name: 'alias', index: 0 }];
+      host.overrides[warningKey] = choice;
+      const id = `startup-alias-${kind}`;
+      const reply = `Codex loaded only the user source through the ${kind}.`;
+      const before = fakeLog().length;
+      const assignDirectory = vi.spyOn(WorktreeCoordinator.prototype, 'assignWorkingDirectory').mockResolvedValue(nested);
+      setScenario({ escapes: [], reply, aliasReadback: { projectRoot: workspace, userHome, mode: 'disabled' } });
+      try {
+        await screen.select(id);
+        await screen.send(`Run through the ${kind}.`);
+        await until(() => historyText(id).includes(reply));
+        expect(choice.mock.calls.filter(args => args.includes(decision))).toHaveLength(1);
+        const trace = fakeLog().slice(before);
+        const readback = trace.find(row => row.event === 'alias-effective');
+        if (!readback?.physicalCwd || !readback.key) throw new Error('The fixture did not identify its effective project');
+        expect(readback).toMatchObject({ userSentinel: 'user-sentinel', layers: [
+          { name: { type: 'user' } }, { name: { type: 'project', dotCodexFolder: directory }, disabledReason: 'Untrusted' },
+        ] });
+        expect(readback).not.toHaveProperty('projectSentinel');
+        expect(samePath(readback.physicalCwd, nested)).toBe(true);
+        expect(samePath(readback.key, workspace)).toBe(true);
+        expect(samePath(fs.realpathSync.native(path.join(alias.opened, `alias-nested-${kind}`)), nested)).toBe(true);
+        expect(trace.some(row => row.message?.method === 'turn/start')).toBe(true);
+        console.info('workspace alias readback', JSON.stringify({ cli: 'codex', kind, opened: alias.opened,
+          cwd: readback.cwd, projectRoot: workspace, physicalCwd: readback.physicalCwd, layers: readback.layers,
+          userSentinel: readback.userSentinel }));
+      } finally {
+        assignDirectory.mockRestore();
+        await host.commands.get('unode.stopAllAgents')!();
+        host.overrides[foldersKey] = previousFolders;
+        host.overrides[warningKey] = previousWarning;
+        alias.dispose();
+        fs.unlinkSync(userConfig);
+        fs.unlinkSync(projectConfig);
+        fs.rmdirSync(directory);
+        fs.rmdirSync(git);
+        setScenario({ escapes: [], sandboxAttemptBetween: false, reply: '' });
+      }
+    },
+  );
 
   it('starts a turn after the Codex CLI warns about an unknown config field', async () => {
     const agentId = 'startup-warning';
@@ -613,7 +806,7 @@ it('reviews automatically through the granted tools-off Codex CLI, shows notice 
     await screen.select('review-demo');
     for (const [reply, result] of [
       ['The reviewer asked.', '{"decision":"ask","reason":"uncertain"}'],
-      ['The reviewer allowed.', '{"decision":"allow","reason":"routine"}'],
+      ['The reviewer allowed.', '{"decision":"allow","writeLocations":[]}'],
     ]) {
       setScenario({ escapes: [command, command], sandboxAttemptBetween: false, reply, commandReview: { inner, result } });
       await screen.send('Inspect review.txt in the project.');
@@ -628,6 +821,9 @@ it('reviews automatically through the granted tools-off Codex CLI, shows notice 
     expect(reviews()[0].message.cwd).not.toBe(workspace);
     expect(JSON.parse(reviews()[0].message.input.split('\n\n').at(-1))).toEqual({
       command, cwd: workspace, reason: 'Inspect fixture file metadata.',
+      scope: { writableRoots: expect.arrayContaining([workspace]),
+        sandbox: 'Requested outside the Codex sandbox (approve-for-me)', namedPaths: [],
+        verifiedTargets: [path.join(workspace, 'review.txt')] },
     });
     expect(history('review-demo').filter(entry => entry.text === notice)).toHaveLength(1);
     expect(receipts()).toEqual([expect.objectContaining({
@@ -641,7 +837,7 @@ it('reviews automatically through the granted tools-off Codex CLI, shows notice 
       .toEqual(['decline', 'accept', 'decline', 'accept']);
     await screen.pressTranscript('Turn off');
     setScenario({ escapes: [command, command], sandboxAttemptBetween: false, reply: 'A card after turning off.',
-      commandReview: { inner, result: '{"decision":"allow","reason":"routine"}' } });
+      commandReview: { inner, result: '{"decision":"allow","writeLocations":[]}' } });
     await screen.send('Check review.txt again.');
     await until(() => screen.cards().length === 1);
     expect(reviews()).toHaveLength(2);
@@ -744,9 +940,10 @@ describe.runIf(process.platform === 'win32')('v0.9.102 Codex sandbox crossings t
     // The second escape is a card on the page: the exact command, the outside-run warning, and two choices.
     const [card] = screen.cards();
     expect(card.body.startsWith(command)).toBe(true);
-    expect(card.warning).toBe(CODEX_COMMAND_CARD_WARNING);
+    expect(card.warning).toBe(`The command may touch credentials.\n\n${CODEX_COMMAND_CARD_WARNING}`);
     expect(card.text).toContain('Codex asked to run outside its sandbox.');
-    const summary = card.text.indexOf('UnodeAi couldn’t verify what this command does.');
+    expect(card.text).toContain(`Locations named in the command: ${path.join(outside, 'cmd.txt')}.`);
+    const summary = card.text.indexOf('Stated purpose: The folder is outside the writable workspace.');
     expect(summary).toBeGreaterThanOrEqual(0);
     expect(card.text.indexOf(command)).toBeGreaterThan(summary);
     // The command's target is inside the inline -Command script, so the folder comes from what the person's own message
@@ -779,7 +976,7 @@ describe.runIf(process.platform === 'win32')('v0.9.102 Codex sandbox crossings t
     await until(() => screen.cards().length > 0);
     const [card] = screen.cards();
     expect(card?.body.startsWith(command), JSON.stringify({ log: fakeLog().slice(before).map((e) => [e.event, e.message?.method, e.id]), warnings: host.warnings })).toBe(true);
-    expect(card.warning).toBe(CODEX_COMMAND_CARD_WARNING);
+    expect(card.warning).toBe(`The command may touch credentials.\n\n${CODEX_COMMAND_CARD_WARNING}`);
     expect(fakeLog().slice(before).filter((entry) => entry.event === 'answer')).toEqual([]);
     await screen.press('Deny');
     await until(() => historyText('asker').includes('I did not create cmd.txt.'));
@@ -788,6 +985,31 @@ describe.runIf(process.platform === 'win32')('v0.9.102 Codex sandbox crossings t
     expect(log.filter((entry) => entry.event === 'received' && entry.message?.method === 'turn/steer')).toEqual([]);
     expect(historyText('asker')).not.toContain(CODEX_REDIRECT_LINE);
     expect(fs.existsSync(path.join(outside, 'cmd.txt'))).toBe(false);
+  });
+
+  it('resumes the ended approval from the real Codex card and receives one exact fixture result', async () => {
+    const command = escapeCommand();
+    const scenario = { escapes: [command, command], sandboxAttemptBetween: false, reply: 'The native command returned.' };
+    setScenario({ ...scenario, pauseNative: 'waiting' });
+    const before = fakeLog().length;
+    try {
+      await screen.select('approval-pause');
+      await screen.send('Run the native fixture command.');
+      await until(() => fakeLog().slice(before).some(entry => entry.message?.method === 'turn/start')
+        && screen.cards().some(card => card.buttons.includes('Allow once')));
+      setScenario({ ...scenario, pauseNative: 'end' });
+      await until(() => screen.cards().some(card => card.buttons.includes('Run and continue')));
+      await screen.press('Run and continue');
+      await until(() => historyText('approval-pause').includes('The native command returned.'));
+      const entries = fakeLog().slice(before);
+      expect(entries.filter(entry => entry.event === 'answer').map(entry => [entry.id, entry.decision])).toEqual([['escape-2', 'accept']]);
+      expect(entries.filter(entry => entry.message?.method === 'turn/start')).toHaveLength(2);
+      expect(screen.transcript()).toContain('Output from the exact native fixture command.');
+      expect(screen.cards()).toEqual([]);
+    } finally {
+      setScenario({ escapes: [], sandboxAttemptBetween: false, reply: '' });
+      await host.commands.get('unode.stopAllAgents')!();
+    }
   });
 });
 
@@ -997,16 +1219,46 @@ const pathGrantId = (html: string, folder: string): string | undefined => html.s
 const writableRoots = (policy: any): string[] => (Array.isArray(policy?.writableRoots) ? policy.writableRoots : []);
 const answersSince = (since: number) => fakeLog().slice(since).filter((entry) => entry.event === 'answer').map((entry) => [entry.id, entry.decision]);
 /** One turn of an agent that only replies: returns the sandbox policy its turn started with. */
-async function plainTurn(agentId: string, reply: string): Promise<any> {
+async function plainTurn(agentId: string, reply: string, input = 'Any news?'): Promise<any> {
   setScenario({ escapes: [], sandboxAttemptBetween: false, reply });
   const since = fakeLog().length;
   await screen.select(agentId);
-  await screen.send('Any news?');
+  await screen.send(input);
   const replied = () => history(agentId).some((message) => message.role === 'agent' && message.text === reply);
   await until(replied);
   expect(replied(), JSON.stringify(fakeLog().slice(since).map((e) => [e.event, e.message?.method]))).toBe(true);
   return lastTurnPolicy(since);
 }
+
+it('delivers byte-identical shared project context on cold and warm Codex turns across working folders', async () => {
+  const assign = vi.spyOn(WorktreeCoordinator.prototype, 'assignWorkingDirectory').mockImplementation(async config =>
+    config.id === 'context-codex-b' ? sharedContextFixture.nested : workspace);
+  const since = fakeLog().length;
+  try {
+    await plainTurn('context-codex-a', 'First shared context read.', 'Read the first shared context.');
+    await plainTurn('context-codex-b', 'Second shared context read.', 'Read the second shared context.');
+    await plainTurn('context-codex-a', 'Warm shared context read.', 'Read the warm shared context.');
+    const methods = fakeLog().slice(since).filter(entry => entry.event === 'received').map(entry => entry.message);
+    const starts = methods.filter(message => message?.method === 'thread/start');
+    expect(starts).toHaveLength(2);
+    expect(samePath(starts[0].params.cwd, workspace)).toBe(true);
+    expect(samePath(starts[1].params.cwd, sharedContextFixture.nested)).toBe(true);
+    const turns = methods.filter(message => message?.method === 'turn/start');
+    expect(turns).toHaveLength(3);
+    const text = turns.map(turn => (turn.params.input as Array<{ type: string; text: string }>)
+      .filter(part => part.type === 'text').map(part => part.text).join('\n'));
+    const project = deliveredProjectContext(text[0]);
+    expect(project).toContain('Shared fixture café 31');
+    expect(text[0]).not.toBe(text[1]);
+    for (const delivered of text.slice(1)) {
+      expect(Buffer.from(deliveredProjectContext(delivered), 'utf8')).toEqual(Buffer.from(project, 'utf8'));
+    }
+  } finally {
+    assign.mockRestore();
+    await host.commands.get('unode.agentStop')!('context-codex-a');
+    await host.commands.get('unode.agentStop')!('context-codex-b');
+  }
+});
 
 describe.runIf(process.platform === 'win32')('v0.9.102 Codex card choices through activate(): the crew grant, a stale network card, a failed grant, a ceiling', () => {
   it('20b: a folder granted from one agent\'s card reaches the next turns of that agent and another; revoked in Security, it reaches neither', async () => {
@@ -1167,7 +1419,8 @@ describe.runIf(process.platform === 'win32')('v0.9.105 Codex host read_file outs
   it('a refused read_file offers Grant access for the file: a notice and an item on the chat page', async () => {
     // A folder of its own, so no grant an earlier flow made can cover it; the agent is one already running (the window
     // runs at most 10 agents).
-    const skill = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'unode-codex-skill-')));
+    const skill = fs.realpathSync.native(fs.mkdtempSync(path.join(base, 'unode-codex-skill-')));
+    assertOutsideWorkspace(skill, [workspace, project]);
     const target = path.join(skill, 'SKILL.md');
     fs.writeFileSync(target, 'field word');
     setScenario({ escapes: [], sandboxAttemptBetween: false, reply: 'I could not read the skill.', readFile: { path: target } });

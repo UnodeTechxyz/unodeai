@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { catalogFromNewApiPricing } from '../PriceCatalog';
 import {
+  costBasisLabel,
   gatewayCandidates,
   gatewaySnapshotFromPricing,
   pinPrice,
@@ -131,6 +132,7 @@ describe('billed, subscription and non-reported usage', () => {
     const subscription = pinPrice({ route: 'subscription', modelId: 'm1', routeCandidates: [], referenceMode: 'roam', catalogs, now });
     const priced = priceUsage(subscription, tokens);
     expect(priced.displayCost).toMatchObject({ basis: 'api-equivalent', sourceId: roam.catalogId });
+    expect(costBasisLabel(priced.displayCost.basis)).toBe('Subscription (at API rates)');
     expect(priced.reminderValue).toEqual({ tokens: 2_000_000, basis: 'reported-tokens' });
     const reported = priceUsage(subscription, tokens, { costUsd: 1, costBasis: 'api-equivalent' });
     expect(reported.displayCost).toMatchObject({ basis: 'api-equivalent', nanoUsd: '1000000000' });

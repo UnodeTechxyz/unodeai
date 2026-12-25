@@ -61,12 +61,9 @@ function harness(options: { enabled?: boolean } = {}) {
     }
   };
   const input = page.elements.get('input') as any;
-  const box = page.elements.get('replySuggestion') as any;
-  // The stub starts every element visible; the suggestion counts as shown only with its text in it.
-  const shown = () => {
-    const text = String((page.elements.get('replySuggestionText') as any).textContent ?? '');
-    return box.hidden === false && text ? text : undefined;
-  };
+  const accept = page.elements.get('replySuggestionAccept') as any;
+  const announced = () => String((page.elements.get('replySuggestionText') as any).textContent ?? '');
+  const shown = () => accept.hidden === false && announced() ? String(input.placeholder) : undefined;
   const key = (init: Record<string, unknown>) => {
     const event = { key: 'Tab', shiftKey: false, ctrlKey: false, altKey: false, metaKey: false, isComposing: false, preventDefault: vi.fn(), ...init };
     // A key event on the box comes from the focused box.
@@ -83,7 +80,7 @@ function harness(options: { enabled?: boolean } = {}) {
   input.value = '';
   if (typeof input.focus === 'function') input.focus();
   return {
-    provider, page, port, asked, pins, hostPosts, relay, input, shown, key, answer, sentToPage,
+    provider, page, port, asked, pins, hostPosts, relay, input, shown, key, answer, sentToPage, announced,
     setEnabled: (value: boolean) => { enabled = value; },
     bumpSettings: () => { settingsRevision += 1; },
   };
@@ -92,6 +89,7 @@ function harness(options: { enabled?: boolean } = {}) {
 describe('reply suggestion: host offer to composer and back', () => {
   it('asks the port once for the shown answer, shows the suggestion, and Tab fills the draft without sending', async () => {
     const h = harness();
+    const defaultPlaceholder = h.input.placeholder;
     h.answer();
     expect(h.sentToPage('replySuggestionStart')).toHaveLength(1);
     expect(h.asked).toHaveLength(1);
@@ -100,11 +98,16 @@ describe('reply suggestion: host offer to composer and back', () => {
     expect(h.asked[0].request.messages.at(-1)).toMatchObject({ role: 'agent', text: 'Fixed the parser.' });
     h.asked[0].resolve({ kind: 'suggestion', text: 'Add a regression test.', usageUnitId: 'u1' });
     await settle();
-    expect(h.shown()).toBe('Add a regression test.');
+    expect(h.shown(), 'the empty composer placeholder shows the reply suggestion').toBe('Add a regression test.');
+    expect(h.announced()).toBe('Add a regression test.');
+    expect(h.input.value).toBe('');
+    expect(h.input.getAttribute('aria-label')).toBe(defaultPlaceholder);
     const tab = h.key({ key: 'Tab' });
     expect(tab.preventDefault).toHaveBeenCalledTimes(1);
     expect(h.input.value).toBe('Add a regression test.');
     expect(h.shown()).toBeUndefined();
+    expect(h.input.placeholder).toBe(defaultPlaceholder);
+    expect(h.announced()).toBe('');
     h.relay();
     expect(h.sentToPage('replySuggestionAccepted')).toHaveLength(1);
     // Filled, not sent: no send left the page.

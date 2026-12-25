@@ -1,6 +1,10 @@
 import { WorkspaceTools } from '../backend/WorkspaceTools';
 import { docxClauses, docxInputs, taskDocumentContract, writeTaskDocuments } from './support/taskDocumentFixture';
 import { configureActivatedCli, isolateActivatedCli, proveActivatedCliGuard } from './support/activatedCliIsolation';
+import { openWindowsCliAlias } from './support/windowsCliAliasFixture';
+import { deliveredProjectContext, writeSharedProjectContext } from './support/sharedProjectContextFixture';
+import { samePath } from '../backend/folderAccess';
+import { WorktreeCoordinator } from '../backend/WorktreeCoordinator';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import * as fs from 'fs';
 import * as http from 'http';
@@ -196,6 +200,7 @@ function memento() {
  * ------------------------------------------------------------------------------------------------------------------- */
 type Packet = { type: string; uuid?: string; message?: { role: string; content: unknown } };
 type Cli = { pid: number; argv: string[]; cwd: string; sessionId: string; model: string; packets: Packet[]; socket: net.Socket; closed: boolean;
+  sources?: { physicalCwd: string; names: string[]; user?: string; project?: string };
   hookResults: Map<string, { allowed: boolean; error?: string }> };
 const clis: Cli[] = [];
 let server: net.Server;
@@ -342,6 +347,7 @@ const workspace = path.join(base, 'ws');
 // skills. The test runs from source, so they are laid out the way the package has them.
 const extensionRoot = path.join(base, 'extension');
 fs.mkdirSync(workspace, { recursive: true });
+const sharedContextFixture = writeSharedProjectContext(workspace);
 fs.mkdirSync(path.join(extensionRoot, 'out'), { recursive: true });
 fs.copyFileSync(path.join(process.cwd(), 'src', 'claudeToolGate.cjs'), path.join(extensionRoot, 'out', 'claudeToolGate.cjs'));
 fs.cpSync(path.join(process.cwd(), 'skills'), path.join(extensionRoot, 'skills'), { recursive: true });
@@ -517,6 +523,10 @@ beforeAll(async () => {
     claudeAgent('senior-dev', 'read-gap-worker', 'Read gap worker'),
     claudeAgent('senior-dev', 'held-worker', 'Independent fixture worker'),
     claudeAgent('senior-dev', 'joined-worker', 'Correlated fixture worker'),
+    claudeAgent('senior-dev', 'context-claude-a', 'Shared context A'),
+    { ...claudeAgent('senior-dev', 'context-claude-b', 'Shared context B'), workingDirectory: sharedContextFixture.nested },
+    ...(['junction', 'subst'] as const).map(kind => ({ ...claudeAgent('solo', `alias-${kind}`, `Alias ${kind}`),
+      workingDirectory: path.join(workspace, `alias-nested-${kind}`) })),
   ]);
   const extension = await import('../extension');
   await extension.activate(context as never);
@@ -534,6 +544,99 @@ afterAll(async () => {
   await flush(20);
   for (const folder of [base, host.binFolder]) { try { fs.rmSync(folder, { recursive: true, force: true }); } catch { /* a process may still hold it */ } }
 });
+
+it('delivers byte-identical shared project context on cold and warm Claude turns across working folders', async () => {
+  const assign = vi.spyOn(WorktreeCoordinator.prototype, 'assignWorkingDirectory').mockImplementation(async config =>
+    config.id === 'context-claude-b' ? sharedContextFixture.nested : workspace);
+  try {
+    const first = await endedFirstRequest('context-claude-a', 'Read the first shared context.', 'First shared context read.', 0.01);
+    const second = await endedFirstRequest('context-claude-b', 'Read the second shared context.', 'Second shared context read.', 0.01);
+    expect(samePath(first.cwd, workspace)).toBe(true);
+    expect(samePath(second.cwd, sharedContextFixture.nested)).toBe(true);
+    const firstText = textOf(userPackets(first)[0].message?.content);
+    const secondText = textOf(userPackets(second)[0].message?.content);
+    await screen.select('context-claude-a');
+    await screen.send('Read the warm shared context.');
+    await until(() => userPackets(first).some(packet => textOf(packet.message?.content).includes('Read the warm shared context.')),
+      'the same Claude CLI received the warm turn');
+    const warmPacket = userPackets(first).at(-1)!;
+    acknowledge(first, warmPacket);
+    cliResult(first, 'Warm shared context read.', 0.02);
+    await until(() => replies('context-claude-a').includes('Warm shared context read.'), 'the warm Claude turn ended');
+
+    const project = deliveredProjectContext(firstText);
+    expect(project).toContain('Shared fixture café 31');
+    expect(firstText.indexOf(project)).toBeLessThan(firstText.indexOf('Read the first shared context.'));
+    expect(firstText).not.toBe(secondText);
+    for (const text of [secondText, textOf(warmPacket.message?.content)]) {
+      expect(Buffer.from(deliveredProjectContext(text), 'utf8')).toEqual(Buffer.from(project, 'utf8'));
+    }
+  } finally {
+    assign.mockRestore();
+    await host.commands.get('unode.agentStop')!('context-claude-a');
+    await host.commands.get('unode.agentStop')!('context-claude-b');
+  }
+});
+
+it.runIf(process.platform === 'win32').each(['junction', 'subst'] as const)(
+  'keeps the user Claude source through a real %s workspace alias', async kind => {
+    const project = path.join(workspace, '.claude');
+    const git = path.join(workspace, '.git');
+    const nested = path.join(workspace, `alias-nested-${kind}`);
+    const userHome = process.env.CLAUDE_CONFIG_DIR!;
+    const projectSettings = path.join(project, 'settings.json');
+    const userSettings = path.join(userHome, 'settings.json');
+    const control = path.join(userHome, 'alias-source-fixture.json');
+    fs.mkdirSync(git);
+    fs.mkdirSync(nested, { recursive: true });
+    fs.mkdirSync(project);
+    fs.writeFileSync(projectSettings, JSON.stringify({ fixtureSentinel: `project-${kind}` }));
+    fs.writeFileSync(userSettings, JSON.stringify({ fixtureSentinel: 'user-sentinel' }));
+    fs.writeFileSync(control, JSON.stringify({ projectRoot: workspace }));
+    const alias = openWindowsCliAlias(kind, workspace, base, 'extensionClaude');
+    const foldersKey = 'vscode.workspace.workspaceFolders';
+    const warningKey = 'vscode.window.showWarningMessage';
+    const previousFolders = host.overrides[foldersKey];
+    const previousWarning = host.overrides[warningKey] as (...args: unknown[]) => unknown;
+    const decision = 'Continue without project automation';
+    const choice = vi.fn(async (...args: unknown[]) => args.includes(decision) ? decision : previousWarning(...args));
+    host.overrides[foldersKey] = [{ uri: { fsPath: alias.opened, scheme: 'file', path: alias.opened,
+      toString: () => `file://${alias.opened}` }, name: 'alias', index: 0 }];
+    host.overrides[warningKey] = choice;
+    const id = `alias-${kind}`;
+    const prompt = `Inspect the ${kind} fixture once.`;
+    const assignDirectory = vi.spyOn(WorktreeCoordinator.prototype, 'assignWorkingDirectory').mockResolvedValue(nested);
+    try {
+      await screen.select(id);
+      await screen.send(prompt);
+      await until(() => !!cliOf(id), 'the alias Claude fixture started');
+      const cli = cliOf(id)!;
+      expect(cli.argv).toEqual(expect.arrayContaining(['--setting-sources', 'user']));
+      expect(cli.sources).toMatchObject({ names: ['user'], user: 'user-sentinel' });
+      expect(cli.sources).not.toHaveProperty('project');
+      expect(samePath(cli.sources!.physicalCwd, nested)).toBe(true);
+      expect(samePath(fs.realpathSync.native(path.join(alias.opened, `alias-nested-${kind}`)), nested)).toBe(true);
+      expect(choice.mock.calls.filter(args => args.includes(decision))).toHaveLength(1);
+      console.info('workspace alias readback', JSON.stringify({ cli: 'claude', kind, opened: alias.opened,
+        cwd: cli.cwd, projectRoot: workspace, sources: cli.sources }));
+      say(cli, 'The alias Claude fixture finished.');
+      cliResult(cli, 'The alias Claude fixture finished.', 0);
+      await until(() => replies(id).includes('The alias Claude fixture finished.'), 'the alias reply was recorded');
+    } finally {
+      assignDirectory.mockRestore();
+      await host.commands.get('unode.stopAllAgents')?.();
+      host.overrides[foldersKey] = previousFolders;
+      host.overrides[warningKey] = previousWarning;
+      alias.dispose();
+      fs.unlinkSync(control);
+      fs.unlinkSync(userSettings);
+      fs.unlinkSync(projectSettings);
+      fs.rmdirSync(project);
+      fs.rmdirSync(git);
+      // The synthetic CLI leaves its own test session dictionary in the nested folder.
+    }
+  },
+);
 
 const STEER_GLYPH = '⚡';
 const QUEUE_GLYPH = '↓';

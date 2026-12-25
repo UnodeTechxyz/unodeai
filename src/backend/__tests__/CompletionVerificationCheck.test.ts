@@ -50,6 +50,14 @@ function harness(mode: CommandApprovalMode = 'ask') {
   };
 }
 
+function expectNpmTestPolicyChecks(calls: Parameters<CommandPolicy['check']>[], shell: PreparedDirectCommand['shell']) {
+  const direct = ['npm test', { shell }];
+  const gateRecheck = ['npm test', { shell, ordinaryDelete: false }];
+  expect(calls).toContainEqual(gateRecheck);
+  expect(calls.at(-1)).toEqual(direct);
+  for (const call of calls) expect([direct, gateRecheck]).toContainEqual(call);
+}
+
 describe('the folder a check runs in, as the agent and the window spell it (v0.9.100 field: K1)', () => {
   const backendDirectory = (windowRoot: string) => resolveEffectiveRoots({ grants: undefined, fallbackPrimaryRoot: windowRoot,
     fallbackReadRoots: [], workspaceRoots: [windowRoot], isTrusted: true }).primaryRoot;
@@ -170,8 +178,7 @@ describe('typed completion check and private one-shot approval', () => {
       detail: 'Current command permission does not authorize this check.',
     });
     expect(refresh).toHaveBeenCalledTimes(2);
-    expect(check.mock.calls.length).toBeGreaterThan(0);
-    for (const call of check.mock.calls) expect(call).toEqual(['npm test', { shell: h.shell }]);
+    expectNpmTestPolicyChecks(check.mock.calls, h.shell);
     expect(h.approval).toHaveBeenCalledTimes(1);
     expect(h.readers.manifest).toHaveBeenCalledTimes(2);
     expect(h.options.prepare).toHaveBeenCalledTimes(1);
@@ -192,8 +199,7 @@ describe('typed completion check and private one-shot approval', () => {
       detail: 'Current command permission does not authorize this check.',
     });
     expect(refresh).toHaveBeenCalledTimes(2);
-    expect(check.mock.calls.length).toBeGreaterThan(0);
-    for (const call of check.mock.calls) expect(call).toEqual(['npm test', { shell: h.shell }]);
+    expectNpmTestPolicyChecks(check.mock.calls, h.shell);
     expect(h.readers.manifest).toHaveBeenCalledTimes(2);
     expect(h.options.prepare).toHaveBeenCalledTimes(1);
     expect(h.approval).not.toHaveBeenCalled();

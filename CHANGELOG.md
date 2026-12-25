@@ -2,6 +2,55 @@
 
 All notable changes to UnodeAi are documented here.
 
+## [1.0.7] - 2026-12-24
+
+### Commands
+
+- Destructive command prompts show which teammate requested the command. Use Show command to see the exact command.
+- Automatic command review uses your existing CLI plan and can retry once after an error or timeout.
+- For an eligible Codex script, Approve for me can accept an explicit report of no writes, or verify that every write the reviewer lists is in the workspace or this session’s temporary folder. A card can show the stated purpose, paths UnodeAi recognizes in the command and writes the reviewer lists.
+- A verified delete inside an authorized workspace or session folder can follow ordinary command approval.
+- If an approved native command’s turn or connection ends before UnodeAi receives its result, Chat says the command may have run and asks you to check before trying again.
+
+### Settings
+
+- Transcription explains why installed Claude Code and Codex CLI programs are unavailable for audio files.
+
+### File tools
+
+- File outline lists a readable file’s symbols and line ranges using the editor’s language service.
+
+### Codex startup
+
+- If the only unreadable required Codex configuration file is above the Git root, Codex can start with project automation off after it confirms that the file is excluded.
+- Codex explains how to start again if one folder holds both personal settings and too much project configuration to review.
+- Codex sessions that can write can get their own temporary folder for scratch files.
+
+### Chat and Workbench
+
+- Claude Code agents started by UnodeAi no longer read or save your personal Claude auto memory.
+- Pending approval buttons stay active while chat updates.
+- When a native command’s turn ends while its approval card is still open, Run and continue can resume that task through its CLI. Other teammates can keep working.
+- Known limit: if the resumed turn asks again for the same command as a new item while the older Run and continue card is still open, approving both cards runs the command twice. Approve one of them and choose Deny on the other.
+- Task details show the sources supplied for a delegated turn.
+- Suggested replies appear as grey text inside the empty message box. Press Tab or click Tab to accept to edit the reply.
+
+### Dashboard
+
+- Task details, team cards and charts fit narrow Dashboard panels.
+- Spend shows each token count on one line without a horizontal scroll bar.
+- Subscription estimates use the same label across Spend, Chat, summaries, job outcomes and copies.
+
+### Development checks
+
+- Focused CLI fixture tests and mutation checks now also support temporary files inside the checkout.
+- Check Windows background stops against malformed SystemRoot values and workspace-owned executables.
+- Use at most four workers for local full unit tests and keep slow-file timings in the release receipt.
+- Compare mutation cases and proofs by ID so runner-only edits get focused local checks.
+- Keep mutation selection focused when only the project's version changes in package manifests.
+- Check before tests that every mutation anchor matches exactly once.
+- Verify the required Codex configuration-file check in the public source.
+
 ## [1.0.6] - 2026-12-24
 
 ### Codex agents

@@ -23,6 +23,9 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { AgentBackend, BackendEvent, BackendEventHandler, TurnAttachments } from '../../backend/AgentBackend';
 import { TranscriptClaudeBackend as ClaudeHeadlessBackend } from '../../backend/__tests__/TranscriptClaudeBackend';
 import { CODEX_CLI_DEFAULT_MODEL, CodexBackend } from '../../backend/CodexBackend';
+import { CommandPolicy } from '../../backend/CommandPolicy';
+import type { NativeCommandReissue } from '../../backend/NativeCommandReissue';
+import { createLocalMcpServer, type LocalJsonEndpoint } from '../../mcp/LocalMcpServer';
 import { TaskInputResolver, type TaskAttemptCard } from '../../backend/TaskContract';
 import { TeamTools, type TeamView } from '../../backend/TeamTools';
 import { MessageBus } from '../../bus/MessageBus';
@@ -204,6 +207,11 @@ function fakeAppServer() {
     state,
     clientMessages,
     responses,
+    commandApproval(command: string, cwd: string, id: string) {
+      emit({ jsonrpc: '2.0', id, method: 'item/commandExecution/requestApproval', params: {
+        threadId: 'thread-1', turnId: state.currentTurn, itemId: id, command, cwd, availableDecisions: ['accept', 'decline'],
+      } });
+    },
     /** Codex calling a dynamic tool in its current turn. */
     toolCall(tool: string, args: Record<string, unknown>, id: string) {
       emit({ jsonrpc: '2.0', id, method: 'item/tool/call', params: { threadId: 'thread-1', turnId: state.currentTurn, callId: id, namespace: null, tool, arguments: args } });
@@ -287,7 +295,11 @@ afterEach(async () => {
   }
 });
 
-async function team(kind: 'claude' | 'codex'): Promise<Team> {
+async function team(kind: 'claude' | 'codex', approval?: {
+  policy: CommandPolicy;
+  gate?: LocalJsonEndpoint;
+  decide(claim: NativeCommandReissue): Promise<{ allow: boolean; nativeOnce: true; noteOrigin: 'human' }>;
+}): Promise<Team> {
   const dir = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), `unode-cli-msg-${kind}-`)));
   const assets = new ContentAssetStore();
   const resolver = new TaskInputResolver(assets, dir);
@@ -300,13 +312,31 @@ async function team(kind: 'claude' | 'codex'): Promise<Team> {
   const mgr = new SessionManager(5, bus, {
     createBackend: (agent) => {
       if (agent.id === 'pm') return (pm = new ScriptedPm(agent));
+      const ask = async (claim: NativeCommandReissue | undefined) => {
+        expect(claim).toBeDefined();
+        expect(mgr.trackNativeCommandApproval(agent.id, claim!, () => undefined)).toBe(true);
+        const decision = await approval!.decide(claim!);
+        expect(mgr.answerNativeCommandApproval(claim!, true)).toBe(true);
+        return decision;
+      };
       return kind === 'claude'
-        ? new ClaudeHeadlessBackend(agent, undefined, undefined, { spawn: claude.fn as any, taskInputResolver: resolver, messageBus: bus })
+        ? new ClaudeHeadlessBackend(agent, undefined, undefined, { spawn: claude.fn as any, taskInputResolver: resolver, messageBus: bus,
+          ...(approval ? {
+            commandPermission: { policy: approval.policy, requestApproval: (_command, context) => ask(context.nativeReissue) },
+            toolGateServerFactory: () => {
+              const server = createLocalMcpServer();
+              const add = server.addJsonEndpoint.bind(server);
+              server.addJsonEndpoint = endpoint => { approval.gate = endpoint; add(endpoint); };
+              return server;
+            },
+          } : {}),
+        })
         : new CodexBackend(agent, undefined, {
           launchProgram: fixedCodexProgram('C:/tools/codex.exe'),
           spawn: codex.spawn,
           access: () => ({ trusted: true, restricted: false, readRoots: [dir], writeRoots: [dir] }),
-          requestApproval: async () => ({ allow: false }),
+          commandPolicy: approval?.policy,
+          requestApproval: request => approval ? ask(request.reissue) : Promise.resolve({ allow: false }),
           killProcessTree: async () => undefined,
           taskInputResolver: resolver,
           messageBus: bus,
@@ -343,7 +373,8 @@ async function team(kind: 'claude' | 'codex'): Promise<Team> {
   mgr.create(pmConfig());
   await mgr.start('pm', { pin: 'take' });
   pm.emit({ kind: 'ready' });
-  mgr.create(devConfig(kind, dir));
+  const dev = devConfig(kind, dir);
+  mgr.create(approval ? { ...dev, allowedTools: ['read', 'write', 'execute'], codexPermissionProfile: 'ask-for-approval' } : dev);
   await mgr.start('dev', { pin: 'take' });
   await vi.waitFor(() => expect(mgr.get('dev')?.status).toBe('idle'));
   const t: Team = { kind, dir, assets, resolver, bus, mgr, tools, claude, codex, terminal, ended, pm: () => pm };
@@ -366,6 +397,47 @@ function teammateTurnEnds(t: Team, text: string): void {
   if (t.kind === 'claude') cliTurnEnds(t.claude.clis[0], text);
   else t.codex.turnEnds(text);
 }
+
+it.each(['claude', 'codex'] as const)('answers a live %s approval after an unrelated reload and delivers the CLI reply to the PM', async kind => {
+  const policy = new CommandPolicy('ask');
+  let answer: (() => void) | undefined;
+  const approval = {
+    policy, gate: undefined as LocalJsonEndpoint | undefined,
+    decide: () => new Promise<{ allow: boolean; nativeOnce: true; noteOrigin: 'human' }>(resolve => {
+      answer = () => resolve({ allow: true, nativeOnce: true, noteOrigin: 'human' });
+    }),
+  };
+  const t = await team(kind, approval);
+  const assignment = t.bus.send('pm', 'dev', 'task.assign', { instruction: 'Read the fixture with one command.' });
+  await vi.waitFor(() => expect(teammateTurns(t)).toHaveLength(1));
+  const command = 'echo approved fixture';
+  const id = 'toolu_live_approval';
+  let response: Promise<unknown>;
+  if (kind === 'claude') {
+    const sessionId = 'live-approval-fixture';
+    t.claude.clis[0].proc.stdout.emit('data', `${JSON.stringify({ type: 'system', subtype: 'init', session_id: sessionId })}\n`);
+    await tick();
+    response = approval.gate!.handler({ tool_name: 'Bash', tool_use_id: id, tool_input: { command }, cwd: t.dir, session_id: sessionId });
+  } else {
+    t.codex.commandApproval(command, t.dir, id);
+    response = vi.waitFor(() => {
+      const reply = t.codex.responses.find(entry => entry.id === id);
+      expect(reply).toBeDefined();
+      return reply.result;
+    });
+  }
+  await vi.waitFor(() => expect(answer).toBeDefined());
+  policy.reload('ask', ['git status']);
+  answer!();
+  await expect(response).resolves.toEqual(kind === 'claude' ? { allow: true } : { decision: 'accept' });
+  const reply = 'The native CLI returned the approved fixture.';
+  teammateTurnEnds(t, reply);
+  await vi.waitFor(() => expect(t.bus.query({ type: 'task.complete' })).toContainEqual(expect.objectContaining({
+    from: 'dev', to: 'pm', correlationId: assignment.correlationId ?? assignment.id,
+    payload: expect.objectContaining({ instruction: reply }),
+  })));
+  expect(teammateTurns(t)).toHaveLength(1);
+});
 
 let codexCallId = 0;
 /** The teammate's CLI calls send_message through its production route: the files bridge, or an App Server dynamic tool. */

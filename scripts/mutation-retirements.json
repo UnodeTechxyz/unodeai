@@ -1,4 +1,12 @@
 {
   "schema": "unode-mutation-retirements/v1",
-  "retirements": []
+  "retirements": [
+    {
+      "group": "main",
+      "ids": ["main-v104-b44-reviewer-order"],
+      "removedBy": "0d83d4bec0d816669c93a299d3ee3e05e063dcc7",
+      "reason": "This case checked that automatic command review preferred the granted Codex CLI before looking up an HTTP reviewer, and the lookup was removed when review became CLI-only.",
+      "replacement": "main-v104-b44-pre-egress-authority covers the authority check before spawning the CLI reviewer, and main-v104-b44-exact-rpc and main-v104-b44-final-enablement-deny cover command review eligibility at the native approval boundary."
+    }
+  ]
 }

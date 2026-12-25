@@ -31,6 +31,7 @@ const GENERATED_OUTPUTS = new Map([
 const REQUIRED_BUILD_INPUTS = [
   'docs/mcp-example.cjs',
   'scripts/build-voice-native.mjs',
+  'scripts/check-mutation-anchors.mjs',
   'scripts/container-audio-worker-bundle.mjs',
   'scripts/doc-reader-tests.mjs',
   'scripts/doc-reader-tests.test.mjs',

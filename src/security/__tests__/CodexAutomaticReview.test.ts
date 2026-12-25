@@ -1,112 +1,101 @@
 import { describe, expect, it, vi } from 'vitest';
-import { CODEX_REVIEW_PROMPT, defaultCodexReviewer, reviewCodexCommand, type CodexReviewer } from '../CodexAutomaticReview';
+import { CODEX_REVIEW_PROMPT, reviewCodexCommand, type CodexReviewer } from '../CodexAutomaticReview';
+import { attemptCommandReview } from '../../backend/CodexReview';
 import { replySuggestionInvocation } from '../../suggestions/ReplySuggestionCli';
 
-const allow = '{"decision":"allow","reason":"routine"}';
-const ask = '{"decision":"ask","reason":"uncertain"}';
+const allow = '{"decision":"allow","writeLocations":[]}';
+const ask = '{"decision":"ask","reason":"I could not establish where it writes."}';
 
 function fixture(text = allow) {
   const controller = new AbortController();
   const request = { command: '/usr/bin/stat -- file', cwd: process.cwd(), reason: 'Read metadata.',
     current: vi.fn(() => true), signal: controller.signal, chooseManually: vi.fn() };
   const reviewer: CodexReviewer = {
-    model: { connectionId: 'openai', modelId: 'gpt-5.6-luna' }, label: 'Luna', destination: 'https://example.test',
-    route: { kind: 'http', revision: 3, key: 'fixture-key', url: 'https://example.test/v1/chat/completions' },
+    model: { connectionId: 'codex-cli', modelId: 'codex-cli-default' }, label: 'Codex CLI',
+    destination: 'https://example.test', route: { kind: 'cli', provider: 'codex-cli' },
     current: vi.fn(() => true),
   };
-  const account = { id: 'unit-1', admit: vi.fn(() => true), sent: vi.fn(), finish: vi.fn(() => 'Billed $0.001') };
-  const fetch = vi.fn(async (_url: string, _init: { body: string }) => ({
-    ok: true, status: 200, text: async () => JSON.stringify({
-      choices: [{ message: { content: text } }], usage: { prompt_tokens: 34, completion_tokens: 12 },
-    }),
-  }));
+  const usage = { inputTokens: 6, outputTokens: 2, usageBasis: 'reported' } as const;
+  const account = { id: 'unit-1', admit: vi.fn(() => true), sent: vi.fn(), finish: vi.fn() };
+  const runCli = vi.fn<Parameters<typeof reviewCodexCommand>[1]['runCli']>(async run => {
+    if (!run.admit()) throw new Error('Fixture admission refused');
+    run.onSpawn();
+    run.onUsage?.(usage);
+    return text;
+  });
   const ports = {
     reviewer: vi.fn(async () => reviewer as CodexReviewer | undefined), current: vi.fn(() => true),
-    estimate: vi.fn<() => string | undefined>(() => 'Estimated $0.002'),
-    account: vi.fn(() => account), fetch, runCli: vi.fn(async () => allow), started: vi.fn(),
+    estimate: vi.fn<() => string | undefined>(() => 'Uses ChatGPT quota'), account: vi.fn(() => account),
+    runCli, started: vi.fn(),
   };
-  return { controller, request, reviewer, account, ports, run: () => reviewCodexCommand(request, ports) };
+  return { controller, request, reviewer, account, ports, usage, run: () => reviewCodexCommand(request, ports) };
 }
 
 describe('Codex automatic review', () => {
-  it('prefers the granted Codex CLI before even looking up an HTTP model', async () => {
-    const http = vi.fn(async () => 'first configured HTTP model');
-    expect(await defaultCodexReviewer(() => 'granted Codex CLI', http)).toBe('granted Codex CLI');
-    expect(http).not.toHaveBeenCalled();
-    expect(await defaultCodexReviewer(() => undefined, http)).toBe('first configured HTTP model');
-    expect(await defaultCodexReviewer(() => undefined, async () => undefined)).toBeUndefined();
-  });
-
-  it('sends the exact fields once to the pinned route and settles reported Spend even on ask', async () => {
+  it('sends the full command over the existing tools-off subscription route and accounts even on ask', async () => {
     const f = fixture(ask);
-    expect(await f.run()).toBeUndefined();
-    expect(f.ports.fetch).toHaveBeenCalledOnce();
-    const [url, wire] = f.ports.fetch.mock.calls[0];
-    expect(url).toBe('https://example.test/v1/chat/completions');
-    expect(JSON.parse(wire.body)).toEqual({
-      model: 'gpt-5.6-luna', stream: false, max_completion_tokens: 128,
-      messages: [
-        { role: 'system', content: CODEX_REVIEW_PROMPT },
-        { role: 'user', content: JSON.stringify({ command: f.request.command, cwd: f.request.cwd, reason: f.request.reason }) },
-      ],
-    });
+    f.request.command += '\n' + 'x'.repeat(5000);
+    expect(await f.run()).toEqual({ ask: 'I could not establish where it writes.' });
+    const [run] = f.ports.runCli.mock.calls[0];
+    const spec = replySuggestionInvocation(run.provider, run.transcript, run.systemPrompt);
+    expect(spec.argv).toEqual(expect.arrayContaining(['--ephemeral', '--ignore-user-config', 'shell_tool', 'unified_exec']));
+    expect(spec.stdin).toBe(CODEX_REVIEW_PROMPT + '\n\n' + JSON.stringify({
+      command: f.request.command, cwd: f.request.cwd, reason: f.request.reason,
+    }));
     expect(f.account.sent).toHaveBeenCalledOnce();
-    expect(f.account.finish).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ inputTokens: 34, outputTokens: 12 }));
+    expect(f.account.finish).toHaveBeenCalledExactlyOnceWith(f.usage);
   });
 
   it('returns a content-free allowance and never turns ask or invalid output into allow', async () => {
-    const result = await fixture().run();
-    expect(result?.receipt).toEqual({
-      model: 'Luna', destination: 'https://example.test', cost: 'Billed $0.001', reason: 'routine', usageUnitId: 'unit-1',
+    expect(await fixture().run()).toMatchObject({
+      writeLocations: [],
+      receipt: { model: 'Codex CLI', destination: 'https://example.test', cost: 'Uses ChatGPT quota',
+        reason: 'routine', usageUnitId: 'unit-1' },
     });
-    for (const value of [ask, '{"decision":"ask","reason":"routine"}',
-      '{"decision":"deny","reason":"routine"}', '{"decision":"ask","decision":"allow","reason":"routine"}',
-      'allow', allow + ' trailing text', allow.replace('}', ',"extra":1}')]) {
-      expect(await fixture(value).run(), value).toBeUndefined();
+    expect(await fixture(ask).run()).toHaveProperty('ask');
+    for (const value of ['{"decision":"allow","reason":"routine"}',
+      '{"decision":"ask","decision":"allow","writeLocations":[]}', 'allow', allow + ' trailing text']) {
+      await expect(fixture(value).run(), value).rejects.toThrow('Invalid command reviewer reply');
     }
   });
 
-  it('rechecks egress authority in the final synchronous admission before fetch', async () => {
+  it('rechecks egress authority in the final synchronous admission before spawn', async () => {
     const f = fixture();
-    vi.mocked(f.reviewer.current).mockReturnValueOnce(true).mockReturnValueOnce(true).mockReturnValue(false);
+    vi.mocked(f.reviewer.current).mockReturnValueOnce(true).mockReturnValue(false);
     expect(await f.run()).toBeUndefined();
     expect(f.account.admit).not.toHaveBeenCalled();
-    expect(f.ports.fetch).not.toHaveBeenCalled();
+    expect(f.account.sent).not.toHaveBeenCalled();
   });
 
-  it.each(['off', 'no route', 'no grant', 'budget', 'no price', 'credential', 'cancelled'] as const)(
-    'falls through without sending on %s', async kind => {
-      const f = fixture();
-      if (kind === 'off') f.ports.current.mockReturnValue(false);
-      if (kind === 'no route') f.ports.reviewer.mockResolvedValue(undefined);
-      if (kind === 'no grant') vi.mocked(f.reviewer.current).mockReturnValue(false);
-      if (kind === 'budget') f.account.admit.mockReturnValue(false);
-      if (kind === 'no price') f.ports.estimate.mockReturnValue(undefined);
-      if (kind === 'credential') f.request.reason = 'Use API_KEY=synthetic-secret';
-      if (kind === 'cancelled') f.controller.abort();
-      expect(await f.run()).toBeUndefined();
-      expect(f.ports.fetch).not.toHaveBeenCalled();
-      expect(f.ports.runCli).not.toHaveBeenCalled();
-      expect(f.account.sent).not.toHaveBeenCalled();
-    });
-
-  it('uses the shared tools-off CLI invocation and accounts for one plan request', async () => {
+  it.each(['off', 'no route', 'no grant', 'budget', 'credential', 'cancelled'] as const)('sends nothing on %s', async kind => {
     const f = fixture();
-    f.reviewer.route = { kind: 'cli', provider: 'codex-cli' };
-    const runCli = vi.fn(async (request: Parameters<Parameters<typeof reviewCodexCommand>[1]['runCli']>[0]) => {
-      const spec = replySuggestionInvocation(request.provider, request.transcript, request.systemPrompt);
-      expect(spec.argv).toEqual(expect.arrayContaining(['--ephemeral', '--ignore-user-config', 'shell_tool', 'unified_exec']));
-      expect(spec.stdin).toBe(CODEX_REVIEW_PROMPT + '\n\n' + JSON.stringify({
-        command: f.request.command, cwd: f.request.cwd, reason: f.request.reason,
-      }));
-      expect(request.admit()).toBe(true);
-      request.onSpawn();
-      request.onUsage?.({ inputTokens: 6, outputTokens: 2, usageBasis: 'reported' });
-      return allow;
+    if (kind === 'off') f.ports.current.mockReturnValue(false);
+    if (kind === 'no route') f.ports.reviewer.mockResolvedValue(undefined);
+    if (kind === 'no grant') vi.mocked(f.reviewer.current).mockReturnValue(false);
+    if (kind === 'budget') f.account.admit.mockReturnValue(false);
+    if (kind === 'credential') f.request.reason = 'Use API_KEY=synthetic-secret';
+    if (kind === 'cancelled') f.controller.abort();
+    const result = await f.run();
+    expect(result).toEqual(kind === 'credential' ? { ask: 'The command may touch credentials.' } : undefined);
+    expect(f.account.sent).not.toHaveBeenCalled();
+  });
+
+  it('retries an invalid reply once and returns the second result', async () => {
+    const f = fixture();
+    f.ports.runCli.mockResolvedValueOnce('invalid');
+    const run = vi.fn((request: typeof f.request) => reviewCodexCommand(request, f.ports));
+    const result = await attemptCommandReview(f.request, run, Date.now() + 60_000, f.controller.signal);
+    expect(result).toHaveProperty('receipt');
+    expect(run).toHaveBeenCalledTimes(2);
+    expect(run.mock.calls[0][0].signal).not.toBe(run.mock.calls[1][0].signal);
+  });
+
+  it('makes one pending decision when both attempts fail', async () => {
+    const f = fixture('invalid');
+    const run = vi.fn((request: typeof f.request) => reviewCodexCommand(request, f.ports));
+    expect(await attemptCommandReview(f.request, run, Date.now() + 60_000)).toEqual({
+      ask: 'The reviewer could not finish checking this command.',
     });
-    expect(await reviewCodexCommand(f.request, { ...f.ports, runCli })).toBeDefined();
-    expect(runCli).toHaveBeenCalledOnce();
-    expect(f.ports.fetch).not.toHaveBeenCalled();
-    expect(f.account.finish).toHaveBeenCalledExactlyOnceWith({ inputTokens: 6, outputTokens: 2, usageBasis: 'reported' });
+    expect(run).toHaveBeenCalledTimes(2);
   });
 });

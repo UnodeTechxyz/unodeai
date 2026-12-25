@@ -162,6 +162,29 @@ describe('the effective-config assertions', () => {
     expect(() => assertCodexEffectiveProcessConfig(effective('ask-for-approval', { projects }), expectation)).not.toThrow();
   });
 
+  it('accepts an absent or disabled ancestor only with valid project-layer metadata', () => {
+    const projectRoot = path.resolve('fixture', 'project');
+    const ancestor = path.join(path.dirname(projectRoot), '.codex');
+    const repository = { projectRoot, cwd: path.join(projectRoot, 'nested'), mode: 'user-only' } as const;
+    const expectation = { profile: 'ask-for-approval', repository, restrictedAncestorConfig: path.join(ancestor, 'config.toml') } as const;
+    const projects = Object.fromEntries(codexProjectTrustKeys(codexLaunchTrustRoots(repository)).map(key => [
+      key, { trust_level: 'untrusted' },
+    ]));
+    const reply = (layers: unknown[]) => effective('ask-for-approval', { projects }, layers);
+    expect(() => assertCodexEffectiveProcessConfig(reply([]), expectation)).not.toThrow();
+    expect(() => assertCodexEffectiveProcessConfig(reply([
+      { name: { type: 'project', dotCodexFolder: ancestor }, disabledReason: 'untrusted' },
+    ]), expectation)).not.toThrow();
+    expect(() => assertCodexEffectiveProcessConfig(reply([
+      { name: { type: 'project', dotCodexFolder: ancestor } },
+    ]), expectation)).toThrow(/ancestor configuration as active/);
+    expect(() => assertCodexEffectiveProcessConfig(reply([
+      { name: { type: 'project' }, disabledReason: 'untrusted' },
+    ]), expectation)).toThrow(/identify every project configuration folder/);
+    expect(() => assertCodexEffectiveProcessConfig(reply([{}]), expectation)).toThrow(/valid configuration layer names/);
+    expect(() => assertCodexEffectiveProcessConfig({ ...reply([]), layers: undefined }, expectation)).toThrow(/could not confirm/);
+  });
+
   it('refuse an answer that is not an object at all', () => {
     expect(() => assertCodexEffectiveProcessConfig(undefined, { profile: 'ask-for-approval' })).toThrow(/analytics remained enabled/);
   });

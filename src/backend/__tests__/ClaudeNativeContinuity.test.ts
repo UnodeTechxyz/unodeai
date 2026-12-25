@@ -177,8 +177,9 @@ describe('S1a native continuity', () => {
   it('checks exact resume argv, model and gates and permits only one packet before confirmation', async () => {
     const h = make(nextModel);
     expect(h.backend.restore(restored())).toBe(true);
-    await h.backend.start({}, { pin: 'take' });
+    await h.backend.start({ CLAUDE_CODE_DISABLE_AUTO_MEMORY: '0' }, { pin: 'take' });
     try {
+      expect(h.transport.calls[0].options?.env.CLAUDE_CODE_DISABLE_AUTO_MEMORY).toBe('1');
       const args = h.transport.calls[0].args;
       expect(args.slice(args.indexOf('--resume'), args.indexOf('--resume') + 2)).toEqual(['--resume', nativeId]);
       expect(args.filter(arg => arg === '--model')).toHaveLength(1);

@@ -6,6 +6,8 @@
  *  tokenizer, image encoder, staleness detector, or sensitivity classifier exists before it does.
  *--------------------------------------------------------------------------------------------*/
 
+import { redactDiagnosticText } from '../security/diagnosticRedaction';
+
 export type ContextSourceKind =
   | 'user-request'
   | 'repository-instruction'
@@ -100,6 +102,30 @@ export interface TurnContextManifest {
   /** Text-only estimate. Image/non-text sources remain counted, but are visibly excluded from this number. */
   estimatedTextTokens: number;
   tokenEstimateLabel: TokenEstimateLabel;
+}
+
+/** Host identity for the first admitted turn of one delegation attempt. */
+export interface DelegatedContextTurn {
+  handle: string;
+  coordinatorId: string;
+  attemptId: string;
+  turnId: string;
+}
+
+export type DelegatedContextSource = Pick<TurnContextManifestEntry, 'kind' | 'label' | 'location' | 'bytes'>;
+
+export function delegatedContextSources(manifest: TurnContextManifest): DelegatedContextSource[] {
+  return manifest.entries.map(({ kind, label, location, bytes, sensitivity }) => {
+    const absolute = /^(?:[a-z]:[\\/]|[\\/]|file:)/i;
+    const sensitive = sensitivity === 'potentially-sensitive';
+    return {
+      kind,
+      label: sensitive ? 'Sensitive source' : absolute.test(label) ? 'File' : redactDiagnosticText(label),
+      location: kind === 'user-attachment' ? 'Chat attachment'
+        : sensitive || absolute.test(location) ? 'Private location' : redactDiagnosticText(location),
+      bytes,
+    };
+  });
 }
 
 /** A deliberately lossy witness, not a tokenizer result. Four bytes/token is easy to inspect and label. */

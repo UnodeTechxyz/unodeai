@@ -632,9 +632,11 @@ describe('extension approval call sites', () => {
       // Skip the helper definitions themselves.
       .filter((index) => !/function\s+$/.test(source.slice(Math.max(0, index - 12), index)));
     expect(calls.length).toBeGreaterThanOrEqual(7);
+    expect(source).toContain('const card = codexApprovalPresentation(agentName, request, origin);');
+    expect(source).toContain('const opened = chat.openApproval(request, timeout, withdrawn.signal);');
     for (const index of calls) {
       const call = source.slice(index, source.indexOf(');', index) + 2);
-      expect(call, call.slice(0, 120)).toMatch(/\.\.\.origin|sessionId: request\.sessionId|\brequest\b,/);
+      expect(call, call.slice(0, 120)).toMatch(/\.\.\.origin|sessionId: request\.sessionId|\brequest\b,|requestApproval\(card, request\.timeoutMs\)/);
     }
   });
 
@@ -652,7 +654,9 @@ describe('extension approval call sites', () => {
     // This helper forwards an already agent-bound command approver. Permit only that exact property access,
     // inside this helper; a bare host approver or a different backend's pass-through remains an error below.
     expect(cliHost).toContain('options.commandPolicy, undefined, options.requestCommandApproval, undefined, undefined, undefined,');
-    expect(source).toContain('const approveForAgent: CommandApprover = (command, context) => requestCommandApproval(command, scopedConfig.name, context, approvalOrigin);');
+      expect(source).toContain('const approveForAgent: CommandApprover = async (command, context) => {');
+      expect(source).toContain('requestCommandApproval(command, scopedConfig.name,');
+      expect(source).toContain("reason ? { ...context, warning: [reason, context.warning].filter(Boolean).join('\\n\\n') } : context, approvalOrigin);");
     expect(source).toContain('requestCommandApproval: approveForAgent,');
     const approvals = [
       'requestWriteApproval', 'requestCommandApproval', 'requestExecutableSkillApproval', 'requestClaudeToolApproval',
@@ -695,8 +699,8 @@ describe('extension approval call sites', () => {
     const prompts = opened.filter((index) => !unpaused.includes(index));
     expect(prompts.length).toBeGreaterThanOrEqual(6);
     for (const index of prompts) {
-      const before = source.slice(Math.max(0, index - 60), index);
-      expect(before, source.slice(index, index + 80)).toMatch(/timedApproval\((?:origin|request), \(\) => (?:\{\s+const opened = )?$/);
+      const before = source.slice(Math.max(0, index - 220), index);
+      expect(before, source.slice(index, index + 80)).toMatch(/timedApproval\((?:origin|request), \(\) => (?:\{\s+const opened = |\{\s+native = openNativeCommandApproval\([^\n]+\n\s+return native\?\.outcome \?\? )?$/);
     }
     // A request that joins a prompt already open waits as long as the one that opened it.
     expect(source).toContain('timedApproval(request, () => joined)');

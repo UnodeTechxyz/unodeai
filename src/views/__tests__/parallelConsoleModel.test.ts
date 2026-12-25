@@ -63,7 +63,7 @@ describe('parallelConsoleModel', () => {
       }, { backend: 'claude', provider: { providerId: 'anthropic', apiKeySecretName: 'ANTHROPIC_API_KEY' } }),
     ]);
 
-    expect(row.costLabel).toBe('Subscription (about $0.0431 at API rates)');
+    expect(row.costLabel).toBe('Subscription (at API rates) ~$0.0431');
     expect(row.costTitle).toContain('at API rates');
   });
 
@@ -103,7 +103,7 @@ describe('parallelConsoleModel', () => {
     expect(row({ ...base, costUsd: 0.0123, costBasis: 'estimated', partial: true }).costLabel).toBe('Partial usage ~$0.0123');
     expect(row({ ...base, partial: true }).costLabel).toBe('Usage recorded, cost unknown');
     expect(row(base, 'codex').costLabel).toBe('Subscription (price per turn unknown)');
-    expect(row({ ...base, costUsd: 0.02, costBasis: 'api-equivalent' }, 'codex').costLabel).toBe('Subscription (about $0.0200 at API rates)');
+    expect(row({ ...base, costUsd: 0.02, costBasis: 'api-equivalent' }, 'codex').costLabel).toBe('Subscription (at API rates) ~$0.0200');
     expect(row({ ...base, turns: 0, unknownTurns: 1 }).costLabel).toBe('Usage and cost unknown');
     expect(row({ ...base, costUsd: 0.5, costBasis: 'billed', unknownTurns: 2 }).costLabel).toBe('$0.5000. 2 turns unreported');
     for (const usage of [{ ...base, partial: true }, { ...base, turns: 0, unknownTurns: 1 }, base]) {

@@ -115,7 +115,7 @@ async function claudeRole(autonomyMode?: AutonomyMode) {
   const fileWrites = new FileWritePolicy({ workspaceId: () => 'w', dirtyEditorPaths: () => [], gitPath: async () => ({ repository: false }) })
     .forAgent({ agentId: config.id, requestId: () => 'request-1', notice: () => {},
       decide: async (request) => { cards.push({ kind: 'overwrite', detail: request.path }); return 'deny'; } });
-  const backend = createClaudeBackend(config, undefined, undefined, {}, {
+  const backend = createClaudeBackend(config, undefined, undefined, { toolGateWorkspaceRoots: () => [root], writeRoots: [root] }, {
     liveConfig,
     autonomyPolicy: (live) => autonomy.agentAutonomyPolicy(live),
     commandPolicy: createAgentCommandPolicy(new CommandPolicy('all', []), config, liveConfig, autonomy.autonomyForAgent),
@@ -169,6 +169,14 @@ describe('Approve for me, a Claude role from Create team (v0.9.101)', () => {
     expect(h.cards).toHaveLength(1);
     expect(h.cards[0]).toMatchObject({ kind: 'command', detail: 'rm -rf src' });
     expect(h.cards[0].context?.dangerous).toBe(true);
+  });
+
+  it('allows a physically verified workspace delete through the Bash hook without a card', async () => {
+    const h = await claudeRole();
+    await fs.mkdir(path.join(h.root, 'generated'));
+    await fs.writeFile(path.join(h.root, 'generated', 'output.txt'), 'fixture');
+    expect(await h.gate('Bash', { command: 'rm -rf generated' }, 'toolu_rm_generated')).toMatchObject({ allow: true });
+    expect(h.cards).toEqual([]);
   });
 
   // v0.9.101 S4.3: Claude's Bash on Windows runs `git.exe push`. Before, that was an ordinary command and ran
