@@ -13,6 +13,7 @@ import { classifyOutwardCommand } from './OutwardActionClassification';
 import { globalInstallNote, recognizeGlobalInstalls } from './GlobalInstallRecognition';
 import { captureCwdIdentity, composeCommandStartCheck, CWD_CHANGED_MESSAGE } from './commandStartCheck';
 import { SKILL_RESOURCE_CHANGED_MESSAGE, type SkillResourceScope } from '../skills/SkillResourceScope';
+import type { PathAccessMatch } from './localReadScope';
 
 /**
  * Human-visible prefix for a shell-path heuristic refusal. It is not a sandbox boundary and must never
@@ -28,6 +29,8 @@ export interface CommandApprovalDecision {
   note?: string;
   /** Unmarked notes are legacy human input. Expiry/withdrawal notices must use host provenance. */
   noteOrigin?: 'human' | 'host';
+  /** Advice from the command reviewer, carried as a tool refusal rather than as a human message. */
+  reviewerAdvice?: string;
   /** The host closed the prompt (the agent was removed, restarted or stopped); nobody decided. */
   withdrawn?: boolean;
 }
@@ -55,6 +58,15 @@ export interface CommandApprovalContext {
   outward?: readonly PreparedOutwardEffect[];
   /** A one-use action can be approved with this disclosure when its destination/content are unknown. */
   outwardUnknownReason?: string;
+  outsidePath?: string;
+  unreadable?: boolean;
+  conversationDecision?: 'package-network';
+  /** Host-approved scope of the affirmative card action. */
+  conversationApproval?: string;
+  packageSessionApproval?: string;
+  /** Publish a remembered decision only after the gate validates the approved action. */
+  stageApproval?: (remember: () => void) => void;
+  userConfigured?: true;
   /**
    * v0.9.106 (D1): the command installs outside the project; what, where and the size where known. It is also in
    * `warning`. Kept apart for the destructive-command confirmation, which shows no other warning.
@@ -78,8 +90,8 @@ export type ShellCommandSource = 'model' | 'config' | 'native';
 export type ShellCommandGateBlockKind = 'policy' | 'approval' | 'outside-unattended' | 'shell-compatibility' | 'safety';
 
 export type ShellCommandGateResult =
-  | { ok: true; outsidePath?: string; revalidate?: BeforeCommandEffect }
-  | { ok: false; kind: ShellCommandGateBlockKind; message: string; reason?: string; userNote?: string; outsidePath?: string; changed?: 'working-folder' };
+  | { ok: true; outsidePath?: string; revalidate?: BeforeCommandEffect; outwardEffects?: readonly PreparedOutwardEffect[] }
+  | { ok: false; kind: ShellCommandGateBlockKind; message: string; reason?: string; userNote?: string; reviewerAdvice?: string; outsidePath?: string; changed?: 'working-folder' };
 
 export interface ShellCommandGateOptions {
   command: string;
@@ -107,6 +119,10 @@ export interface ShellCommandGateOptions {
   verifiedDeleteTargets?: readonly string[];
   requestApproval?: CommandApprover;
   onOutsideRoot?: (attemptedPath: string) => void;
+  outsideFolderAccess?: {
+    match(target: string): PathAccessMatch | undefined;
+    offer(target: string): boolean;
+  };
   onCommandDisabled?: (notice: string) => void;
   onConfigOutsideRoot?: (message: string, outsidePath: string, command: string) => void;
   /**
@@ -138,6 +154,40 @@ export function msysDrivePath(token: string): string | undefined {
 }
 
 const warnedConfigOutsideRootCommands = new Set<string>();
+
+const WEB_ADDRESS_WORD = /^(?!file:)[a-z][\w+.-]*:\/\//i;
+
+function checkPathWord(word: string, cwd: string, pathApi: path.PlatformPath, mapMsysDrives: boolean): string | undefined {
+  if (WEB_ADDRESS_WORD.test(word)) return undefined;
+  const candidate = mapMsysDrives ? msysDrivePath(word) ?? word : word;
+  const windows = pathApi.sep === '\\';
+  const absolute = pathApi.isAbsolute(candidate) && (!windows || pathApi.parse(candidate).root.length > 1);
+  const segments = windows ? candidate.split(/[\\/]/) : candidate.split('/');
+  if (absolute || segments.includes('..')) return pathApi.resolve(cwd, candidate);
+  return undefined;
+}
+
+/** Detect path-shaped parts of a literal argument without inferring the tool's option grammar. */
+export function projectCheckMayReachOutside(word: string, cwd: string, roots: readonly string[],
+  { shell, pathApi = path, platform = process.platform }: OutsideRootScanOptions = {}): boolean {
+  const mapMsysDrives = shell?.kind === 'bash' && platform === 'win32';
+  const value = /^(?:--[\w.-]+:|--?[^=]+=)(.*)$/.exec(word)?.[1] ?? word;
+  if (WEB_ADDRESS_WORD.test(value)) return false;
+  const parts = value.split(/[,=]/).flatMap(part => /^-[a-z]./i.test(part) ? [part, part.slice(2)] : [part]);
+  return parts.some(part => {
+    const argument = part.replace(/^@/, '');
+    if (WEB_ADDRESS_WORD.test(argument)) return false;
+    // Keep a drive prefix attached to its path when reading a colon-separated list.
+    const items = argument.includes(':') ? argument.match(/(?:[a-z]:(?=[/\\]))?[^:]+/gi) ?? [] : [];
+    return [argument, ...items].some(candidate => {
+      // Home-relative and drive-relative paths depend on shell state. Keep these on the exact-command path.
+      if (/^~(?:$|[^/\\]*[/\\])|^[a-z]:(?![/\\])/i.test(candidate)) return true;
+      const target = checkPathWord(candidate, cwd, pathApi, mapMsysDrives);
+      if (target !== undefined) return !roots.some(root => isPathInsideOrEqual(root, target, pathApi));
+      return detectOutsideRootPath(candidate, [...roots], { shell, pathApi, platform }) !== undefined;
+    });
+  });
+}
 
 export function resetShellCommandGateWarningsForTest(): void {
   warnedConfigOutsideRootCommands.clear();
@@ -230,9 +280,11 @@ export async function gateShellCommand(options: ShellCommandGateOptions): Promis
   const revocation = opts.commandPolicy?.revocationRevision;
   let approved = false;
   let approvalCurrent: CommandApprovalDecision['approvalCurrent'];
+  let rememberApproval: (() => void) | undefined;
   const approver = opts.requestApproval;
   if (approver) opts.requestApproval = async (command, context) => {
-    const decision = await approver(command, context) ?? { allow: false };
+    const decision = await approver(command, { ...context, stageApproval: remember => { rememberApproval = remember; } })
+      ?? { allow: false };
     if (decision.allow && !decision.withdrawn && !opts.signal?.aborted) {
       approved = true;
       approvalCurrent = decision.approvalCurrent;
@@ -252,7 +304,8 @@ export async function gateShellCommand(options: ShellCommandGateOptions): Promis
     return { ok: false, kind: 'policy', reason: verdict.reason, message };
   }
   const proveDelete = () => opts.ordinaryDeleteScope && proveOrdinaryDelete(opts.command, opts.cwd, shell, opts.ordinaryDeleteScope);
-  const ordinaryDelete = verdict.dangerous ? await proveDelete() : undefined;
+  const ordinaryDelete = verdict.dangerous || (opts.commandPolicy?.usesProjectApprovalRules && verdict.ask && !verdict.opaque)
+    ? await proveDelete() : undefined;
   if (ordinaryDelete && opts.commandPolicy) verdict = opts.commandPolicy.check(opts.command, { shell, ordinaryDelete: true });
   opts.verifiedDeleteTargets = ordinaryDelete;
   const problem = shellCompatibilityProblem(opts.command, shell);
@@ -337,9 +390,10 @@ export async function gateShellCommand(options: ShellCommandGateOptions): Promis
   if (afterPreparation) return gateFromPreparationRefusal(afterPreparation);
 
   const resources = new Map<SkillResourceScope, Set<string>>();
+  const projectRules = opts.commandPolicy?.usesProjectApprovalRules && opts.source !== 'config';
   const resourcePathAllowed = (target: string) => {
     const scope = opts.resourceScopes?.find(candidate => candidate.current(target));
-    if (!scope) return opts.source === 'native';
+    if (!scope) return opts.source === 'native' && !projectRules;
     const paths = resources.get(scope) ?? new Set<string>(); paths.add(target); resources.set(scope, paths);
     return true;
   };
@@ -358,7 +412,6 @@ export async function gateShellCommand(options: ShellCommandGateOptions): Promis
   const scannedOutside = detectOutsideRootPath(scanCommand, opts.roots, { shell, resourcePathAllowed });
   // Native commands keep their historical outside-path policy; collected resource leases still revalidate.
   const outsidePath = opts.source === 'native' ? undefined : scannedOutside;
-  if (outsidePath) opts.onOutsideRoot?.(outsidePath);
   // v0.9.106 (D1): an agent's command that installs machine-wide or downloads a large tool outside the project, from
   // a closed list of forms, takes the existing command card once, also when its commands otherwise run without
   // asking. A command that already gets a card for another reason gets only that card, with this note added. A
@@ -372,12 +425,49 @@ export async function gateShellCommand(options: ShellCommandGateOptions): Promis
     cwd: opts.cwd, roots: Array.isArray(opts.roots) ? opts.roots : [opts.roots], environment: opts.environment,
     platform: opts.installRecognitionPlatformForTest });
   const installNote = installs.length > 0 ? globalInstallNote(installs) : undefined;
-  const outsideWarning = outsidePath ? `This command names "${outsidePath}", outside the agent's writable folder(s) (${formatRoots(opts.roots)}).` : undefined;
+  const folderLeases = new Map<string, PathAccessMatch>();
+  const checkFolders = projectRules && !verdict.dangerous && !outward && !outwardUnknownReason && !installNote;
+  if (outsidePath && !checkFolders) opts.onOutsideRoot?.(outsidePath);
+  const folderAccess = opts.outsideFolderAccess;
+  let pendingOutside = outsidePath;
+  let ambiguousOutside = false;
+  if (checkFolders) {
+    // Bind folder decisions only for clear operands. For other path-shaped words, use the command card.
+    const argumentsByCommand = literalCommandSegments(opts.command, shell);
+    const unverifiedDelete = !ordinaryDelete && !!literalDeleteProofTargets(opts.command, shell)?.length;
+    const checkedOperands = new Set<string>();
+    const named = new Set(argumentsByCommand?.flatMap(words => words.slice(1).flatMap(word => {
+      const operand = /^--[\w.-]+=(.*)$/.exec(word)?.[1] ?? word;
+      if (/^[-@]/.test(operand) || /[:,=]/.test(operand.replace(/^[a-z]:/i, ''))) return [];
+      const target = checkPathWord(operand, opts.cwd, path, shell.kind === 'bash' && process.platform === 'win32');
+      if (target === undefined || !path.isAbsolute(target)) return [];
+      checkedOperands.add(word);
+      return [target];
+    })));
+    let outsideWithoutGrant: string | undefined;
+    for (const target of named) {
+      if (normalRoots.some(root => isPathInsideOrEqual(root, target)) || resourcePathAllowed(target)) continue;
+      const lease = folderAccess?.match(target);
+      if (lease) folderLeases.set(target, lease);
+      else if (await isGrantableCommandTarget(target)) {
+        if (!unverifiedDelete && folderAccess?.offer(target)) return { ok: false, kind: 'outside-unattended', outsidePath: target,
+          message: `This command needs access to "${target}" before it can run. Check folder access for this request.` };
+        outsideWithoutGrant ??= target;
+      } else if (verdict.allowed) verdict = { allowed: false, ask: true };
+    }
+    const unchecked = argumentsByCommand?.map(([command, ...args]) => [command, ...args.filter(word => !checkedOperands.has(word))].join(' ')).join(' ; ');
+    pendingOutside = outsideWithoutGrant ?? detectOutsideRootPath(unchecked ?? scanCommand, opts.roots, { shell, resourcePathAllowed });
+    ambiguousOutside = argumentsByCommand?.some(words => words.slice(1).some(word =>
+      !checkedOperands.has(word) && projectCheckMayReachOutside(word, opts.cwd, normalRoots, { shell }))) === true;
+    if (ambiguousOutside && verdict.allowed) verdict = { allowed: false, ask: true };
+  }
+  const outsideWarning = pendingOutside ? `This command names "${pendingOutside}", outside the agent's writable folder(s) (${formatRoots(opts.roots)}).` : undefined;
   let gated: ShellCommandGateResult;
   if (verdict.dangerous || outward || outwardUnknownReason) {
     const context: CommandApprovalContext = {
       ...approvalContext(opts, outsideWarning, undefined, installNote),
       cwd: opts.cwd, singleUse: true, forcePrompt: true,
+      outsidePath, unreadable: verdict.opaque,
       ...(verdict.dangerous ? { dangerous: true } : {}),
       ...(outward || outwardUnknownReason ? { outward: outward?.effects ?? [] } : {}),
       ...(outwardUnknownReason ? { outwardUnknownReason } : {}),
@@ -387,16 +477,19 @@ export async function gateShellCommand(options: ShellCommandGateOptions): Promis
       : decision?.withdrawn || opts.signal?.aborted ? withdrawnRefusal(outsidePath)
         : { ok: false, kind: 'approval', reason: verdict.dangerous ? 'dangerous-delete' : 'outward-unapproved',
           ...humanDeclineNote(decision),
-          message: verdict.dangerous ? 'The user did not confirm this delete.' : 'The user did not approve this outward action. It was not run; do not retry it unchanged.' };
+          ...approvalRefusalMessage(decision, verdict.dangerous ? 'The user did not confirm this delete.' : 'The user did not approve this outward action. It was not run; do not retry it unchanged.') };
   } else if (installNote) {
     gated = await gateGlobalInstall(opts, verdict, outsidePath, outsideWarning, installNote);
-  } else gated = opts.source === 'model'
-    ? await gateModelCommand(opts, verdict, outsidePath) : await gateConfigCommand(opts, verdict, outsidePath);
+  } else gated = opts.source === 'model' || checkFolders && (pendingOutside || ambiguousOutside)
+    ? await gateModelCommand(opts, verdict, pendingOutside, ambiguousOutside) : await gateConfigCommand(opts, verdict, pendingOutside);
   if (!gated.ok) return gated;
 
   const boundEffect: BeforeCommandEffect = async () => {
     if (ordinaryDelete && JSON.stringify(await proveDelete()) !== JSON.stringify(ordinaryDelete)) return {
       ok: false, reason: 'effect-changed', message: 'Command not run: its delete targets changed while it was waiting.',
+    };
+    if ([...folderLeases].some(([target, lease]) => !lease.current() || folderAccess?.match(target)?.grant !== lease.grant)) return {
+      ok: false, reason: 'policy-changed', message: 'Command not run: its folder access changed while it was waiting.',
     };
     if ([...resources].some(([scope, paths]) => [...paths].some(target => !scope.current(target)))) return {
       ok: false, reason: 'policy-changed',
@@ -410,14 +503,16 @@ export async function gateShellCommand(options: ShellCommandGateOptions): Promis
   // Live policy/revocation/Stop, then the physical cwd identity, then the bound effect, then live policy again.
   const revalidateCurrent = composeCommandStartCheck(boundEffect, cwdIdentity,
     () => livePolicyRefusal(opts, approved, true, revocation, verdict.dangerous === true, !!ordinaryDelete) ?? (approvalCurrent?.() === false
-      ? { ok: false, reason: 'policy-changed', message: 'Command not run: command review was enabled while approval was pending. Send a new request to review this action.' }
+      ? { ok: false, reason: 'policy-changed', message: 'Command not run: the approval no longer applies to this request under the current permissions.' }
       : undefined), opts.signal);
   const revalidate = async () => {
     if (adminPolicyInstalled()) await refreshAdminPolicy();
     return revalidateCurrent();
   };
   const changed = await revalidate();
-  return changed ? gateFromPreparationRefusal(changed) : { ...gated, revalidate };
+  if (!changed) rememberApproval?.();
+  return changed ? gateFromPreparationRefusal(changed) : { ...gated, revalidate,
+    ...(outward?.status === 'ready' ? { outwardEffects: outward.effects } : {}) };
 }
 
 function livePolicyRefusal(opts: ShellCommandGateOptions, approved: boolean, requireReview: boolean, revocation: number | undefined,
@@ -443,6 +538,15 @@ function gateFromPreparationRefusal(refusal: CommandPreparationFailure): ShellCo
 function isInside(root: string, abs: string, pathApi: typeof path.posix | typeof path.win32 = path): boolean {
   const rel = pathApi.relative(root, abs);
   return rel === '' || (!rel.startsWith('..') && !pathApi.isAbsolute(rel));
+}
+
+async function isGrantableCommandTarget(target: string): Promise<boolean> {
+  if (reachesAnotherComputer(target)) return false;
+  const entry = await fs.stat(target).catch(() => undefined);
+  if (entry) return entry.isFile() || entry.isDirectory();
+  // A missing top-level name is often a POSIX pattern. A concrete parent folder can be granted for a new file.
+  const parent = path.dirname(target);
+  return parent !== path.parse(parent).root && (await fs.stat(parent).catch(() => undefined))?.isDirectory() === true;
 }
 
 /**
@@ -857,20 +961,33 @@ function outsideEmbeddedDrivePath(rawUriTail: string, roots: string[], pathApi: 
 /** The approval context of one gated command: its shell, its lifecycle signal and every truthful warning. */
 function approvalContext(opts: ShellCommandGateOptions, outsideWarning?: string, singleUse?: boolean, installNote?: string): CommandApprovalContext {
   const opaqueNote = singleUse
-    ? 'UnodeAi could not analyse this command, so it can only be approved for this one use.'
+    ? 'UnodeAi could not read this command, so it needs your approval for this run.'
     : undefined;
   const warning = [installNote, outsideWarning, opaqueNote, opts.notice].filter((value): value is string => !!value).join('\n\n') || undefined;
   return {
     shell: opts.shell,
     cwd: opts.cwd,
+    ...(opts.source === 'config' ? { userConfigured: true } : {}),
     ...(opts.source !== 'config' ? { reviewScope: { writeRoots: Array.isArray(opts.roots) ? opts.roots : [opts.roots],
-      sandbox: 'No filesystem sandbox', reason: opts.statedPurpose, verifiedTargets: opts.verifiedDeleteTargets } } : {}),
+      sandbox: 'No filesystem sandbox', ...(opts.statedPurpose ? { reason: opts.statedPurpose } : {}),
+      ...(opts.verifiedDeleteTargets ? { verifiedTargets: opts.verifiedDeleteTargets } : {}) } } : {}),
     ...(warning ? { warning } : {}),
     ...(outsideWarning || singleUse || installNote ? { forcePrompt: true } : {}),
     ...(singleUse ? { singleUse: true } : {}),
     ...(installNote ? { installNote } : {}),
     ...(opts.signal ? { signal: opts.signal } : {}),
   };
+}
+
+export function ordinaryPackageNetwork(command: string, shell: CommandShellIdentity): CommandApprovalContext['conversationDecision'] {
+  const parts = literalCommandSegments(command, shell);
+  if (parts?.length !== 1) return undefined;
+  const [tool, action, ...packages] = parts[0];
+  if (!['npm', 'pnpm', 'yarn'].includes(tool) || !['install', 'ci', 'add'].includes(action)) return undefined;
+  // Flagged installs, paths, local archives, URLs and script chains keep their own decision.
+  return packages.every(value => /^(?:@[\w-][\w.-]*\/)?[\w][\w.-]*(?:@[\w.^~+-]+)?$/.test(value)
+    && !/\.(?:tgz|tar\.gz|tar)$/i.test(value))
+    ? 'package-network' : undefined;
 }
 
 /** A prompt that the host closed is reported as such, never as a refusal by the user. */
@@ -888,6 +1005,13 @@ function withdrawnRefusal(outsidePath: string | undefined): ShellCommandGateResu
 function humanDeclineNote(decision: CommandApprovalDecision | undefined): { userNote?: string } {
   return decision && !decision.allow && !decision.withdrawn && decision.noteOrigin !== 'host' && decision.note
     ? { userNote: decision.note } : {};
+}
+
+function approvalRefusalMessage(decision: CommandApprovalDecision | undefined, humanMessage: string): { message: string; reviewerAdvice?: string } {
+  const reviewerAdvice = decision?.reviewerAdvice;
+  return reviewerAdvice
+    ? { message: `Command not run. Approval reviewer advice: ${reviewerAdvice}`, reviewerAdvice }
+    : { message: humanMessage };
 }
 
 /** The model is told this when an install outside the project was not run, so it reports the gap and goes on. */
@@ -917,7 +1041,7 @@ async function gateGlobalInstall(
   const context: CommandApprovalContext = {
     ...approvalContext(opts, outsideWarning, verdict.opaque, installNote),
     // Single use, and asked even when the command's template was remembered: the grant never covered this install.
-    cwd: opts.cwd, forcePrompt: true, singleUse: true,
+    cwd: opts.cwd, forcePrompt: true, singleUse: true, outsidePath, unreadable: verdict.opaque,
   };
   const decision = await opts.requestApproval(opts.command, context);
   if (decision?.withdrawn || opts.signal?.aborted) return withdrawnRefusal(outsidePath);
@@ -928,7 +1052,7 @@ async function gateGlobalInstall(
       reason: 'global-install-unapproved',
       outsidePath,
       ...humanDeclineNote(decision),
-      message: `Command not run: the user did not approve this install outside the project; do not retry it unchanged. ${INSTALL_NOT_RUN_GUIDANCE}`,
+      ...approvalRefusalMessage(decision, `Command not run: the user did not approve this install outside the project; do not retry it unchanged. ${INSTALL_NOT_RUN_GUIDANCE}`),
     };
   }
   return { ok: true, outsidePath };
@@ -938,6 +1062,7 @@ async function gateModelCommand(
   opts: ShellCommandGateOptions,
   verdict: CommandVerdict,
   outsidePath: string | undefined,
+  ambiguousOutside: boolean,
 ): Promise<ShellCommandGateResult> {
   if (outsidePath && !opts.requestApproval) {
     return {
@@ -950,11 +1075,11 @@ async function gateModelCommand(
   if ((verdict.ask || outsidePath) && opts.requestApproval) {
     const context = approvalContext(opts, outsidePath
       ? `This command names "${outsidePath}", outside the agent's writable folder(s) (${formatRoots(opts.roots)}).`
-      : undefined, verdict.opaque);
-    const decision = await opts.requestApproval(
-      opts.command,
-      context
-    );
+      : ambiguousOutside ? 'An argument may refer to a path outside the agent’s folders.' : undefined, verdict.opaque);
+    const conversationDecision = !outsidePath && !ambiguousOutside && !verdict.opaque ? ordinaryPackageNetwork(opts.command, opts.shell) : undefined;
+    const decision = await opts.requestApproval(opts.command, { ...context,
+      ...(outsidePath ? { outsidePath } : {}), ...(verdict.opaque ? { unreadable: true } : {}),
+      ...(conversationDecision ? { conversationDecision } : {}) });
     if (decision.withdrawn || opts.signal?.aborted) return withdrawnRefusal(outsidePath);
     if (!decision.allow) {
       return {
@@ -962,7 +1087,7 @@ async function gateModelCommand(
         kind: 'approval',
         outsidePath,
         ...humanDeclineNote(decision),
-        message: 'Command blocked: not approved by the user. It was not run; do not retry it unchanged.',
+        ...approvalRefusalMessage(decision, 'Command blocked: not approved by the user. It was not run; do not retry it unchanged.'),
       };
     }
   } else if (!verdict.allowed) {
@@ -992,7 +1117,9 @@ async function gateConfigCommand(
         message: policyBlockMessage(verdict.reason),
       };
     }
-    const decision = await opts.requestApproval(opts.command, approvalContext(opts, undefined, verdict.opaque));
+    const context = approvalContext(opts, undefined, verdict.opaque);
+    const conversationDecision = opts.source === 'native' && !outsidePath && !verdict.opaque ? ordinaryPackageNetwork(opts.command, opts.shell) : undefined;
+    const decision = await opts.requestApproval(opts.command, conversationDecision ? { ...context, conversationDecision } : context);
     if (decision.withdrawn || opts.signal?.aborted) return withdrawnRefusal(outsidePath);
     if (!decision.allow) {
       return {
@@ -1000,7 +1127,7 @@ async function gateConfigCommand(
         kind: 'approval',
         outsidePath,
         ...humanDeclineNote(decision),
-        message: 'Command blocked: not approved by the user. It was not run; do not retry it unchanged.',
+        ...approvalRefusalMessage(decision, 'Command blocked: not approved by the user. It was not run; do not retry it unchanged.'),
       };
     }
   }

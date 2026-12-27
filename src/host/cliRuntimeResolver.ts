@@ -142,6 +142,8 @@ export interface CliStartRequest {
   provider: CliRuntimeProvider;
   sessionId: string;
   pin: PinMode;
+  /** A continuation can reuse the selected program without opening the chooser. */
+  existingOnly?: true;
   /** Shown on the agent's row and in the chat while the start waits, for example for the files to be checked. */
   onPending?(message: string): void;
   /**
@@ -352,7 +354,7 @@ export class CliRuntimeResolver {
     let program = request.external ? request.external() : this.configuredProgram(request.provider);
     // v0.9.106 (retest R3): an empty program is never resolved, since realpath('') only says ENOENT. An agent's start
     // asks for a program once; a start that belongs to no session (the model list) asks on its own path.
-    if (!program.executable && request.sessionId && this.deps.chooseProgram) {
+    if (!program.executable && request.sessionId && this.deps.chooseProgram && !request.existingOnly) {
       request.onPending?.(`No ${CLI_LABEL[request.provider]} is selected. Choose one in the list at the top of the window.`);
       await this.choiceFor(request.provider);
       program = this.configuredProgram(request.provider);

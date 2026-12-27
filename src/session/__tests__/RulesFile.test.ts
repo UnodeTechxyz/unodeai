@@ -283,8 +283,8 @@ describe('RulesFile repository-instruction compatibility (B1)', () => {
     // user's settings and the project's grants. v0.9.100 adds the Review policy view over those same inputs.
     // v0.9.106 (D1): an agent's explicit-grant check builds an allowlist policy from its narrowed commands within the
     // workspace ceiling, which are settings too.
-    expect(sites).toHaveLength(8);
-    expect(sites.filter((site) => site.kind === 'construction')).toHaveLength(7);
+    expect(sites).toHaveLength(9);
+    expect(sites.filter((site) => site.kind === 'construction')).toHaveLength(8);
     expect(sites.filter((site) => site.kind === 'reload')).toHaveLength(1);
     expect([...new Set(sites.map((site) => site.relativePath))]).toEqual([
       'backend/AgentCommandPolicy.ts',
@@ -301,6 +301,10 @@ describe('RulesFile repository-instruction compatibility (B1)', () => {
     expect(sites.filter((site) => site.relativePath === 'backend/AgentCommandPolicy.ts'
       && site.argumentsText === "'allowlist', selected")).toEqual([
       { kind: 'construction', relativePath: 'backend/AgentCommandPolicy.ts', argumentsText: "'allowlist', selected" },
+    ]);
+    expect(sites.filter((site) => site.argumentsText.includes('PROJECT_CHECK_COMMAND_TEMPLATES'))).toEqual([
+      { kind: 'construction', relativePath: 'backend/AgentCommandPolicy.ts',
+        argumentsText: "'allowlist', [...PROJECT_CHECK_COMMAND_TEMPLATES, 'npm run', 'pnpm', 'yarn', 'vitest', 'jest', 'mocha']" },
     ]);
 
     const instructionLoaderReference = /\b(?:rulesFile|RulesFile|getRepositoryContext|repositoryContext|projectContextBlock|REPOSITORY_INSTRUCTION_PATHS)\b/;

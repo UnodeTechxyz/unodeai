@@ -294,7 +294,7 @@ describe('the Workbench composer\'s saved copy (v0.9.96)', () => {
     const [sent] = workbench.posted('send');
     expect(sent).toMatchObject({ agentId: 'dev', text: 'ship it', draftSurface: expect.any(String), draftRevision: expect.any(Number) });
     // The sidebar's send left dev running, so this one is accepted as a steering message.
-    expect(deps.interject).toHaveBeenCalledWith('dev', 'ship it');
+    expect(deps.interject).toHaveBeenCalledWith('dev', 'ship it', { messageId: expect.any(String), ts: expect.any(String) }, 'act');
     expect(backing.copy()).toEqual({});
     expect(workbench.input.value).toBe('');
   });
@@ -359,7 +359,7 @@ describe('the Workbench composer\'s saved copy (v0.9.96)', () => {
     await workbench.settle();
     workbench.send();
     await workbench.settle();
-    expect(deps.interject).toHaveBeenCalledWith('dev', 'steer this way');
+    expect(deps.interject).toHaveBeenCalledWith('dev', 'steer this way', { messageId: expect.any(String), ts: expect.any(String) }, 'act');
     expect(backing.copy()).toEqual({});
   });
 

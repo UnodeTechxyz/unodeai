@@ -10,11 +10,54 @@ import type { AgentConfig } from '../../types';
 import { grantNoticeLine } from '../../host/grantNoticeText';
 import { shortNameOf } from './pathSafetyFixtures';
 import { FileWritePolicy } from '../fileWritePolicy';
+import { AgentCommandPolicy } from '../AgentCommandPolicy';
+import { CommandPolicy } from '../CommandPolicy';
+import { decideCommandPermission } from '../commandPermission';
+import { gateShellCommand, projectCheckMayReachOutside, type CommandApprovalContext } from '../ShellCommandGate';
+import { BASH_SHELL } from './shellFixtures';
 
 const cleanup: string[] = [];
+const outsideOptionChecks = [
+  'npm test --prefix ~/other', 'npm test --prefix=~/other', 'vitest run ~/other',
+  'vitest run ~fixture-user/other', 'vitest run --config:../other/a.txt',
+  'vitest run --coverage.reportsDirectory=../other', 'npm test -- --coverage.reportsDirectory=../other',
+  'vitest run -c=../other/c.ts', 'vitest run -c../other/c.ts', 'jest -c../other/c.ts',
+  'pnpm test -C../other', 'npm test -C=../other', 'tsc -p../other', 'pytest -c../other/c.ts',
+  'jest --roots=src,../other',
+];
+const ordinaryCheckOperands = [
+  'HEAD~1', 'file~', '...', 'a..b', '~1.2.3', '**/*.test.ts',
+  'https://example.test/src/../docs', '--url=https://example.test/docs?a=b,c',
+  'src/../test', '--config=./x', '--roots=src,src/../test',
+];
+const auditF4OutsideChecks = ['eslint --rulesdir=src:../other', 'tsc @../other/args'];
+const auditF4OrdinaryChecks = [
+  'npm run test:unit', 'tsc @scope/name', 'tsc @scope/name@1.2.3', 'tsc @src/args',
+  'eslint --rulesdir=src:test', 'eslint src/a.ts:12',
+  'npm test -- --baseUrl=https://example.test:3000/a/../b',
+];
+// The reviewer's 29-command baseline. Existing command cards remain expected.
+const reviewerOrdinaryChecks = {
+  silent: [
+    'npm test', 'npm run build', 'vitest run src/a.test.ts', 'vitest run --config=./vitest.config.ts',
+    'vitest run -t "a/b"', 'vitest run -t "adds a, b = c"', 'eslint "src/**/*.{ts,tsx}"',
+    'eslint src --ext .ts,.tsx', 'tsc --noEmit -p tsconfig.json', 'tsc -p src/../tsconfig.json',
+    'pytest -k "a or b"', 'pytest -q tests/a.py::test_b', 'vitest run --reporter=json --outputFile=out/r.json',
+    'npm test -- --baseUrl=http://localhost:3000/a/../b', 'go test ./...', 'cargo test -- --nocapture',
+    'prettier --check .', 'npm run lint -- --fix',
+  ],
+  card: [
+    'npm run build -- --base=/app/', 'jest --testPathPattern=src/.*foo', 'jest --testPathIgnorePatterns=/node_modules/',
+    'npm test -- --grep=/x/', 'dotnet test /p:Configuration=Release',
+    'dotnet build /p:CollectCoverage=true /v:minimal', 'git diff HEAD~1', 'git log a..b', 'git diff main...HEAD',
+    'mvn -q test -Dtest=FooTest', 'make test',
+  ],
+};
+
 afterEach(async () => { for (const dir of cleanup.splice(0)) await fs.rm(dir, { recursive: true, force: true }); });
 async function fixture() {
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'unode-path-access-'));
+  // The temporary folder can be a short name (RUNNER~1) or a link; the workspace is its real path.
+  const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'unode-path-access-')));
   cleanup.push(root);
   const folder = path.join(root, 'granted');
   await fs.mkdir(folder);
@@ -30,7 +73,213 @@ async function fixture() {
   return { root, folder, file, outside, owner, request, grant, end: () => { live = false; } };
 }
 
+async function commandAccessFixture() {
+  const h = await fixture();
+  const workspace = path.join(h.root, 'workspace');
+  await fs.mkdir(workspace);
+  await fs.writeFile(path.join(workspace, 'one.txt'), 'fixture');
+  await fs.writeFile(path.join(workspace, '.env'), 'fixture');
+  const tools = new WorkspaceTools(workspace, new Set(['read', 'write', 'execute']));
+  let restricted = false;
+  tools.setLivePathAccess(Object.assign(() => h.owner.pathAccessFor(h.request.requestId),
+    { folderAccessRestricted: () => restricted }));
+  const offers = vi.fn();
+  const legacyOutside = vi.fn();
+  tools.setOutsideRootObserver(offers);
+  const approve = vi.fn(async (_command: string, _context: CommandApprovalContext) => ({ allow: false }));
+  const run = async (route: 'host' | 'Claude', command: string, updated: boolean) => {
+    const roots = [workspace];
+    const ordinaryDeleteScope = { workspaceRoots: roots, writeRoots: roots };
+    const outsideFolderAccess = tools.commandOutsideFolderAccess();
+    const policy = new AgentCommandPolicy(new CommandPolicy('all'), undefined, 'Dev', () => true, true, () => updated);
+    return route === 'Claude'
+      ? (await decideCommandPermission('Bash', { command }, { cwd: workspace, roots, policy, requestApproval: approve,
+        ordinaryDeleteScope, outsideFolderAccess })).behavior === 'allow'
+      : (await gateShellCommand({ source: 'model', shell: BASH_SHELL, command, cwd: workspace, roots, commandPolicy: policy,
+        requestApproval: approve, ordinaryDeleteScope, outsideFolderAccess, onOutsideRoot: legacyOutside })).ok;
+  };
+  return { ...h, run, approve, offers, legacyOutside, restrict: () => { restricted = true; } };
+}
+
 describe('deliberate path access in the existing session scope owner', () => {
+  it.each(['host', 'Claude'] as const)('C2 F1 uses a command card when a folder grant cannot help on %s', async route => {
+    const h = await commandAccessFixture();
+    h.approve.mockResolvedValue({ allow: true });
+    const cases = [
+      "awk '/error/' one.txt", "sed -n '/start/,/end/p' one.txt", 'grep /api/users one.txt',
+      'npm test -- ../missing-folder/missing.txt', 'npm test -- ../granted/a.txt',
+    ];
+    for (const command of cases) {
+      if (command.endsWith('/granted/a.txt')) h.restrict();
+      for (const updated of [false, true]) {
+        h.approve.mockClear();
+        h.legacyOutside.mockClear();
+        expect(await h.run(route, command, updated), command).toBe(true);
+        expect(h.approve, command).toHaveBeenCalledExactlyOnceWith(command, expect.anything());
+        if (updated) expect(h.legacyOutside, command).not.toHaveBeenCalled();
+      }
+    }
+    expect(h.offers).not.toHaveBeenCalled();
+  });
+
+  it.each(['host', 'Claude'] as const)('C2 F2 binds outside option values to the folder decision on %s', async route => {
+    const h = await commandAccessFixture();
+    const cases = [
+      { command: 'npm test --prefix ../granted', target: h.folder },
+      { command: 'npm test --prefix=../granted', target: h.folder },
+      { command: 'vitest run --config=../granted/a.txt', target: h.file },
+      { command: 'vitest run "--config=./../granted/new file.txt"', target: path.join(h.folder, 'new file.txt') },
+    ];
+    for (const { command, target } of cases) {
+      h.offers.mockClear();
+      h.approve.mockClear();
+      expect(await h.run(route, command, false), command).toBe(false);
+      expect(h.approve, command).toHaveBeenCalledExactlyOnceWith(command, expect.anything());
+      expect(h.offers, command).not.toHaveBeenCalled();
+      h.approve.mockClear();
+      expect(await h.run(route, command, true), command).toBe(false);
+      expect(h.offers, command).toHaveBeenCalledExactlyOnceWith(target, 'readwrite');
+      expect(h.approve, command).not.toHaveBeenCalled();
+    }
+    await h.grant(h.folder);
+    h.offers.mockClear();
+    for (const { command } of cases) expect(await h.run(route, command, true), command).toBe(true);
+    expect(h.approve).not.toHaveBeenCalled();
+    expect(h.offers).not.toHaveBeenCalled();
+    const concatenated = 'vitest run --config="./../granted/new file.txt"';
+    expect(await h.run(route, concatenated, true)).toBe(false);
+    expect(h.approve).toHaveBeenCalledExactlyOnceWith(concatenated, expect.objectContaining({ singleUse: true }));
+    expect(h.offers).not.toHaveBeenCalled();
+  });
+
+  it.each(['host', 'Claude'] as const)('C2 F2 asks once for outside argument shapes and admits ordinary checks on %s', async route => {
+    const h = await commandAccessFixture();
+    await fs.mkdir(path.join(h.root, 'other'));
+    for (const command of outsideOptionChecks) {
+      h.approve.mockClear();
+      h.offers.mockClear();
+      expect(await h.run(route, command, true), command).toBe(false);
+      expect(h.approve.mock.calls.length + h.offers.mock.calls.length, command).toBe(1);
+    }
+    h.approve.mockClear();
+    h.offers.mockClear();
+    for (const operand of ordinaryCheckOperands) {
+      const command = 'vitest run "' + operand + '"';
+      expect(await h.run(route, command, true), command).toBe(true);
+    }
+    expect(h.approve).not.toHaveBeenCalled();
+    expect(h.offers).not.toHaveBeenCalled();
+  });
+
+  describe.each(['host', 'Claude'] as const)('audit F4 on %s', route => {
+    it.each(auditF4OutsideChecks)('asks once for %s', async command => {
+      const h = await commandAccessFixture();
+      await fs.mkdir(path.join(h.root, 'other'));
+      expect(await h.run(route, command, true)).toBe(false);
+      expect(h.approve).toHaveBeenCalledExactlyOnceWith(command, expect.objectContaining({ forcePrompt: true }));
+      expect(h.offers).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ...[...auditF4OrdinaryChecks, ...reviewerOrdinaryChecks.silent].map(command => ({ command, cards: 0 })),
+      ...reviewerOrdinaryChecks.card.map(command => ({ command, cards: 1 })),
+    ])('keeps $cards cards for $command', async ({ command, cards }) => {
+      const h = await commandAccessFixture();
+      await fs.mkdir(path.join(h.root, 'workspace', 'src'));
+      expect(await h.run(route, command, true)).toBe(cards === 0);
+      expect(h.approve).toHaveBeenCalledTimes(cards);
+      expect(h.offers).not.toHaveBeenCalled();
+    });
+  });
+
+  it.each([
+    { platform: 'win32', pathApi: path.win32, cwd: 'Q:/work/project' },
+    { platform: 'linux', pathApi: path.posix, cwd: '/work/project' },
+  ] as const)('audit F4 reads path lists and response files with $platform path rules', ({ platform, pathApi, cwd }) => {
+    const check = (word: string) => projectCheckMayReachOutside(word, cwd, [cwd], { platform, pathApi, shell: BASH_SHELL });
+    const src = pathApi.join(cwd, 'src');
+    const outside = pathApi.resolve(cwd, '../other/args');
+    expect(check('--rulesdir=src:../other')).toBe(true);
+    expect(check('@../other/args')).toBe(true);
+    expect(check('--rulesdir=' + src + ':' + outside)).toBe(true);
+    expect(check('@' + outside)).toBe(true);
+    for (const word of [
+      'test:unit', '@scope/name', '@scope/name@1.2.3', '@src/args', 'src:test', 'src/a.ts:12',
+      '--url=https://example.test:3000/a/../b', '--rulesdir=' + src + ':' + pathApi.join(cwd, 'test'),
+      src + ':12',
+    ]) {
+      expect(check(word), word).toBe(false);
+    }
+  });
+
+  it.each([
+    { platform: 'win32', pathApi: path.win32, cwd: 'Q:/work/project' },
+    { platform: 'linux', pathApi: path.posix, cwd: '/work/project' },
+  ] as const)('C2 F2 resolves path-shaped arguments with $platform path rules', ({ platform, pathApi, cwd }) => {
+    const check = (word: string) => projectCheckMayReachOutside(word, cwd, [cwd], { platform, pathApi, shell: BASH_SHELL });
+    const outsideWords = new Set(outsideOptionChecks.flatMap(command => command.split(' ').slice(1))
+      .filter(word => word.includes('../') || word.startsWith('~') || word.includes('~/')));
+    const sibling = pathApi.resolve(cwd, '../other');
+    for (const word of [...outsideWords, '--config=' + sibling, '-c' + sibling, '--roots=src,' + sibling]) {
+      expect(check(word), word).toBe(true);
+    }
+    if (platform === 'win32') {
+      expect(check('--config=//example.test/share/fixture')).toBe(true);
+      expect(check('-cQ:relative')).toBe(true);
+      expect(check('--config=/q/work/project/file')).toBe(false);
+    }
+    for (const word of [...ordinaryCheckOperands, '--config=' + pathApi.join(cwd, 'file')]) {
+      expect(check(word), word).toBe(false);
+    }
+  });
+
+  it.each(['host', 'Claude'] as const)('C2 F4 uses the ordinary delete proof for single files on %s', async route => {
+    const h = await commandAccessFixture();
+    const cases = [
+      { command: 'rm one.txt', verified: true }, { command: 'rm -f one.txt', verified: true },
+      { command: 'rm -f .env', verified: false }, { command: 'rm -f ../outside.txt', verified: false },
+      { command: 'rm -f *.txt', verified: false },
+    ];
+    for (const { command, verified } of cases) {
+      for (const updated of [false, true]) {
+        h.approve.mockClear();
+        h.offers.mockClear();
+        const silent = updated && verified;
+        expect(await h.run(route, command, updated), command).toBe(silent);
+        expect(h.approve, command).toHaveBeenCalledTimes(silent ? 0 : 1);
+        expect(h.offers, command).not.toHaveBeenCalled();
+      }
+    }
+  });
+  it.each(['host', 'Claude'] as const)('uses the same live folder decision for two commands and refuses a revoked grant on %s', async route => {
+    const h = await fixture();
+    const workspace = path.join(h.root, 'workspace');
+    await fs.mkdir(workspace);
+    const tools = new WorkspaceTools(workspace, new Set(['read', 'write', 'execute']));
+    tools.setLivePathAccess(() => h.owner.pathAccessFor(h.request.requestId));
+    const offers = vi.fn();
+    tools.setOutsideRootObserver(offers);
+    const requestApproval = vi.fn(async () => ({ allow: false }));
+    const policy = new AgentCommandPolicy(new CommandPolicy('all'), undefined, 'Dev', () => true, true, () => true);
+    const gate = async (file: string) => {
+      const command = `npm test -- "${path.relative(workspace, file).split(path.sep).join('/')}"`;
+      const outsideFolderAccess = tools.commandOutsideFolderAccess();
+      return route === 'Claude'
+        ? (await decideCommandPermission('Bash', { command }, { cwd: workspace, roots: [workspace], policy,
+          requestApproval, outsideFolderAccess })).behavior === 'allow'
+        : (await gateShellCommand({ source: 'model', shell: BASH_SHELL, command, cwd: workspace, roots: [workspace],
+          commandPolicy: policy, requestApproval, outsideFolderAccess })).ok;
+    };
+    expect(await gate(h.file)).toBe(false);
+    expect(offers).toHaveBeenCalledWith(h.file, 'readwrite');
+    const grant = await h.grant(h.folder);
+    expect(await gate(h.file)).toBe(true);
+    expect(await gate(path.join(h.folder, 'second file.txt'))).toBe(true);
+    expect(offers).toHaveBeenCalledTimes(1);
+    expect(requestApproval).not.toHaveBeenCalled();
+    expect(h.owner.revokePathAccess(grant!.id)).toBe(true);
+    expect(await gate(h.file)).toBe(false);
+  });
   it('labels grant lifetimes accurately in stable context and grant notices', () => {
     expect(outsidePathGrantGuidance()).toContain('File access granted For this session is shared by the crew until this VS Code extension host ends or the grant is revoked; it does not expire just because a request ends, Claude compacts or its CLI restarts. For this request ends with that logical request. Each file call still checks current scope and permissions.');
     const session = grantNoticeLine({ kind: 'not-told', reason: 'worker' }, 'session');

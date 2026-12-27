@@ -256,6 +256,8 @@ if (args[0] === '--version') {
         replyAfterDecline = undefined;
         finishAfterSteer = true;
         reply();
+      } else if (scenario.waitForReviewerAdvice && !ran) {
+        finishAfterSteer = true;
       } else finishTurn();
       return;
     }

@@ -105,6 +105,7 @@ export const AGENT_CONFIG_FIELD_AUTHORITY: { [K in keyof Required<AgentConfig>]:
   skills: 'host-only',
   provider: 'data',
   model: 'data',
+  modelOrigin: 'host-only',
   route: 'data',
   routeRepair: 'host-only',
   systemPrompt: 'data',

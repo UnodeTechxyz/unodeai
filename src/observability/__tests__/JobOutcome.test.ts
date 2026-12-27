@@ -1,4 +1,9 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import * as path from 'node:path';
+import { requestEffectPath } from '../../backend/fileWritePolicy';
+import { RequestCloseoutAccumulator } from '../../session/RequestCloseoutAccumulator';
+import { ResultCardProjection } from '../ResultCardProjection';
+import { DOCUMENT_LAYOUT_POLICY } from '../../content/document/DocumentLayoutAdmission';
 import type { DelegationEvidenceRecord } from '../../backend/TeamTools';
 import type { Message } from '../../types';
 import { TurnOutcomeAccumulator } from '../../session/turnOutcomeReceipt';
@@ -107,6 +112,192 @@ function project(run: RunRecord, units: Record<string, JobUsageUnitFacts> = { 'u
   if (outcome.state !== 'available') throw new Error(`expected an available outcome, got ${outcome.reason}`);
   return outcome;
 }
+
+describe('ResultCardProjection', () => {
+  const root = path.resolve('fixture-workspace');
+  const fixture = (records: RunRecord[]) => {
+    let ledger = new RunLedger(records), workspace = root, coordinator = 'pm';
+    const names = new Map<string, string>();
+    const units = new Map<string, JobUsageUnitFacts>();
+    const closeouts = new Map<string, ReturnType<RequestCloseoutAccumulator['finish']>>();
+    const read = vi.fn((id: string) => RunLedger.prototype.jobOutcomeRuns.call(ledger, id));
+    const watchReads = () => vi.spyOn(ledger, 'jobOutcomeRuns').mockImplementation(read);
+    watchReads();
+    const physical = vi.fn((value: string) => value);
+    const cards = new ResultCardProjection({ ledger: () => ledger, workspaceRoot: () => workspace,
+      effectPath: requestEffectPath, physicalPath: physical, agentName: id => names.get(id),
+      participationName: id => names.get(id) ?? id, coordinatorId: () => coordinator,
+      usage: () => id => units.get(id), closeout: (_agent, turn) => closeouts.get(turn) });
+    return { cards, read, physical, names, units, closeouts, ledger: () => ledger,
+      replace: (next: RunRecord[]) => { ledger = new RunLedger(next); watchReads(); },
+      setRoot: (value: string) => { workspace = value; }, setCoordinator: (value: string) => { coordinator = value; } };
+  };
+
+  it('does no work on repeated reads or activity-only changes and rebuilds only the changed run', () => {
+    const first = closedRun();
+    const second = { ...closedRun(), id: 'another-run', coordinatorId: 'another-coordinator' };
+    const h = fixture([first, second]);
+    const a = h.cards.jobView(first.id), b = h.cards.jobView(second.id);
+    h.read.mockClear();
+    for (let index = 0; index < 20; index++) {
+      h.ledger().observeMessage({ id: String(index), correlationId: 'h-1', from: 'arch', to: 'pm', type: 'task.status',
+        priority: 'low', timestamp: at(45), payload: { instruction: 'Read a file', metadata: { activity: 'Read a file', turnEpoch: 1 } } });
+      expect(h.cards.jobView(first.id)).toBe(a);
+      expect(h.cards.jobView(second.id)).toBe(b);
+    }
+    expect(h.read).not.toHaveBeenCalled();
+    h.ledger().recordDisposition({ handle: 'h-1', agentId: 'arch', outcome: 'verified', disposition: 'needs-rework',
+      reason: 'Revise the result.', recordedAt: at(46) });
+    expect(h.cards.jobView(first.id).headline).toContainEqual(expect.objectContaining({ text: '1 task unfinished' }));
+    expect(h.cards.jobView(second.id)).toBe(b);
+    expect(h.read.mock.calls).toEqual([[first.id]]);
+  });
+
+  it('picks up a later linked run and its participant; unrelated spend does no work', () => {
+    const run = closedRun({ before: (ledger, id) => ledger.recordTurn('pm', {
+      runId: id, turnId: 'turn-pm', correlationId: 'origin-1', timing: timing(0),
+      ended: 'completed', usageUnitId: 'unit-pm', work: { categories: ['read'] },
+    }), pmTurn: false });
+    const h = fixture([run]);
+    const before = h.cards.jobView(run.id);
+    h.units.set('unrelated', settled());
+    expect(h.cards.jobView(run.id)).toBe(before);
+    h.units.set('unit-pm', settled());
+    expect(JSON.stringify(h.cards.jobView(run.id))).toContain('0.71');
+    const linked = closedRun();
+    linked.id = 'linked-run';
+    linked.correlationIds = [run.id];
+    linked.delegations = [{ ...linked.delegations[0], handle: 'h-2', agentId: 'extra', started: true }];
+    h.replace([run, linked]);
+    expect(JSON.stringify(h.cards.jobView(run.id))).toContain('extra (worked)');
+    h.names.set('extra', 'Renamed teammate');
+    expect(JSON.stringify(h.cards.jobView(run.id))).toContain('Renamed teammate (worked)');
+    expect(h.cards.jobView(run.id, 'conflict').available).toBe(false);
+    h.replace([]);
+    expect(h.cards.jobView(run.id).available).toBe(false);
+  });
+
+  it('refreshes a late turn receipt and a linked review observation', () => {
+    const primary = closedRun();
+    const linked = closedRun();
+    linked.id = 'later-review';
+    linked.correlationIds = [primary.id];
+    linked.delegations[0].handle = 'review-work';
+    const h = fixture([primary, linked]);
+    const initial = h.cards.jobView(primary.id);
+    const receipt = new TurnOutcomeAccumulator().finish({ turnId: 'turn-pm', agentId: 'pm',
+      correlationId: 'origin-1', runId: primary.id, recordedAt: at(40), delivery: { kind: 'reply' } });
+    const withReceipt: RunRecord = { ...primary, turnOutcomes: [{ state: 'available', receipt }] };
+    h.replace([withReceipt, linked]);
+    const received = h.cards.jobView(primary.id);
+    expect(received).not.toBe(initial);
+    const reviewed = structuredClone(linked);
+    reviewed.delegations[0].reviewSetsRecovery = 'partial';
+    h.replace([withReceipt, reviewed]);
+    expect(JSON.stringify(h.cards.jobView(primary.id))).toContain('Review not linked');
+  });
+
+  it('resolves each distinct path once on focus and rebuilds only the card with a retargeted path', () => {
+    const file = path.join(root, 'source.txt');
+    const shared = path.join(root, 'shared.txt');
+    const run = closedRun({ evidence: { ...VERIFIED, changedFiles: [file, shared] }, write: false });
+    const second = { ...closedRun({ evidence: { ...VERIFIED, changedFiles: [shared] }, write: false }),
+      id: 'another-run', coordinatorId: 'another-coordinator' };
+    // The same absolute path occurs in both sources of changed-file evidence.
+    run.delegations[0].diffDigest = { algorithm: 'sha256', value: 'a'.repeat(64),
+      files: [{ path: file, beforeContentHash: null, afterContentHash: 'b'.repeat(64) }] };
+    const h = fixture([run, second]);
+    const before = h.cards.jobView(run.id);
+    expect(JSON.stringify(before)).toContain('source.txt');
+    expect(h.physical.mock.calls).toEqual([[root], [file], [shared]]);
+    const other = h.cards.jobView(second.id);
+    h.physical.mockClear();
+    h.read.mockClear();
+    expect(h.cards.refreshPaths()).toBe(false);
+    expect(h.physical.mock.calls).toEqual([[root], [file], [shared]]);
+    expect(h.cards.jobView(run.id)).toBe(before);
+    expect(h.cards.jobView(second.id)).toBe(other);
+    expect(h.read).not.toHaveBeenCalled();
+
+    h.physical.mockClear();
+    h.physical.mockImplementation(target => target === file ? path.resolve('elsewhere', 'source.txt') : target);
+    expect(h.cards.refreshPaths()).toBe(true);
+    expect(h.physical.mock.calls).toEqual([[root], [file], [shared]]);
+    expect(JSON.stringify(h.cards.jobView(run.id))).not.toContain('source.txt');
+    expect(h.cards.jobView(second.id)).toBe(other);
+    expect(h.read.mock.calls).toEqual([[run.id]]);
+    expect(h.cards.refreshPaths()).toBe(false);
+
+    h.setRoot(path.resolve('elsewhere'));
+    expect(JSON.stringify(h.cards.jobView(run.id))).toContain('source.txt');
+  });
+
+  it('rechecks an unavailable resolution once per focus and rebuilds when it recovers', () => {
+    const file = path.join(root, 'source.txt');
+    const run = closedRun({ evidence: { ...VERIFIED, changedFiles: [file] }, write: false });
+    const h = fixture([run]);
+    h.physical.mockImplementation(target => {
+      if (target === file) throw new Error('Cannot resolve file');
+      return target;
+    });
+    const before = h.cards.jobView(run.id);
+    expect(JSON.stringify(before)).not.toContain('source.txt');
+    h.physical.mockClear();
+    expect(h.cards.refreshPaths()).toBe(false);
+    expect(h.physical.mock.calls).toEqual([[root], [file]]);
+    expect(h.cards.jobView(run.id)).toBe(before);
+    h.physical.mockImplementation(target => target);
+    expect(h.cards.refreshPaths()).toBe(true);
+    expect(JSON.stringify(h.cards.jobView(run.id))).toContain('source.txt');
+  });
+
+  it('refreshes closing-turn limits, own files and document receipts from the current record', () => {
+    const run = closedRun();
+    const h = fixture([run]);
+    const builder = new RequestCloseoutAccumulator({ requestId: 'req', rootAgentId: 'pm',
+      terminalTurnId: run.closingTurnId!, originTurnId: run.openingTurnId! });
+    const record = builder.finish({ terminal: { kind: 'answered' }, recordedAt: at(40), eventsCut: false })!;
+    h.closeouts.set(run.closingTurnId!, record);
+    const before = h.cards.jobView(run.id);
+    const revised = structuredClone(record);
+    revised.observations.limits = { coverage: 'complete', tokens: { observed: 12, ceiling: 10 },
+      crossings: 1, allowances: 0, decision: 'stopped' };
+    h.closeouts.set(run.closingTurnId!, revised);
+    expect(h.cards.jobView(run.id).sections).toContainEqual(expect.objectContaining({ title: 'Request limit' }));
+    expect(h.cards.jobView(run.id)).not.toBe(before);
+    revised.observations.changes.files = [{ path: 'own-file.txt', origin: 'own', operation: 'write' }];
+    expect(JSON.stringify(h.cards.jobView(run.id))).toContain('own-file.txt');
+    revised.observations.changes.documents = [{
+      kind: 'document-written', version: 1, path: 'result.pdf', format: 'pdf', bytes: 20,
+      sha256: 'a'.repeat(64), effect: 'created', template: 'report-v1', blocks: 1, headings: 0, clauses: 0,
+      tables: 0, rendererRevision: 2, fontManifestDigest: 'b'.repeat(64), layoutAdmissionPolicy: DOCUMENT_LAYOUT_POLICY,
+      layoutWarnings: [],
+    }];
+    expect(JSON.stringify(h.cards.jobView(run.id))).toContain('result.pdf');
+  });
+
+  it('reuses a frozen Request summary until that record, its exact spend, names or coordinator change', () => {
+    const h = fixture([]);
+    const builder = new RequestCloseoutAccumulator({ requestId: 'req', rootAgentId: 'pm', terminalTurnId: 'turn', originTurnId: 'turn' });
+    builder.route({ agentId: 'pm', backend: 'claude', model: 'sonnet' });
+    const record = Object.freeze({ ...builder.finish({ terminal: { kind: 'answered' }, recordedAt: at(40), eventsCut: false })!,
+      usageUnitIds: ['unit'] });
+    const first = h.cards.summaryView(record);
+    expect(h.cards.summaryView(record)).toBe(first);
+    h.units.set('other', settled());
+    expect(h.cards.summaryView(record)).toBe(first);
+    h.units.set('unit', settled());
+    const charged = h.cards.summaryView(record);
+    expect(charged).not.toBe(first);
+    h.names.set('pm', 'Renamed PM');
+    const named = h.cards.summaryView(record);
+    expect(JSON.stringify(named)).toContain('Renamed PM');
+    h.setCoordinator('other');
+    const differentCoordinator = h.cards.summaryView(record);
+    expect(differentCoordinator).not.toBe(named);
+    expect(h.cards.summaryView(Object.freeze({ ...record }))).not.toBe(differentCoordinator);
+  });
+});
 
 describe('projectJobOutcome', () => {
   it.each([

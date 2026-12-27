@@ -180,6 +180,8 @@ import {
 } from './fileWritePolicy';
 import { isPathInsideOrEqual } from './pathContainment';
 import { fileToolReachesAnotherComputer, heldBySpelling } from '../host/namedOutsidePaths';
+import { reviewPendingApproval, type ApprovalRoute, type OutsideReadReviewPorts } from '../security/ApprovalRouting';
+import type { PreparedOutwardEffect } from './OutwardActionPreparation';
 import { displayProcessExitCode } from './processExitCode';
 import { posixCommandDiagnostic } from './posixCommandDiagnostic';
 import { createHash, randomUUID } from 'crypto';
@@ -817,6 +819,16 @@ export class WorkspaceTools {
   private storedReadRoots: ReadRoot[] = [];
   private storedWriteRoots: string[] = [];
   private livePathAccess?: LivePathAccess;
+  private outsideReadReview?: OutsideReadReviewPorts;
+  private outwardApprovalRoute?: ApprovalRoute;
+
+  setOutsideReadReview(review: OutsideReadReviewPorts | undefined): void {
+    this.outsideReadReview = review;
+  }
+
+  setOutwardApprovalRoute(route: ApprovalRoute | undefined): void {
+    this.outwardApprovalRoute = route;
+  }
   private fullFileAccess?: () => boolean;
   private fullFileAccessRevision?: () => unknown;
   private searchFullAccessRevision?: unknown;
@@ -916,6 +928,26 @@ export class WorkspaceTools {
 
   setOutsideRootObserver(observer: ((target: string, access?: 'read' | 'readwrite') => void) | undefined): void {
     this.onFileOutsideRoot = observer;
+  }
+
+  commandOutsideFolderAccess(): NonNullable<import('./ShellCommandGate').ShellCommandGateOptions['outsideFolderAccess']> | undefined {
+    if (!this.onFileOutsideRoot) return undefined;
+    return {
+      match: target => {
+        const grants = (this.livePathAccess?.() ?? []).filter(grant => grant.permission === 'readwrite');
+        if (grants.length === 0 || !this.isTrustedWorkspace() || this.livePathAccess?.folderAccessRestricted?.()) return undefined;
+        const lease = matchPathAccess(grants, target, 'readwrite');
+        if (!lease) return undefined;
+        const scope = this.liveScope();
+        return scope.writeRoots.some(root => isPathInsideOrEqual(root, lease.physical))
+          || scope.writeFiles.some(file => samePath(file.realPath, lease.physical)) ? lease : undefined;
+      },
+      offer: target => {
+        if (!this.onFileOutsideRoot || !this.isTrustedWorkspace() || this.livePathAccess?.folderAccessRestricted?.()) return false;
+        this.outsideFileRoot(target, 'readwrite');
+        return true;
+      },
+    };
   }
 
   /** Native Claude writes use this same live, turn-scoped target resolver before their shared write-policy check. */
@@ -2307,7 +2339,7 @@ export class WorkspaceTools {
   }
 
   private finishExecution(name: string, args: Record<string, any>, outcome: HostToolOutcome, prefixLength = 0): WorkspaceToolRunResult {
-    const visibleOutcome = outcome.status === 'refused'
+    const visibleOutcome = outcome.status === 'refused' && !outcome.reviewerAdvice
       ? {
         ...outcome,
         output: `${workspaceRefusalMessage(name, outcome.reason, outcome.output,
@@ -3785,14 +3817,26 @@ export class WorkspaceTools {
   }
 
   /** The bytes of one readable file, captured exactly as read_file captures them (scope, physical path, lease, size). */
-  private async captureReadableFile(p: string): Promise<HostToolOutcome
+  private async captureReadableFile(p: string, reviewOutside = false): Promise<HostToolOutcome
     | { chosen: ReadCandidate; physical: string; stat: BigIntStats; raw: Buffer; access?: FileAccessLease }> {
     const access = this.liveLease(path.resolve(this.pathBase, p), 'read');
     let chosen: ReadCandidate | undefined;
     let physical: string | undefined;
     let candidates: ReadCandidate[];
+    const review = reviewOutside ? this.outsideReadReview : undefined;
+    const named = path.resolve(this.pathBase, p);
+    const live = review?.captureCurrent();
+    const canReview = () => !!review?.mayReviewPath(named) && !!live?.() && !this.retired && !this.backgroundShutdown.started
+      && this.isTrustedWorkspace() && this.allowed.has('read') && !this.liveScopeCeiling
+      && this.livePathAccess?.folderAccessRestricted?.() !== true && !fileToolReachesAnotherComputer(named);
     try {
       const exactFile = this.exactFileReadCandidate(p);
+      if (!exactFile && review && canReview() && !this.mostSpecificReadRoot(named) && !this.isInsideConfiguredReadRoots(named)
+        && !this.pendingCovers(named, 'read') && (path.isAbsolute(p) ? this.foreignPrefixReadings(p).length === 0
+          : !this.sharedReadRoot || !isPathInsideOrEqual(this.pathBase, named))) {
+        const opened = await this.reviewOutsideFile(named, review, canReview);
+        if (opened) return opened;
+      }
       candidates = exactFile ? [exactFile] : this.resolveReadCandidates(p);
     } catch (error) {
       if (error instanceof WorkspaceAccessError) this.noteWorkspaceInputFailure(p, error.reason);
@@ -3833,6 +3877,40 @@ export class WorkspaceTools {
     }
     if (access?.current() === false) throw new PathAccessExpiredError();
     return { chosen, physical, stat, raw, ...(access ? { access } : {}) };
+  }
+
+  /** One prepared file, with no change to roots, grants, or discovery consent. */
+  private async reviewOutsideFile(named: string, ports: OutsideReadReviewPorts, live: () => boolean):
+    Promise<HostToolOutcome | { chosen: ReadCandidate; physical: string; stat: BigIntStats; raw: Buffer; access: FileAccessLease } | undefined> {
+    const target = await fs.realpath(named).catch(() => undefined);
+    if (!target || fileToolReachesAnotherComputer(target) || !live()) return undefined;
+    const before = await fs.stat(target, { bigint: true }).catch(() => undefined);
+    if (!before?.isFile()) return undefined;
+    const authority = this.navigationAuthority();
+    const current = () => live() && ports.mayReviewPath(target) && this.navigationAuthority() === authority;
+    const review = await reviewPendingApproval({ route: ports.route, proposal: { tool: 'read_file', path: named },
+      facts: { route: ports.backend, projectRoot: this.configuredPathBase, insideProject: false, physicalPath: target,
+        targetExists: true }, current, deadline: Date.now() + ports.timeoutMs() });
+    if (!review) return undefined;
+    const resolved = await fs.realpath(named).catch(() => undefined);
+    if (!resolved || !samePath(resolved, target) || !review.current()) return undefined;
+    const decision = review.apply();
+    if (!decision) return undefined;
+    if (decision.decision === 'ask') return undefined;
+    if (decision.decision === 'return-to-agent') {
+      return { source: 'host', contentSource: 'host', status: 'refused', reason: 'consent',
+        output: 'File not read. The AI checker returned it to the agent.', reviewerAdvice: decision.advice };
+    }
+    const file = await fs.open(target, 'r');
+    try {
+      const stat = await file.stat({ bigint: true });
+      if (!stat.isFile() || stat.dev !== before.dev || stat.ino !== before.ino || !review.current()) return undefined;
+      if (stat.size > BigInt(hostReadMemoryBudget())) return failed('File not read: it is larger than this window can hold at once.');
+      const raw = await file.readFile();
+      if (!review.current()) return undefined;
+      return { chosen: { root: path.dirname(target), abs: named, label: 'Outside folder', readOnly: true, origin: 'workspace' },
+        physical: target, stat, raw, access: { current: review.current } };
+    } finally { await file.close(); }
   }
 
   private async officeImageAuthority(id: string, origin: OfficeImageOrigin, binding: OfficeImageBinding, requestCurrent: () => boolean): Promise<OfficeVisualLease> {
@@ -5302,7 +5380,7 @@ export class WorkspaceTools {
     lineNumbers = false,
     charOffsetRaw?: unknown,
   ): Promise<HostToolOutcome> {
-    const captured = await this.captureReadableFile(p);
+    const captured = await this.captureReadableFile(p, true);
     if ('status' in captured) return captured;
     const { access, chosen, physical: chosenPhysicalPath, raw, stat } = captured;
     const localScopeReceipt = chosen.origin === 'local-scope'
@@ -8029,6 +8107,7 @@ export class WorkspaceTools {
       }
       // Before the gate's approval wait: the folder this command is approved to run in.
       const identity = await captureCwdIdentity(spawnCwd(cwd));
+      const recordOutward = this.outwardApprovalRoute?.captureOutwardResult?.();
       const gated = await this.normalizeAndGate(command, lease.shell, lease.notice, lease.signal, lease.environment);
       if (!gated.ok) { return gated.outcome; }
       const changed = this.commandScopeChanged(physicalCwd, access);
@@ -8064,9 +8143,13 @@ export class WorkspaceTools {
         folders?.clear();
       }
       if (r.status === 'running') {
+        void r.continuation.completion.then(result => {
+          if (result.status === 'exited' && result.code === 0 && gated.outwardEffects) recordOutward?.(gated.outwardEffects);
+        }).catch(() => undefined);
         return succeeded(boundedText(`${gated.notes.join('\n')}\n${this.trackContinuingCommand(gated.command, r.continuation)}`.trim(), COMMAND_MAX_OUTPUT),
           { contentSource: 'mixed-external', commandStartedInBackground: true });
       }
+      if (r.status === 'exited' && r.code === 0 && gated.outwardEffects) recordOutward?.(gated.outwardEffects);
       return commandResultOutcome(r, timeoutMs, gated.notes);
     } finally {
       await lease.release();
@@ -8084,7 +8167,8 @@ export class WorkspaceTools {
     signal: AbortSignal | undefined,
     environment?: Readonly<NodeJS.ProcessEnv>,
     managedResourceScopes: readonly SkillResourceScope[] = [],
-  ): Promise<{ ok: true; command: string; notes: string[]; revalidate?: BeforeCommandEffect } | { ok: false; outcome: HostToolOutcome }> {
+  ): Promise<{ ok: true; command: string; notes: string[]; revalidate?: BeforeCommandEffect;
+    outwardEffects?: readonly PreparedOutwardEffect[] } | { ok: false; outcome: HostToolOutcome }> {
     // Agent robustness: rewrite a direct runner call (e.g. `npx vitest`) into the project's script
     // BEFORE policy + spawn, so the policy gates what actually runs and the agent can't hang on watch.
     let runNote: string | undefined;
@@ -8116,8 +8200,13 @@ export class WorkspaceTools {
       requestApproval: this.requestApproval,
       onCommandDisabled: this.commandDisabledObserver,
       onOutsideRoot: this.onOutsideRoot,
+      outsideFolderAccess: this.commandOutsideFolderAccess(),
     });
     if (!gate.ok) {
+      if (gate.reviewerAdvice) {
+        return { ok: false, outcome: { source: 'host', contentSource: 'host', status: 'refused', reason: 'consent',
+          output: withNote('Command not run. The AI checker returned it to the agent.'), reviewerAdvice: gate.reviewerAdvice } };
+      }
       if (gate.reason === 'skill-resource-changed' && fixedScopeChanged(managedResourceScopes)) {
         return { ok: false, outcome: refused(withNote(FIXED_SCOPE_CHANGED_MESSAGE), 'capability', fixedScopeChangedDetail()) };
       }
@@ -8144,7 +8233,7 @@ export class WorkspaceTools {
                 : undefined;
       return { ok: false, outcome: withHumanDeclineNote(refused(withNote(gate.message), reason, detail), gate.userNote) };
     }
-    return { ok: true, command, notes, revalidate: gate.revalidate };
+    return { ok: true, command, notes, revalidate: gate.revalidate, outwardEffects: gate.outwardEffects };
   }
 
   /**
@@ -8161,6 +8250,7 @@ export class WorkspaceTools {
     const prepared = this.prepareDirectCommand();
     if (!prepared.ok) { return commandPreparationRefusal(prepared); }
     const identity = await captureCwdIdentity(spawnCwd(cwd));
+    const recordOutward = this.outwardApprovalRoute?.captureOutwardResult?.();
     const gated = await this.normalizeAndGate(command, prepared.shell, undefined, signal, prepared.environment);
     if (!gated.ok) { return gated.outcome; }
     const changed = this.commandScopeChanged(physicalCwd, access);
@@ -8178,6 +8268,10 @@ export class WorkspaceTools {
     }
     if (!started.ok) {
       return failed(`${lead}Error: Failed to start the command: ${started.error}`, { contentSource: 'mixed-external' });
+    }
+    if (recordOutward && gated.outwardEffects) {
+      const effects = gated.outwardEffects;
+      started.process.once('close', code => { if (code === 0) recordOutward(effects); });
     }
     return succeeded(`${lead}${this.trackBackgroundCommand(gated.command, started.process, started.stop)}`, { commandStartedInBackground: true });
   }

@@ -154,7 +154,22 @@ describe('OrchestrationProgressTracker', () => {
     bus.on('message.sent', (message) => tracker.recordMessage(message));
     const task = bus.send('pm', 'dev', 'task.assign', { instruction: 'Implement the fix' }, 'high', 'rework-task');
     bus.send('dev', 'pm', 'task.complete', { instruction: 'Initial result.' }, 'normal', task.correlationId);
+    tracker.recordEvidence(task.correlationId!, 'verified');
     tracker.recordDisposition(task.correlationId!, 'needs-rework', 'Cover the empty state.', '2026-09-25T22:11:07.000Z');
+
+    expect(tracker.snapshot()[0]).toMatchObject({ done: 1, working: 0, blocked: 0, verified: 1,
+      items: [{ status: 'needs-rework', amendedFrom: 'verified', evidenceOutcome: 'verified' }] });
+    expect(tracker.agentStates()[0].task).toBe('Coordinator asked for changes: Cover the empty state.');
+    expect(tracker.recordReworkExecution('dev', 'unrelated', '2026-09-25T22:11:08.000Z')).toBe(false);
+    expect(tracker.recordReworkExecution('dev', task.correlationId, '2026-09-25T22:11:09.000Z')).toBe(true);
+    bus.send('dev', 'pm', 'task.status', { instruction: 'Editing the draft.' }, 'normal', task.correlationId);
+    expect(tracker.snapshot()[0]).toMatchObject({ done: 0, working: 1, blocked: 0, verified: 1,
+      items: [{ status: 'working', startedAt: '2026-09-25T22:11:09.000Z', evidenceOutcome: 'verified' }] });
+    expect(tracker.agentStates()[0]).toMatchObject({ status: 'working', task: 'Editing the draft.' });
+    expect(tracker.recordReworkExecution('dev', undefined, '2026-09-25T22:11:12.000Z')).toBe(true);
+    tracker.recordEvidence(task.correlationId!, 'tool-activity-recorded');
+    expect(tracker.snapshot()[0]).toMatchObject({ done: 1, working: 0, blocked: 0,
+      items: [{ status: 'needs-rework', amendedFrom: 'verified', evidenceOutcome: 'tool-activity-recorded' }] });
 
     expect(tracker.recordLateReworkReply(task.correlationId!, '2026-09-25T22:11:13.000Z'))
       .toBe("UnodeAi: Developer replied to the PM's rework request. Ask the PM to review it.");
@@ -217,12 +232,15 @@ describe('OrchestrationProgressTracker', () => {
     });
     expect(tracker.agentStates().find((state) => state.agentId === 'dev')?.task).toBe('Provider request open: Implement the fix.');
 
+    tracker.recordReworkExecution('dev', task.correlationId, '2026-09-25T22:11:09.000Z');
     bus.send('dev', 'pm', 'task.status', { instruction: 'Streaming response.' }, 'low', task.correlationId);
     [summary] = tracker.snapshot();
     expect(summary.items[0]).toMatchObject({
       status: 'working', activity: 'Streaming response.', stepCount: 1,
     });
     expect(summary.items[0].waitingOn).toBeUndefined();
+    tracker.recordReworkExecution('dev', undefined, '2026-09-25T22:11:12.000Z');
+    expect(tracker.snapshot()[0].items[0]).toMatchObject({ status: 'working', activity: 'Streaming response.' });
     bus.dispose();
   });
 

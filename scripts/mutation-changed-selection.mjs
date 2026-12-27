@@ -179,7 +179,7 @@ export async function changedSelections(root, groups, ref) {
     });
     if (affected.full) return everyCase(group, affected.reason, removedIds);
     const ids = new Set(affected.ids);
-    const notes = ['CI runs the complete population, including changes to imports of mapped sources and proofs.'];
+    const notes = ['Release tags run the complete population, including changes to imports of mapped sources and proofs.'];
     if (affected.unmapped.length > 0) notes.push(`Changed src paths that no ${group.label} case names: ${affected.unmapped.join(', ')}`);
     const reason = ids.size > 0 ? 'case definitions, anchors or proofs changed'
       : runnerInputs.length > 0 ? 'runner or manifest changes affect no current cases' : 'no current cases affected';

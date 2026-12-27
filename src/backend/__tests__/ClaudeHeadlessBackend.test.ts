@@ -3461,21 +3461,53 @@ describe('ClaudeHeadlessBackend fail-closed PreToolUse gate', () => {
     }
   });
 
-  it.each(['live', 'resumed', 'lost result', 'two matching requests overlap'] as const)('uses one native Claude Bash approval when %s', async scenario => {
+  it.each(['live', 'resumed', 'lost result', 'two matching requests overlap', 'moved approval lookup',
+    'policy allow', 'reviewer allow', 'policy refusal', 'destructive dialog refusal'] as const)('uses one native Claude Bash approval when %s', async scenario => {
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'unode-hook-reissue-'));
     const gate = fakeLocalServer();
-    const native = { sessionId: 'dev', requestId: 'request', taskId: 'task', attemptId: 'attempt', mode: 'act' as const, available: () => true };
     type Claim = import('../NativeCommandReissue').NativeCommandReissue;
     let claim: Claim | undefined;
+    const destructiveRefusal = scenario === 'destructive dialog refusal';
+    const approvedOld = scenario === 'moved approval lookup' || destructiveRefusal;
+    const policyAllow = scenario === 'policy allow';
+    const reviewerAllow = scenario === 'reviewer allow';
+    const policyRefusal = scenario === 'policy refusal';
+    const moved = approvedOld || policyAllow || reviewerAllow || policyRefusal;
+    let retry = false;
+    const settle = vi.fn((candidate: Claim) => {
+      if (!claim?.waiting() || !claim.sameOperationAs(candidate)) return undefined;
+      if (claim.queue()) return claim;
+      claim.cancel();
+      answer({ allow: false });
+      return undefined;
+    });
+    const native = { sessionId: 'dev', requestId: 'request', taskId: 'task', attemptId: 'attempt', mode: 'act' as const,
+      available: () => true };
     let answer: (value: { allow: boolean; nativeOnce?: true }) => void = () => undefined;
     const approve = vi.fn<import('../ShellCommandGate').CommandApprover>(async (_command, context) => {
-      if (claim) return { allow: false };
+      if (claim) {
+        if (retry && reviewerAllow) expect(claim.waiting()).toBe(false);
+        return { allow: retry && reviewerAllow };
+      }
       claim = context.nativeReissue;
       return new Promise(resolve => { answer = resolve; });
     });
+    const policy = new CommandPolicy('ask');
+    const checkPolicy = policy.check.bind(policy);
+    vi.spyOn(policy, 'check').mockImplementation((command, options) => {
+      // Exercise the destructive approval boundary with a harmless command and the same moved claim.
+      if (destructiveRefusal && command === 'echo native fixture output' && retry) {
+        return { allowed: false, ask: true, dangerous: true };
+      }
+      if (retry && (policyAllow || policyRefusal)) {
+        expect(claim?.waiting()).toBe(false);
+        return policyAllow ? { allowed: true } : { allowed: false, organizationDenied: true, reason: 'Fixture policy refusal' };
+      }
+      return checkPolicy(command, options);
+    });
     const backend = new ClaudeHeadlessBackend(makeConfig({ allowedTools: ['read', 'write', 'execute'], workingDirectory: dir }),
       undefined, undefined, { spawn: fakeSpawn().fn as any, toolGateServerFactory: () => gate,
-        commandPermission: { policy: new CommandPolicy('ask'), requestApproval: approve } });
+        commandPermission: { policy, requestApproval: approve } });
     const events: BackendEvent[] = [];
     backend.onEvent(event => events.push(event));
     try {
@@ -3497,17 +3529,21 @@ describe('ClaudeHeadlessBackend fail-closed PreToolUse gate', () => {
       await vi.waitFor(() => expect(claim).toBeDefined());
       expect(claim!.queue()).toBe(false);
       const id = scenario === 'live' ? 'toolu_original' : 'toolu_fresh';
+      const gotResult = scenario !== 'lost result' && !policyRefusal && !destructiveRefusal;
       if (scenario === 'live') {
         answer({ allow: true, nativeOnce: true });
         await expect(original).resolves.toMatchObject({ allow: true });
         expect(claim!.queue()).toBe(false);
       } else {
         await end();
-        claim!.answerOnce();
-        expect(claim!.queue()).toBe(true);
-        answer({ allow: false });
-        await expect(original).resolves.toMatchObject({ allow: false });
-        backend.sendUserTurn('Continue the fixture.', { nativeCommandRequest: native, nativeCommandReissue: claim });
+        if (!moved || approvedOld) {
+          claim!.answerOnce();
+          if (!moved) expect(claim!.queue()).toBe(true);
+          answer({ allow: false });
+          await expect(original).resolves.toMatchObject({ allow: false });
+        }
+        backend.sendUserTurn('Continue the fixture.', { nativeCommandReissue: moved ? undefined : claim,
+          nativeCommandRequest: moved ? { ...native, settleMovedRetry: settle } : native });
         await expect(check('toolu_different', { command: 'echo different' })).resolves.toMatchObject({ allow: false });
         if (scenario === 'two matching requests overlap') {
           const prepared = Promise.withResolvers<boolean>();
@@ -3528,19 +3564,33 @@ describe('ClaudeHeadlessBackend fail-closed PreToolUse gate', () => {
           }
           await expect(duplicate).resolves.toMatchObject({ allow: false });
         } else {
-          await expect(check(id)).resolves.toMatchObject({ allow: true });
+          retry = true;
+          await expect(check(id)).resolves.toMatchObject({ allow: !policyRefusal && !destructiveRefusal });
+          if (destructiveRefusal) {
+            expect(approve).toHaveBeenLastCalledWith(input.command,
+              expect.objectContaining({ dangerous: true, singleUse: true, forcePrompt: true }));
+            expect(approve.mock.lastCall?.[1].nativeReissue).toBeUndefined();
+          }
+          retry = false;
+          if (moved && !approvedOld) {
+            await expect(original).resolves.toMatchObject({ allow: false });
+            claim!.answerOnce();
+            expect(claim!.queue()).toBe(false);
+          }
           await expect(check('toolu_duplicate')).resolves.toMatchObject({ allow: false });
         }
-        expect(approve.mock.calls.map(([command]) => command)).toEqual([input.command, 'echo different', input.command]);
+        expect(approve.mock.calls.map(([command]) => command)).toEqual([input.command, 'echo different', input.command,
+          ...(reviewerAllow || destructiveRefusal ? [input.command] : [])]);
+        if (moved) expect(settle).toHaveBeenCalled();
       }
-      if (scenario !== 'lost result') {
+      if (gotResult) {
         await feed({ type: 'assistant', session_id: session, parent_tool_use_id: null,
           message: { content: [{ type: 'tool_use', name: 'Bash', id, input }] } });
         await feed({ type: 'user', session_id: session, parent_tool_use_id: null,
           message: { content: [{ type: 'tool_result', tool_use_id: id, content: 'native fixture output' }] } });
       }
       await end();
-      expect(events.some(event => event.kind === 'tool_result' && event.detail === 'native fixture output')).toBe(scenario !== 'lost result');
+      expect(events.some(event => event.kind === 'tool_result' && event.detail === 'native fixture output')).toBe(gotResult);
       expect(events.some(event => event.kind === 'runtime_notice' && /command may have run/.test(event.text))).toBe(scenario === 'lost result');
     } finally {
       await backend.stop(50);

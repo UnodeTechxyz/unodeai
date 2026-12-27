@@ -1,12 +1,8 @@
 /*---------------------------------------------------------------------------------------------
  *  UnodeAi - the managed Codex updater of one window (v0.9.97)
- *  The legacy path remains active until M3. The current-release path below reuses the window timers and the
- *  same shared download task lifecycle. A different candidate is immediately eligible; discovery normally
- *  happens at startup and daily, with local hourly state rereads. Update now checks immediately.
- *
- *  It never starts a version: a task ends at `verified`, and the notice that a version waits for the user's click,
- *  given once per version in this window, is for the click's own module to show. Everything it does goes through the
- *  stores and the dependencies it is given. `dispose()`, and the extension host's shutdown, end its task.
+ *  Current releases are discovered, downloaded and checked in response to Update now.
+ *  The shared download task ends at verification. The current updater passes verified versions to
+ *  its qualification callback during that same explicit action. Shutdown ends the in-flight task.
  *--------------------------------------------------------------------------------------------*/
 
 import type { PolicyEntry, ValidatedCliCompatibilityPolicy } from '../../../backend/cliCompatibilityPolicy';
@@ -16,7 +12,7 @@ import type { DownloadTimers } from '../../cliDelivery/boundedDownload';
 import type { ControlSnapshot, ControlStoreApi, InstanceRef, InstanceStoreApi, VersionKey } from '../contracts';
 import { runCurrentDownloadTask, type CurrentDownloadTaskInput, runDownloadTask, type DownloadTaskDeps, type DownloadTaskInput, type DownloadTaskKind, type DownloadTaskPhase, type DownloadTaskResult } from './downloadTask';
 import { downloadTarget, installableEntries, type InstallableRefusal, type UpdaterHost } from './installable';
-import { candidateEligibility, candidateId, candidateKey, discoverManagedCandidate, MetadataTransientError, missingCandidateHosts, type ManagedCandidate } from './currentCandidate';
+import { candidateEligibility, candidateKey, discoverManagedCandidate, missingCandidateHosts, type ManagedCandidate } from './currentCandidate';
 import { cliStoreReachableFrom } from '../storeLayout';
 import { automaticCheck, manualCheck, UPDATE_SCHEDULE, type UpdateSchedule } from './schedule';
 
@@ -282,7 +278,6 @@ export interface CurrentReleaseUpdaterDeps extends Omit<ManagedCodexUpdaterDeps,
   onCurrentTask?: (event: CurrentTaskEvent) => void;
   onCandidate?: (candidate: ManagedCandidate) => void;
   onDiscoveryFailure?: (detail: string) => void;
-  onMissingHosts?: (hosts: string[]) => void;
 }
 
 export type CurrentTaskEvent =
@@ -290,9 +285,9 @@ export type CurrentTaskEvent =
   | { type: 'progress'; kind: DownloadTaskKind; candidate: ManagedCandidate; receivedBytes: number; size: number }
   | { type: 'ended'; kind: DownloadTaskKind; candidate: ManagedCandidate; result: DownloadTaskResult };
 
-type CurrentPlan = { snapshot: ControlSnapshot; ref: InstanceRef; schedule: UpdateSchedule };
+type CurrentPlan = { snapshot: ControlSnapshot; ref: InstanceRef };
 type CurrentPlanRefusal = 'disposed' | 'untrusted' | 'shutting-down' | 'unsupported' | 'suspended' | 'control-unusable'
-  | 'behind-floor' | 'not-enrolled' | 'instance-unusable' | 'auto-off';
+  | 'behind-floor' | 'not-enrolled' | 'instance-unusable';
 type CurrentPlanResult = CurrentPlan | { reason: CurrentPlanRefusal };
 export type CurrentActivation = 'activated' | 'ready' | 'check-failed';
 export type MetadataConsentOutcome = { snapshot: ControlSnapshot } | { reason: 'consent-declined' | 'consent-not-saved' | 'stale' | 'busy' | 'suspended' };
@@ -302,50 +297,24 @@ export type CurrentUpdateOutcome =
   | { ran: false; reason: 'needs-host-consent'; hosts: string[] }
   | { ran: false; reason: 'already-promoted'; version: string; key: VersionKey; activation?: CurrentActivation }
   | { ran: false; reason: CurrentPlanRefusal | 'busy' | 'stale' | 'consent-declined' | 'consent-not-saved'
-    | 'metadata-unavailable' | 'no-current-candidate' | 'nothing-newer' | 'collision' | 'disabled' | 'later' | 'not-retried' };
+    | 'metadata-unavailable' | 'no-current-candidate' | 'nothing-newer' | 'collision' | 'disabled' };
 
 export class CurrentReleaseUpdater {
-  private startedAt: number | undefined;
-  private timer: unknown;
   private busy: AbortController | undefined;
   private disposed = false;
-  private forgetShutdown?: () => void;
-  private candidate?: ManagedCandidate;
-  private discoveryAt?: number;
-  private discoveryFailures = 0;
-  private discoveryRetryAt?: number;
-  private authorityIdentity?: string;
+  private readonly forgetShutdown: () => void;
 
-  constructor(private readonly deps: CurrentReleaseUpdaterDeps) {}
-
-  start(): void {
-    if (this.disposed || this.startedAt !== undefined) return;
-    this.startedAt = this.deps.timers.now();
-    this.forgetShutdown = this.deps.shutdown.onBegin(() => this.dispose());
-    this.wake(this.startedAt + UPDATE_SCHEDULE.firstCheckDelayMs);
-  }
-
-  refresh(): void {
-    if (!this.busy && this.startedAt !== undefined) this.wake(Math.max(this.deps.timers.now(), this.startedAt + UPDATE_SCHEDULE.firstCheckDelayMs));
+  constructor(private readonly deps: CurrentReleaseUpdaterDeps) {
+    this.forgetShutdown = deps.shutdown.onBegin(() => this.dispose());
   }
 
   dispose(): void {
     this.disposed = true;
     this.busy?.abort();
-    if (this.timer !== undefined) this.deps.timers.clearTimeout(this.timer);
     this.forgetShutdown?.();
   }
 
-  private wake(at: number): void {
-    if (this.disposed || this.startedAt === undefined) return;
-    if (this.timer !== undefined) this.deps.timers.clearTimeout(this.timer);
-    this.timer = this.deps.timers.setTimeout(() => {
-      this.timer = undefined;
-      void this.evaluate('automatic');
-    }, Math.max(0, at - this.deps.timers.now()));
-  }
-
-  private plan(kind: DownloadTaskKind): CurrentPlanResult {
+  private plan(): CurrentPlanResult {
     try {
       if (this.deps.shutdown.started) return { reason: 'shutting-down' };
       if (this.disposed) return { reason: 'disposed' };
@@ -358,13 +327,12 @@ export class CurrentReleaseUpdater {
       if (view.authority !== 'ok') return { reason: 'behind-floor' };
       const record = view.snapshot.record;
       if (!record.enrollment || !record.enrolledStoreId) return { reason: 'not-enrolled' };
-      if (kind === 'automatic' && !record.scheduler.autoMode) return { reason: 'auto-off' };
       const opened = this.deps.instances.open(record.enrolledStoreId);
       if (!opened.ok || this.deps.instances.admissionState(opened.ref) !== 'open' ||
           cliStoreReachableFrom(opened.ref.root, this.deps.task.writeRoots())) return { reason: 'instance-unusable' };
       const instance = this.deps.instances.read(opened.ref);
       if (instance.kind !== 'readable') return { reason: 'instance-unusable' };
-      return { snapshot: view.snapshot, ref: opened.ref, schedule: instance.snapshot.record.schedule };
+      return { snapshot: view.snapshot, ref: opened.ref };
     } catch { return { reason: 'instance-unusable' }; }
   }
 
@@ -374,26 +342,21 @@ export class CurrentReleaseUpdater {
   }
 
   async updateNow(requestConsent?: RequestMetadataConsent): Promise<CurrentUpdateOutcome> {
-    return this.evaluate('manual', requestConsent);
-  }
-
-  private async evaluate(kind: DownloadTaskKind, requestConsent?: RequestMetadataConsent): Promise<CurrentUpdateOutcome> {
     if (this.deps.shutdown.started) return { ran: false, reason: 'shutting-down' };
     if (this.disposed || this.busy) return { ran: false, reason: this.disposed ? 'disposed' : 'busy' };
     const controller = new AbortController();
     this.busy = controller;
-    const now = this.deps.timers.now();
-    let next = now + UPDATER_IDLE_RECHECK_MS;
+    const kind = 'manual';
     try {
       if (this.deps.beforeCheck) await this.deps.beforeCheck();
-      let plan = this.plan(kind);
+      let plan = this.plan();
       if ('reason' in plan) return { ran: false, reason: plan.reason };
       let hosts = missingCandidateHosts(plan.snapshot.record.enrollment!.consentedHosts);
       if (hosts.length && requestConsent) {
-        // Keep the manual slot through the question and the fresh decision, including any timer wake.
+        // Keep the manual slot through the question and the fresh decision.
         const consent = await requestConsent(plan.snapshot, hosts);
         if ('reason' in consent) return { ran: false, reason: consent.reason };
-        const retry = this.plan(kind);
+        const retry = this.plan();
         if ('reason' in retry) return { ran: false, reason: retry.reason };
         if (retry.snapshot.digest !== consent.snapshot.digest || retry.snapshot.generation !== consent.snapshot.generation ||
             retry.ref.storeId !== plan.ref.storeId || retry.snapshot.record.enrollment?.epoch !== plan.snapshot.record.enrollment?.epoch ||
@@ -403,18 +366,10 @@ export class CurrentReleaseUpdater {
       }
       const decided = plan;
       const identity = this.identity(decided);
-      if (this.authorityIdentity !== identity) {
-        this.authorityIdentity = identity;
-        this.candidate = undefined;
-        this.discoveryAt = undefined;
-        this.discoveryFailures = 0;
-        this.discoveryRetryAt = undefined;
-      }
       const live = (): CurrentPlanResult | { reason: 'no-current-candidate' } => {
-        const current = this.plan(kind);
+        const current = this.plan();
         if ('reason' in current) return current;
-        if (this.identity(current) !== identity || controller.signal.aborted ||
-            (kind === 'automatic' && current.snapshot.record.scheduler.epoch !== decided.snapshot.record.scheduler.epoch)) return { reason: 'no-current-candidate' };
+        if (this.identity(current) !== identity || controller.signal.aborted) return { reason: 'no-current-candidate' };
         return current;
       };
       const resumed = new Map<VersionKey, CurrentActivation | void>();
@@ -442,40 +397,26 @@ export class CurrentReleaseUpdater {
         if (pending[0]) await resume(decided.ref, pending[0].key, activationAllowed);
       }
       if (hosts.length) {
-        if (kind === 'automatic') { try { this.deps.onMissingHosts?.(hosts); } catch { /* advisory */ } }
         return { ran: false, reason: 'needs-host-consent', hosts };
       }
-      const daily = this.discoveryAt === undefined || now >= this.discoveryAt + UPDATE_SCHEDULE.attemptIntervalMs;
-      const retry = this.discoveryRetryAt !== undefined && now >= this.discoveryRetryAt;
-      if (kind === 'manual' || daily || retry) {
-        if (kind === 'manual' || daily) this.discoveryFailures = 0;
-        this.discoveryAt = now;
-        this.discoveryRetryAt = undefined;
-        this.candidate = undefined;
-        try {
-          this.candidate = await discoverManagedCandidate({
-            fetch: this.deps.task.fetch, signal: controller.signal,
-            allowed: host => {
-              const current = live();
-              return !('reason' in current) && current.snapshot.record.enrollment?.consentedHosts.includes(host) === true;
-            },
-          });
-          this.discoveryFailures = 0;
-          try { this.deps.onCandidate?.(this.candidate); } catch { /* advisory */ }
-        } catch (error) {
-          const current = live();
-          if ('reason' in current) return { ran: false, reason: current.reason };
-          this.discoveryFailures++;
-          const delay = UPDATE_SCHEDULE.retryDelaysMs[this.discoveryFailures - 1];
-          if (delay !== undefined && error instanceof MetadataTransientError) this.discoveryRetryAt = now + delay;
-          try { this.deps.onDiscoveryFailure?.(error instanceof Error ? error.message.slice(0, 300) : 'Metadata unavailable'); } catch { /* advisory */ }
-          return { ran: false, reason: 'metadata-unavailable' };
-        }
+      let candidate: ManagedCandidate;
+      try {
+        candidate = await discoverManagedCandidate({
+          fetch: this.deps.task.fetch, signal: controller.signal,
+          allowed: host => {
+            const current = live();
+            return !('reason' in current) && current.snapshot.record.enrollment?.consentedHosts.includes(host) === true;
+          },
+        });
+        try { this.deps.onCandidate?.(candidate); } catch { /* advisory */ }
+      } catch (error) {
+        const current = live();
+        if ('reason' in current) return { ran: false, reason: current.reason };
+        try { this.deps.onDiscoveryFailure?.(error instanceof Error ? error.message.slice(0, 300) : 'Metadata unavailable'); } catch { /* advisory */ }
+        return { ran: false, reason: 'metadata-unavailable' };
       }
       const current = live();
-      const candidate = this.candidate;
       if ('reason' in current) return { ran: false, reason: current.reason };
-      if (!candidate) return { ran: false, reason: 'no-current-candidate' };
       const eligible = candidateEligibility(candidate, current.snapshot.record, this.deps.instances.read(current.ref));
       if (eligible === 'already-promoted') {
         const key = candidateKey(candidate);
@@ -485,16 +426,6 @@ export class CurrentReleaseUpdater {
       }
       if (eligible === 'needs-host-consent') return { ran: false, reason: eligible, hosts: missingCandidateHosts(current.snapshot.record.enrollment!.consentedHosts) };
       if (eligible !== 'eligible') return { ran: false, reason: eligible === 'older' ? 'nothing-newer' : eligible };
-      if (kind === 'automatic') {
-        const decision = automaticCheck({
-          now: this.deps.timers.now(), window: { startedAt: this.startedAt ?? now, trusted: true, shuttingDown: false },
-          enrolled: true, autoMode: true, schedule: current.schedule, targetEntryId: candidateId(candidate),
-        });
-        if (decision.kind !== 'due') {
-          if (decision.kind === 'later') next = Math.min(next, decision.at);
-          return { ran: false, reason: decision.kind === 'never' ? decision.why : 'later' };
-        }
-      }
       const result = await runCurrentDownloadTask({
         kind, decidedOn: current.snapshot, candidate, policy: this.deps.policy, host: this.deps.host,
         instance: current.ref, control: this.deps.control, instances: this.deps.instances, promoteCandidate: this.deps.promoteCandidate,
@@ -507,9 +438,6 @@ export class CurrentReleaseUpdater {
       return { ran: false, reason: 'instance-unusable' };
     } finally {
       this.busy = undefined;
-      if (this.discoveryAt !== undefined) next = Math.min(next, this.discoveryAt + UPDATE_SCHEDULE.attemptIntervalMs);
-      if (this.discoveryRetryAt !== undefined) next = Math.min(next, this.discoveryRetryAt);
-      this.wake(Math.max(this.deps.timers.now() + 1, next));
     }
   }
 }

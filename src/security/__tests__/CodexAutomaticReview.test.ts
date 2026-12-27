@@ -59,6 +59,14 @@ describe('Codex automatic review', () => {
     }
   });
 
+  it('does not exclude a command on a credential keyword alone', async () => {
+    const f = fixture();
+    f.request.command = 'gh auth status';
+    f.request.reason = 'Check credential status.';
+    expect(await f.run()).toHaveProperty('receipt');
+    expect(f.ports.runCli).toHaveBeenCalledOnce();
+  });
+
   it('rechecks egress authority in the final synchronous admission before spawn', async () => {
     const f = fixture();
     vi.mocked(f.reviewer.current).mockReturnValueOnce(true).mockReturnValue(false);

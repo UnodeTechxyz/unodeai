@@ -85,6 +85,39 @@ describe('host-observed turn phases', () => {
   });
   afterEach(() => vi.useRealTimers());
 
+  it('publishes reconnect status once without counting provider activity and clears it at turn end', () => {
+    bus.send('user', 'dev', 'task.assign', { instruction: 'Observe reconnect' });
+    backend.emit({ kind: 'model_request' });
+    const before = manager.getTurnPhase('dev')!;
+    vi.advanceTimersByTime(1000);
+    // The clock above can publish the running phase on its own; count from here.
+    const count = phases.length;
+    backend.emit({ kind: 'provider_reconnecting', active: true });
+    backend.emit({ kind: 'provider_reconnecting', active: true });
+    expect(phases).toHaveLength(count + 1);
+    expect(phases.at(-1)).toMatchObject({ reconnecting: true, phase: 'provider-wait', lastActivityAt: before.lastActivityAt });
+    backend.emit({ kind: 'provider_reconnecting', active: false });
+    expect(phases.at(-1)).not.toHaveProperty('reconnecting');
+    backend.emit({ kind: 'provider_reconnecting', active: true });
+    expect(ended).toHaveLength(0);
+    backend.emit({ kind: 'turn_complete', result: { text: 'Done', isError: false } });
+    expect(phases.at(-1)).toBeUndefined();
+    expect(ended).toHaveLength(1);
+  });
+
+  it('keeps the provider stopping status live until the failed turn settles', () => {
+    bus.send('user', 'dev', 'task.assign', { instruction: 'Observe stop' });
+    backend.emit({ kind: 'model_request' });
+    const before = manager.getTurnPhase('dev')!;
+    backend.emit({ kind: 'error', message: 'Final failure' });
+    backend.emit({ kind: 'provider_stopping' });
+    expect(phases.at(-1)).toMatchObject({ providerStopping: true, lastActivityAt: before.lastActivityAt });
+    expect(ended).toHaveLength(0);
+    backend.emit({ kind: 'turn_complete', result: { text: 'Final failure', isError: true } });
+    expect(phases.at(-1)).toBeUndefined();
+    expect(ended).toHaveLength(1);
+  });
+
   it('routes native timing only for Claude, keeps the last child action through heartbeat-only time, and clears on terminal', () => {
     backend.snapshotKind = 'claude';
     bus.send('pm', 'dev', 'task.assign', { instruction: 'Observe native timing' }, 'high', 'synthetic-handle');

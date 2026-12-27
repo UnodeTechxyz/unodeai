@@ -223,6 +223,103 @@ describe('SessionManager <-> MessageBus routing', () => {
       expect(results.map(result => result.payload.instruction)).toEqual(['Input checked.', 'Native report finished.']);
     });
 
+  async function startTwoPausedCommands(secondDeadline = Date.now() + 60_000) {
+    mgr.create({ ...makeConfig('dev', 'senior-dev'), backend: 'claude' });
+    await mgr.start('dev', { pin: 'take' });
+    const dev = backends.get('dev')!;
+    dev.emit({ kind: 'ready' });
+    const assignment = bus.send('pm', 'dev', 'task.assign', { instruction: 'Make the report.' });
+    const handle = assignment.correlationId ?? assignment.id;
+    let originalLive = true;
+    let authority = 'original team';
+    const invocation = { owner: dev, turn: {}, cwd: os.tmpdir(), shell: 'fixture shell', command: 'echo B',
+      request: dev.attachments[0]!.nativeCommandRequest!, authority: () => authority, live: () => originalLive, itemId: 'old-B' };
+    const capture = async (call: typeof invocation, deadline: number) => {
+      const claim = await NativeCommandReissue.capture(call, deadline);
+      expect(claim).toBeDefined();
+      return claim!;
+    };
+    const a = await capture({ ...invocation, command: 'echo A', itemId: 'old-A' }, Date.now() + 60_000);
+    const b = await capture(invocation, secondDeadline);
+    const withdraw = vi.fn();
+    expect(mgr.trackNativeCommandApproval('dev', a, () => undefined)).toBe(true);
+    expect(mgr.trackNativeCommandApproval('dev', b, () => undefined, withdraw)).toBe(true);
+    originalLive = false;
+    dev.emit({ kind: 'turn_complete', result: { text: 'Waiting for two commands.', isError: false } });
+    expect(mgr.answerNativeCommandApproval(a, true)).toBe(false);
+    expect(dev.attachments[1]?.nativeCommandReissue).toBe(a);
+    const retry = { ...invocation, request: dev.attachments[1]!.nativeCommandRequest!, turn: {}, itemId: 'retry-B', live: () => true };
+    const resumedA = await a.prepare({ ...retry, command: 'echo A', itemId: 'retry-A' });
+    expect(resumedA?.()).toBe(true);
+    return { b, retry, capture, withdraw, dev, handle, changeTeam: () => { authority = 'replacement team'; } };
+  }
+
+  it.each([
+    'approve old before lookup', 'click old between lookup and registration', 'approve retry then click old',
+    'click old then approve retry', 'deny old then approve retry', 'deny withdrawn old then approve retry',
+    'automatically allow retry then click old', 'refuse retry then click old',
+  ] as const)('settles B and completes its task without replay when the events are: %s', async scenario => {
+    const { b, retry, capture, withdraw, dev, handle } = await startTwoPausedCommands();
+    const candidate = await capture(retry, Date.now() + 60_000);
+    const settle = retry.request.settleMovedRetry!;
+    const runs = vi.fn();
+    const clickOld = (allow: boolean) => expect(mgr.answerNativeCommandApproval(b, allow)).toBe(false);
+    if (scenario === 'approve old before lookup') clickOld(true);
+    if (scenario === 'deny old then approve retry') clickOld(false);
+    const reused = settle(candidate);
+    if (scenario === 'approve old before lookup') {
+      expect(reused).toBe(b);
+      const commit = await reused!.prepare(retry);
+      if (commit?.()) runs();
+      expect(commit?.()).toBe(false);
+      expect(settle(candidate)).toBeUndefined();
+    } else if (scenario === 'automatically allow retry then click old' || scenario === 'refuse retry then click old') {
+      expect(reused).toBeUndefined();
+      if (scenario === 'automatically allow retry then click old') runs();
+      clickOld(true);
+    } else {
+      expect(reused).toBeUndefined();
+      if (scenario === 'click old between lookup and registration') clickOld(true);
+      expect(mgr.trackNativeCommandApproval('dev', candidate, () => undefined)).toBe(true);
+      if (scenario === 'click old then approve retry') clickOld(true);
+      if (scenario === 'deny withdrawn old then approve retry') clickOld(false);
+      expect(mgr.answerNativeCommandApproval(candidate, true)).toBe(true);
+      if (candidate.prepareOriginal()()) runs();
+      if (scenario === 'approve retry then click old') clickOld(true);
+    }
+    expect(runs).toHaveBeenCalledTimes(scenario === 'refuse retry then click old' ? 0 : 1);
+    dev.emit({ kind: 'turn_complete', result: { text: 'The report is ready.', isError: false } });
+    expect(dev.turns).toHaveLength(2);
+    expect(mgr.answerNativeCommandApproval(b, true)).toBe(false);
+    expect(withdraw).toHaveBeenCalledOnce();
+    expect(bus.query({ type: 'task.complete' }).filter(message => message.correlationId === handle)).toHaveLength(1);
+    expect(bus.query({ type: 'task.partial' })).toHaveLength(0);
+  });
+
+  it.each(['command', 'folder', 'team', 'task', 'attempt', 'late click', 'ended request'] as const)(
+    'uses only a fresh decision when the moved approval is stale due to %s', async changed => {
+      const { b, retry, capture, withdraw, dev, changeTeam } =
+        await startTwoPausedCommands(changed === 'late click' ? Date.now() - 1 : undefined);
+      expect(mgr.answerNativeCommandApproval(b, true)).toBe(false);
+      if (changed === 'command') retry.command = 'echo different';
+      if (changed === 'folder') retry.cwd = process.cwd();
+      if (changed === 'team') changeTeam();
+      if (changed === 'task') retry.request = { ...retry.request, taskId: 'another-task' };
+      if (changed === 'attempt') retry.request = { ...retry.request, attemptId: 'another-attempt' };
+      const candidate = await capture(retry, Date.now() + 60_000);
+      if (changed === 'ended request') await mgr.stop('dev');
+      expect(retry.request.settleMovedRetry?.(candidate)).toBeUndefined();
+      expect(mgr.trackNativeCommandApproval('dev', candidate, () => undefined)).toBe(changed !== 'ended request');
+      if (changed !== 'ended request') {
+        expect(withdraw).toHaveBeenCalledTimes(changed === 'late click' ? 1 : 0);
+        expect(b.waiting()).toBe(changed !== 'late click');
+        expect(mgr.answerNativeCommandApproval(b, false)).toBe(false);
+        expect(mgr.answerNativeCommandApproval(candidate, true)).toBe(true);
+        expect(candidate.prepareOriginal()()).toBe(true);
+        dev.emit({ kind: 'turn_complete', result: { text: 'Completed after a fresh decision.', isError: false } });
+      }
+    });
+
   it('honors a timely Run and continue while the same agent is busy past the deadline', async () => {
     let now = Date.now();
     const clock = vi.spyOn(Date, 'now').mockImplementation(() => now);

@@ -54,6 +54,8 @@ const AMBIENT_TOASTS = [
   { file: 'src/extension.ts', api: 'showInformationMessage', scope: 'folderlessChatRoot', messageIncludes: 'FOLDERLESS_CHAT_NOTICE' },
   // A14: the rest of the team started; the named agent waits for a connection on this machine.
   { file: 'src/extension.ts', api: 'showWarningMessage', scope: 'restoreRoster', messageIncludes: 'The team loaded without' },
+  // Background model discovery can update a connection default without anyone waiting for a result.
+  { file: 'src/extension.ts', api: 'showInformationMessage', scope: 'notifyDefaultModelChanged', messageIncludes: 'for members following that default.' },
 ];
 
 // The standalone qualification entry may read only route and egress inputs, so it cannot use

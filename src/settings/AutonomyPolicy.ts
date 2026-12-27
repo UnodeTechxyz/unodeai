@@ -1,4 +1,4 @@
-import { effectiveAdminAutonomy, effectiveAdminPermission } from './AuthoritySettings';
+import { activeAdminPolicy, effectiveAdminAutonomy, effectiveAdminPermission } from './AuthoritySettings';
 import type { AgentConfig, CodexActPermissionProfile } from '../types';
 import type { CommandApprovalMode } from '../backend/CommandPolicy';
 import { codexReadCapable, codexWriteCapable } from '../backend/CodexPermissionProfile';
@@ -33,7 +33,10 @@ const CODEX_AUTONOMY_DESCRIPTIONS: Readonly<Record<AutonomyMode, string>> = {
   'full-access': 'Codex can read and edit any file your account can and use the network.\nNative Codex runs without a sandbox, approval prompts or UnodeAi saved file versions.',
 };
 
-export function autonomyMenuDescription(mode: AutonomyMode, backend: string): string {
+export function autonomyMenuDescription(mode: AutonomyMode, backend: string, updatedAsk = false): string {
+  if (mode === 'review' && updatedAsk) return backend === 'codex'
+    ? 'Codex tries commands inside its sandbox first. You decide when it needs approval.'
+    : 'Project edits, tests and verified deletes can run. You decide when more access or approval is needed.';
   return (backend === 'codex' ? CODEX_AUTONOMY_DESCRIPTIONS : HOST_AUTONOMY_DESCRIPTIONS)[mode];
 }
 
@@ -84,6 +87,7 @@ export interface AutonomyPolicyInput {
   taskScoped?: boolean;
   commandMode: CommandApprovalMode;
   writeApproval: 'none' | 'ask';
+  updatedAsk?: boolean;
 }
 
 /** A projection of existing policy owners, not a second source of permission. */
@@ -97,8 +101,11 @@ export function resolveAutonomyPolicy(input: AutonomyPolicyInput) {
   // v0.9.101 (the Owner, 2026-11-05): review comes only from what a person chose. Claude's legacy `autoApprove` is
   // false on every role Create team makes and no screen sets it, so it is no one's choice and adds no review; it
   // still selects Claude's launch mode, behind the always-on PreToolUse gate.
-  const writeReview = effectiveAdminPermission('writes', input.writeApproval === 'ask' || requested === 'review' ? 'ask' : 'allow') === 'ask';
+  const updatedAsk = input.updatedAsk === true && activeAdminPolicy()?.autonomy !== 'review';
+  const writeReview = effectiveAdminPermission('writes', input.writeApproval === 'ask' || requested === 'review' && !updatedAsk ? 'ask' : 'allow') === 'ask';
   const commandReview = requested === 'review';
+  const ordinaryProjectCommands = commandReview && updatedAsk && input.commandMode === 'all'
+    && !config.commandNarrowing && effectiveAdminPermission('commands', 'allow') === 'allow';
   const legacy = config.codexPermissionProfile;
   // Old approve-for-me has ambiguous provenance. Only a deliberate new choice/default changes it.
   // Existing explicit native Ask/Full stay separate unless this agent's Autonomy was deliberately edited.
@@ -108,6 +115,7 @@ export function resolveAutonomyPolicy(input: AutonomyPolicyInput) {
   const nativeMode = effectiveAdminAutonomy(requested, autonomyModeForCodexProfile(savedCodexProfile));
   const codexProfile: CodexActPermissionProfile = nativeMode === 'full-access' ? 'full-access'
     : nativeMode === 'review' ? 'ask-for-approval' : 'approve-for-me';
+  const codexWriteReview = writeReview || codexProfile === 'full-access' || (codexProfile === 'ask-for-approval' && !updatedAsk);
   const organizationLimitsCodex = codexProfile !== savedCodexProfile;
   const limits: string[] = [];
   if (input.mode === 'plan') limits.push('Plan is read only');
@@ -116,8 +124,8 @@ export function resolveAutonomyPolicy(input: AutonomyPolicyInput) {
   if (input.taskScoped) limits.push('the current task narrows file access');
   const hostExecuteOff = input.backend !== 'codex' && Array.isArray(config.allowedTools) && !config.allowedTools.includes('execute');
   if (hostExecuteOff || config.executePreference === 'deny' || input.commandMode === 'none' || config.commandNarrowing?.approvalMode === 'none') limits.push('Commands Off');
-  else if (input.commandMode === 'ask' && requested !== 'review' || input.commandMode === 'allowlist' || config.commandNarrowing) limits.push('independent command review or narrowing');
-  if (input.writeApproval === 'ask' && requested !== 'review') limits.push('independent write review');
+  else if (input.commandMode === 'ask' && (requested !== 'review' || updatedAsk) || input.commandMode === 'allowlist' || config.commandNarrowing) limits.push('independent command review or narrowing');
+  if (input.writeApproval === 'ask' && (requested !== 'review' || updatedAsk)) limits.push('independent write review');
   if (input.backend === 'codex' ? !codexWriteCapable(config.allowedTools, config.toolCeiling)
     : Array.isArray(config.allowedTools) && !config.allowedTools.includes('write')) limits.push('file-write tool Off');
   if (input.backend === 'codex' ? !codexReadCapable(config.allowedTools, config.toolCeiling)
@@ -133,8 +141,8 @@ export function resolveAutonomyPolicy(input: AutonomyPolicyInput) {
     + `${input.mode === 'plan' || !input.trusted ? 'changes are disabled' : writeReview ? 'mediated writes use review' : 'ordinary mediated writes run automatically'}. `;
   const detail = scope + (limits.length ? `${limits.join('; ')}. ` : '') + routeDetail;
   return { choice, requested, label, detail,
-    description: autonomyMenuDescription(requested, input.backend),
-    fullFileAccess, writeReview, commandReview, codexProfile, organizationLimitsCodex, limits };
+    description: autonomyMenuDescription(requested, input.backend, updatedAsk),
+    fullFileAccess, writeReview, commandReview, ordinaryProjectCommands, updatedAsk, codexProfile, codexWriteReview, organizationLimitsCodex, limits };
 }
 
 export interface AutonomyState {

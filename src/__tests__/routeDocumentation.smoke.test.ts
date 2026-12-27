@@ -16,6 +16,8 @@ const PRODUCT_DOCS = [
   'docs/wiki/README.md',
   'docs/wiki/index.html',
 ] as const;
+// The README is the store listing; it links to the full Codex boundary instead of repeating it (Owner, 2026-12-25).
+const CODEX_BOUNDARY_DOCS = PRODUCT_DOCS.filter((file) => file !== 'README.md');
 const INTERNAL_DOC_PATH = /^docs\/(?:TASK|DESIGN|ADR|RESEARCH|ROADMAP|DECISION|AUDIT|FINDINGS|PLAN|PRD)_/i;
 const EXTERNAL_LINK = /^(?:[a-z][a-z0-9+.-]*:|\/\/|#)/i;
 
@@ -139,7 +141,7 @@ function absolutePublicWebClaims(text: string): string[] {
 }
 
 describe('E3 product documentation vocabulary', () => {
-  it.each(PRODUCT_DOCS)('%s describes the admitted Codex route and its explicit limits', (file) => {
+  it.each(CODEX_BOUNDARY_DOCS)('%s describes the admitted Codex route and its explicit limits', (file) => {
     const text = readFileSync(join(ROOT, file), 'utf8');
     expect(codexDisclosureViolations(text), `${file} must carry the complete Codex boundary`).toEqual([]);
   });

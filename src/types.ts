@@ -56,6 +56,8 @@ export interface AgentConfig {
   skills?: AgentSkill[];
   provider: ProviderRef;
   model: string;
+  /** Host-owned provenance. Legacy and imported project models have no recorded origin. */
+  modelOrigin?: 'default' | 'chosen';
   /**
    * Versioned connection/model selection. E3 migrates every persisted roster and new writes emit it.
    * It contains no endpoint credential or CLI auth path.
@@ -852,6 +854,8 @@ export interface WorkflowInstance {
   ignoredWorkflowResults?: Array<{ messageId: string; type: Message['type']; dispatchId: unknown; reason: string }>;
   startedAt: string;
   completedAt?: string;
+  /** Host-owned wording from the Run Workflow input box. Step instructions cannot set it. */
+  approvalUserWords?: string;
   context: Record<string, unknown>;
 }
 

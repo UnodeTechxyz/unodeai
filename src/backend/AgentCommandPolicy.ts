@@ -1,9 +1,23 @@
 /* A per-agent command ceiling over the live workspace policy. The global policy remains the source of
  * truth and is consulted first for catastrophic patterns and runtime setting changes. */
 import { AgentCommandNarrowing } from '../types';
-import { CommandApprovalMode, CommandCheckOptions, CommandPolicy, CommandPolicyInputs, CommandVerdict } from './CommandPolicy';
+import { CommandApprovalMode, CommandCheckOptions, CommandPolicy, CommandPolicyInputs, CommandVerdict, literalCommandSegments, PROJECT_CHECK_COMMAND_TEMPLATES } from './CommandPolicy';
 
 const RANK: Record<CommandApprovalMode, number> = { none: 0, allowlist: 1, ask: 2, all: 3 };
+const projectChecks = new CommandPolicy('allowlist', [...PROJECT_CHECK_COMMAND_TEMPLATES, 'npm run', 'pnpm', 'yarn', 'vitest', 'jest', 'mocha']);
+
+export function isOrdinaryProjectCheck(command: string, options: CommandCheckOptions): boolean {
+  if (!projectChecks.checkWithoutBlockNotice(command, options).allowed) return false;
+  // The package-manager prefixes above only check shell syntax. Every script name must also qualify.
+  return literalCommandSegments(command, options.shell)?.every(words => {
+    const [tool, action, script] = words.map(word => word.toLowerCase());
+    if (tool === 'npm' && action !== 'run') return action === 'test';
+    if (tool !== 'npm' && tool !== 'pnpm' && tool !== 'yarn') return true;
+    const name = action === 'run' ? script : action;
+    return !!name && /^(?:test|build|compile|lint|check|typecheck|type-check)(?:[:-][\w.:-]+)?$/.test(name)
+      && !/(?:publish|deploy|release|push)/.test(name);
+  }) === true;
+}
 
 export function narrowerCommandMode(globalMode: CommandApprovalMode, requestedMode: CommandApprovalMode): CommandApprovalMode {
   return RANK[requestedMode] <= RANK[globalMode] ? requestedMode : globalMode;
@@ -21,6 +35,7 @@ export class AgentCommandPolicy extends CommandPolicy {
      * (the PM's host checks); the one-time "Enable Commands" notice is then neither shown nor used up.
      */
     private readonly blockNotice = true,
+    private readonly allowProjectCommands: () => boolean = () => false,
   ) {
     super('none');
   }
@@ -34,6 +49,9 @@ export class AgentCommandPolicy extends CommandPolicy {
 
   override get revocationRevision(): number { return this.globalPolicy.revocationRevision; }
   override get approvalRevision(): number { return this.globalPolicy.approvalRevision; }
+  override get usesProjectApprovalRules(): boolean {
+    return this.globalPolicy.approvalMode === 'all' && !this.narrowing && this.allowProjectCommands();
+  }
 
   override check(command: string, options: CommandCheckOptions): CommandVerdict {
     return this.decide(command, options, this.blockNotice);
@@ -95,6 +113,8 @@ export class AgentCommandPolicy extends CommandPolicy {
 
   private withReview(command: string, options: CommandCheckOptions, verdict: CommandVerdict): CommandVerdict {
     if (!verdict.allowed || !this.review()) return verdict;
+    if (this.usesProjectApprovalRules && !verdict.opaque
+        && (options.ordinaryDelete || isOrdinaryProjectCheck(command, options))) return verdict;
     return new CommandPolicy('ask', { configured: this.globalPolicy.allowedCommands,
       project: this.globalPolicy.projectApprovals }).check(command, options);
   }

@@ -85,6 +85,7 @@ export type ChatWebviewInboundMessage =
   | { command: 'setApproval'; kind: 'command' | 'write'; value: string }
   | { command: 'setCodexPermissionProfile'; agentId: string; profile: CodexActPermissionProfile }
   | { command: 'setAutonomy'; agentId: string; choice: 'inherit' | 'workspace' | 'review' | 'full-access' }
+  | { command: 'pickApprovalReviewer'; page: string }
   | { command: 'compactContext' }
   | { command: 'focusEditor' }
   /** v0.9.97: the Workbench's Edit history close button or Escape. The host closes it; the page changes nothing itself. */
@@ -195,6 +196,8 @@ export type JobOutcomeCardAction = typeof JOB_OUTCOME_CARD_ACTIONS[number];
 export interface ChatTurnPhase {
   nativeSubagent?: import('../session/TurnTiming').NativeSubagentSnapshot;
   accessPending?: true;
+  reconnecting?: true;
+  providerStopping?: true;
   progressSummary?: string;
   lastActivityAt?: string;
   preparingTool?: boolean;
@@ -374,6 +377,7 @@ const INBOUND_FIELDS: Record<string, readonly string[]> = {
   setApproval: ['command', 'kind', 'value'],
   setCodexPermissionProfile: ['command', 'agentId', 'profile'],
   setAutonomy: ['command', 'agentId', 'choice'],
+  pickApprovalReviewer: ['command', 'page'],
   compactContext: ['command'],
   focusEditor: ['command'],
   closeInspector: ['command'],
@@ -426,6 +430,7 @@ export function parseChatWebviewInboundMessage(value: unknown): ChatWebviewInbou
 
   switch (command) {
     case 'firstUseShowSidebar':
+    case 'pickApprovalReviewer':
     case 'firstUseShowWorkbench':
     case 'firstUseOpenSettings':
     case 'firstUseOpenFolder':

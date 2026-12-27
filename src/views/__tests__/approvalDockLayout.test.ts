@@ -3,8 +3,23 @@ import { join } from 'path';
 import { describe, expect, it } from 'vitest';
 
 import { APPROVAL_DOCK_HYSTERESIS_PX, shouldInlineApprovalDock } from '../approvalDockLayout';
+import { evaluateWiring, extensionFunction } from './support/extensionWiring';
 
 describe('content-aware Workbench approval dock', () => {
+  it('offers a single session choice on the native install dialog', async () => {
+    const seen: string[][] = [];
+    const choose = evaluateWiring<(...args: unknown[]) => Promise<{ action: string }>>(
+      extensionFunction('nativeCommandApprovalChoice'), { vscode: { window: {
+        showWarningMessage: async (_message: string, _options: unknown, ...actions: string[]) => {
+          seen.push(actions);
+          return 'Allow this session';
+        },
+      } } });
+    expect(await choose('npm install sample', 'npm install', undefined, false, 'Bash', false,
+      undefined, 'Your yes covers ordinary package installs.')).toEqual({ action: 'once' });
+    expect(seen).toEqual([['Deny', 'Allow this session', 'Allow for project']]);
+  });
+
   it('reuses the one-time decision when a native command card changes to Run and continue', () => {
     const source = readFileSync(join(process.cwd(), 'src/views/ChatViewProvider.ts'), 'utf8');
     const start = source.indexOf('    function approvalActions(req) {');
@@ -14,7 +29,16 @@ describe('content-aware Workbench approval dock', () => {
     const actions = new Function(`${source.slice(start, end)}\nreturn approvalActions;`)();
     const offer = { kind: 'command', singleUseOnly: true, codexGrantFolder: 'fixture folder' };
     expect(actions(offer)[0]).toMatchObject({ action: 'once', label: 'Allow once' });
-    expect(actions({ ...offer, nativeCommandPaused: true })).toEqual([
+    const remembered = { ...offer, conversationApproval: 'Your yes covers later ordinary pushes.' };
+    expect(actions(remembered)).toEqual([
+      { ...actions(offer)[0], label: 'Allow in this conversation' },
+      ...actions(offer).slice(1),
+    ]);
+    const packages = { kind: 'command', packageSessionApproval: 'Package scope' };
+    expect(actions(packages).map(({ label }: { label: string }) => label))
+      .toEqual(['Allow this session', 'Allow for project', 'Deny']);
+    expect(actions({ ...offer, ...packages })[0]).toMatchObject({ action: 'once', label: 'Allow this session' });
+    expect(actions({ ...packages, nativeCommandPaused: true })).toEqual([
       { action: 'once', label: 'Run and continue', cls: 'primary' },
       { action: 'deny', label: 'Deny', cls: 'danger' },
     ]);

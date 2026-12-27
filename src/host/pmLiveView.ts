@@ -126,8 +126,12 @@ function exchangesOf(
   return { owed: facts.owed, waiting: facts.waiting, exchangeCount: facts.exchangeCount, awaitsExchange: sessionManager.awaitsExchange?.(handle) === true };
 }
 
-/** The session events after which a PM's strip may say something else: a turn starts or ends, Stop, an agent comes or goes. */
-export const PM_LIVE_SESSION_EVENTS = ['session.created', 'session.status', 'session.turnEnded', 'session.stopped', 'session.removed'] as const;
+/**
+ * The session events after which a PM's strip may say something else: a turn starts or ends, Stop, an agent comes or goes,
+ * or a notice says that the PM's own recovery started or ended.
+ */
+export const PM_LIVE_SESSION_EVENTS = ['session.created', 'session.status', 'session.turnEnded', 'session.stopped', 'session.removed',
+  'session.runtimeNotice'] as const;
 
 /**
  * v0.9.102 (the PM live strip): src/extension.ts's one connection of the strip. Each PM's strip is read from the session

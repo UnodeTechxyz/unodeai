@@ -350,37 +350,15 @@ describe('prepared current updater with synthetic receipt publication', () => {
     expect(f.requests).toEqual([]);
   });
 
-  it('auto-off stays local, Update now can verify', async () => {
-    const f = await setup(fixture('0.201.0'), { autoMode: false });
-    f.updater.start();
+  it('stays idle with legacy auto mode on and only downloads after Update now', async () => {
+    const f = await setup(fixture('0.201.0'), { autoMode: true });
     f.timers.advance(48 * HOUR);
+    await new Promise(resolve => setImmediate(resolve));
     expect(f.requests).toEqual([]);
     expect(await f.updater.updateNow()).toMatchObject({ ran: true, result: { outcome: 'verified' } });
+    expect(f.control.read()).toMatchObject({ snapshot: { record: { scheduler: { autoMode: true } } } });
   });
 
-  it('retries transient transfer at +1h/+6h and discovers a new release after exhaustion', async () => {
-    const f = await setup();
-    f.state.network = true;
-    f.updater.start();
-    f.timers.advance(2 * MINUTE);
-    await until(() => f.ended.length === 1);
-    expect(f.ended[0]).toMatchObject({ outcome: 'failed', failure: 'network' });
-    f.timers.advance(HOUR);
-    await until(() => f.ended.length === 2);
-    f.timers.advance(6 * HOUR);
-    await until(() => f.ended.length === 3);
-    expect(f.instance.record(f.ref).schedule.failure).toMatchObject({ attempts: 3 });
-    expect(f.instance.record(f.ref).schedule.failure?.retryAt).toBeUndefined();
-    const count = f.requests.length;
-    f.state.network = false;
-    f.state.pkg = fixture('0.202.0');
-    f.timers.advance(16 * HOUR);
-    await new Promise(resolve => setImmediate(resolve));
-    expect(f.requests).toHaveLength(count);
-    f.timers.advance(HOUR);
-    await until(() => f.ended.length === 4);
-    expect(f.ended[3]).toMatchObject({ outcome: 'verified' });
-  });
 
   it('manual check of a republished failed release is eligible immediately under its full digest', async () => {
     const f = await setup();
@@ -393,25 +371,6 @@ describe('prepared current updater with synthetic receipt publication', () => {
     expect(candidateId(f.candidates[1])).not.toBe(oldId);
   });
 
-  it('retains hourly local reread, discovers next release on daily opportunity after integrity failure', async () => {
-    const f = await setup();
-    f.state.fail = true;
-    f.updater.start();
-    f.timers.advance(2 * MINUTE);
-    await until(() => f.ended.length === 1);
-    expect(f.ended[0]).toMatchObject({ outcome: 'failed', failure: 'integrity' });
-    expect(f.instance.record(f.ref).schedule.failure?.entryId).toBe(candidateId(f.candidates[0]));
-    const calls = f.requests.length;
-    f.state.pkg = fixture('0.202.0');
-    f.state.fail = false;
-    f.timers.advance(23 * HOUR);
-    await new Promise(resolve => setImmediate(resolve));
-    expect(f.requests).toHaveLength(calls);
-    f.timers.advance(HOUR);
-    await until(() => f.ended.length === 2);
-    expect(f.ended[1]).toMatchObject({ outcome: 'verified' });
-    expect(f.receipts[0].key).toBe(candidateKey(f.candidates[1]));
-  });
 });
 
 
@@ -434,7 +393,7 @@ describe('Providers manual managed Codex update', () => {
       switch (reason) {
         case 'disposed': f.updater.dispose(); break;
         case 'untrusted': f.state.trusted = false; break;
-        case 'shutting-down': f.updater.start(); f.shutdown.begin(); break;
+        case 'shutting-down': f.shutdown.begin(); break;
         case 'suspended': f.control.suspension = { present: true, readable: false }; break;
         case 'control-unusable': f.control.unusable = { reason: 'control-unreadable', detail: 'invalid' }; break;
         case 'behind-floor': f.control.authority = 'behind-floor'; break;
@@ -465,12 +424,10 @@ describe('Providers manual managed Codex update', () => {
     let questions = 0;
     const service = actions(f, () => { questions++; return answer.promise; });
     const progress: string[] = [];
-    f.updater.start();
     const update = service.act('update-now', undefined, () => true, text => {
       progress.push(text);
       expect(f.control.read()).toMatchObject({ snapshot: { record: { enrollment: { consentedHosts: expect.arrayContaining(['api.github.com']) } } } });
       expect(f.requests).toEqual([]);
-      f.updater.refresh();
     });
     await until(() => questions === 1);
     f.timers.advance(2 * MINUTE);

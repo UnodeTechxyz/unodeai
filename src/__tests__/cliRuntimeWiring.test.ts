@@ -74,17 +74,18 @@ describe('Check / choose CLI wiring (v0.9.96)', () => {
     // v0.9.106 (first use, design §3.2): the person's Send on the first-task screen checks the Claude CLI the task will
     // use (version, then `auth status`). That is a user action too, never activation.
     const firstUse = body('async function checkClaudeCliForFirstUse(');
+    const inventory = body('async function refreshClaudeInventory(');
     // Activation, creation and onboarding share a file-only lookup. Version checks and program starts require user actions.
     const refresh = body('function refreshDefaultClis(');
     const available = body('function firstUseCliAvailable(');
     for (const lookup of [refresh, available]) {
-      expect(lookup).not.toMatch(/\b(?:checkClaudeCliVersion|checkClaudeCliForFirstUse|verifyCodexCli|firstUseReadiness|runCliProbe|chooseCliRuntime|spawn(?:Sync)?|exec(?:File)?(?:Sync)?|fork|startTransient)\s*\(/);
+      expect(lookup).not.toMatch(/\b(?:checkClaudeCliVersion|checkClaudeCliForFirstUse|refreshClaudeInventory|discoverClaudeModels|verifyCodexCli|firstUseReadiness|runCliProbe|chooseCliRuntime|spawn(?:Sync)?|exec(?:File)?(?:Sync)?|fork|startTransient)\s*\(/);
     }
     for (const call of ['discoverClaudeCliCandidates(', 'discoverCodexCliCandidates(']) {
       expect(refresh).toContain(call);
     }
     const allowedSites = [
-      { call: 'checkClaudeCliVersion(', functions: [port, firstUse], definitions: 1 },
+      { call: 'checkClaudeCliVersion(', functions: [port, firstUse, inventory], definitions: 1 },
       { call: 'discoverClaudeCliCandidates(', functions: [port, refresh], definitions: 0 },
       { call: 'discoverCodexCliCandidates(', functions: [port, refresh], definitions: 0 },
       { call: 'discoverCodexExtensionCandidates(', functions: [port], definitions: 0 },
@@ -95,8 +96,13 @@ describe('Check / choose CLI wiring (v0.9.96)', () => {
       expect(sites - definitions, call).toBe(allowedCalls);
     }
     expect(firstUse.split('checkClaudeCliVersion(').length - 1).toBe(1);
+    expect(inventory.split('checkClaudeCliVersion(').length - 1).toBe(1);
+    expect(source.split('refreshClaudeInventory(').length - 1).toBe(4);
+    expect(source).toMatch(/claudeLaunchByAgent\.set\(scopedConfig\.id, launch\);\s*void refreshClaudeInventory\(launch, resolved\.version, false\);/);
+    expect(body('async function loadClaudeModelsForPicker(')).toContain('refreshClaudeInventory(currentClaudeLaunch(), undefined, true)');
+    expect(body('const refreshReviewCli =')).toContain('refreshClaudeInventory(currentClaudeLaunch(), undefined, false, allowed)');
     const activate = body('export async function activate(');
-    expect(activate).not.toMatch(/chooseCliRuntime\(|checkClaudeCliVersion\(|discoverClaudeCliCandidates\(|checkClaudeCliForFirstUse\(|firstUseReadiness\(/);
+    expect(activate).not.toMatch(/chooseCliRuntime\(|checkClaudeCliVersion\(|discoverClaudeCliCandidates\(|checkClaudeCliForFirstUse\(|refreshClaudeInventory\(|firstUseReadiness\(/);
     expect(body('async function activateWithAdminPolicy(')).toContain('refreshDefaultClis();');
     expect(body('async function connectionForCreation(')).toContain('refreshDefaultClis();');
   });
@@ -109,9 +115,9 @@ describe('Check / choose CLI wiring (v0.9.96)', () => {
 
   it('binds a Codex model list to the program that returned it, through the refresh flow and its selection check', () => {
     const refresh = body('async function loadCodexModelsForPicker(');
-    expect(refresh).toContain('select: () => configuredOrChosenCodexExecutable(),');
-    expect(refresh).toContain('stillSelected: (selection) => codexSelectionCurrent(selection),');
-    expect(refresh).toContain("consent: (program) => codexEgressGate(undefined, 'Agent Builder model loader', program),");
+    expect(refresh).toContain('select: () => background ? Promise.resolve(background.selection) : configuredOrChosenCodexExecutable(),');
+    expect(refresh).toContain('stillSelected: (selection) => codexSelectionCurrent(selection) && (!background || background.isCurrent()),');
+    expect(refresh).toContain("consent: (program) => background ? Promise.resolve() : codexEgressGate(undefined, 'Agent Builder model loader', program),");
     expect(refresh).toContain('binaryPath: program,');
     expect(refresh).toContain('discover: (program, assertCurrent, codexLaunch) => {');
     expect(refresh).toMatch(/loadCodexAccountModels\(\{[^}]*assertCurrent,/);
@@ -121,7 +127,8 @@ describe('Check / choose CLI wiring (v0.9.96)', () => {
     expect(refresh).not.toMatch(/selected\.|configuredCodexCliPath\(/);
     expect(source).toContain('onModels: (models, cliVersion, program) => (cliVersion ? rememberCodexAccountModels(models, program.executable, cliVersion) : undefined),');
     // v0.9.97: with managed Codex selected, the list comes from its admitted start, after the consent with its program.
-    expect(refresh).toMatch(/runtime\.resolver\.startTransient\(\{\s*provider: 'codex-cli',\s*beforeStart: \(executable\) => codexEgressGate\(undefined, 'Agent Builder model loader', executable\),/);
+    expect(refresh).toMatch(/runtime\.resolver\.startTransient\(\{\s*provider: 'codex-cli',\s*beforeStart: \(executable\) => \{\s*if \(!background\) return codexEgressGate\(undefined, 'Agent Builder model loader', executable\);/);
+    expect(refresh).toContain("if (!background.isCurrent() || !codexEgressConsent.has('api.openai.com', canonicalCodexExecutablePath(executable))) throw new CodexSelectionChangedError();");
     // An external program runs for its checks only once it is qualified or chosen.
     const select = body('async function configuredOrChosenCodexExecutable(');
     expect(select).toMatch(/const resolved = await cliRuntimeHost\(\)\.resolver\.resolveExternalTransient\(\{ provider: 'codex-cli' \}\);\s*const program = resolved\.physical;\s*const stamp = cliProgramStamp\(program\) \?\? '';\s*const version = await verifyCodexCli\(program, process\.env, resolved\.codexLaunch\);/);
@@ -211,12 +218,23 @@ describe('Check / choose CLI wiring (v0.9.96)', () => {
       };
       const api = compiled(['async function loadCodexModelsForPicker(', 'async function configuredOrChosenCodexExecutable(', 'function codexSelectionCurrent('],
         ['loadCodexModelsForPicker'], state);
-      return { run: () => api.loadCodexModelsForPicker('codex'), did, state };
+      return { run: () => api.loadCodexModelsForPicker('codex'),
+        runBackground: (isCurrent: () => boolean) => api.loadCodexModelsForPicker('codex', {
+          selection: { setting: A, program: A, version: '0.163.0', stamp: `stamp of ${A}` }, isCurrent,
+        }), did, state };
     };
 
     const unchanged = refresh({});
     expect((await unchanged.run()).message).toBe('1 model loaded from Codex 0.163.0.');
     expect(unchanged.did).toEqual([`check ${A}`, `consent ${A}`, `App Server ${A}`, `save ${A} 0.163.0`]);
+
+    const background = refresh({});
+    expect((await background.runBackground(() => true)).message).toBe('1 model loaded from Codex 0.163.0.');
+    expect(background.did).toEqual([`App Server ${A}`, `save ${A} 0.163.0`]);
+    let grantCurrent = true;
+    const revoked = refresh({ onPrepare: () => { grantCurrent = false; } });
+    await revoked.runBackground(() => grantCurrent);
+    expect(revoked.did).toEqual([]);
 
     // The POSIX npm selection carries the same captured launch-plan resolver through check and discovery.
     // The loader owns invoking it and launching Node; no actual CLI is used by this wiring fixture.
@@ -381,16 +399,12 @@ describe('Check / choose CLI wiring (v0.9.96)', () => {
     expect(lookup).not.toMatch(/[^\w.]fetch\(|globalThis/);
     // The legacy chooser, managed and external Checks, and Update all use the same lookup.
     expect(source.split('lookUpLatestCliVersion(').length - 1).toBe(5);
-    expect(body('function cliRuntimePort(')).toContain("latest: () => lookUpLatestCliVersion(provider, 'Choose program', latestLookup, current),");
-    expect(body('function cliRuntimePort(')).toContain("latestLookup: 'ask' | 'only-if-allowed' = 'ask',");
-    // v0.9.106 (retest R3): only the list an agent's start opens skips the question, and then fetches nothing.
-    const skip = lookup.indexOf("if (consent === 'only-if-allowed' && !hasMetadataConsent(CLI_LATEST_HOST)) {");
-    expect(skip).toBeGreaterThan(0);
-    expect(skip).toBeLessThan(consent);
-    expect(body('async function chooseMissingCliProgram(')).toContain("'only-if-allowed')");
+    expect(body('function cliRuntimePort(')).toContain("latest: () => latestLookup === 'skip' ? Promise.resolve({ note:");
+    expect(body('function cliRuntimePort(')).toContain("lookUpLatestCliVersion(provider, 'Choose program', current)");
+    expect(body('async function chooseMissingCliProgram(')).toContain("'skip')");
     expect(body('async function chooseCliExecutable(')).toContain("cliRuntimePort(provider, undefined, 'ask', current)");
-    expect(body('async function showCliUpdateInstructions(')).toContain("await lookUpLatestCliVersion(provider, 'Update…', 'ask', stillCurrent);");
-    expect(body('async function checkManagedSettingsCli(')).toContain("lookUpLatestCliVersion(provider, 'Settings CLI Check', 'ask', () => cliSelectionCurrent(provider, generation))");
+    expect(body('async function showCliUpdateInstructions(')).toContain("await lookUpLatestCliVersion(provider, 'Update…', stillCurrent);");
+    expect(body('async function checkManagedSettingsCli(')).toContain("lookUpLatestCliVersion(provider, 'Settings CLI Check', () => cliSelectionCurrent(provider, generation))");
     expect(body('export async function activate(')).not.toMatch(/lookUpLatestCliVersion|cliLatestVersionUrl/);
   });
 
@@ -513,7 +527,7 @@ it('S2 discards a delayed official lookup for a changed selection before storing
     vscode: { ProgressLocation: { Window: 1 }, window: { withProgress: async (_options: unknown, run: () => Promise<string>) => run() } },
   };
   const api = compiled(['async function lookUpLatestCliVersion('], ['lookUpLatestCliVersion'], state);
-  const pending = api.lookUpLatestCliVersion('claude-cli', 'fixture', 'ask', () => selection === 'first fixture');
+  const pending = api.lookUpLatestCliVersion('claude-cli', 'fixture', () => selection === 'first fixture');
   await vi.waitFor(() => expect(readBoundedText).toHaveBeenCalledOnce());
   selection = 'second fixture';
   finish('9.9.9');
@@ -523,7 +537,7 @@ it('S2 discards a delayed official lookup for a changed selection before storing
   expect(refreshCurrent).not.toHaveBeenCalled();
 });
 
-it('S2 explicit Check still consults the existing lookup while managed automatic updates are Off', async () => {
+it('S2 explicit Check still consults the existing lookup for managed Codex', async () => {
   const lookUpLatestCliVersion = vi.fn(async () => ({ note: 'fixture' }));
   const selection = { managed: true, policy: 'Off (manual checks and updates)' };
   const state = {
@@ -533,7 +547,7 @@ it('S2 explicit Check still consults the existing lookup while managed automatic
   };
   const api = compiled(['async function checkManagedSettingsCli('], ['checkManagedSettingsCli'], state);
   expect(await api.checkManagedSettingsCli('codex', 1)).toEqual({ kind: 'error', text: "Couldn't look up the latest Codex CLI version." });
-  expect(lookUpLatestCliVersion).toHaveBeenCalledWith('codex-cli', 'Settings CLI Check', 'ask', expect.any(Function));
+  expect(lookUpLatestCliVersion).toHaveBeenCalledWith('codex-cli', 'Settings CLI Check', expect.any(Function));
   expect(state.cliChecking.size).toBe(0);
   expect(state.cliEditing.size).toBe(0);
 });

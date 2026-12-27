@@ -5,7 +5,7 @@
  * answer or it does not, and "does not" always means the complete gate.
  *
  *   docsOnlyScope       every changed path is a regular file under docs/, outside docs/wiki/
- *   ciChangeScope       the lane of CI: internal documentation, documentation that ships, or the complete workflow
+ *   ciChangeScope       full CI, CI script tests, documentation checks, or no product checks
  *   packageDocScope     the change is README.md, files under docs/, and PNG images a reviewer named
  *
  * This module runs no command and reads no file. Callers hand it the output of
@@ -85,11 +85,11 @@ export function docsOnlyScope(entries) {
 }
 
 /**
- * The documents the package carries (.vscodeignore includes exactly these four at the root). Only a change in
+ * The Markdown documents the package carries at the root. Only a change in
  * place counts: adding or deleting one changes what the package is, and takes the complete workflow.
  */
-const SHIPPED_ROOT_DOCS = new Set(['README.md', 'USAGE.md', 'CHANGELOG.md', 'SECURITY.md']);
-const RELEASE_UNIT_DOCS = new Set([...SHIPPED_ROOT_DOCS, 'docs/wiki/README.md', 'docs/wiki/index.html']);
+const RELEASE_UNIT_DOCS = new Set(['README.md', 'USAGE.md', 'CHANGELOG.md', 'SECURITY.md', 'docs/wiki/README.md', 'docs/wiki/index.html']);
+const SHIPPED_ROOT_DOCS = new Set(['README.md', 'USAGE.md', 'CHANGELOG.md', 'SECURITY.md', 'PRIVACY.md', 'THIRD_PARTY_NOTICES.md']);
 const RELEASE_UNIT_PACKAGES = ['package.json', 'package-lock.json'];
 const RELEASE_VERSION = /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$/;
 
@@ -171,7 +171,7 @@ export function releaseChainUnitScope(entries, read) {
 }
 
 const PUBLIC_ROOT_DOCS = new Set([
-  ...SHIPPED_ROOT_DOCS, 'AGENTS.md', 'BUILDING.md', 'CODE_OF_CONDUCT.md', 'CONTRIBUTING.md', 'THIRD_PARTY_NOTICES.md', 'TRADEMARK.md',
+  ...SHIPPED_ROOT_DOCS, 'AGENTS.md', 'BUILDING.md', 'CODE_OF_CONDUCT.md', 'CONTRIBUTING.md', 'TRADEMARK.md',
 ]);
 
 export function publicDocsOnlyScope(entries) {
@@ -193,22 +193,18 @@ function isWikiPath(path) {
   return path.startsWith('docs/wiki/');
 }
 
-/**
- * The lane of CI for a change, from exact path lists only:
- *
- *   internal-docs   every path is a regular file under docs/, outside docs/wiki/
- *   shipped-docs    every path is README.md, USAGE.md, CHANGELOG.md or SECURITY.md changed in place, or a regular
- *                   file under docs/wiki/, or internal documentation as above; and at least one is not internal
- *   full            everything else: skills/ (Markdown included), src/, scripts, tests, package.json, the
- *                   workflow, any other path, an empty or unreadable inventory
- *
- * The extension .md decides nothing. A path is documentation because it is on a list, not because of its name.
- */
+const MUTATION_DATA = /^scripts\/mutation-(?:population-ids|proof-costs|main-supplement|(?:[\w-]+-)?retirements)\.json$/;
+const TEST_PATH = /^(?:test-e2e\/|(?:src|scripts|packages|tools)\/(?:(?:[^/]+\/)*__tests__\/|.+\.test\.[cm]?[jt]sx?$))/;
+const CI_SCRIPT = /^scripts\/(?:ci-[\w-]+|change-scope|public-clean|public-release|publish-frozen|package-doc-gate|windows-nightly-[\w-]+|release-(?:authority-canaries|runner-integrity|test-[\w-]+)|run-release-(?:tests|test-stress|chain-unit)|run-mutation-[\w-]+|mutation-[\w-]+|mutation-(?:runtime|focused-runtime|receipts)\.selftest|verify-tag-mutation-evidence|aggregate-mutation-receipts|doc-reader-tests|check-(?:docs[\w-]*|doc-version-stamps|internal-doc-refs|canonical-artifact-rehearsal|bundle-determinism|frozen-publish-guard))\.[cm]?js$/;
+
+/** Narrow lanes require a recognized, ordinary file on every path. Product and unknown paths take full CI. */
 export function ciChangeScope(entries) {
   const full = (reason) => ({ scope: 'full', reason });
   if (!Array.isArray(entries)) return full('no change inventory');
   if (entries.length === 0) return full('the change is empty');
   const seen = new Set();
+  let ciScripts = false;
+  let internal = false;
   let shipped = 0;
   for (const entry of entries) {
     if (!isPlainPath(entry.path)) return full(`not a plain repository path: ${JSON.stringify(entry.path)}`);
@@ -222,17 +218,24 @@ export function ciChangeScope(entries) {
       shipped += 1;
     } else if (isWikiPath(entry.path)) {
       shipped += 1;
-    } else if (!isInternalDocPath(entry.path)) {
-      return full(`not on a documentation list: ${entry.path}`);
+    } else if (isInternalDocPath(entry.path) || PUBLIC_ROOT_DOCS.has(entry.path) || entry.path === 'CLAUDE.md') {
+      internal = true;
+    } else if (TEST_PATH.test(entry.path) || MUTATION_DATA.test(entry.path)
+      || /^(?:review-evidence|smoke-evidence|release-v[\d.]+)\//.test(entry.path)) {
+      continue;
+    } else if (CI_SCRIPT.test(entry.path) || entry.path === 'scripts/public-drop-inventory.tsv'
+      || /^\.github\/(?:workflows|workflow-drafts)\/[^/]+\.ya?ml$/.test(entry.path)) {
+      ciScripts = true;
+    } else {
+      return full(`product or unclassified path: ${entry.path}`);
     }
   }
-  if (shipped === 0) {
-    return { scope: 'internal-docs', reason: `${entries.length} path(s), all regular files under docs/ outside docs/wiki/` };
-  }
-  return {
-    scope: 'shipped-docs',
-    reason: `${entries.length} path(s): ${shipped} of documentation that ships (README.md, USAGE.md, CHANGELOG.md, SECURITY.md, docs/wiki/), the rest under docs/`,
-  };
+  if (ciScripts && shipped) return { scope: 'ci-scripts-and-shipped-docs', reason: 'CI scripts and documentation that ships' };
+  if (ciScripts && internal) return { scope: 'ci-scripts-and-internal-docs', reason: 'CI scripts and internal documentation' };
+  if (ciScripts) return { scope: 'ci-scripts', reason: 'CI or release scripts without product changes' };
+  if (shipped) return { scope: 'shipped-docs', reason: 'documentation that ships, without product changes' };
+  if (internal) return { scope: 'internal-docs', reason: 'documentation without product changes' };
+  return { scope: 'no-product', reason: 'only tests, records or generated mutation data changed' };
 }
 
 /** What a status of the diff must show up as in the package. */

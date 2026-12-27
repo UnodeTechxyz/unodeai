@@ -15,6 +15,7 @@ import { malformedWebviewMessages, overlongWebviewIdentityMessages } from './sup
 import { TurnOutcomeAccumulator } from '../../session/turnOutcomeReceipt';
 import { chatToolsKey } from '../chatToolHistory';
 import { agentConfig, navigationHost, settle, tempFolder } from './support/fileNavigationHost';
+import { attemptCard } from '../../observability/AttemptOutcomePresentation';
 
 const agent: ChatAgent = {
   id: 'agent-1',
@@ -1466,14 +1467,16 @@ describe('ChatViewProvider interject UI', () => {
     expect(saved.at(-1)).not.toHaveProperty('draft');
   });
 
-  it('routes busy Send to interject', () => {
+  it.each(['act', 'plan'] as const)('routes busy Send to interject with the mode Chat shows (%s)', mode => {
     const deps = depsFor();
     const provider = providerWith(deps);
 
     provider.appendDelta(agent.id, 'working');
-    (provider as any).onMessage({ command: 'send', agentId: agent.id, text: ' use read_file ', mode: 'act' });
+    (provider as any).onMessage({ command: 'send', agentId: agent.id, text: ' use read_file ', mode });
 
-    expect(deps.interject).toHaveBeenCalledWith(agent.id, 'use read_file');
+    const entry = (provider as any).loadHistory(agent.id).at(-1);
+    expect(entry).toMatchObject({ role: 'user', text: 'use read_file', messageId: expect.any(String), ts: expect.any(String) });
+    expect(deps.interject).toHaveBeenCalledWith(agent.id, 'use read_file', { messageId: entry.messageId, ts: entry.ts }, mode);
     expect(deps.send).not.toHaveBeenCalled();
   });
 
@@ -1628,7 +1631,8 @@ describe('ChatViewProvider interject UI', () => {
     expect(deps.interject).not.toHaveBeenCalled();
     ready();
 
-    await vi.waitFor(() => expect(deps.interject).toHaveBeenCalledWith(agent.id, 'Second send'));
+    await vi.waitFor(() => expect(deps.interject).toHaveBeenCalledWith(agent.id, 'Second send',
+      { messageId: expect.any(String), ts: expect.any(String) }, 'act'));
     expect(deps.send).toHaveBeenCalledWith(agent.id, 'First send', 'act', [], 1, expect.anything(), 'typed-send');
     const accepted = sidebar.view.webview.postMessage.mock.calls
       .map(([message]) => message).filter(message => message.command === 'sendAccepted');
@@ -2105,7 +2109,7 @@ describe('ChatViewProvider interject UI', () => {
     (provider as any).onMessage({ command: 'send', agentId: agent.id, text: ' steer ', mode: 'act' });
     provider.appendDelta(agent.id, ' continued', 1);
 
-    expect(deps.interject).toHaveBeenCalledWith(agent.id, 'steer');
+    expect(deps.interject).toHaveBeenCalledWith(agent.id, 'steer', { messageId: expect.any(String), ts: expect.any(String) }, 'act');
     expect(deps.send).not.toHaveBeenCalled();
     const state = { ...(provider as any).currentState(), rows: projectedRows(provider) };
     expect(state.turnEpochs[agent.id]).toBe(1);
@@ -2173,6 +2177,49 @@ describe('ChatViewProvider Solo handoff', () => {
     expect(deps.send).toHaveBeenLastCalledWith(solo.id, 'Update src/format.ts to trim trailing spaces.', 'act', [], expect.any(Number), expect.objectContaining({ historyId: expect.any(String) }));
     expect((provider as any).getSelectedAgentId()).toBe(solo.id);
   });
+});
+
+it('keeps a Continue task refusal after the result saves and clears it when Continue task returns', async () => {
+  const coordinator = { ...agent, id: 'coordinator' };
+  const deps = depsFor([coordinator, agent]);
+  const startedAt = '2026-01-01T00:00:00.000Z';
+  const task = { id: 'handle', coordinatorId: coordinator.id, coordinatorName: coordinator.name,
+    agentId: agent.id, agentName: agent.name, instruction: 'Fixture task', startedAt, stepCount: 1,
+    scopeMode: 'fixed-session-permissions', status: 'cancelled' } as const;
+  const summary = { id: 'run', coordinatorId: coordinator.id, coordinatorName: coordinator.name, startedAt,
+    blocked: 0, done: 0, partial: 0, total: 1, working: 0, items: [task] };
+  const refusal = 'Could not continue this task. Check the current task details.';
+  let canContinue = true;
+  let resultSaved = false;
+  deps.delegationAttemptCard = () => ({
+    ...attemptCard({ role: agent.role, status: task.status, save: resultSaved ? 'saved' : undefined }),
+    canContinue: canContinue ? true : undefined,
+  });
+  deps.recoverDelegationAttempt = vi.fn(async () => {
+    canContinue = false;
+    return refusal;
+  });
+  const provider = new ChatViewProvider({} as never, deps);
+  provider.selectAgent(coordinator.id);
+  const card = () => (provider as any).transcriptItems(coordinator.id)
+    .find((item: { kind: string }) => item.kind === 'delegation').items[0];
+
+  provider.setDelegationProgress([summary]);
+  expect(card().attemptCard.canContinue).toBe(true);
+  (provider as any).onMessage({ command: 'recoverDelegationAttempt', handle: task.id, action: 'continue' });
+  await settle();
+  expect(deps.recoverDelegationAttempt).toHaveBeenCalledWith(coordinator.id, task.id, 'continue');
+  expect(card().recoveryNotice).toBe(refusal);
+
+  resultSaved = true;
+  provider.setDelegationProgress([summary]);
+  expect(card().attemptCard.evidence).toEqual(['Result saved.']);
+  expect(card().recoveryNotice).toBe(refusal);
+
+  canContinue = true;
+  provider.setDelegationProgress([summary]);
+  expect(card().attemptCard.canContinue).toBe(true);
+  expect(card().recoveryNotice).toBeUndefined();
 });
 
 describe('ChatViewProvider context manifest card', () => {

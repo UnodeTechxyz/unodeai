@@ -64,11 +64,16 @@ export function remainingReason(delegation: RunDelegation): JobRemainingReason |
     case 'settled': break;
     default: return unreachable(delegation.state);
   }
+  return coordinatorRemainingReason(delegation) ?? resultRemainingReason(delegation);
+}
+
+function coordinatorRemainingReason(delegation: RunDelegation) {
   const latest = delegation.dispositions[delegation.dispositions.length - 1]?.disposition;
-  if (latest === 'needs-rework') return 'needs-rework';
-  if (latest === 'rejected') return 'rejected';
-  if (latest === 'needs-human') return 'needs-human';
-  if (latest === 'deferred') return 'deferred';
+  if (latest === 'needs-rework' || latest === 'rejected' || latest === 'needs-human' || latest === 'deferred') return latest;
+  return undefined;
+}
+
+function resultRemainingReason(delegation: RunDelegation): JobRemainingReason | undefined {
   if (delegation.evidence?.outcome === 'timed-out') return 'timed-out';
   if (delegation.evidence?.completionState === 'partial') return 'partial-result';
   if (!delegation.evidence || delegation.evidence.completionState === 'not-observed') return 'result-not-observed';
@@ -91,6 +96,17 @@ export function hasUnfinishedTask(run: RunRecord): boolean {
  */
 export function finishedRequiredWork(delegation: RunDelegation): boolean {
   if (delegation.state !== 'settled' || remainingReason(delegation) !== undefined) return false;
+  return meetsResultRequirements(delegation);
+}
+
+/** Whether the coordinator's decision is the sole reason this returned result leaves work unfinished. */
+export function coordinatorDecisionIsOnlyRemainingReason(delegation: RunDelegation): boolean {
+  const decision = coordinatorRemainingReason(delegation);
+  return decision !== undefined && remainingReason(delegation) === decision
+    && resultRemainingReason(delegation) === undefined && meetsResultRequirements(delegation);
+}
+
+function meetsResultRequirements(delegation: RunDelegation): boolean {
   const evidence = delegation.evidence;
   if (!evidence) return false;
   if (evidence.outcome === 'verification-failed' || evidence.outcome === 'required-input-read-not-observed'

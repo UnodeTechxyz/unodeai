@@ -18,8 +18,11 @@ vi.mock('../host/postWriteDiagnosticsSettle', () => ({ POST_WRITE_DIAGNOSTICS_SE
 
 import { scripts, lastToolResult, replies, installActivatedExtension, pumpWhile, workspace, context, fakeFetch, type chatScreen } from './support/activatedHarness';
 import { ModelPricing } from '../models/ModelPricing';
+import { ResultCardProjection } from '../observability/ResultCardProjection';
+import { ensureAdminPolicyRead } from '../settings/AuthoritySettings';
 import { recordPanels } from './support/setupGuidePage';
 import { TeamViewProvider } from '../views/TeamViewProvider';
+import type { ChatAgent } from '../views/ChatViewProvider';
 
 vi.setConfig({ testTimeout: 60_000, hookTimeout: 60_000 });
 
@@ -30,6 +33,22 @@ host.overrides['vscode.workspace.onDidChangeConfiguration'] = (listener: (event:
   configurationListeners.push(listener);
   return { dispose() {} };
 };
+const focusListeners: Array<(state: { focused: boolean }) => void> = [];
+host.overrides['vscode.window.onDidChangeWindowState'] = (listener: (state: { focused: boolean }) => void) => {
+  focusListeners.push(listener);
+  return { dispose() {} };
+};
+type FileListener = (uri: { fsPath: string }) => void;
+const plainFileEvents = { create: [] as FileListener[], change: [] as FileListener[] };
+host.overrides['vscode.workspace.createFileSystemWatcher'] = (pattern: string) => {
+  const subscribe = (listeners: FileListener[]) => (listener: FileListener) => {
+    // The named configuration and docs globs don't match the plain root-level .txt fixture.
+    if (pattern === '**/*') listeners.push(listener);
+    return { dispose() {} };
+  };
+  return { onDidCreate: subscribe(plainFileEvents.create), onDidChange: subscribe(plainFileEvents.change),
+    onDidDelete: () => ({ dispose() {} }), dispose() {} };
+};
 // Every command the extension runs, by name: opening Settings or enabling commands would show here.
 const executed: string[] = [];
 host.overrides['vscode.commands.executeCommand'] = async (name: string) => { executed.push(name); return undefined; };
@@ -37,6 +56,8 @@ host.overrides['vscode.commands.executeCommand'] = async (name: string) => { exe
 const panels = recordPanels(host);
 let startupSpendRefreshes = 0;
 const realTimeout = globalThis.setTimeout;
+const realClearTimeout = globalThis.clearTimeout;
+const pendingCardSyncs = new Map<Parameters<typeof clearTimeout>[0], () => void>();
 const realNow = Date.now;
 let pickerReference: MockInstance<ModelPricing['setReference']>;
 beforeAll(() => {
@@ -44,9 +65,22 @@ beforeAll(() => {
   vi.spyOn(Date, 'now').mockImplementation(() => realNow() + offset);
   pickerReference = vi.spyOn(ModelPricing.prototype, 'setReference');
   vi.spyOn(globalThis, 'setTimeout').mockImplementation(((callback: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) => {
+    if (ms === 150) {
+      const run = () => {
+        pendingCardSyncs.delete(timer);
+        callback(...args);
+      };
+      const timer = realTimeout(run, ms);
+      pendingCardSyncs.set(timer, run);
+      return timer;
+    }
     if (ms !== 300) return realTimeout(callback, ms, ...args);
     return realTimeout(() => { callback(...args); startupSpendRefreshes++; }, ms + 60);
   }) as typeof setTimeout);
+  vi.spyOn(globalThis, 'clearTimeout').mockImplementation(timer => {
+    pendingCardSyncs.delete(timer);
+    realClearTimeout(timer);
+  });
 });
 afterAll(() => { vi.restoreAllMocks(); });
 
@@ -81,12 +115,59 @@ const lastCheckRow = (): string | undefined => {
   return rows.find((row: { label: string }) => row.label === 'Last completion check')?.value;
 };
 
+it('ignores plain file creates and edits and schedules card sync only for a changed resolution on focus', () => {
+  // Activation can leave a queued refresh. Run it before measuring whether focus starts a new one.
+  for (const [timer, run] of [...pendingCardSyncs]) {
+    clearTimeout(timer);
+    run();
+  }
+  const refreshPaths = vi.spyOn(ResultCardProjection.prototype, 'refreshPaths')
+    .mockReturnValueOnce(false).mockReturnValueOnce(true);
+  const jobView = vi.spyOn(ResultCardProjection.prototype, 'jobView');
+  const timers = vi.mocked(setTimeout);
+  const cardSyncs = () => timers.mock.calls.filter(([, delay]) => delay === 150).length;
+  const before = cardSyncs();
+  try {
+    const fsPath = path.join(workspace, 'focus-card.txt');
+    for (const [event, content] of [['create', 'first'], ['change', 'edited']] as const) {
+      fs.writeFileSync(fsPath, content);
+      for (const listener of plainFileEvents[event]) listener({ fsPath });
+      expect(plainFileEvents[event]).toHaveLength(0);
+    }
+    expect(jobView).not.toHaveBeenCalled();
+    expect(refreshPaths).not.toHaveBeenCalled();
+    expect(cardSyncs()).toBe(before);
+
+    for (const listener of focusListeners) listener({ focused: false });
+    expect(refreshPaths).not.toHaveBeenCalled();
+    for (const listener of focusListeners) listener({ focused: true });
+    expect(refreshPaths).toHaveBeenCalledTimes(1);
+    expect(cardSyncs()).toBe(before);
+    for (const listener of focusListeners) listener({ focused: true });
+    expect(refreshPaths).toHaveBeenCalledTimes(2);
+    expect(cardSyncs()).toBe(before + 1);
+  } finally {
+    refreshPaths.mockRestore();
+    jobView.mockRestore();
+  }
+});
+
 describe('v0.9.106 F-1: a check of the PM\'s that commands Off blocked is told once, in its request', () => {
   it('the PM\'s run_checks under Off: one card with the reason and the steps, no toast, Off unchanged, nothing ran', async () => {
+    await ensureAdminPolicyRead();
+    const member = () => (chatProvider.deps.listAgents() as ChatAgent[]).find(row => row.id === 'pm')!;
+    const before = member().effectivePolicy!;
+    expect(before).toBeDefined();
+    expect(member().effectivePolicy).toBe(before);
+    await setUserSetting('writeApproval', 'ask');
+    expect(member().effectivePolicy?.write.value).toContain('asks before file edits');
+    expect(member().effectivePolicy).not.toBe(before);
+    await setUserSetting('writeApproval', undefined);
     // The project's own check, found by detection (no check is configured): it would leave a marker if it ran.
     fs.writeFileSync(path.join(workspace, 'package.json'), JSON.stringify({ name: 'f1', private: true,
       scripts: { test: 'node -e "require(\'fs\').writeFileSync(\'checks-ran.txt\', \'ran\')"' } }));
     await setUserSetting('commandApproval', 'none');
+    expect(member().effectivePolicy?.runCommands.value).toBe('UnodeAi commands: Off.');
     let toolText = '';
     scripts.set('pm-model', (request) => {
       const tool = lastToolResult(request);

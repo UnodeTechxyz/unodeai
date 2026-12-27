@@ -75,10 +75,11 @@ export async function openTeamRulesPanel(deps: TeamRulesPanelDeps): Promise<void
     { enableScripts: true, retainContextWhenHidden: true }
   );
   currentPanel = panel;
-  panel.onDidDispose(() => { currentPanel = undefined; });
+  panel.onDidDispose(() => { if (currentPanel === panel) currentPanel = undefined; });
 
   const seed = deps.defaultTemplate?.trim() ? deps.defaultTemplate : defaultTeamRules('software');
   const saved = await readRules(deps.rulesFilePath);
+  if (currentPanel !== panel) return;
   // Priority: a chosen preset (override, so "use a preset" swaps the text) → saved rules → the
   // kind-appropriate starter template. Seeded as *real* editable text so the user can tweak + Save.
   const content = deps.initialContent !== undefined
@@ -106,7 +107,7 @@ export async function openTeamRulesPanel(deps: TeamRulesPanelDeps): Promise<void
         }
         await writeRules(deps.rulesFilePath, msg.text);
         deps.onSaved?.();
-        panel.webview.postMessage({ command: 'saved' });
+        if (currentPanel === panel) await panel.webview.postMessage({ command: 'saved' });
         showResultNotice('information', 'Team policy and advisory guidance saved.');
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);

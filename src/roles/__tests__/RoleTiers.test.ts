@@ -23,25 +23,25 @@ function datePinnedRoleTemplateKeys(templates: typeof ROLE_TEMPLATES): string[] 
 
 describe('model tiers', () => {
   it('maps tiers to current provider models without changing tier placement', () => {
-    expect(DEFAULT_MODEL_TIERS.premium.roam).toBe('claude-opus-5-5');
+    expect(DEFAULT_MODEL_TIERS.premium.roam).toBe('claude-opus-5-6');
     expect(DEFAULT_MODEL_TIERS.premium.unode).toBe('claude-opus-5-5');
-    expect(DEFAULT_MODEL_TIERS.premium.anthropic).toBe('claude-opus-5-5');
+    expect(DEFAULT_MODEL_TIERS.premium.anthropic).toBe('claude-opus-5-6');
     expect(DEFAULT_MODEL_TIERS.premium.openai).toBe('gpt-5.6-sol');
     expect(DEFAULT_MODEL_TIERS.standard.openai).toBe('gpt-5.6-terra');
     expect(DEFAULT_MODEL_TIERS.economy.openai).toBe('gpt-5.6-luna');
-    expect(DEFAULT_MODEL_TIERS.premium.openrouter).toBe('anthropic/claude-opus-5.5');
+    expect(DEFAULT_MODEL_TIERS.premium.openrouter).toBe('anthropic/claude-opus-5.6');
     expect(DEFAULT_MODEL_TIERS.standard.roam).toBe('deepseek-v4-pro');
     expect(DEFAULT_MODEL_TIERS.economy.roam).toBe('claude-haiku-5-5');
-    expect(DEFAULT_MODEL_TIERS.standard.openrouter).toBe('openai/gpt-5.6-terra');
+    expect(DEFAULT_MODEL_TIERS.standard.openrouter).toBe('openai/gpt-6.1-terra');
     expect(DEFAULT_MODEL_TIERS.economy.openrouter).toBe('google/gemini-3.5-flash');
   });
 
   it('creates new teams with exact connection-scoped tier models', () => {
     const expected = {
-      'claude-cli': ['claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5'],
-      roam: ['claude-opus-5-5', 'deepseek-v4-pro', 'claude-haiku-5-5'],
-      unode: ['claude-opus-5-5', 'deepseek-v4-pro', 'deepseek-v4-flash'],
-      openrouter: ['anthropic/claude-opus-5.5', 'openai/gpt-5.6-terra', 'google/gemini-3.5-flash'],
+      'claude-cli': ['claude-opus-5-6', 'claude-sonnet-5-6', 'claude-haiku-5-5'],
+      roam: ['claude-opus-5-6', 'deepseek-v4-pro', 'claude-haiku-5-5'],
+      unode: ['claude-opus-5-5', 'deepseek-v4-pro', 'deepseek-v4.1-flash'],
+      openrouter: ['anthropic/claude-opus-5.6', 'openai/gpt-6.1-terra', 'google/gemini-3.5-flash'],
       openai: ['gpt-5.6-sol', 'gpt-5.6-terra', 'gpt-5.6-luna'],
       'codex-cli': [CODEX_CLI_DEFAULT_MODEL, CODEX_CLI_DEFAULT_MODEL, CODEX_CLI_DEFAULT_MODEL],
     };
@@ -65,7 +65,7 @@ describe('model tiers', () => {
   });
 
   it('modelForRole resolves the tier model per provider', () => {
-    expect(modelForRole(ROLE_TEMPLATES.pm, 'roam')).toBe('claude-opus-5-5');
+    expect(modelForRole(ROLE_TEMPLATES.pm, 'roam')).toBe('claude-opus-5-6');
     expect(modelForRole(ROLE_TEMPLATES.tester, 'roam')).toBe('claude-haiku-5-5');
     expect(modelForRole(ROLE_TEMPLATES.tester, 'openai')).toBe('gpt-5.6-luna');
     expect(modelForRole(ROLE_TEMPLATES.tester, 'openrouter')).toBe('google/gemini-3.5-flash');
@@ -140,7 +140,7 @@ describe('role-tuned model params (defaults from experience)', () => {
     const openrouterTeam = createTeam(['pm', 'senior-dev', 'tester'], 'openrouter');
     expect(openrouterTeam.map((agent) => agent.model)).toEqual([
       DEFAULT_MODEL_TIERS.premium.openrouter,
-      'openai/gpt-5.6-terra',
+      'openai/gpt-6.1-terra',
       DEFAULT_MODEL_TIERS.economy.openrouter,
     ]);
   });

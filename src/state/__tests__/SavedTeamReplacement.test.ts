@@ -147,6 +147,7 @@ function marketplaceFixture(options: {
       newAgentConnection: dialogs.newAgentConnection, applyNewAgentConnection: dialogs.applyNewAgentConnection },
     secrets: { get: async () => 'synthetic-gateway-key' },
     dialogDeps: () => ({ connectionResolver: resolver, defaultProvider: () => defaultProvider }),
+    freshDefaultModel: async (_connectionId: string, seed: string) => seed,
     readExplicitUserAuthoritySetting: (): undefined => undefined,
     defaultKeysRead: undefined, refreshDefaultClis: () => [], defaultClis: [],
     connectionsWithKeys: new Map(options.connectionAvailable === false ? [] : [[connectionId, 'saved']]),

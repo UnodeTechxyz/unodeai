@@ -69,6 +69,18 @@ async function scripted(deps: ConstructorParameters<typeof SessionManager>[2] = 
 }
 
 describe('v0.9.112 W1 dispatch production paths', () => {
+  it('carries only the words typed for a workflow into the reviewer task', async () => {
+    const { manager, bus } = await scripted();
+    const engine = new WorkflowEngine(manager, bus);
+    const template = engine.getWorkflowTemplates().find(candidate => candidate.id === 'bug-fix')!;
+    const person = 'Fix the fixture parser.';
+    await engine.runSelection(template, { request: person }, person);
+    const assignment = bus.query({ type: 'task.assign' })[0];
+    expect(assignment.payload.instruction).not.toBe(person);
+    const task = manager.approvalTaskContext(assignment.to);
+    expect(task?.taskMessages).toEqual([{ requestId: task?.requestId, at: expect.any(Number), text: person }]);
+  });
+
   it('carries an unverified gate mark into the next assignment and actual model request', async () => {
     const bus = new MessageBus(); const qaRequests: unknown[] = [];
     const manager = new SessionManager(5, bus, {

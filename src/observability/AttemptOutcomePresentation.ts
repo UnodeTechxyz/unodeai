@@ -1,6 +1,6 @@
 import type { TurnOutcomeReceiptV1 } from '../session/turnOutcomeReceipt';
 import type { RunDelegation } from './RunLedger';
-import { finishedRequiredWork, requiredOutputsNotWritten } from './RunRemaining';
+import { coordinatorDecisionIsOnlyRemainingReason, finishedRequiredWork, requiredOutputsNotWritten } from './RunRemaining';
 
 type ExecutionFact =
   | { execution: 'unknown'; reasonCode: 'unconfirmed-tool'; proofKind: 'incomplete-host-observation' }
@@ -44,7 +44,7 @@ export interface AttemptCard {
   title: string;
   lines: string[];
   evidence: string[];
-  files?: Array<{ text: string; reference?: string }>;
+  files?: Array<{ text: string; deliveryPath?: string; reference?: string }>;
   hover?: string;
   canContinue?: true;
   canRetry?: true;
@@ -119,10 +119,12 @@ export function attemptCard(fact: {
   const files = required.map(output => {
     const label = output.delivered ? 'Delivered' : unknown || !attempt?.evidence ? 'File status unknown' : 'Still needed';
     const reference = output.recordedPath && fact.fileReference?.(output.recordedPath);
-    return { text: `${label} · ${output.path}`, ...(reference ? { reference } : {}) };
+    return { text: `${label} · ${output.path}`, ...(output.delivered ? { deliveryPath: output.path } : {}),
+      ...(reference ? { reference } : {}) };
   });
   const unknownLine = 'Check the task details before trying again.';
   const terminalFailure = standing?.state === 'failed' || ['blocked', 'interrupted', 'not-started', 'policy-refused'].includes(status);
+  const saveProblem = savedAs === 'failed' || savedAs === 'unavailable';
   let title: string;
   let lines: string[];
   if (fact.execution === 'stop-unconfirmed') {
@@ -148,6 +150,10 @@ export function attemptCard(fact: {
     title = 'Task completed';
     lines = [`${role} delivered the requested result.`];
     if (unknown) evidence.push(`${UNKNOWN_TOOL_OUTCOME}. Check the affected files before repeating the command.`);
+  } else if (attempt && !terminalFailure && !saveProblem && observation?.execution !== 'not-executed'
+      && coordinatorDecisionIsOnlyRemainingReason(attempt)) {
+    title = 'Result returned';
+    lines = [`${role} returned a result.`];
   } else if (terminalFailure || attempt?.evidence) {
     title = 'Task failed';
     lines = [`${role} stopped before delivering the remaining work.`];
@@ -155,7 +161,7 @@ export function attemptCard(fact: {
     title = 'Task ended';
     lines = ["The previous action's outcome is unavailable."];
   }
-  if (saveLine && (savedAs === 'failed' || savedAs === 'unavailable')) {
+  if (saveLine && saveProblem) {
     evidence.unshift(...lines);
     lines = [saveLine];
   }

@@ -15,7 +15,7 @@
  *  No `vscode` import.
  *--------------------------------------------------------------------------------------------*/
 
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { HandoffFold } from './HandoffFold';
 import { handoffDigest, handoffEventId, type HandoffBody, type HandoffSource, type HandoffVerdict } from './HandoffRecords';
 import * as fsp from 'node:fs/promises';
@@ -252,6 +252,8 @@ class HistoryFold {
   readonly taskOrder: string[] = [];
   readonly currentTask = new Map<string, string>();
   readonly requestOf = new Map<string, string>();
+  readonly approvalConversationOf = new Map<string, string>();
+  readonly approvalSteering = new Map<string, Extract<HistoryEventBody, { kind: 'approval-steering-admitted' }>>();
   readonly historyOfRequest = new Map<string, string>();
   readonly outcomes = new Map<string, { refs: string[]; terminal: HistoryTerminal; verification: HistoryVerification; endedAt: string }>();
   readonly favourites = new Map<string, boolean>();
@@ -407,11 +409,15 @@ class HistoryFold {
       case 'request-admitted':
         if (!this.requestOf.has(body.historyId) && !this.historyOfRequest.has(body.rootRequestId)) {
           this.requestOf.set(body.historyId, body.rootRequestId);
+          if (body.approvalConversationId) this.approvalConversationOf.set(body.historyId, body.approvalConversationId);
           this.historyOfRequest.set(body.rootRequestId, body.historyId);
           this.admittedBy.set(body.rootRequestId, envelope.writerId);
           this.admissions.push(revision);
           this.touch(body.historyId, revision);
         }
+        break;
+      case 'approval-steering-admitted':
+        this.approvalSteering.set(body.messageId, body);
         break;
       case 'outcome-reference': {
         const held = this.outcomes.get(body.historyId);
@@ -582,6 +588,7 @@ class HistoryFold {
       }
       case 'transcript-append':
       case 'transcript-patch':
+      case 'approval-steering-admitted':
         return this.tombstoned.has(body.messageId) ? undefined : envelope;
       case 'view-replaced':
       case 'legacy-import': {
@@ -1796,6 +1803,25 @@ export class HistoryStore {
   async tasksOf(agentId: string): Promise<HistoryTaskV1[]> {
     await this.refresh();
     return this.tasks().filter((task) => task.agentId === agentId).reverse();
+  }
+
+  async approvalTaskMessages(agentId: string, conversationId: string) {
+    const tasks = await this.tasksOf(agentId);
+    const goals = tasks.flatMap(task => {
+      const at = Date.parse(task.startedAt);
+      return task.rootRequestId && Number.isFinite(at)
+        && this.fold.approvalConversationOf.get(task.historyId) === conversationId
+        ? [{ requestId: task.rootRequestId, at, text: task.goal }] : [];
+    });
+    const steering = this.messagesOf(agentId).flatMap(({ messageId, message }) => {
+      const admitted = this.fold.approvalSteering.get(messageId);
+      const at = Date.parse(message.ts);
+      return admitted?.agentId === agentId && admitted.conversationId === conversationId
+        && message.role === 'user' && Number.isFinite(at)
+        && createHash('sha256').update(message.text).digest('hex') === admitted.textDigest
+        ? [{ requestId: admitted.requestId, at, text: message.text, correction: true as const }] : [];
+    });
+    return [...goals, ...steering].sort((a, b) => a.at - b.at);
   }
 
   /** v0.9.110 R1: what this request's file changes can be put back to, as recorded. */

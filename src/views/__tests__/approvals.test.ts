@@ -654,10 +654,9 @@ describe('extension approval call sites', () => {
     // This helper forwards an already agent-bound command approver. Permit only that exact property access,
     // inside this helper; a bare host approver or a different backend's pass-through remains an error below.
     expect(cliHost).toContain('options.commandPolicy, undefined, options.requestCommandApproval, undefined, undefined, undefined,');
-      expect(source).toContain('const approveForAgent: CommandApprover = async (command, context) => {');
-      expect(source).toContain('requestCommandApproval(command, scopedConfig.name,');
-      expect(source).toContain("reason ? { ...context, warning: [reason, context.warning].filter(Boolean).join('\\n\\n') } : context, approvalOrigin);");
-    expect(source).toContain('requestCommandApproval: approveForAgent,');
+    expect(source).toMatch(/const approveForAgent: CommandApprover = async \(command, context\) => \{\s*return requestCommandApproval\(command, scopedConfig\.name, context, approvalOrigin\);\s*\}/);
+    expect(source).toContain('const approveCliHostCommand = commandApprovalWithReview({ ...commandReview, backend: routeName, human: approveForAgent });');
+    expect(source).toContain('requestCommandApproval: approveCliHostCommand,');
     const approvals = [
       'requestWriteApproval', 'requestCommandApproval', 'requestExecutableSkillApproval', 'requestClaudeToolApproval',
       'requestCodexApproval', 'egressGate', 'codexEgressGate', 'mediaEgressGate', 'repositoryCliLaunchApproval',
@@ -753,7 +752,7 @@ describe('extension approval call sites', () => {
       expect.stringContaining('Several agents can wait on this one prompt'),
     ]);
     expect(source).toContain('personWait: (id, wait) => sessionManager.timeApproval(id, wait).then(({ outcome }) => outcome),');
-    expect(source).toContain('ensure: (root) => localReadScopeConsent.ensure(root, pausingTurnClock(approvalOrigin)),');
+    expect(source).toContain('ensure: (root) => localReadScopeConsent.ensure(root, pausingTurnClock(approvalOrigin), allowsImpliedFolderRead()),');
     expect(source.match(/localReadScopeConsent: localReadConsentForAgent,/g)).toHaveLength(2);
     // The MCP mount prompt pauses every start that is waiting on that mount, for as long as that start waits.
     expect(mount).toHaveLength(1);

@@ -46,6 +46,7 @@ export interface CommandPermissionDeps {
   signal?: AbortSignal;
   roots?: string | string[];
   ordinaryDeleteScope?: import('./ShellCommandGate').ShellCommandGateOptions['ordinaryDeleteScope'];
+  outsideFolderAccess?: import('./ShellCommandGate').ShellCommandGateOptions['outsideFolderAccess'];
   resourceScopes?: readonly SkillResourceScope[];
   onCommandDisabled?: (notice: string) => void;
   /** 'ask'-mode approver (shows the approval card). Should already be bound to this agent's name. */
@@ -139,10 +140,10 @@ export async function decideCommandPermission(
   // No policy injected is NOT "allow everything": a blocked or opaque command is still refused (fail-closed),
   // a supported one keeps the no-gating contract. (This closes the old `!verdict → allow` branch.)
   // The host supplies cwd/environment. A model's input.cwd/input.env never become execution metadata.
-  // Native shell commands keep their historical outside-path behavior while using the common effect gate.
   const cwd = deps.cwd ?? process.cwd();
   const gate = await gateShellCommand({ command, shell, cwd, roots: deps.roots ?? cwd, source: 'native',
     resourceScopes: deps.resourceScopes, ordinaryDeleteScope: deps.ordinaryDeleteScope,
+    outsideFolderAccess: deps.outsideFolderAccess,
     statedPurpose: typeof input.description === 'string' ? input.description : undefined,
     environment: deps.environment, signal: deps.signal, commandPolicy: deps.policy,
     requestApproval: deps.requestApproval, onCommandDisabled: deps.onCommandDisabled });
@@ -186,6 +187,8 @@ function nativeGateRefusal(gate: Extract<ShellCommandGateResult, { ok: false }>,
   if (gate.reason === 'global-install-unapproved') return { behavior: 'deny', reason: 'consent', message: gate.message,
     ...(gate.userNote ? { userNote: gate.userNote } : {}) };
   if (gate.reason === 'global-install-unattended') return { behavior: 'deny', reason: 'scope', message: gate.message };
+  if (gate.kind === 'outside-unattended') return { behavior: 'deny', reason: 'scope', message: gate.message };
+  if (gate.reviewerAdvice) return { behavior: 'deny', reason: 'consent', message: gate.message };
   if (gate.kind === 'approval') return { behavior: 'deny', reason: 'consent', message: gate.reason === 'dangerous-delete'
     ? 'The user did not confirm this delete.' : 'Command not approved by the user. It was not run; do not retry it unchanged.',
     ...(gate.userNote ? { userNote: gate.userNote } : {}) };

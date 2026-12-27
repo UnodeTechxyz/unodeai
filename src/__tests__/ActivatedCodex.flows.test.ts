@@ -212,6 +212,7 @@ function setScenario(scenario: { escapes: string[]; sandboxAttemptBetween: boole
   aliasReadback?: { projectRoot: string; userHome: string; mode: 'disabled' | 'active' | 'missing-key' };
   computerUse?: { app: string; persist: string[] }; readFile?: { path: string };
   commandReview?: { inner: string; result: string };
+  waitForReviewerAdvice?: boolean;
   pauseNative?: 'waiting' | 'end';
   taskDocument?: { marker: string; assignment: string; comparison: string; older: boolean; files: string[]; dispatch: Record<string, unknown> } }) {
   fs.writeFileSync(host.control, JSON.stringify({ log: logFile, scenario }));
@@ -393,8 +394,11 @@ beforeAll(async () => {
     host.overrides[`vscode.window.${method}`] = vi.fn(async (text: string) => { list.push(String(text)); return undefined; });
   }
   setScenario({ escapes: [], sandboxAttemptBetween: false, reply: '' });
+  const projectState = new RootScopedWorkspaceState(context.workspaceState as never, workspace);
+  await projectState.update('unode.codexReview.noticeShown', true);
+  await projectState.update('unode.codexReview.preference', { model: { connectionId: 'codex-cli', modelId: 'gpt-test' } });
   await new PersistenceManager(context as never, undefined, () => workspace, undefined, undefined,
-    new RootScopedWorkspaceState(context.workspaceState as never, workspace)).saveAgents([
+    projectState).saveAgents([
     { ...codexSolo('doc-pm', 'Document PM'), role: 'pm' },
     { ...codexSolo('doc-codex', 'Document worker'), role: 'senior-dev' },
     { ...codexSolo('doc-codex-older', 'Existing document worker'), role: 'senior-dev' },
@@ -799,14 +803,18 @@ it('reviews automatically through the granted tools-off Codex CLI, shows notice 
     ? '"' + shell + '" -NoProfile -Command ' + "'" + inner + "'" : "/bin/sh -c '" + inner + "'";
   const before = fakeLog().length;
   const reviews = () => fakeLog().slice(before).filter(entry => entry.event === 'review');
-  const notice = 'Commands are checked by Codex CLI before they run.';
-  const receipts = () => chatProvider.loadHistory('review-demo').flatMap((entry: any) =>
-    entry.codexReview?.kind === 'receipt' ? [entry.codexReview] : []);
+  const notice = 'receives the proposed action, available facts and your task messages.';
+  const postNotice = chatProvider.postRuntimeNoticeOnce.bind(chatProvider);
+  const noticeOrder: number[] = [];
+  const posting = vi.spyOn(chatProvider, 'postRuntimeNoticeOnce').mockImplementation((...args: unknown[]) => {
+    if (args[1] === 'codex-review:task-messages:codex-cli') noticeOrder.push(reviews().length);
+    return postNotice(...args);
+  });
   try {
     await screen.select('review-demo');
     for (const [reply, result] of [
       ['The reviewer asked.', '{"decision":"ask","reason":"uncertain"}'],
-      ['The reviewer allowed.', '{"decision":"allow","writeLocations":[]}'],
+      ['The reviewer allowed.', '{"decision":"allow"}'],
     ]) {
       setScenario({ escapes: [command, command], sandboxAttemptBetween: false, reply, commandReview: { inner, result } });
       await screen.send('Inspect review.txt in the project.');
@@ -817,30 +825,58 @@ it('reviews automatically through the granted tools-off Codex CLI, shows notice 
       await until(() => historyText('review-demo').includes(reply));
     }
     expect(reviews()).toHaveLength(2);
-    expect(reviews()[0].argv).toEqual(expect.arrayContaining(['--ephemeral', '--ignore-user-config', 'shell_tool', 'unified_exec']));
+    expect(reviews()[0].argv).toEqual(expect.arrayContaining([
+      '--ephemeral', '--ignore-user-config', 'shell_tool', 'unified_exec', '--model', 'gpt-test', 'model_reasoning_effort="low"',
+    ]));
     expect(reviews()[0].message.cwd).not.toBe(workspace);
-    expect(JSON.parse(reviews()[0].message.input.split('\n\n').at(-1))).toEqual({
-      command, cwd: workspace, reason: 'Inspect fixture file metadata.',
-      scope: { writableRoots: expect.arrayContaining([workspace]),
-        sandbox: 'Requested outside the Codex sandbox (approve-for-me)', namedPaths: [],
-        verifiedTargets: [path.join(workspace, 'review.txt')] },
+    expect(JSON.parse(reviews()[0].message.input.split('\n\n').at(-1))).toMatchObject({
+      proposal: { command, cwd: workspace }, currentRequestId: expect.any(String),
+      taskMessages: [expect.objectContaining({ text: 'Inspect review.txt in the project.' })],
     });
-    expect(history('review-demo').filter(entry => entry.text === notice)).toHaveLength(1);
-    expect(receipts()).toEqual([expect.objectContaining({
-      exitCode: 0, receipt: expect.objectContaining({ model: 'Codex CLI', destination: 'https://api.openai.com', reason: 'routine' }),
-    })]);
-    const activity = chatProvider.loadTools('review-demo').find((item: { callId?: string }) => item.callId === receipts()[0].activityId);
-    expect(JSON.parse(activity?.input ?? 'null')).toEqual({ command, cwd: workspace });
-    expect(JSON.stringify(receipts())).not.toContain(command);
-    expect(JSON.stringify(receipts())).not.toContain(workspace);
+    expect(noticeOrder).toEqual([0]);
+    expect(history('review-demo').filter(entry => entry.text.includes(notice))).toHaveLength(1);
+    expect(new RootScopedWorkspaceState(context.workspaceState as never, workspace)
+      .get('unode.codexReview.taskMessagesNoticeShown')).toEqual(['codex-cli']);
     expect(fakeLog().slice(before).filter(entry => entry.event === 'answer').map(entry => entry.decision))
       .toEqual(['decline', 'accept', 'decline', 'accept']);
+    await host.commands.get('unode.showDashboard')!();
+    await vi.waitFor(() => expect(host.panels.get('unodeDashboard')?.webview.html)
+      .toContain('AI command checks · Plan usage (included above)'));
+    const advice = 'Use the local copy.';
+    const returned = { inner, result: JSON.stringify({ decision: 'return-to-agent', advice }) };
+    const commandStart = fakeLog().length;
+    setScenario({ escapes: [command, command], sandboxAttemptBetween: false, reply: 'The reviewer returned the command.',
+      commandReview: returned, waitForReviewerAdvice: true });
+    await screen.send('Inspect the fixture metadata again.');
+    await until(() => historyText('review-demo').includes('The reviewer returned the command.'));
+    const commandEvents = fakeLog().slice(commandStart);
+    expect(commandEvents.filter(entry => entry.event === 'answer').map(entry => entry.decision)).toEqual(['decline', 'decline']);
+    const commandAdvice = commandEvents.filter(entry => entry.message?.method === 'turn/steer')
+      .flatMap(entry => (entry.message.params.input ?? []).map((item: { text?: string }) => item.text ?? ''))
+      .find(text => text.includes(advice));
+    expect(commandAdvice).toContain('Approval reviewer advice');
+    expect(commandAdvice).not.toMatch(/user did not approve|not approved by the user/i);
+    expect(screen.cards()).toHaveLength(0);
+
+    const target = path.join(base, 'review-outside.txt');
+    fs.writeFileSync(target, 'Outside fixture contents.');
+    const readStart = fakeLog().length;
+    setScenario({ escapes: [], sandboxAttemptBetween: false, reply: 'The reviewer returned the read.',
+      commandReview: returned, readFile: { path: target } });
+    await screen.send('Read the outside fixture.');
+    await until(() => historyText('review-demo').includes('The reviewer returned the read.'));
+    const read = fakeLog().slice(readStart).find(entry => entry.event === 'answer' && entry.id === 'read-file-1')?.result;
+    expect(read).toMatchObject({ success: false });
+    const readAdvice = JSON.stringify(read);
+    expect(readAdvice).toContain(advice);
+    expect(readAdvice).not.toMatch(/user did not approve|not approved by the user|Outside fixture contents/i);
+    expect(screen.cards()).toHaveLength(0);
     await screen.pressTranscript('Turn off');
     setScenario({ escapes: [command, command], sandboxAttemptBetween: false, reply: 'A card after turning off.',
-      commandReview: { inner, result: '{"decision":"allow","writeLocations":[]}' } });
+      commandReview: { inner, result: '{"decision":"allow"}' } });
     await screen.send('Check review.txt again.');
     await until(() => screen.cards().length === 1);
-    expect(reviews()).toHaveLength(2);
+    expect(reviews()).toHaveLength(4);
     await screen.press('Deny');
     await until(() => historyText('review-demo').includes('A card after turning off.'));
     await host.commands.get('unode.showSecurity')!();
@@ -849,6 +885,7 @@ it('reviews automatically through the granted tools-off Codex CLI, shows notice 
     security.receive?.({ command: 'setCodexReviewEnabled', enabled: true });
     await vi.waitFor(() => expect(security.webview.html).toContain('Automatic review is on'));
   } finally {
+    posting.mockRestore();
     setScenario({ escapes: [], sandboxAttemptBetween: false, reply: '' });
     await host.commands.get('unode.stopAllAgents')!();
   }
@@ -987,6 +1024,57 @@ describe.runIf(process.platform === 'win32')('v0.9.102 Codex sandbox crossings t
     expect(fs.existsSync(path.join(outside, 'cmd.txt'))).toBe(false);
   });
 
+  it('offers the Ask migration before the choice and removes the option after acceptance', async () => {
+    const state = new RootScopedWorkspaceState(context.workspaceState as never, workspace);
+    const key = 'unode.approvalReview.askMigration.v1';
+    const offer = 'vscode.window.showInformationMessage';
+    const pick = 'vscode.window.showQuickPick';
+    const createPicker = 'vscode.window.createQuickPick';
+    const originalOffer = host.overrides[offer];
+    const originalPick = host.overrides[pick];
+    const originalPicker = host.overrides[createPicker];
+    let selectRules!: (choice: string) => void;
+    const selected = new Promise<string>(resolve => { selectRules = resolve; });
+    const asked = vi.fn(async () => selected);
+    type Row = { label: string };
+    const openedRows = vi.fn<(labels: string[]) => void>();
+    host.overrides[offer] = asked;
+    host.overrides[pick] = async (rows: Row[]) => rows.find(row => row.label === 'This project');
+    host.overrides[createPicker] = () => {
+      let accept: () => void;
+      let hide: () => void;
+      return {
+        items: [] as Row[], selectedItems: [] as Row[], dispose() {},
+        onDidAccept: (listener: () => void) => { accept = listener; },
+        onDidHide: (listener: () => void) => { hide = listener; },
+        show() {
+          openedRows(this.items.map(row => row.label));
+          this.selectedItems = this.items.filter(row => row.label === 'Review changes to Ask for approval');
+          if (this.selectedItems.length) accept();
+          else hide();
+        },
+      };
+    };
+    try {
+      await host.commands.get('unode.showSecurity')!();
+      const panel = host.panels.get('unode.security')!;
+      panel.receive?.({ command: 'pickCodexReviewer' });
+      await vi.waitFor(() => expect(asked).toHaveBeenCalledOnce());
+      expect(state.get(key)).toBeUndefined();
+      selectRules('Use new approval rules');
+      await vi.waitFor(() => expect(state.get(key)).toBe('updated'));
+      panel.receive?.({ command: 'pickCodexReviewer' });
+      await vi.waitFor(() => expect(openedRows).toHaveBeenCalledTimes(2));
+      expect(openedRows.mock.calls[1][0]).not.toContain('Review changes to Ask for approval');
+      expect(asked).toHaveBeenCalledOnce();
+    } finally {
+      selectRules('Use new approval rules');
+      host.overrides[offer] = originalOffer;
+      host.overrides[pick] = originalPick;
+      host.overrides[createPicker] = originalPicker;
+    }
+  });
+
   it('resumes the ended approval from the real Codex card and receives one exact fixture result', async () => {
     const command = escapeCommand();
     const scenario = { escapes: [command, command], sandboxAttemptBetween: false, reply: 'The native command returned.' };
@@ -1093,13 +1181,15 @@ describe.runIf(process.platform === 'win32')('v0.9.102 Codex card choices throug
     // The same command that just failed to connect inside the sandbox: the card offers network for this agent.
     const command = download();
     setScenario({ escapes: [command, command], sandboxAttemptBetween: true, sandboxAttemptCommand: command,
-      sandboxAttemptOutput: NETWORK_FAILURE, reply: 'Downloaded page.html.' });
+      sandboxAttemptOutput: NETWORK_FAILURE, reply: 'Downloaded page.html.',
+      commandReview: { inner: command, result: '{"decision":"ask","reason":"Please confirm network use."}' } });
     before = fakeLog().length;
     await screen.send('Please try the download again.');
     await until(() => screen.cards().length > 0);
     const allowLabel = 'Allow network for Networker for this session, then run once';
     expect(screen.cards()[0].buttons, JSON.stringify(fakeLog().slice(before).map((e) => [e.event, e.message?.method, e.id, e.decision])))
       .toEqual(['Allow once', allowLabel, 'Deny']);
+    expect(fakeLog().slice(before).filter(entry => entry.event === 'review')).toHaveLength(1);
     expect(fakeLog().slice(before).filter((entry) => entry.event === 'answer').map((entry) => [entry.id, entry.decision])).toEqual([['escape-1', 'decline']]);
     // The Security page is open before the choice (field 2026-11-12: it kept the old state until Refresh).
     expect(await securityPage()).not.toContain('Networker · Network · For this session');

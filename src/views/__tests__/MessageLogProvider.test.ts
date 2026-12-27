@@ -501,6 +501,28 @@ describe('MessageLogProvider', () => {
     bus.dispose();
   });
 
+  it.each([
+    ['needs-rework', 'Coordinator asked for changes'],
+    ['deferred', 'Coordinator deferred'],
+    ['superseded', 'Coordinator replaced the task'],
+    ['abandoned', 'Coordinator abandoned the task'],
+  ] as const)('renders a neutral row for %s', (disposition, label) => {
+    const bus = new MessageBus();
+    const provider = new MessageLogProvider(bus);
+    const view = makeView();
+    provider.resolveWebviewView(view as never);
+    provider.setDelegationProgress([{
+      coordinatorName: 'PM', startedAt: new Date().toISOString(), total: 1, done: 1, blocked: 0, working: 0,
+      items: [{
+        agentName: 'Developer', instruction: 'Build the evidence table',
+        status: disposition, coordinatorDisposition: disposition,
+      }],
+    }]);
+
+    expect(view.webview.html).toContain(`<span class="progress-state coordinator-neutral">${label}</span>`);
+    bus.dispose();
+  });
+
   it('renders a coordinator rejection as a visible amendment with its reason, not a silent rewrite', () => {
     const bus = new MessageBus();
     const provider = new MessageLogProvider(bus);
@@ -510,12 +532,12 @@ describe('MessageLogProvider', () => {
       coordinatorName: 'PM', startedAt: new Date().toISOString(), total: 1, done: 1, blocked: 0, working: 0,
       items: [{
         agentName: 'Developer', instruction: 'Build the evidence table', status: 'coordinator-rejected',
+        coordinatorDisposition: 'rejected',
         evidenceOutcome: 'verified', amendedFrom: 'verified', dispositionReason: 'The acceptance table is missing.',
       }],
     }]);
 
-    expect(view.webview.html).toContain('progress-state coordinator-rejected');
-    expect(view.webview.html).toContain('Coordinator changed the result to Rejected');
+    expect(view.webview.html).toContain('<span class="progress-state coordinator-rejected">Coordinator changed the result to Rejected</span>');
     expect(view.webview.html).toContain('Coordinator changed the result to Rejected. The acceptance table is missing.');
     bus.dispose();
   });

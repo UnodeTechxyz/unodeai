@@ -26,6 +26,7 @@ export interface ClaudeApprovalSources {
   /** The agent's command policy, from createAgentCommandPolicy. */
   commandPolicy: CommandPolicy;
   approveCommand: NonNullable<NonNullable<ClaudeHeadlessBackendDeps['commandPermission']>['requestApproval']>;
+  commandReview?: NonNullable<ClaudeHeadlessBackendDeps['commandPermission']>['review'];
   isTrusted: () => boolean;
   workspaceTrustHint?: () => string | undefined;
   requestToolApproval: NonNullable<ClaudeHeadlessBackendDeps['requestToolApproval']>;
@@ -38,9 +39,10 @@ export function createAgentCommandPolicy(
   globalPolicy: CommandPolicy,
   config: AgentConfig,
   liveConfig: () => AgentConfig,
-  autonomyFor: (config: AgentConfig) => { commandReview: boolean },
+  autonomyFor: (config: AgentConfig) => { commandReview: boolean; ordinaryProjectCommands?: boolean },
 ): AgentCommandPolicy {
-  return new AgentCommandPolicy(globalPolicy, config.commandNarrowing, config.name, () => autonomyFor(liveConfig()).commandReview);
+  return new AgentCommandPolicy(globalPolicy, config.commandNarrowing, config.name,
+    () => autonomyFor(liveConfig()).commandReview, true, () => autonomyFor(liveConfig()).ordinaryProjectCommands === true);
 }
 
 /** The Claude backend activation starts. The approval entries come only from `approval` and are applied last. */
@@ -53,7 +55,7 @@ export function createClaudeBackend(
 ): ClaudeHeadlessBackend {
   return new ClaudeHeadlessBackend(config, mcpConfig, params, {
     ...base,
-    commandPermission: { policy: approval.commandPolicy, requestApproval: approval.approveCommand, isTrusted: approval.isTrusted,
+    commandPermission: { policy: approval.commandPolicy, requestApproval: approval.approveCommand, review: approval.commandReview, isTrusted: approval.isTrusted,
       workspaceTrustHint: approval.workspaceTrustHint },
     // PreToolUse is inherited by Claude native subagents. It uses this same in-panel approval surface for
     // unknown/external native tools, and the existing write card for native Write/Edit previews.

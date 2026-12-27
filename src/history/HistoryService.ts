@@ -421,8 +421,14 @@ export class HistoryService implements ChatHistorySink {
   }
 
   /** The host admitted the top-level request a chat message began. */
-  requestAdmitted(agentId: string, historyId: string, rootRequestId: string): void {
-    this.record(agentId, () => ({ kind: 'request-admitted', historyId, rootRequestId, agentId }), { eventId: `req-${rootRequestId}` });
+  requestAdmitted(agentId: string, historyId: string, rootRequestId: string, approvalConversationId?: string): void {
+    this.record(agentId, () => ({ kind: 'request-admitted', historyId, rootRequestId, agentId,
+      ...(approvalConversationId ? { approvalConversationId } : {}) }), { eventId: `req-${rootRequestId}` });
+  }
+
+  approvalSteeringAdmitted(agentId: string, entry: Omit<Extract<HistoryEventBody, { kind: 'approval-steering-admitted' }>, 'kind' | 'agentId'>): void {
+    this.record(agentId, () => ({ kind: 'approval-steering-admitted', agentId, ...entry }),
+      { eventId: `approval-steering-${entry.messageId}` });
   }
 
   /**

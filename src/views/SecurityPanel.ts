@@ -261,10 +261,10 @@ export function renderSecurityHtml(
       : 'Read-only mode: shell commands, file writes/edits/deletes, MCP servers, and the verify command are ALL disabled until you trust this workspace.';
 
     const cmd = s.commandApproval;
-    const cmdBadge = cmd === 'ask' ? good('Ask each (default)')
+    const cmdBadge = cmd === 'ask' ? good('Ask each')
       : cmd === 'none' ? good('Disabled')
       : cmd === 'allowlist' ? good('Allowlist only')
-      : warn('All allowed (dangerous)');
+      : warn('Automatic by default');
     const writeBadge = s.writeApproval === 'ask' ? good('Diff approval') : good('Checkpointed');
     // Report what the code DOES, not what the setting says. With no signing key bundled — the state this
     // build ships in — `fetchCatalog: true` still fetches nothing, so "Catalog fetch: ON" was a false badge.
@@ -281,7 +281,7 @@ export function renderSecurityHtml(
         return `<li><code>${esc(absoluteRoot)}</code> ${status === 'granted' ? good('granted this session') : warn('declined')}`
           + ` <button class="link" data-local-root="${esc(absoluteRoot)}" data-local-action="${action}">${label}</button></li>`;
       }).join('')
-      : '<li class="muted">No local project-discovery decision yet. The parent folder is granted at its first read with a notice; a whole volume asks you first.</li>';
+      : '<li class="muted">No local project-discovery decision yet.</li>';
 
     const pathAccessList = s.pathAccessGrants?.length
       ? s.pathAccessGrants.map((grant) => `<li><code>${esc(grant.path)}</code> `
@@ -352,7 +352,7 @@ export function renderSecurityHtml(
     const agentAccessList = s.agents?.length
       ? s.agents.map((agent) => {
         const folders = agent.backend === 'codex'
-          ? '<span class="muted">Codex permissions are per agent: Ask for approval (every command outside the sandbox is your card), Approve for me (default; Codex is first asked to try inside its sandbox, then it is your card), or Full access (unsafe). The Codex reviewer decides nothing. Full access removes the sandbox, enables network, shows no approval prompts, and records no checkpoints. Plan and host ceilings use read-only. Codex reads are not confined: it can read any file this Windows account can read, including credential files. Network is off unless you allow it for an agent for this session.</span>'
+          ? '<span class="muted">Codex uses each agent’s native profile and can read any file your account can read, including credential files. Plan and host limits may make it read-only. Sandbox network access is off until you allow it for the session. Full access removes the sandbox, approval prompts and checkpoints.</span>'
           : agent.folderAccess?.length
           ? agent.folderAccess.map((grant) => `<span class="grant ${grant.permission === 'readwrite' ? 'write' : ''}">${esc(grant.permission === 'readwrite' ? 'Read+Write' : 'Read')}: <code>${esc(grant.path)}</code></span>`).join('')
           : '<span class="muted">Workspace default</span>';
@@ -417,7 +417,7 @@ export function renderSecurityHtml(
 
   <div class="card">
     <h2>Local folder discovery <span class="badge ok">session only</span></h2>
-    <p>Reading the parent folder is allowed from the first read, with a notice. Whole drives and folders you revoked ask first.<br>This allows reading only.</p>
+    <p>The new Ask for approval rules ask before the first read of the parent folder. Other modes can open it with a notice. Whole drives and folders you revoked ask first. Discovery only allows reading.</p>
     <ul id="localReadScopes">${localReadList}</ul>
   </div>
 
@@ -457,7 +457,7 @@ export function renderSecurityHtml(
     ${managedPolicyLines(s.managedPolicy).map(line => line === s.managedPolicy?.commands && s.managedPolicy?.commandDetails ? line + ' ' + s.managedPolicy.commandDetails : line).map(line => `<p role="status">${esc(line)}</p>`).join('')}
     ${s.managedPolicy?.commands ? '' : `<p class="row"><span>UnodeAi / Claude shell commands (<code>unode.commandApproval</code>)</span> ${cmdBadge}</p>`}
     ${s.managedPolicy?.writes ? '' : `<p class="row"><span>UnodeAi / Claude file writes (<code>unode.writeApproval</code>)</span> ${writeBadge}</p>`}
-    <p class="muted">Codex CLI uses the native permission profile shown for that agent, not these two settings.</p>
+    <p class="muted">Codex commands inside the sandbox use its native profile. These settings apply to UnodeAi tools and to Codex file requests that reach UnodeAi.</p>
     <p class="row"><span>Concurrency</span> ${good(esc(s.concurrencyStrategy))}</p>
     <p>In Plan mode, agents can read and plan. File changes, commands, delegation and MCP tools are off.</p>
   </div>

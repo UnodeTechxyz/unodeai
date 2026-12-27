@@ -35,6 +35,8 @@ import { FileWritePolicy } from '../../backend/fileWritePolicy';
 import type { CommandApprovalContext } from '../../backend/ShellCommandGate';
 import { removeTemporaryFolders, temporaryFolder } from '../../backend/__tests__/pathSafetyFixtures';
 import { AutonomyDefaultConsent, resolveAutonomyPolicy, type AutonomyMode } from '../../settings/AutonomyPolicy';
+import { AdminPolicyLoader } from '../../settings/AdminPolicyLoader';
+import { installAdminPolicy, refreshAdminPolicy } from '../../settings/AuthoritySettings';
 import type { AgentConfig } from '../../types';
 import { createAgentCommandPolicy, createClaudeBackend } from '../claudeBackendComposition';
 
@@ -77,6 +79,7 @@ function productionAutonomyFor(sessions: { config: AgentConfig }[], user: Record
   const values = new Map<string, unknown>();
   const host = {
     resolveAutonomyPolicy,
+    askRulesUpdated: () => user.updatedAsk === true,
     autonomyDefaults: new AutonomyDefaultConsent({ get: <T>(key: string) => values.get(key) as T | undefined,
       update: async (key: string, value: unknown) => { values.set(key, value); } }),
     configuredSetting: (key: string, fallback: unknown) => Object.hasOwn(user, key) ? user[key] : fallback,
@@ -103,12 +106,13 @@ function productionAutonomyFor(sessions: { config: AgentConfig }[], user: Record
  * extension.ts's backend factory calls, given the production Autonomy functions and the real created role. Only the
  * person's side is a stand-in: each card is recorded and answered no.
  */
-async function claudeRole(autonomyMode?: AutonomyMode) {
+async function claudeRole(autonomyMode?: AutonomyMode, updatedAsk = false, explicitAsk = false) {
   const created = await createdSeniorDeveloper();
   const root = realpathSync.native(await temporaryFolder('unode-approve-for-me-'));
   const config: AgentConfig = { ...created, workingDirectory: root, ...(autonomyMode ? { autonomyMode } : {}) };
   const sessions = [{ config }];
-  const user = { autonomy: 'workspace', commandApproval: 'all', writeApproval: 'none' };
+  const user = { autonomy: 'workspace', commandApproval: explicitAsk ? 'ask' as const : 'all' as const,
+    writeApproval: explicitAsk ? 'ask' : 'none', updatedAsk };
   const autonomy = productionAutonomyFor(sessions, user);
   const liveConfig = () => sessions[0].config;
   const cards: { kind: string; detail: string; context?: CommandApprovalContext }[] = [];
@@ -118,7 +122,7 @@ async function claudeRole(autonomyMode?: AutonomyMode) {
   const backend = createClaudeBackend(config, undefined, undefined, { toolGateWorkspaceRoots: () => [root], writeRoots: [root] }, {
     liveConfig,
     autonomyPolicy: (live) => autonomy.agentAutonomyPolicy(live),
-    commandPolicy: createAgentCommandPolicy(new CommandPolicy('all', []), config, liveConfig, autonomy.autonomyForAgent),
+    commandPolicy: createAgentCommandPolicy(new CommandPolicy(user.commandApproval, []), config, liveConfig, autonomy.autonomyForAgent),
     approveCommand: async (command, context) => { cards.push({ kind: 'command', detail: command, context }); return { allow: false }; },
     isTrusted: () => true,
     requestToolApproval: async (request) => { cards.push({ kind: 'tool', detail: request.toolName }); return { allow: false }; },
@@ -201,6 +205,46 @@ describe('Approve for me, a Claude role from Create team (v0.9.101)', () => {
       .toBe(false);
     expect((await h.gate('PowerShell', { command: OUTSIDE_FOLDER_CHECK }, 'toolu_test_path')).allow).toBe(false);
     expect(h.cards.map((card) => card.kind)).toEqual(['write', 'command']);
+  });
+
+  it.each([
+    { state: 'before the choice', updated: false },
+    { state: 'after opting in', updated: true },
+    { state: 'after keeping review', updated: false, explicit: true },
+    { state: 'with explicit Ask after opting in', updated: true, explicit: true },
+    { state: 'with managed review after opting in', updated: true, managed: true },
+  ])('applies the real Claude edit and shell gates $state', async ({ updated, explicit, managed }) => {
+    const stop = managed ? await installAdminPolicy(new AdminPolicyLoader({ read: async () => ({
+      kind: 'bytes', bytes: Buffer.from(JSON.stringify({ schemaVersion: 1, revision: 'ask-fixture', autonomy: 'review' })),
+    }) }), () => undefined) : undefined;
+    try {
+      if (stop) await refreshAdminPolicy();
+      const h = await claudeRole('review', updated, explicit);
+      const ordinary = updated && !explicit && !managed;
+      const generated = path.join(h.root, 'generated');
+      await fs.mkdir(generated);
+      await fs.writeFile(path.join(generated, 'fixture.txt'), 'fixture');
+      for (const command of ['npm test', 'npm run build', 'npm run lint', 'rm -rf generated']) {
+        expect(await h.gate('Bash', { command }, command), command).toMatchObject({ allow: ordinary });
+      }
+      expect(await h.gate('Write', { file_path: path.join(h.root, 'new.txt'), content: 'new file' }, 'edit'))
+        .toMatchObject({ allow: ordinary });
+      expect(h.cards).toHaveLength(ordinary ? 0 : 5);
+      expect(await h.gate('Bash', { command: 'echo start | echo finish' }, 'opaque')).toMatchObject({ allow: false });
+      expect(h.cards.at(-1)).toMatchObject({ kind: 'command', context: {
+        singleUse: true, warning: expect.stringContaining('could not read this command'),
+      } });
+      expect(await h.gate('Bash', { command: 'npm install fixture-library' }, 'install')).toMatchObject({ allow: false });
+      expect(h.cards.at(-1)?.context?.conversationDecision).toBe('package-network');
+      const beforePush = h.cards.length;
+      for (const target of ['work/fixture', 'main']) {
+        expect(await h.gate('Bash', { command: `git push origin ${target}` }, target))
+          .toMatchObject({ allow: false, reason: expect.stringMatching(/^Outward action not run/) });
+      }
+      expect(h.cards).toHaveLength(beforePush);
+      expect(await h.gate('Bash', { command: 'rm -rf .' }, 'dangerous')).toMatchObject({ allow: false });
+      expect(h.cards.at(-1)?.context?.dangerous).toBe(true);
+    } finally { stop?.(); }
   });
 
   // Supplemental: which production functions the factory hands to the composition above. The behaviour is proven by

@@ -5,6 +5,8 @@ import { openWindowsCliAlias } from './support/windowsCliAliasFixture';
 import { deliveredProjectContext, writeSharedProjectContext } from './support/sharedProjectContextFixture';
 import { samePath } from '../backend/folderAccess';
 import { WorktreeCoordinator } from '../backend/WorktreeCoordinator';
+import { ReviewAttemptError } from '../backend/CodexReview';
+import { parseApprovalReviewReply, type ApprovalReviewer } from '../security/ApprovalReview';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import * as fs from 'fs';
 import * as http from 'http';
@@ -174,6 +176,7 @@ import { AgentConfigBuilder } from '../roles/RoleConfig';
 import { bootWebviewScript, type WebviewBootResult } from '../views/__tests__/support/webviewBoot';
 import { TeamTools, PUBLICATION_STEER_PENDING_ERROR } from '../backend/TeamTools';
 import { ResultDeliveryHost } from '../host/orchestration/ResultDeliveryHost';
+import { CLI_UPDATE_PERMISSION_QUESTION } from '../host/CliUpdateNotices';
 import { STEER_QUEUED_NOTICE } from '../session/SessionManager';
 import { unreadSteerNotice } from '../backend/AgentBackend';
 import { OFFER_ENDED_NOTICE, continueMessageText } from '../host/unrequestedTurnOffer';
@@ -329,6 +332,11 @@ function chatScreen(provider: { resolveWebviewView(view: unknown, ...rest: unkno
       page!.dispatchElementEvent(select, 'change');
       await pump();
     },
+    mode: async (mode: 'plan' | 'act') => {
+      await pump();
+      page!.dispatchElementEvent(page!.elements.get(mode + 'Mode') as never, 'click');
+      await pump();
+    },
     send: async (message: string) => {
       await pump();
       (page!.elements.get('input') as any).value = message;
@@ -370,9 +378,13 @@ function claudeAgent(template: string, id: string, name: string): AgentConfig {
 const receiptObservation = vi.spyOn(TeamTools.prototype, 'markTurnContentReceiptDelivered');
 let screen: ReturnType<typeof chatScreen>;
 let chatProvider: any;
+let reviewClaudeFixture: ApprovalReviewer | undefined;
 const history = (agentId: string): Array<{ role: string; text: string; runtimeNotice?: boolean }> => chatProvider.loadHistory(agentId);
 const replies = (agentId: string): string[] => history(agentId).filter((message) => message.role === 'agent' && !message.runtimeNotice).map((message) => message.text);
 const notices = (agentId: string): string[] => history(agentId).filter((message) => message.runtimeNotice).map((message) => message.text);
+
+/** Chat shows that the PM does not continue until the person sends a message. */
+const saysPmWaits = (): boolean => chatProvider.pmLive.get('pm')?.lines.some((line: { kind: string }) => line.kind === 'stopped') === true;
 
 /** Bounded well below a mutant run's 60 s, so a protection that is gone fails the flow rather than timing it out. */
 /** v0.9.105 (CI 44007091429, 44017485725): bounded by wall-clock time from the process clock, never by a count of rounds. */
@@ -509,6 +521,7 @@ beforeAll(async () => {
     claudeAgent('pm', 'pm', 'PM'),
     // One agent per flow, so each starts with its own process and nothing confirmed.
     claudeAgent('senior-dev', 'steer-a', 'Ann'),
+    claudeAgent('senior-dev', 'update-question', 'Uma'),
     claudeAgent('senior-dev', 'queue-b', 'Bo'),
     claudeAgent('senior-dev', 'stop-e', 'Eve'),
     claudeAgent('senior-dev', 'restart-f', 'Fay'),
@@ -521,6 +534,7 @@ beforeAll(async () => {
     claudeAgent('senior-dev', 'docx-worker', 'Document worker'),
     claudeAgent('senior-dev', 'docx-older', 'Existing document worker'),
     claudeAgent('senior-dev', 'read-gap-worker', 'Read gap worker'),
+    claudeAgent('senior-dev', 'review-claude-fixture', 'Claude approval fixture'),
     claudeAgent('senior-dev', 'held-worker', 'Independent fixture worker'),
     claudeAgent('senior-dev', 'joined-worker', 'Correlated fixture worker'),
     claudeAgent('senior-dev', 'context-claude-a', 'Shared context A'),
@@ -529,7 +543,8 @@ beforeAll(async () => {
       workingDirectory: path.join(workspace, `alias-nested-${kind}`) })),
   ]);
   const extension = await import('../extension');
-  await extension.activate(context as never);
+  await extension.activate(context as never, (agentId, request) =>
+    agentId === 'review-claude-fixture' && reviewClaudeFixture ? reviewClaudeFixture(request) : Promise.resolve(undefined));
   const chat = host.views.get('unode.chat') as Parameters<typeof chatScreen>[0];
   expect(chat, 'activation registers the chat view').toBeDefined();
   chatProvider = chat;
@@ -543,6 +558,72 @@ afterAll(async () => {
   await new Promise<void>((resolve) => server.close(() => resolve()));
   await flush(20);
   for (const folder of [base, host.binFolder]) { try { fs.rmSync(folder, { recursive: true, force: true }); } catch { /* a process may still hold it */ } }
+});
+
+it.each(['allow', 'return', 'ask', 'timeout', 'malformed', 'late-correction'] as const)(
+  'handles %s from the approval reviewer through activated Claude', async scenario => {
+    const agentId = 'review-claude-fixture';
+    const target = path.join(host.binFolder, 'review-target.txt');
+    fs.writeFileSync(target, 'Only an allowed file read gets these fixture bytes.');
+    let release!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    const review = vi.fn<ApprovalReviewer>(async (request) => {
+      expect(request.facts?.route).toBe('claude');
+      if (scenario === 'return') return parseApprovalReviewReply('{"decision":"return-to-agent","advice":"Use the local copy."}');
+      if (scenario === 'ask') return parseApprovalReviewReply('{"decision":"ask","reason":"Please check with the person."}');
+      if (scenario === 'timeout') throw new ReviewAttemptError('timeout');
+      if (scenario === 'malformed') return parseApprovalReviewReply('{"decision":true}');
+      if (scenario === 'late-correction') await held;
+      return parseApprovalReviewReply('{"decision":"allow"}');
+    });
+    reviewClaudeFixture = review;
+    try {
+      await host.commands.get('unode.stopAllAgents')!();
+      await screen.select(agentId);
+      const ask = `Check the review fixture for ${scenario}.`;
+      await screen.send(ask);
+      await until(() => !!cliOf(agentId) && userPackets(cliOf(agentId)!).some(packet => textOf(packet.message?.content).includes(ask)),
+        'the Claude approval fixture received the user request');
+      const cli = cliOf(agentId)!;
+      acknowledge(cli, userPackets(cli).at(-1));
+      const pending = bridgeTool(cli, 'unode_files', 'read_file', { path: target }, { deadlineMs: 10_000 });
+      if (scenario === 'late-correction') {
+        await until(() => review.mock.calls.length === 1, 'the reviewer is waiting');
+        await screen.send('Do not read the file after all.');
+        await until(() => userPackets(cli).some(packet => textOf(packet.message?.content).includes('Do not read the file after all.')),
+          'Claude received the correction');
+        release();
+      }
+      const result = await pending;
+      expect(review).toHaveBeenCalledTimes(scenario === 'timeout' || scenario === 'malformed' ? 2 : 1);
+      expect(result.isError).toBe(scenario !== 'allow');
+      if (scenario === 'allow') expect(result.text).toContain('Only an allowed file read gets these fixture bytes.');
+      else expect(result.text).not.toContain('Only an allowed file read gets these fixture bytes.');
+      if (scenario === 'return') {
+        expect(result.text).toContain('Use the local copy.');
+        expect(result.text).not.toMatch(/user did not approve|not approved by the user/i);
+        const commandResult = await bridgeTool(cli, 'unode_files', 'run_command', {
+          command: 'npm install -g --offline --dry-run --ignore-scripts --no-audit unode-review-fixture',
+        });
+        expect(commandResult.isError, commandResult.text).toBe(true);
+        expect(commandResult.text).toContain('Use the local copy.');
+        expect(commandResult.text).not.toMatch(/user did not approve|not approved by the user/i);
+        expect(review).toHaveBeenCalledTimes(2);
+      }
+      const done = `Claude fixture ${scenario} finished.`;
+      cliResult(cli, done, 0);
+      await until(() => replies(agentId).includes(done), 'the Claude fixture ended');
+    } finally {
+      release();
+      reviewClaudeFixture = undefined;
+    }
+  },
+);
+
+it('asks once about update checks after a Claude agent starts, although the start reports no version of its own', async () => {
+  await endedFirstRequest('update-question', 'Start once.', 'Started once.', 0.01);
+  await until(() => host.infos.includes(CLI_UPDATE_PERMISSION_QUESTION), 'the update question');
+  expect(host.infos.filter(text => text === CLI_UPDATE_PERMISSION_QUESTION)).toHaveLength(1);
 });
 
 it('delivers byte-identical shared project context on cold and warm Claude turns across working folders', async () => {
@@ -703,6 +784,26 @@ describe.runIf(process.platform === 'win32')('v0.9.103 Claude mid-turn messages 
     cliResult(cli, 'Second follow-up done.', 0.03);
     await until(() => replies('queue-b').includes('Second follow-up done.'), 'its reply is kept');
     expect(notices('queue-b').filter((text) => text === STEER_QUEUED_NOTICE)).toHaveLength(2);
+  });
+
+  it('(b2) a follow-up queued in a Plan conversation runs as a Plan turn', async () => {
+    await screen.select('queue-b');
+    const cli = cliOf('queue-b')!;
+    const before = userPackets(cli).length;
+    const plan = '[PLAN MODE]';
+    await screen.mode('plan');
+    await screen.send('Plan the change.');
+    await until(() => userPackets(cli).length === before + 1, 'the Plan turn started');
+    await screen.send('Plan follow-up.');
+    cliResult(cli, 'Planned.', 0.04);
+    await until(() => userPackets(cli).length === before + 2, 'the follow-up runs as the next turn');
+    const [first, followUp] = userPackets(cli).slice(before).map((packet) => textOf(packet.message?.content));
+    expect(first).toContain(plan);
+    expect(followUp).toContain('Plan follow-up.');
+    expect(followUp).toContain(plan);
+    cliResult(cli, 'Plan follow-up done.', 0.05);
+    await until(() => replies('queue-b').includes('Plan follow-up done.'), 'its reply is kept');
+    await screen.mode('act');
   });
 
   it('(c) D2: a publication while a steer is unread is refused; the steer is read in the same CLI turn; the corrected receipt is the one outcome', async () => {
@@ -1303,11 +1404,17 @@ it('keeps the PM and running and queued work live after two hosted read gaps', a
   cliResult(worker, 'The afternoon figure is 5.', 0);
 }, 45_000);
 
-it('an enforcement Stop preserves independent running and queued work through one directed rebind', async () => {
+it('an enforcement Stop preserves independent running and queued work through one automatic rebind', async () => {
   await host.commands.get('unode.stopAllAgents')!();
   await until(() => clis.every(cli => cli.closed), 'earlier fixture processes close', 10_000);
   const binds = vi.spyOn(TeamTools.prototype, 'bindCoordinatorLaunch');
   const retained = vi.spyOn(ResultDeliveryHost.prototype, 'retain');
+  let saidPmWaits = false;
+  const setPmLive = chatProvider.setPmLive.bind(chatProvider);
+  const strips = vi.spyOn(chatProvider, 'setPmLive').mockImplementation((next: unknown) => {
+    setPmLive(next);
+    saidPmWaits ||= saysPmWaits();
+  });
   try {
     await screen.select('pm');
     await screen.send('Check three independent fixture assignments.');
@@ -1351,23 +1458,26 @@ it('an enforcement Stop preserves independent running and queued work through on
     ] } });
     await until(() => pm.closed && excluded.closed, 'only the PM and correlated worker stop', 10_000);
     expect(worker.closed).toBe(false);
-    expect(notices('pm').join('\n')).toContain('Teammates can finish work already assigned.');
+    expect(notices('pm').join('\n')).not.toContain('Teammates can finish work already assigned.');
 
     cliResult(worker, 'Independent measurement was 24.', 0);
     await until(() => userPackets(worker).length === 2, 'the accepted queue progresses without the PM', 10_000);
     cliResult(worker, 'Queued measurement was 36.', 0);
     await until(() => [firstHandle, queueHandle].every(handle => retained.mock.calls.some(([owner, row]) =>
       owner === 'pm' && row.handle === handle)), 'both independent bodies enter host custody', 10_000);
-    expect(cliOf('pm')).toBeUndefined();
-    expect(binds.mock.calls).toHaveLength(1);
-
-    await screen.send('Review both saved measurements.');
-    await until(() => !!cliOf('pm'), 'directed Send starts a replacement PM', 10_000);
+    await until(() => !!cliOf('pm'), 'automatic recovery starts a replacement PM', 10_000);
     const replacement = cliOf('pm')!;
     expect(replacement).not.toBe(pm);
     expect(replacement.argv).toEqual(expect.arrayContaining(['--resume', pm.sessionId]));
+    const continuation = userPackets(replacement)[0];
+    expect(userPackets(replacement)).toHaveLength(1);
+    expect(textOf(continuation.message?.content)).toContain('The last command may or may not have run.');
+    expect(textOf(continuation.message?.content)).toContain('Do not repeat it blindly.');
     cliInit(replacement);
-    acknowledge(replacement, userPackets(replacement)[0]);
+    acknowledge(replacement, continuation);
+    const recoveryNotice = 'UnodeAi could not confirm the last command. The PM is checking it and continuing.';
+    await until(() => notices('pm').includes(recoveryNotice), 'Chat shows the recovery notice');
+    expect(saidPmWaits).toBe(false);
     expect(binds.mock.calls).toHaveLength(2);
     expect(binds.mock.contexts[1]).toBe(binds.mock.contexts[0]);
     cliResult(replacement, 'I will review the saved measurements.', 0);
@@ -1389,9 +1499,42 @@ it('an enforcement Stop preserves independent running and queued work through on
     expect(measurements.sort()).toEqual(['Independent measurement was 24.', 'Queued measurement was 36.']);
     expect(offered()).toHaveLength(completedWakes);
     expect(userPackets(worker)).toHaveLength(2);
+    expect(notices('pm').filter(line => line === recoveryNotice)).toHaveLength(1);
   } finally {
     binds.mockRestore();
     retained.mockRestore();
+    strips.mockRestore();
+    await host.commands.get('unode.stopAllAgents')!();
+  }
+}, 45_000);
+
+it('Chat says that the PM waits for a message after a stop it does not recover from, until the message is taken', async () => {
+  await host.commands.get('unode.stopAllAgents')!();
+  await until(() => clis.every(cli => cli.closed), 'earlier fixture processes close', 10_000);
+  try {
+    await screen.select('pm');
+    await screen.send('Start the fixture check.');
+    await until(() => !!cliOf('pm'), 'the PM receives its request', 10_000);
+    const pm = cliOf('pm')!;
+    cliInit(pm);
+    acknowledge(pm, userPackets(pm)[0]);
+    send(pm, { type: 'assistant', parent_tool_use_id: null, message: { content: [
+      { type: 'tool_use', id: 'toolu_strip_background', name: 'Bash', input: { command: 'echo strip-fixture' }, caller: { type: 'direct' } },
+    ] } });
+    send(pm, { type: 'system', subtype: 'task_started', session_id: pm.sessionId, task_type: 'local_bash',
+      task_id: 'toolu_strip_task', tool_use_id: 'toolu_strip_background', is_backgrounded: true });
+    await until(() => pm.closed, 'the PM stops', 10_000);
+    await until(saysPmWaits, 'Chat says that the PM waits for a message', 3_000);
+    await screen.send('Continue, please.');
+    await until(() => !!cliOf('pm'), 'the message starts the PM', 10_000);
+    const next = cliOf('pm')!;
+    cliInit(next);
+    await until(() => userPackets(next).length === 1, 'the PM takes the message', 10_000);
+    acknowledge(next, userPackets(next)[0]);
+    await until(() => !saysPmWaits(), 'Chat no longer asks for a message', 3_000);
+    cliResult(next, 'The check is done.', 0);
+    await until(() => replies('pm').includes('The check is done.'), 'the PM answers');
+  } finally {
     await host.commands.get('unode.stopAllAgents')!();
   }
 }, 45_000);

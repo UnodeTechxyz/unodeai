@@ -2,6 +2,49 @@
 
 All notable changes to UnodeAi are documented here.
 
+## [1.0.9] - 2026-12-27
+
+### Chat and Workbench
+
+- **Back to latest** returns you to the newest message and follows new messages again. Chat keeps your place while you read earlier messages.
+- Chat follows new messages more reliably while you type, including when your draft grows or an approval card opens.
+- A message you send while an agent works in **Plan** stays in Plan when it has to wait and run after the current turn. Before, it could run in **Act**.
+- If UnodeAi has to stop the Claude Project Manager because it could not confirm a command, Chat now names each message you sent that Claude had not read yet, so you can send it again.
+- **Copy task row** includes the attempt’s **Context supplied** list when available, with each source’s displayed kind, name, location and size in bytes. **Copy file list** under **Show details** copies the delivered file paths in display order, one per line.
+- Task cards distinguish work the coordinator sends back for changes, defers, replaces or abandons. Red marks an explicit rejection. The row shows **Working** while a teammate makes the requested changes.
+- A task card says **Result returned** when the required work is complete and only the coordinator’s decision leaves the task unfinished.
+- When UnodeAi does not know what a model costs, it asks in plain words what spending reminders should use: **Count tokens only**, **Use Unode prices** or **Use Roam prices**.
+- Chat reuses result cards and member permission details while the information they show stays the same.
+- A closed panel skips delayed redraws. Agent Builder, Team Rules and the Team work-profile table still report the result of a save you started before closing them.
+
+### Models for your team
+
+- Agent Builder can show model versions from your Claude Code program and uses bundled choices with older programs. Codex lists models from your signed-in account and can refresh the list when the CLI version changes.
+- New members that follow defaults use the newest stable text model their connection offers in the same family and tier. Models you picked stay as you set them. When several members are offered the same update, one notice lists them and offers **Switch these members**.
+- Updated built-in defaults include Opus 5.6 (Premium) and Sonnet 5.6 (Standard) for Claude CLI, Opus 5.6 (Premium) for Roam, DeepSeek V4.1 Flash (Economy) for Unode, and Opus 5.6 (Premium) and GPT-6.1 Terra (Standard) for OpenRouter.
+
+### Coding and command approvals
+
+- Under **Approve for me**, a second AI checks eligible actions that still need a decision. It can allow the action, return it to the agent with advice or ask you. If it cannot check, the usual approval card appears. Choose the reviewer in Chat or **Security**. The check uses your Claude or ChatGPT plan, or your API key with your permission.
+- DeepSeek V4.1 Flash is a tested model for **Automatic** command checks. It can check actions on an API connection that offers it, after you allow checks on that connection.
+- With the new **Ask for approval** rules, project edits, tests, builds, lint and verified deletes can run without asking. Work that needs access outside the project still asks. You can keep reviewing every change across all projects.
+- **Allow in this conversation** can cover later ordinary pushes by the same member to the same repository and branch, including `main`. Under the new **Ask for approval** rules, **Allow this session** can cover later eligible ordinary package installs by any team member until the editor window reloads.
+- After **Run and continue**, UnodeAi closes the older card when Codex or Claude Code asks again for a matching paused command in the same task. An earlier approval that still applies can answer that retry once.
+
+### Codex
+
+- If Codex is reconnecting after a connection break, Chat shows **Reconnecting** and the task continues.
+- When a Codex task fails, UnodeAi tells Codex to stop it. Your next message starts once Codex has stopped, and **Stop** ends the wait.
+
+### Claude Code
+
+- If UnodeAi stops a turn because it cannot confirm a tool ran, **Output** now shows the stop reason, what UnodeAi decided, how far its reply got and the permission kind Claude Code reported when available. The line omits command text, output and paths.
+- If UnodeAi stops a Claude Code Project Manager because it cannot confirm a command ran, the Project Manager can check the effect and continue the same request once, with the same permissions. If it happens again or you choose **Stop**, it waits for you.
+
+### CLI updates
+
+- VS Code can tell you when a newer Claude Code or Codex version is available. You decide when to update, including for managed Codex on Windows x64. Turn notices off with **Tell me about updates** in **Settings > Providers**.
+
 ## [1.0.8] - 2026-12-25
 
 ### Documentation

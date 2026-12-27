@@ -12,6 +12,8 @@ import { SessionLocalReadScopeConsent } from '../localReadScope';
 import { CommandPolicy } from '../CommandPolicy';
 import { asProvider, BASH_SHELL } from './shellFixtures';
 import { CheckpointStore } from '../Checkpoints';
+import { TaskContext } from '../../host/ApprovalTaskContext';
+import type { ApprovalReviewer } from '../../security/ApprovalReview';
 
 afterEach(removeTemporaryFolders);
 
@@ -42,6 +44,26 @@ async function directoryLinkHost(decide?: (request: OverwriteDecisionRequest) =>
 }
 
 describe('live Full access through host file tools', () => {
+  it('reviews one outside file read without granting the folder or bypassing an explicit denial', async () => {
+    const h = await host();
+    const wanted = path.join(h.outside, 'report.txt');
+    const sibling = path.join(h.outside, 'sibling.txt');
+    const denied = path.join(h.outside, 'denied.txt');
+    await fs.writeFile(wanted, 'requested report');
+    await fs.writeFile(sibling, 'sibling private content');
+    await fs.writeFile(denied, 'denied private content');
+    const task = new TaskContext('r1');
+    const reviewer = vi.fn<ApprovalReviewer>().mockResolvedValueOnce({ decision: 'allow' }).mockResolvedValue({ decision: 'ask' });
+    h.tools.setOutsideReadReview({ route: { taskContext: () => task, reviewer }, backend: 'api',
+      captureCurrent: () => () => true, mayReviewPath: target => target !== denied, timeoutMs: () => 10_000 });
+    expect((await h.tools.run('read_file', { path: wanted })).output).toContain('requested report');
+    expect((await h.tools.run('read_file', { path: sibling })).status).toBe('refused');
+    expect((await h.tools.run('read_file', { path: denied })).status).toBe('refused');
+    expect(reviewer).toHaveBeenCalledTimes(2);
+    expect(reviewer.mock.calls[0][0].facts).toMatchObject({ insideProject: false, targetExists: true, physicalPath: await fs.realpath(wanted) });
+    expect((await h.tools.run('write_file', { path: wanted, content: 'replacement' })).status).toBe('refused');
+    expect(await fs.readFile(wanted, 'utf8')).toBe('requested report');
+  });
   it('derives the physical target volume/share without assuming the working drive', () => {
     expect(fullAccessTargetRoot('D:\\Reports\\output.txt', 'win32')).toBe('D:\\');
     expect(fullAccessTargetRoot('\\\\server\\share\\Reports\\output.txt', 'win32')).toBe('\\\\server\\share\\');

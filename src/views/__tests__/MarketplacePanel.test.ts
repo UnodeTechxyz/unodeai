@@ -1,7 +1,11 @@
 import { describe, expect, it, vi } from 'vitest';
 
 const vscodeMock = vi.hoisted(() => ({
+  ViewColumn: { One: 1 },
+  Uri: { joinPath: vi.fn() },
+  workspace: { fs: { readFile: vi.fn() }, getConfiguration: vi.fn(() => ({ get: () => undefined, inspect: () => undefined })) },
   window: {
+    createWebviewPanel: vi.fn(),
     showErrorMessage: vi.fn(),
     showInformationMessage: vi.fn(),
     showWarningMessage: vi.fn(),
@@ -91,6 +95,40 @@ function documentBody(html: string): string {
 }
 
 describe('MarketplacePanel action validation', () => {
+  it('does not render an old panel if its catalog arrives after a replacement opens', async () => {
+    const makePanel = () => ({
+      webview: { cspSource: 'test:', html: '', onDidReceiveMessage: vi.fn() },
+      onDidDispose: vi.fn(),
+    });
+    const closed = makePanel();
+    const replacement = makePanel();
+    vscodeMock.window.createWebviewPanel.mockReturnValueOnce(closed).mockReturnValueOnce(replacement);
+    const bytes = Buffer.from('[]');
+    let resolveOld!: (value: Buffer) => void;
+    const pending = new Promise<Buffer>(resolve => { resolveOld = resolve; });
+    vscodeMock.workspace.fs.readFile.mockReturnValueOnce(pending).mockResolvedValue(bytes);
+    const writeClosed = vi.fn(() => { throw new Error('Webview is disposed'); });
+    const logged = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      MarketplacePanel.createOrShow({} as never, vi.fn());
+      expect(vscodeMock.workspace.fs.readFile).toHaveBeenCalledTimes(1);
+      closed.onDidDispose.mock.calls[0][0]();
+      Object.defineProperty(closed.webview, 'html', { set: writeClosed });
+      MarketplacePanel.createOrShow({} as never, vi.fn());
+      await vi.waitFor(() => expect(replacement.webview.html).toContain('UnodeAi Marketplace'));
+      const html = replacement.webview.html;
+      resolveOld(bytes);
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect(writeClosed).not.toHaveBeenCalled();
+      expect(replacement.webview.html).toBe(html);
+      expect(logged).not.toHaveBeenCalled();
+    } finally {
+      replacement.onDidDispose.mock.calls[0]?.[0]();
+      vscodeMock.workspace.fs.readFile.mockReset();
+      logged.mockRestore();
+    }
+  });
+
   it('accepts scoped agent and MCP install actions for known entries', () => {
     expect(isMarketplaceInstallAction({ kind: 'agent', entryId: 'dev', target: 'current-team' }, catalog)).toBe(true);
     expect(isMarketplaceInstallAction({ kind: 'agent', entryId: 'dev', target: 'new-team' }, catalog)).toBe(true);
@@ -122,8 +160,13 @@ describe('renderMarketplaceHtml', () => {
     expect(html).toContain('data-server-id="private-docs"');
   });
   it('keeps the body equal to the pre-shell snapshot captured at 6feb05d', () => {
-    const html = renderMarketplaceHtml({ cspSource: 'vscode-resource:' } as never, catalog);
-    expect(documentBody(html)).toMatchSnapshot('body at 6feb05d');
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.parse('2026-09-12T00:00:00Z'));
+    try {
+      const html = renderMarketplaceHtml({ cspSource: 'vscode-resource:' } as never, catalog);
+      expect(documentBody(html)).toMatchSnapshot('body at 6feb05d');
+    } finally {
+      clock.mockRestore();
+    }
   });
 
   it('uses exactly one CSP whose nonce authorizes its one script', () => {

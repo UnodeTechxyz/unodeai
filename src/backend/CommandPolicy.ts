@@ -152,6 +152,27 @@ const RECURSIVE_DELETE_COMMANDS = new Set(['rm', 'del', 'erase', 'rmdir', 'rd', 
 // action (the approval-card offer or "Enable Safe Commands" command), never as a new-install default.
 // Read-only / verify / lint / build only: never bare tools ('git'/'node'/'npm' would allow destructive or
 // arbitrary-code siblings), and never prefix footguns like 'git branch' (matches 'git branch -D x').
+export const PROJECT_CHECK_COMMAND_TEMPLATES = [
+  'npm test',
+  'npm run test',
+  'npm run build',
+  'npm run compile',
+  'npm run lint',
+  'npm run typecheck',
+  'pnpm test',
+  'yarn test',
+  'tsc',
+  'eslint',
+  'prettier',
+  'pytest',
+  'go test',
+  'go vet',
+  'go build',
+  'cargo test',
+  'cargo check',
+  'cargo build',
+];
+
 export const SAFE_COMMAND_TEMPLATES = [
   // read-only git inspection
   'git status',
@@ -168,29 +189,11 @@ export const SAFE_COMMAND_TEMPLATES = [
   'npm audit',
   // verify / build / typecheck / lint — EXPLICIT scripts only. NOT bare 'npm run' (runs any project
   // script) and NOT install/ci (lifecycle scripts execute arbitrary code) — those go to 'ask'.
-  'npm test',
-  'npm run test',
-  'npm run build',
-  'npm run compile',
-  'npm run lint',
-  'npm run typecheck',
-  'pnpm test',
-  'yarn test',
+  ...PROJECT_CHECK_COMMAND_TEMPLATES,
   'npx tsc',
   'npx eslint',
   'npx prettier',
   'npx vitest',
-  'tsc',
-  'eslint',
-  'prettier',
-  // other ecosystems' non-destructive verify
-  'pytest',
-  'go test',
-  'go vet',
-  'go build',
-  'cargo test',
-  'cargo check',
-  'cargo build',
 ];
 
 /** @deprecated kept as an alias for back-compat; prefer SAFE_COMMAND_TEMPLATES. */
@@ -235,6 +238,8 @@ export class CommandPolicy {
   get approvalMode(): CommandApprovalMode {
     return adminCommandMode() === 'none' ? 'none' : this.mode;
   }
+
+  get usesProjectApprovalRules(): boolean { return false; }
 
   /** Turning Commands Off retires earlier pending uses, even if the mode is enabled again before they finish. */
   get revocationRevision(): number { return this.disabledGeneration; }

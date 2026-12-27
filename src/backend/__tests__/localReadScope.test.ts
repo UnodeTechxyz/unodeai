@@ -97,6 +97,19 @@ describe('A9 profile roots require existing discovery consent', () => {
     consent.beginUserRequest(); expect(await consent.ensure(homedir())).toBe(false); expect(await consent.ensure(homedir())).toBe(false); expect(asked).toHaveLength(1);
     allow = true; consent.beginUserRequest(); expect(await consent.ensure(homedir())).toBe(true); expect(await consent.ensure(homedir())).toBe(true); expect(asked).toHaveLength(2);
   });
+  it('new Ask requires a real folder decision even after another route used implied discovery', async () => {
+    const root = path.resolve('parent');
+    const asked: string[] = [];
+    const consent = new SessionLocalReadScopeConsent(async target => { asked.push(target); return true; }, undefined,
+      { autoGrant: () => true });
+    expect(await consent.ensure(root)).toBe(true);
+    expect(consent.isGranted(root, false)).toBe(false);
+    const approve = () => consent.ensure(root, undefined, false);
+    expect(await Promise.all([approve(), approve()])).toEqual([true, true]);
+    expect(consent.isGranted(root, false)).toBe(true);
+    expect(await approve()).toBe(true);
+    expect(asked).toEqual([root]);
+  });
 });
 
 describe('localReadRootsForScope', () => {

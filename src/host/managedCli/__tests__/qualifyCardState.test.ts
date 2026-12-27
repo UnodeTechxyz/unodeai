@@ -133,9 +133,9 @@ describe('managedCodexCard: the managed pipeline (Revision 5 §9.5)', () => {
       [{ phase: 'verifying', version: '0.164.0' }, 'verifying', 'Checking file hashes and publisher signatures'],
       [{ phase: 'qualifying', version: '0.164.0' }, 'qualifying', 'Starting it once in UnodeAi\'s folder to check it (no model request)'],
       [{ phase: 'elsewhere', since: '2026-10-21T14:10:00Z' }, 'elsewhere', 'In progress in another window since at(2026-10-21T14:10:00Z)'],
-      [{ phase: 'failed', version: '0.164.0', failureClass: 'network', detail: 'ECONNRESET', retryAt: '2026-10-21T15:10:00Z' }, 'failed', 'Downloading 0.164.0 failed: the network connection failed (ECONNRESET). Next try at at(2026-10-21T15:10:00Z).'],
-      [{ phase: 'failed', version: '0.164.0', failureClass: 'integrity', detail: 'digest mismatch' }, 'failed', 'Downloading 0.164.0 failed: the downloaded files did not match UnodeAi\'s record (digest mismatch). A different release will be checked when discovered.'],
-      [{ phase: 'failed', version: '0.164.0', failureClass: 'store-full', detail: '2.9 GiB in use' }, 'store-full', 'The managed Codex store is full, so 0.164.0 was not downloaded (2.9 GiB in use). A different release will be checked when discovered.'],
+      [{ phase: 'failed', version: '0.164.0', failureClass: 'network', detail: 'ECONNRESET', retryAt: '2026-10-21T15:10:00Z' }, 'failed', 'Downloading 0.164.0 failed: the network connection failed (ECONNRESET). Choose Update now to check again.'],
+      [{ phase: 'failed', version: '0.164.0', failureClass: 'integrity', detail: 'digest mismatch' }, 'failed', 'Downloading 0.164.0 failed: the downloaded files did not match UnodeAi\'s record (digest mismatch). Choose Update now to check again.'],
+      [{ phase: 'failed', version: '0.164.0', failureClass: 'store-full', detail: '2.9 GiB in use' }, 'store-full', 'The managed Codex store is full, so 0.164.0 was not downloaded (2.9 GiB in use). Choose Update now to check again.'],
       [{ phase: 'cancelled', version: '0.164.0' }, 'cancelled', 'The download of 0.164.0 was cancelled.'],
     ];
     for (const [task, state, line] of tasks) {
@@ -150,10 +150,10 @@ describe('managedCodexCard: the managed pipeline (Revision 5 §9.5)', () => {
   it('a failure recorded by another window comes from the instance schedule', () => {
     const enrolled = enrolledWorld();
     enrolled.world.writeInstance(enrolled.ref, (content) => ({ ...content, schedule: { failure: { class: 'store-full', entryId: NEWER.version + "/win32-x64/" + NEWER.managed!.artifact.sha256, at: 'now', attempts: 1, detail: '3.1 GiB needed' } } }));
-    expect(seen(card(enrolled.world, enrolled))).toMatchObject({ state: 'store-full', lines: ['The managed Codex store is full, so 0.165.0 was not downloaded (3.1 GiB needed). A different release will be checked when discovered.', 'No managed Codex version is downloaded yet.'] });
+    expect(seen(card(enrolled.world, enrolled))).toMatchObject({ state: 'store-full', lines: ['The managed Codex store is full, so 0.165.0 was not downloaded (3.1 GiB needed). Choose Update now to check again.', 'No managed Codex version is downloaded yet.'] });
   });
 
-  it('verified: Review; active: new sessions use it; a newer verified version heads the card', () => {
+  it('verified: Update now; active: new sessions use it; a newer verified version heads the card', () => {
     const enrolled = enrolledWorld();
     seedVersion(enrolled, NEW, { consent: true, probe: true, active: true });
     const active = seen(card(enrolled.world, enrolled));
@@ -161,7 +161,7 @@ describe('managedCodexCard: the managed pipeline (Revision 5 §9.5)', () => {
     seedVersion(enrolled, NEWER);
     const verified = seen(card(enrolled.world, enrolled));
     expect(verified.state).toBe('verified');
-    expect(verified.lines).toEqual(['Codex 0.165.0 is verified and will be checked before activation.', 'New sessions use 0.164.0. Running agents keep their version until restarted.']);
+    expect(verified.lines).toEqual(['Codex 0.165.0 is verified. Choose Update now to check and activate it.', 'New sessions use 0.164.0. Running agents keep their version until restarted.']);
     expect(ids(verified)).toEqual(['update-now', 'use-external']);
   });
 
@@ -211,7 +211,7 @@ describe('managedCodexCard: the managed pipeline (Revision 5 §9.5)', () => {
   it('an allowed version whose check fact was lost, and a ready version newer than the one in use', () => {
     const enrolled = enrolledWorld();
     seedVersion(enrolled, NEW, { consent: true, active: true });
-    expect(seen(card(enrolled.world, enrolled))).toMatchObject({ state: 'verified', lines: ['Codex 0.164.0 is verified and will be checked before activation.', expect.stringContaining('No managed Codex version can start')] });
+    expect(seen(card(enrolled.world, enrolled))).toMatchObject({ state: 'verified', lines: ['Codex 0.164.0 is verified. Choose Update now to check and activate it.', expect.stringContaining('No managed Codex version can start')] });
 
     const ready = enrolledWorld();
     seedVersion(ready, NEW, { consent: true, probe: true, active: true });

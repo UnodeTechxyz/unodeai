@@ -1398,6 +1398,14 @@ export class SpendCoordinator {
         costText: suggestion.hasCost ? `~${formatUsd(suggestion.nanoUsd)}` : 'Price unknown',
       });
     }
+    if (totals.reviewPlan.count > 0) {
+      rows.push({ label: 'AI command checks · Plan usage (included above)', tokens: totals.reviewPlan.tokens });
+    }
+    const apiReview = totals.reviewApi;
+    if (apiReview.count > 0) {
+      rows.push({ label: 'AI command checks · API usage (included above)', tokens: apiReview.tokens,
+        costText: apiReview.hasCost ? `~${formatUsd(apiReview.nanoUsd)}` : 'Price unknown' });
+    }
     const percent = (() => {
       const values: number[] = [];
       if (target?.tokens) values.push(Math.floor((totals.eligibleTokens * 100) / Number(target.tokens.value)));

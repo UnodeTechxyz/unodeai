@@ -1,6 +1,6 @@
 import { AdminPolicyLoader } from '../../settings/AdminPolicyLoader';
 import type { PolicyRead } from '../../settings/AdminPolicyAdapter';
-import { installAdminPolicy } from '../../settings/AuthoritySettings';
+import { installAdminPolicy, refreshAdminPolicy } from '../../settings/AuthoritySettings';
 /*
  * v0.9.97 P2: the host's write, edit, patch and delete tools under the shared write policy, on a real file system
  * and, where the rule is about Git, a real repository. Each test names the rule it realises: review resolution §3
@@ -18,6 +18,11 @@ import { gitPathStatus } from '../gitPathStatus';
 import { resolveEffectiveRoots } from '../folderAccess';
 import type { ResolvedFileGrant } from '../../types';
 import { removeTemporaryFolders, temporaryFolder } from './pathSafetyFixtures';
+import { resolveAutonomyPolicy } from '../../settings/AutonomyPolicy';
+import { createAgentCommandPolicy } from '../../host/claudeBackendComposition';
+import { CommandPolicy, SAFE_COMMAND_TEMPLATES } from '../CommandPolicy';
+import { gateShellCommand, type CommandApprovalContext } from '../ShellCommandGate';
+import { BASH_SHELL } from './shellFixtures';
 
 afterEach(removeTemporaryFolders);
 
@@ -102,6 +107,72 @@ function toolsFor(root: string, h: ReturnType<typeof host>, options: {
 }
 
 describe('host write tools: Git, non-Git and unsaved editors (review resolution §3)', () => {
+  it.each([
+    { state: 'before choosing', updated: false },
+    { state: 'after choosing the new rules', updated: true },
+    { state: 'after keeping review', updated: false, explicit: true },
+    { state: 'under managed review', updated: true, managed: true },
+  ])('uses the real host edit and command policies $state', async ({ updated, explicit, managed }) => {
+    const stop = managed ? await installAdminPolicy(new AdminPolicyLoader({ read: async () => ({ kind: 'bytes',
+      bytes: Buffer.from(JSON.stringify({ schemaVersion: 1, revision: 'host-ask-fixture', autonomy: 'review' })),
+    }) }), () => undefined) : undefined;
+    try {
+      if (stop) await refreshAdminPolicy();
+      const root = await folder();
+      const h = host();
+      const config = { name: 'Dev', autonomyMode: 'review' } as import('../../types').AgentConfig;
+      const commandMode = explicit ? 'ask' : 'all';
+      const autonomy = () => resolveAutonomyPolicy({ config, backend: 'openai-compat', defaultMode: 'workspace',
+        trusted: true, commandMode, writeApproval: explicit ? 'ask' : 'none', updatedAsk: updated });
+      const commandPolicy = createAgentCommandPolicy(new CommandPolicy(commandMode), config, () => config, autonomy);
+      const ordinary = updated && !explicit && !managed;
+      const tools = toolsFor(root, h, { ask: autonomy().writeReview, approve: async () => 'deny' });
+      const write = await tools.run('write_file', { path: 'new.txt', content: 'fixture' });
+      expect(write.status).toBe(ordinary ? 'success' : 'refused');
+      await fs.mkdir(path.join(root, 'generated'));
+      const cases = [
+        { command: 'npm test' }, { command: 'npm run build' }, { command: 'npm run lint' }, { command: 'rm -rf generated' },
+        ...['npm run test:unit', 'npm run build-web', 'npm run compile:watch', 'npm run typecheck',
+          'npm run check', 'npm run type-check', 'pnpm type-check', 'pnpm type-check-web', 'yarn check:types',
+          'pnpm run lint', 'pnpm build', 'pnpm typecheck-web', 'yarn build', 'yarn lint:fix', 'yarn run test:unit',
+          'vitest run', 'jest', 'mocha', 'npm run test:unit && yarn build'].map(command => ({ command })),
+        ...['npm run build:deploy', 'npm run check:deploy', 'pnpm run test:publish', 'yarn compile-release', 'yarn run lint:git-push',
+          'npm run test:unit && yarn build:deploy', 'npm build', 'pnpm exec vitest', 'yarn install',
+          'npx tsc --noEmit', 'npx vitest'].map(command => ({ command, card: {} })),
+        { command: 'npm run test:unit > output.txt', card: { singleUse: true } },
+        { command: 'echo start | echo end', card: { singleUse: true, warning: expect.stringContaining('could not read') } },
+        { command: 'npm install fixture-library', card: { conversationDecision: 'package-network' } },
+        ...['local.tgz', 'local.tar.gz', 'local.tar', '@scope/local.TgZ', '@scope/local.Tar.GZ', '@scope/local.TAR'].map(archive => ({
+          command: `npm install ${archive}`, card: expect.not.objectContaining({ conversationDecision: 'package-network' }),
+        })),
+        { command: 'npm install --global fixture-library', card: { forcePrompt: true, installNote: expect.any(String) } },
+        { command: 'git push origin work/fixture', card: { forcePrompt: true, outwardUnknownReason: expect.any(String) } },
+        { command: 'git push origin main', card: { forcePrompt: true, outwardUnknownReason: expect.any(String) } },
+        { command: 'rm -rf .', card: { dangerous: true, singleUse: true } },
+      ];
+      for (const { command, card } of cases) {
+        const prompts: CommandApprovalContext[] = [];
+        const result = await gateShellCommand({ command, roots: root, cwd: root, shell: BASH_SHELL, source: 'model', commandPolicy,
+          ordinaryDeleteScope: { workspaceRoots: [root], writeRoots: [root] },
+          requestApproval: async (_command, context) => { prompts.push(context); return { allow: false }; } });
+        expect(result.ok, command).toBe(ordinary && !card);
+        expect(prompts, command).toHaveLength(ordinary && !card ? 0 : 1);
+        if (card) expect(prompts[0], command).toMatchObject(card);
+      }
+    } finally { stop?.(); }
+  });
+
+  it('preserves the initial Allowlist templates after the Ask migration', () => {
+    const config = { name: 'Dev', autonomyMode: 'review' } as import('../../types').AgentConfig;
+    const autonomy = () => resolveAutonomyPolicy({ config, backend: 'openai-compat', defaultMode: 'workspace',
+      trusted: true, commandMode: 'allowlist', writeApproval: 'none', updatedAsk: true });
+    const policy = createAgentCommandPolicy(new CommandPolicy('allowlist', SAFE_COMMAND_TEMPLATES), config, () => config, autonomy);
+    expect(policy.check('npm run test', { shell: BASH_SHELL }).allowed).toBe(true);
+    for (const command of ['npm run test:unit', 'npm run check', 'pnpm type-check', 'yarn check:types',
+      'pnpm run lint', 'yarn build', 'vitest run']) {
+      expect(policy.check(command, { shell: BASH_SHELL }).allowed, command).toBe(false);
+    }
+  });
   it('rule 4: a tracked file Git shows unchanged is written without a question', async () => {
     const root = await repository({ 'src/a.ts': 'export const a = 1;\n' });
     const h = host();

@@ -332,6 +332,16 @@ describe('CliRuntimeResolver, no program set', () => {
     expect(h.spawns).toEqual([]);
   });
 
+  it('an automatic Claude continuation never opens the program chooser', async () => {
+    const chooseProgram = vi.fn(async () => {});
+    const { h, physical } = unset({ chooseProgram });
+    await expect(h.resolver.resolveExternal({ provider: 'claude-cli', sessionId: 'pm', pin: 'reuse', existingOnly: true }))
+      .rejects.toMatchObject({ reason: 'program-not-chosen' });
+    expect(chooseProgram).not.toHaveBeenCalled();
+    expect(physical).not.toHaveBeenCalled();
+    expect(h.saves).toEqual([]);
+  });
+
   it('a program lookup that fails with its own reason keeps that reason and asks nothing', async () => {
     const chooseProgram = vi.fn(async () => {});
     const h = harness('', { externalProgram: () => { throw new Error('UnodeAi found no claude.cmd on PATH.'); }, chooseProgram });

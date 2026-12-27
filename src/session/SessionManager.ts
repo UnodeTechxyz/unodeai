@@ -16,7 +16,7 @@ import type { PmStopReceipt, PmTaskClosure, PmTaskTarget } from '../observabilit
 import { EventEmitter } from 'events';
 import * as path from 'path';
 import { isDeepStrictEqual } from 'node:util';
-import { randomUUID } from 'crypto';
+import { createHash, randomUUID } from 'crypto';
 import { resolveHandoffIdentity } from './HandoffIdentity';
 import { handoffGate, handoffPreflightState, isNewHumanHandoffSend, type HandoffState } from './HandoffAdmission';
 import { claimHandoff, claimIsCurrent, settleHandoff, type HandoffJournal, type VerifiedHandoff } from './HandoffClaim';
@@ -52,11 +52,13 @@ import { MessageBus } from '../bus/MessageBus';
 import type { PinMode } from '../host/cliRuntimePin';
 import { isProgramNotChosen } from '../host/cliRuntimeResolver';
 import type { AccessWake } from '../host/TaskResumeRefs';
+import { bindApprovalTaskMessage, captureApprovalWording, hasApprovalWording, type ApprovalConversation, type ApprovalTaskContext, type TaskContext } from '../host/ApprovalTaskContext';
 import type { VerificationCheckOutcome } from '../backend/CompletionVerificationCheck';
 import type { WorktreeVerificationOwner } from '../backend/WorktreeVerificationOwner';
 import { verificationConfiguredFromSnapshot, type VerificationEligibilitySnapshot } from '../backend/VerificationEligibilitySnapshot';
 import { shouldRestartAfterAgentConfigEdit } from './sessionLifecycle';
-import { AgentBackend, BackendEvent, ConversationQuarantineReason, ConversationSnapshot, HostTurnState, TurnAttachments, TurnUsage, unreadSteerNotice, type ConversationIdentity, NATIVE_UUID, validClaudeNative, CLAUDE_RESUME_FAILURE } from '../backend/AgentBackend';
+import { AgentBackend, BackendEvent, ConversationQuarantineReason, ConversationSnapshot, HostTurnState, TurnAttachments, TurnUsage, unreadSteerNotice, type BackendStartLaunch, type ClaudeNativeIdentity, type ConversationIdentity, NATIVE_UUID, validClaudeNative, CLAUDE_RESUME_FAILURE } from '../backend/AgentBackend';
+import { isPathInsideOrEqual } from '../backend/pathContainment';
 import { providerToolFailed, providerToolSucceeded, toolFactSucceeded, type ToolResultFact } from '../backend/toolSummary';
 import { backendReportsContextWindow, defaultBackendKind } from '../backend/backendKind';
 import { formatCompositionUsage, formatRequestComposition } from '../backend/RequestComposition';
@@ -257,7 +259,8 @@ export interface SessionEventData {
    * v0.9.110 (task history): a top-level request of the person began, under its host request id. `historyId` is the
    * task the chat message that carried it began; absent when the message came from no chat (a workflow, a test).
    */
-  'session.requestAdmitted': { requestId: string; historyId?: string };
+  'session.requestAdmitted': { requestId: string; historyId?: string; approvalConversationId?: string };
+  'session.approvalSteeringAdmitted': { messageId: string; requestId: string; conversationId: string; textDigest: string };
   /**
    * v0.9.97: the file effects of a request changed: a turn or a delegate of it changed a file, ran something whose
    * effects are not covered, or a restore of the person undid a change. Records of the request already written take
@@ -748,6 +751,8 @@ export interface SessionManagerDeps {
   resolveWorkingDirectory?: (config: AgentConfig) => Promise<string | undefined>;
   /** Await host-managed integration readiness before the backend freezes its advertised tool surface. */
   prepareBackendStart?: (config: AgentConfig) => Promise<void>;
+  /** The host may update the saved model while this start owns the stopped member. */
+  prepareDefaultModelForStart?: (config: AgentConfig, isCurrent: () => boolean) => Promise<void>;
   /** Refresh imported ceilings before building a backend and after asynchronous launch preparation. */
   refreshImportedTeamAuthority?: () => Promise<void>;
   /** Worktree fan-out (v0.6.x): notified when an agent finishes a turn, so the host can commit +
@@ -856,6 +861,7 @@ export interface SessionManagerDeps {
   continuationDecided?: (coordinatorId: string, correlationId: string) => void;
   /** v0.9.100: that turn will not run. The reply before it is the run's last word. */
   continuationAbandoned?: (coordinatorId: string, correlationId: string) => void;
+  resumePmAfterEnforcement?: (coordinatorId: string) => void;
   /** v0.9.100: this thread still has an open run of this coordinator: work or a result of it is still out. */
   threadRunOpen?: (coordinatorId: string, correlationId: string) => boolean;
   /**
@@ -971,6 +977,30 @@ export interface SessionStartOptions {
   pin: PinMode;
   /** A start the host makes by itself: see `start`. */
   onDemand?: boolean;
+}
+
+const PM_RECOVERY_NOTICE = 'UnodeAi could not confirm the last command. The PM is checking it and continuing.';
+const PM_RECOVERY_UNAVAILABLE = 'UnodeAi could not resume the same PM conversation. Automatic recovery ended.';
+const PM_RECOVERY_INPUT = 'The last command may or may not have run. Check what effect it had before taking any further action. Do not repeat it blindly. Then continue the same request.';
+
+interface PmRecovery {
+  previous: AgentBackend;
+  origin: Message;
+  requestId: string;
+  taskId: string;
+  native?: ClaudeNativeIdentity;
+  identity?: ConversationIdentity;
+  launch: NonNullable<BackendStartLaunch['pmRecovery']>;
+  config: AgentConfig;
+  cwd?: string;
+  notices: readonly string[];
+  phase: 'stopping' | 'starting' | 'sending';
+  backend?: AgentBackend;
+  message?: Message;
+  slotTaken?: true;
+  announcedContinuation?: true;
+  inputSent?: true;
+  processCreated?: true;
 }
 
 /** The host context of one more turn of a request: what changed, and that the request goes on. */
@@ -1152,6 +1182,9 @@ export class SessionManager {
   private pendingMsgTask = new Map<string, string>();
   /** v0.9.89: the request id of each session's in-flight turn; delegations dispatched from it inherit it. */
   private turnRequestIds = new Map<string, string>();
+  private readonly approvalTasks = new Map<string, TaskContext>();
+  private readonly approvalConversations = new Map<string, ApprovalConversation>();
+  private readonly queuedApprovalTasks = new WeakMap<Message, Map<string, { task: TaskContext; conversationId: string }>>();
   /** v0.9.103 (F2): the request, and model, of each session's last turn that reported its end. */
   private finishedTurnRequests = new Map<string, { requestId: string; modelId: string }>();
   /** v0.9.103 (F2): the request an unrequested CLI turn of this backend follows, bound when it began. */
@@ -1188,6 +1221,11 @@ export class SessionManager {
   private readonly pendingInputDeliveries = new Map<string, PendingInputDelivery>();
   /** v0.9.110 R2: a sent request of the person that carries recovery notices, until its backend reports it taken. */
   private readonly pendingRecoveryDeliveries = new Map<string, { input: TurnAttachments; notice: PreparedRecoveryNotice; requestId: string }>();
+  private readonly pmRecoveries = new Map<string, PmRecovery>();
+  private readonly pmRecoveredRequests = new Set<string>();
+  private readonly pmEnforcementStoppedBackends = new WeakSet<AgentBackend>();
+  /** After enforcement, saved team work can wait in the inbox but cannot start this PM. */
+  private readonly pmAwaitingPerson = new Set<string>();
   /**
    * First-action latency measurement for coordinator turns. It never interrupts an agent.
    */
@@ -1300,10 +1338,15 @@ export class SessionManager {
    */
   setModel(sessionId: string, model: string): boolean {
     const info = this.sessions.get(sessionId);
-    if (!info || !model || info.config.model === model) {
+    if (!info || !model) {
+      return false;
+    }
+    if (info.config.model === model) {
+      info.config.modelOrigin = 'chosen';
       return false;
     }
     info.config = withRouteModel(info.config, model);
+    info.config.modelOrigin = 'chosen';
     // The running backend holds its own config copy (runtime system-prompt / baseUrl resolution clone it),
     // so push the change there too — otherwise the swap never reaches the in-flight agent.
     this.backends.get(sessionId)?.setModel?.(model);
@@ -1451,17 +1494,33 @@ export class SessionManager {
   }
 
   start(sessionId: string, options: SessionStartOptions): Promise<SessionInfo> {
-    return this.startBackend(sessionId, options);
+    const pending = this.pmRecoveries.get(sessionId);
+    const recovery = pending?.phase === 'starting' ? pending : undefined;
+    if (!recovery && !this.pmAwaitingPerson.has(sessionId)) return this.startBackend(sessionId, options);
+    const epoch = this.currentTurnEpoch(sessionId);
+    return this.startBackend(sessionId, recovery ? { ...options, pin: 'reuse' } : options, undefined, recovery).catch(error => {
+      if (this.hostExit || this.shuttingDown || this.currentTurnEpoch(sessionId) !== epoch) throw error;
+      if (recovery && this.pmRecoveries.get(sessionId) === recovery) {
+        this.abandonPmRecovery(sessionId, true);
+        if (!recovery.processCreated && this.currentTurnEpoch(sessionId) === epoch) this.startWaitingPm(sessionId);
+      } else if (!recovery) {
+        this.rejectQueuedTurns(sessionId, error instanceof Error ? error.message : String(error), undefined, this.isWaitingPmMessage);
+      }
+      throw error;
+    });
   }
 
-  private async startBackend(sessionId: string, options: SessionStartOptions, replacement?: { reason: string }): Promise<SessionInfo> {
+  private async startBackend(sessionId: string, options: SessionStartOptions, replacement?: { reason: string }, recovery?: PmRecovery): Promise<SessionInfo> {
+    const pmStartEpoch = this.pmAwaitingPerson.has(sessionId) ? this.currentTurnEpoch(sessionId) : undefined;
     if (adminPolicyInstalled()) await refreshAdminPolicy();
     if (this.manualLaneWork.has(sessionId)) throw new Error('This lane is being reviewed for a manual merge. Try again when review finishes.');
     const info = this.sessions.get(sessionId);
     if (!info) {
       throw new Error(`Session '${sessionId}' not found`);
     }
-    if (this.shuttingDown || (replacement && this.backendReplacements.get(sessionId) !== replacement)) return info;
+    if (this.shuttingDown || (replacement && this.backendReplacements.get(sessionId) !== replacement)
+      || (pmStartEpoch !== undefined && (this.hostExit || this.currentTurnEpoch(sessionId) !== pmStartEpoch))
+      || (recovery && (this.hostExit || this.pmRecoveries.get(sessionId) !== recovery))) return info;
     const handoffHold = this.handoffBlockReason(info, undefined, undefined, true);
     if (handoffHold) throw new Error(handoffHold);
     if (this.deps.workspaceAvailable?.(info.config) === false) {
@@ -1476,6 +1535,7 @@ export class SessionManager {
     if (info.status === 'running' || info.status === 'starting' || info.status === 'consent_required' || info.status === 'idle') {
       return info;
     }
+    if (recovery && (!recovery.native || !recovery.identity)) throw new Error(PM_RECOVERY_UNAVAILABLE);
     const selectedId = info.config.route?.connectionId;
     const customProfile = selectedId?.startsWith('custom:')
       ? this.deps.connectionResolver?.().connectionProfile(selectedId)
@@ -1518,7 +1578,8 @@ export class SessionManager {
     // the agent again, so what it would make is a backend of the kind the agent was changed away from.
     const thisStart = replacement ?? {};
     this.presentStarts.set(sessionId, thisStart);
-    const overtaken = (): boolean => info.status !== 'starting' || this.presentStarts.get(sessionId) !== thisStart;
+    const overtaken = (): boolean => info.status !== 'starting' || this.presentStarts.get(sessionId) !== thisStart
+      || (pmStartEpoch !== undefined && this.hostExit);
     this.fire('session.status', info.id, 'status_change', { status: info.status });
     // Join the detached backend's owned Stop; an unconfirmed result does not permanently lock starts.
     if (priorStop?.state === 'stopping') {
@@ -1542,6 +1603,11 @@ export class SessionManager {
         this.failBackendStart(info, error);
         throw error;
       }
+      if (overtaken()) return info;
+    }
+    if (!replacement && !recovery && !this.activeTurnEpochs.has(sessionId) && this.deps.prepareDefaultModelForStart) {
+      const current = info.config;
+      await this.deps.prepareDefaultModelForStart(current, () => !overtaken() && info.config === current).catch(() => undefined);
       if (overtaken()) return info;
     }
     const teamFileLimits = this.teamFileLimits.get(info);
@@ -1628,10 +1694,29 @@ export class SessionManager {
       if (this.teamFileLimits.get(info) !== teamFileLimits) {
         info.status = 'stopped';
         if (replacement) this.backendReplacements.set(sessionId, replacement);
-        return this.startBackend(sessionId, options, replacement);
+        return this.startBackend(sessionId, options, replacement, recovery);
       }
     }
+    const diagnosticRoute = runConfig.backend ?? defaultBackendKind(runConfig, launchResolver);
+    const notCleared = this.conversationsNotCleared.has(sessionId);
+    let recoverySnapshot: ConversationSnapshot | undefined;
     try {
+      if (recovery) {
+        const cwd = runConfig.workingDirectory;
+        const sameDirectory = recovery.cwd === cwd || !!(recovery.cwd && cwd
+          && isPathInsideOrEqual(recovery.cwd, cwd) && isPathInsideOrEqual(cwd, recovery.cwd));
+        recoverySnapshot = notCleared ? undefined : this.deps.loadSnapshot?.(sessionId);
+        const target = this.identityFor(runConfig, diagnosticRoute);
+        if (!sameDirectory || recovery.config !== info.config || !isCoordinator(info.config, this.coordinatorId())
+          || restrictedLaunch !== this.restrictedLaunches.has(recovery.previous)
+          || teamFileLimits !== this.backendTeamFileLimits.get(recovery.previous)
+          || diagnosticRoute !== 'claude' || !target || !recovery.identity || !recovery.native
+          || recoverySnapshot?.version !== 4 || recoverySnapshot.hostTurnState !== 'complete'
+          || !this.validIdentity(recoverySnapshot, target) || !this.validIdentity(recoverySnapshot, recovery.identity)
+          || recoverySnapshot.conversationIdentity?.conversation !== recovery.identity.conversation
+          || recoverySnapshot.claudeNative?.sessionId !== recovery.native.sessionId
+          || recoverySnapshot.claudeNative.confirmedModel !== recovery.native.confirmedModel) throw new Error(PM_RECOVERY_UNAVAILABLE);
+      }
       backend = this.deps.createBackend(runConfig, launchId, launchResolver);
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
@@ -1656,7 +1741,6 @@ export class SessionManager {
     const identity = this.identityFor(runConfig, backend.snapshotKind);
     if (identity) this.backendConversationIdentities.set(backend, identity);
     this.backendLaunchIds.set(backend, launchId);
-    const diagnosticRoute = runConfig.backend ?? defaultBackendKind(runConfig, launchResolver);
     this.backendLaunchRoutes.set(backend, diagnosticRoute === 'openai-compat' ? 'openai-compatible' : diagnosticRoute);
     const reportProfile = connectionProfileForAgent(runConfig, launchResolver);
     if (reportProfile) this.backendReportConnections.set(backend, {
@@ -1672,11 +1756,10 @@ export class SessionManager {
     // a hand-edited team file. A snapshot that is not taken is discarded here, before the backend starts, so
     // it cannot be offered again, and the person is told that the model starts a new conversation.
     // Nothing is read for an agent whose discard has not reached the store; the discard is tried again instead.
-    const notCleared = this.conversationsNotCleared.has(sessionId);
+    let snapshot = recovery ? recoverySnapshot : notCleared ? undefined : this.deps.loadSnapshot?.(sessionId);
     if (notCleared) {
       void this.clearStoredConversation(sessionId).catch(() => undefined);
     }
-    let snapshot = notCleared ? undefined : this.deps.loadSnapshot?.(sessionId);
     const legacyAtRestore = this.legacyConversationAtRestore.get(sessionId);
     const adoptingLegacy = !!snapshot && !!legacyAtRestore && JSON.stringify(snapshot) === JSON.stringify(legacyAtRestore)
       && !this.deps.handoffJournal?.state(sessionId)?.hasHandoff;
@@ -1736,6 +1819,11 @@ export class SessionManager {
         throw new Error(message);
       }
       const refusal = snapshot.version === 4 && !same ? 'other-backend' : offerSnapshot(backend, snapshot);
+      if (recovery && (backend.snapshotKind !== 'claude' || refusal || !backend.nativeResumePending?.())) {
+        const error = new Error(PM_RECOVERY_UNAVAILABLE);
+        this.failBackendStart(info, error);
+        throw error;
+      }
       if (this.deps.captureHandoffProjection && adoptingLegacy && snapshot.backend !== undefined && refusal === 'not-a-conversation') {
         this.unverifiedHandoffSource.add(sessionId);
         const message = 'The previous conversation destination is unverified. Use New Model Conversation (keep chat) before starting work.';
@@ -1779,7 +1867,7 @@ export class SessionManager {
     if (retainedIdentity) this.conversationIdentities.set(sessionId, retainedIdentity);
     try {
       const env = importedEnv ?? await this.deps.resolveEnv(runConfig, launchResolver);
-      if (this.backends.get(sessionId) !== backend || info.status !== 'starting') {
+      if (this.backends.get(sessionId) !== backend || overtaken()) {
         return info;
       }
 
@@ -1795,11 +1883,13 @@ export class SessionManager {
       const state = this.deps.handoffJournal?.state(sessionId);
       if (state?.current && !['consumed', 'fresh', 'cleared'].includes(state.current.state)) {
         if (!await this.deps.handoffJournal!.refresh(sessionId)) throw new Error('Conversation handoff needs repair before work can start.');
-        if (this.backends.get(sessionId) !== backend || info.status !== 'starting') return info;
+        if (this.backends.get(sessionId) !== backend || overtaken()) return info;
       }
       const handoffHold = this.handoffBlockReason(info, undefined, backend);
       if (handoffHold) throw new Error(handoffHold);
-      const taskAttempt = this.inbox.get(sessionId)?.[0]?.payload.taskAttempt;
+      const queue = this.inbox.get(sessionId);
+      const firstPerson = this.pmAwaitingPerson.has(sessionId) ? queue?.find(this.isWaitingPmMessage) : undefined;
+      const taskAttempt = (firstPerson ?? queue?.[0])?.payload.taskAttempt;
       if (this.teamFileLimits.get(info) !== teamFileLimits) {
         this.clearConsentStartSignal(sessionId, backend);
         this.detachBackend(sessionId, backend);
@@ -1812,9 +1902,11 @@ export class SessionManager {
         if (overtaken()) return info;
         info.status = 'stopped';
         if (replacement) this.backendReplacements.set(sessionId, replacement);
-        return this.startBackend(sessionId, options, replacement);
+        return this.startBackend(sessionId, options, replacement, recovery);
       }
-      const startPromise = backend.start(env, { pin: options.pin, ...(taskAttempt ? { taskAttempt } : {}) });
+      if (recovery) recovery.backend = backend;
+      const startPromise = backend.start(env, { pin: options.pin, ...(taskAttempt && !recovery ? { taskAttempt } : {}),
+        ...(recovery ? { pmRecovery: { ...recovery.launch, processCreated: () => { recovery.processCreated = true; } } } : {}) });
       const outcome = await Promise.race([
         startPromise.then(
           () => ({ kind: 'started' as const }),
@@ -1852,12 +1944,14 @@ export class SessionManager {
   }
 
   async stop(sessionId: string, forceTimeoutMs = SESSION_STOP_TIMEOUT_MS, cause: 'user' | 'host' = 'user', coordinatorStop?: CoordinatorToolStop): Promise<void> {
+    this.abandonPmRecovery(sessionId);
     this.deps.endDetachedCoordinator?.(sessionId, cause, PERSON_STOP_DELEGATION_REASON);
     this.cancelBackendReplacement(sessionId, true);
     const wasQueued = this.sessions.get(sessionId)?.pendingStart;
     this.cancelPendingStart(sessionId);
     const info = this.sessions.get(sessionId);
     if (!info || info.status === 'stopped') {
+      if (this.pmAwaitingPerson.has(sessionId)) this.bumpTurnEpoch(sessionId);
       // v0.9.102 (Codex's audit of 3b403007, F2): a teammate still waiting for a free slot is stopped before it starts.
       // The team delegations queued for it end now, as they would had it been running; a person's queued message and a
       // workflow step stay queued, as before.
@@ -1902,6 +1996,12 @@ export class SessionManager {
   /** One shared terminal path for immediate start failures and a declined pending consent. */
   private failBackendStart(info: SessionInfo, err: unknown): void {
     const message = err instanceof Error ? err.message : String(err);
+    const recovery = this.pmRecoveries.get(info.id);
+    const automaticRecovery = recovery?.phase === 'starting';
+    // A failed launch can leave a live child. Only a pre-spawn refusal can hand off here without an exit event.
+    const mayStartForPerson = automaticRecovery && !recovery.processCreated;
+    const epoch = this.currentTurnEpoch(info.id);
+    if (automaticRecovery) this.abandonPmRecovery(info.id, true);
     // v0.9.106 (retest R3 rerun): a start refused only because no program is chosen for its CLI leaves the agent stopped,
     // not blocked. Nothing is wrong with it: the next request to it, the PM's included, starts it and asks again. The
     // refusal still reaches its chat and every turn queued behind the start, below.
@@ -1912,13 +2012,17 @@ export class SessionManager {
     info.startWaitMessage = undefined;
     const backend = this.backends.get(info.id);
     const stopRecord = backend ? this.beginStopRecord(info, undefined) : undefined;
-    this.rejectQueuedTurns(info.id, message, err instanceof CodexForegroundFailure ? err.observation : undefined);
+    if (!mayStartForPerson) {
+      this.rejectQueuedTurns(info.id, message, err instanceof CodexForegroundFailure ? err.observation : undefined,
+        this.pmAwaitingPerson.has(info.id) ? this.isWaitingPmMessage : undefined);
+    }
     this.backends.delete(info.id);
     this.cancelBackgroundCompaction(info.id);
     this.backendDisposers.get(info.id)?.();
     this.backendDisposers.delete(info.id);
     if (backend) this.stopDetachedBackend(info, backend, INTERRUPT_FORCE_STOP_MS, stopRecord);
-    this.fire('session.error', info.id, 'error', { error: message, ...(notChosen ? { programNotChosen: true as const } : {}) });
+    this.fire('session.error', info.id, 'error', { error: message, ...(notChosen && !automaticRecovery ? { programNotChosen: true as const } : {}) });
+    if (mayStartForPerson && this.currentTurnEpoch(info.id) === epoch) this.startWaitingPm(info.id);
     this.drainPendingStarts();
   }
 
@@ -1940,11 +2044,13 @@ export class SessionManager {
       content: 'The previous process did not confirm its children stopped. Its old process ID will not be used; starting a new process.' });
   }
 
-  /** A start refusal owns every message queued behind that start; terminate each correlation visibly. */
-  private rejectQueuedTurns(sessionId: string, reason: string, observation?: CodexForegroundObservation): void {
+  /** Settle the rejected correlations, leaving any held messages in inbox order. */
+  private rejectQueuedTurns(sessionId: string, reason: string, observation?: CodexForegroundObservation, reject = (_message: Message) => true): void {
     const queuedTurns = this.inbox.get(sessionId);
-    this.inbox.delete(sessionId);
+    const kept = queuedTurns?.filter(message => !reject(message));
+    if (kept?.length) this.inbox.set(sessionId, kept); else this.inbox.delete(sessionId);
     for (const queued of queuedTurns ?? []) {
+      if (!reject(queued)) continue;
       this.releaseQueuedTask(sessionId, queued);
       this.bus.send(
         sessionId,
@@ -2454,6 +2560,7 @@ export class SessionManager {
   private async discardStoredConversation(sessionId: string, replacement?: ConversationIdentity): Promise<void> {
     this.cancelBackendReplacement(sessionId);
     this.cancelBackgroundCompaction(sessionId);
+    this.approvalConversations.delete(sessionId);
     this.conversations.set(sessionId, this.conversationOf(sessionId) + 1);
     if (replacement) this.conversationIdentities.set(sessionId, replacement);
     else this.conversationIdentities.delete(sessionId);
@@ -2947,6 +3054,7 @@ export class SessionManager {
     // Cancel still-queued (never-run) turns for this agent and release their reserved task-token slots, so a
     // removed worker can't keep its root task open forever.
     this.cancelQueuedTaskWork(sessionId, 'The teammate\'s session ended before it started this task.', 'interrupt');
+    this.pmAwaitingPerson.delete(sessionId);
     this.pendingStarts = this.pendingStarts.filter((id) => id !== sessionId);
     this.pendingStartPins.delete(sessionId);
     this.consecutiveErrors.delete(sessionId);
@@ -2976,6 +3084,7 @@ export class SessionManager {
     this.pendingWakeRequest.delete(sessionId);
     this.lastTopLevelTurns.delete(sessionId);
     this.sessions.delete(sessionId);
+    this.approvalConversations.delete(sessionId);
     this.conversationIdentities.delete(sessionId);
     this.unverifiedHandoffSource.delete(sessionId);
     this.legacyConversationAtRestore.delete(sessionId);
@@ -3122,6 +3231,22 @@ export class SessionManager {
     }
     this.nativeApprovalWaits.set(claim, { sessionId, origin, requestId, paused, withdraw, approved: false });
     return true;
+  }
+
+  private settleMovedNativeApproval(sessionId: string, origin: Message, candidate: NativeCommandReissue): NativeCommandReissue | undefined {
+    if (!this.nativeCommandContinuations.has(origin) || this.pendingOrigin.get(sessionId) !== origin) return undefined;
+    const match = [...this.nativeApprovalWaits].find(([old, wait]) => wait.sessionId === sessionId && wait.origin === origin
+      && !wait.held && !old.originalLive() && old.waiting() && old.sameOperationAs(candidate));
+    if (!match) return undefined;
+    const [old, wait] = match;
+    if (wait.approved && old.queue()) {
+      this.nativeApprovalWaits.delete(old);
+      wait.withdraw?.();
+      return old;
+    }
+    // Settle before policy or review can answer the retry without opening a card.
+    this.closeNativeCommandApproval(old, '');
+    return undefined;
   }
 
   approvalTimingItem(sessionId: string): string | undefined {
@@ -3819,13 +3944,19 @@ export class SessionManager {
     disposition?: DelegationStopDisposition,
     coordinatorStop?: CoordinatorToolStop,
   ): void {
+    if (cause === 'user' && this.pmRecoveries.has(sessionId)) {
+      this.deps.endDetachedCoordinator?.(sessionId, cause, PERSON_STOP_DELEGATION_REASON);
+    }
+    this.abandonPmRecovery(sessionId);
     this.cancelBackendReplacement(sessionId, true);
+    if (this.pmAwaitingPerson.has(sessionId)) this.cancelPendingStart(sessionId);
     const info = this.sessions.get(sessionId);
     const backend = this.backends.get(sessionId);
     if (!info) {
       return;
     }
     if (!['running', 'starting', 'consent_required', 'idle', 'stopping', 'error'].includes(info.status)) {
+      if (this.pmAwaitingPerson.has(sessionId)) this.bumpTurnEpoch(sessionId);
       return;
     }
     // v0.9.101 (H2a): the person's Stop of this agent ends every request of it that waits for access, as it ends the
@@ -4173,15 +4304,18 @@ export class SessionManager {
    *
    * v0.9.103: every backend has `interject`; Claude's writes the message into the running CLI turn once its process has
    * confirmed it reads such messages. A message any backend refuses is queued for after the turn, and the transcript
-   * says so once.
+   * says so once. A queued one runs in `mode`, the mode Chat showed when it was sent, or else in that of the turn it
+   * was sent into: a message of a Plan conversation never becomes an Act turn by waiting.
    */
-  interjectAgent(sessionId: string, text: string): void {
+  interjectAgent(sessionId: string, text: string, entry?: { messageId: string; ts: string }, mode?: ChatMode): void {
     const t = (text ?? '').trim();
     if (!t) {
       return;
     }
     // On the bus first. routeInbound decides HOW it is delivered (steer mid-turn / run now / queue).
-    this.bus.send('user', sessionId, 'ask.question', { instruction: t, metadata: { steer: true } });
+    this.bus.send('user', sessionId, 'ask.question', { instruction: t, mode: mode ?? this.currentTurnMode(sessionId),
+      metadata: { steer: true, ...(entry ? { steeringMessageId: entry.messageId } : {}) } },
+      'normal', undefined, undefined, undefined, message => captureApprovalWording(message, text, entry && Date.parse(entry.ts)));
   }
 
   /**
@@ -4415,6 +4549,111 @@ export class SessionManager {
     return true;
   }
 
+  private offerPmRecovery(info: SessionInfo, backend: AgentBackend, offer: NonNullable<Extract<BackendEvent, { kind: 'pm_enforcement_stop' }>['recovery']>): void {
+    const origin = this.pendingOrigin.get(info.id);
+    const requestId = this.turnRequestIds.get(info.id);
+    if (this.hostExit || this.shuttingDown || !origin || !requestId
+      || this.pmRecoveries.has(info.id) || this.pmRecoveredRequests.has(requestId)) return;
+    const reachable = this.reachableRequestIds();
+    for (const used of this.pmRecoveredRequests) {
+      if (!reachable.has(used)) this.pmRecoveredRequests.delete(used);
+    }
+    const taskId = this.openTaskOf(info.id, requestId);
+    const recovery: PmRecovery = {
+      previous: backend, origin, requestId, taskId,
+      identity: this.backendConversationIdentities.get(backend),
+      launch: { repositoryMode: offer.repositoryMode }, config: info.config,
+      cwd: info.runtimeWorkingDirectory, phase: 'stopping', notices: offer.notices,
+    };
+    this.pmRecoveredRequests.add(requestId);
+    this.pmRecoveries.set(info.id, recovery);
+    this.taskTokens.markPending(taskId);
+    offer.claim();
+  }
+
+  private abandonPmRecovery(sessionId: string, unavailable = false): void {
+    const recovery = this.pmRecoveries.get(sessionId);
+    if (!recovery) return;
+    this.pmRecoveries.delete(sessionId);
+    if (!recovery.slotTaken) {
+      const task = this.taskTokens.cancelPending(recovery.taskId);
+      if (task) this.fire('session.taskTokens', sessionId, 'message', { taskId: task.id });
+    }
+    if (recovery.announcedContinuation) {
+      try { this.deps.continuationAbandoned?.(sessionId, recovery.origin.correlationId ?? recovery.origin.id); } catch { /* Reconciled at the next start. */ }
+    }
+    if (this.hostExit || this.shuttingDown) return;
+    for (const text of recovery.notices) this.fire('session.runtimeNotice', sessionId, 'message', { text });
+    if (unavailable) this.fire('session.runtimeNotice', sessionId, 'message', { text: PM_RECOVERY_UNAVAILABLE });
+    const dispatch = workflowDispatchOf(recovery.origin);
+    if (dispatch && recovery.announcedContinuation && !this.pendingOrigin.has(sessionId)) {
+      // The interrupted turn left this step open. If a replacement turn never owns it, settle that same dispatch here.
+      this.bus.send(sessionId, recovery.origin.from, 'system.error', {
+        instruction: unavailable ? PM_RECOVERY_UNAVAILABLE : USER_CANCELLED_TURN,
+        metadata: { isError: true, ...workflowDispatchMetadata(recovery.origin) },
+      }, 'normal', dispatch.runId);
+    }
+  }
+
+  private sendPmRecovery(info: SessionInfo, recovery: PmRecovery): void {
+    const sessionId = info.id;
+    // The start has already refreshed imported-team authority. If it changed after that, do not use the old ceiling.
+    if (this.hostExit || this.shuttingDown || info.config !== recovery.config || this.teamFileAuthorityChanged(sessionId)) {
+      this.abandonPmRecovery(sessionId, true);
+      if (!this.hostExit && !this.shuttingDown) this.interrupt(sessionId, PM_RECOVERY_UNAVAILABLE);
+      return;
+    }
+    recovery.phase = 'sending';
+    const message: Message<'ask.question'> = {
+      id: randomUUID(), from: 'unode', to: sessionId, type: 'ask.question', priority: 'normal',
+      correlationId: recovery.origin.correlationId ?? recovery.origin.id, timestamp: new Date().toISOString(),
+      payload: { instruction: PM_RECOVERY_INPUT, mode: recovery.origin.payload.mode, taskScope: recovery.origin.payload.taskScope,
+        workflowBranchLabels: recovery.origin.payload.workflowBranchLabels, metadata: workflowDispatchMetadata(recovery.origin) },
+    };
+    recovery.message = message;
+    this.pendingMsgRequest.set(message.id, recovery.requestId);
+    try {
+      this.deliverTurn(sessionId, message, recovery);
+    } catch {
+      this.abandonPmRecovery(sessionId, true);
+      this.interrupt(sessionId, PM_RECOVERY_UNAVAILABLE);
+    }
+    if (this.pmRecoveries.get(sessionId) === recovery && this.pendingOrigin.get(sessionId) !== message) {
+      this.pendingMsgRequest.delete(message.id);
+      this.abandonPmRecovery(sessionId, true);
+      this.interrupt(sessionId, PM_RECOVERY_UNAVAILABLE);
+    }
+  }
+
+  private confirmPmRecovery(sessionId: string, backend: AgentBackend): void {
+    const recovery = this.pmRecoveries.get(sessionId);
+    if (recovery?.backend !== backend || !recovery.inputSent || backend.nativeResumePending?.()) return;
+    this.pmRecoveries.delete(sessionId);
+    this.releasePmEnforcement(sessionId);
+    this.fire('session.runtimeNotice', sessionId, 'message', { text: PM_RECOVERY_NOTICE });
+  }
+
+  private releasePmEnforcement(sessionId: string): void {
+    if (this.hostExit || this.shuttingDown || !this.pmAwaitingPerson.delete(sessionId)) return;
+    try { this.deps.resumePmAfterEnforcement?.(sessionId); } catch { /* The saved results are still available. */ }
+  }
+
+  private isWaitingPmMessage(message: Message): boolean {
+    const metadata = message.payload.metadata;
+    return message.from === 'user' && (message.type === 'ask.question' || message.type === 'task.assign')
+      && !metadata?.autoWake && !metadata?.taskContinuation && !metadata?.reviewContinuation
+      && !workflowDispatchOf(message);
+  }
+
+  private startWaitingPm(sessionId: string): void {
+    const info = this.sessions.get(sessionId);
+    if (this.hostExit || this.shuttingDown || !this.pmAwaitingPerson.has(sessionId)
+      || this.backends.has(sessionId) || this.pmRecoveries.has(sessionId) || this.backendReplacements.has(sessionId)
+      || info?.pendingStart || (info?.status !== 'stopped' && info?.status !== 'error')
+      || !this.inbox.get(sessionId)?.some(this.isWaitingPmMessage)) return;
+    void this.start(sessionId, { onDemand: true, pin: 'reuse' }).catch(() => undefined);
+  }
+
   private releaseContinuationSlot(sessionId: string, owed: GrantContinuation): void {
     this.pendingContinuationTask.delete(sessionId);
     const record = this.taskTokens.cancelPending(owed.taskId);
@@ -4464,7 +4703,7 @@ export class SessionManager {
     // quiet unless the MODEL remembered to do something, which is the exact failure v0.9.34 exists to
     // remove. Retained entries are re-attempted at the next idle transition and pruned once
     // `await_tasks` or Stop claims them.
-    if (!this.backends.has(sessionId)) {
+    if (!this.backends.has(sessionId) && !this.pmRecoveries.has(sessionId)) {
       return false;
     }
     const queued = this.asyncDelegationWakes.get(sessionId) ?? new Map<string, QueuedAsyncDelegationWake>();
@@ -4584,7 +4823,8 @@ export class SessionManager {
     const info = this.sessions.get(coordinatorId);
     if (!info || !isCoordinator(info.config, this.coordinatorAgentId)) return undefined;
     let held = false;
-    try { held = this.deps.coordinatorHeld?.(info.config.id) === true; } catch { held = false; }
+    // While the PM recovers by itself, it does continue without a message.
+    try { held = !this.pmRecoveries.has(info.id) && this.deps.coordinatorHeld?.(info.config.id) === true; } catch { held = false; }
     let repliedAt: string | undefined;
     try { repliedAt = this.deps.pmRepliedAt?.(info.config.id); } catch { repliedAt = undefined; }
     // No reply recorded: only results placed into a turn since this host started are owed.
@@ -4816,6 +5056,7 @@ export class SessionManager {
     this.backendDisposers.forEach((d) => d());
     this.backendDisposers.clear();
     this.sessions.clear();
+    this.approvalConversations.clear();
     this.backends.clear();
     this.asyncDelegationWakes.clear();
     this.asyncDelegationWakeFlushes.clear();
@@ -5086,9 +5327,19 @@ export class SessionManager {
       (msg.payload?.metadata as { steer?: boolean } | undefined)?.steer === true &&
       (info.status === 'running' || info.status === 'starting');
 
+    const steeredRequest = steerable && msg.from === 'user' ? this.currentRequestId(sessionId) : undefined;
+    const steeredTask = steeredRequest ? this.approvalTasks.get(steeredRequest) : undefined;
     if (backend && this.isIdle(sessionId)) {
       this.deliverTurn(sessionId, msg);
     } else if (steerable && backend?.interject?.(String(msg.payload.instruction ?? ''))) {
+      if (steeredRequest) {
+        const conversation = this.approvalConversation(sessionId, backend);
+        const task = bindApprovalTaskMessage(msg, sessionId, steeredRequest, conversation, steeredTask);
+        if (task) {
+          this.approvalTasks.set(steeredRequest, task);
+          this.recordApprovalSteering(sessionId, msg, task.requestId, conversation.id);
+        }
+      }
       // A user message sent mid-turn, to a backend that CAN take it right now: fold it into the running turn.
       // It is already recorded on the bus (see interjectAgent), so it stays visible in history — we only chose
       // the faster delivery. If the backend REFUSES (returns false — e.g. its turn just ended, so the session
@@ -5096,6 +5347,12 @@ export class SessionManager {
       // already finishing), we fall through to the inbox below and it is delivered as a normal turn. Either way
       // the message is never dropped.
     } else {
+      if (steeredTask && backend) {
+        const conversation = this.approvalConversation(sessionId, backend);
+        const queued = this.queuedApprovalTasks.get(msg) ?? new Map();
+        queued.set(sessionId, { task: steeredTask, conversationId: conversation.id });
+        this.queuedApprovalTasks.set(msg, queued);
+      }
       // Queue and lazily start the session so a handoff to a stopped agent still lands.
       const q = this.inbox.get(sessionId) ?? [];
       q.push(msg);
@@ -5103,7 +5360,9 @@ export class SessionManager {
       // v0.9.103 §3.8: a message sent to steer the running turn that is queued instead says so, once. It is never
       // asked to be sent again.
       if (steerable && backend) this.fire('session.runtimeNotice', sessionId, 'message', { text: STEER_QUEUED_NOTICE });
-      if (!this.manualLaneWork.has(sessionId) && !this.backendReplacements.has(sessionId) && (info.status === 'stopped' || info.status === 'error')) {
+      if (this.pmAwaitingPerson.has(sessionId)) {
+        if (this.isWaitingPmMessage(msg)) this.startWaitingPm(sessionId);
+      } else if (!this.manualLaneWork.has(sessionId) && !this.backendReplacements.has(sessionId) && (info.status === 'stopped' || info.status === 'error')) {
         this.start(sessionId, { onDemand: true, pin: 'reuse' }).catch((err) => {
           this.fire('session.error', sessionId, 'error', { error: String(err) });
           // The lazy start failed, so these queued turns will never run — cancel them and release their
@@ -5728,6 +5987,7 @@ export class SessionManager {
       ...this.pendingMsgRequest.values(),
       ...this.pendingWakeRequest.values(),
       ...this.correlationRequests.values(),
+      ...Array.from(this.pmRecoveries.values(), recovery => recovery.requestId),
     ]);
   }
 
@@ -5873,12 +6133,46 @@ export class SessionManager {
       if (!this.pendingOrigin.has(sessionId)) continue;
       live.push(sessionId);
     }
+    for (const [sessionId, recovery] of this.pmRecoveries) {
+      if (recovery.requestId === requestId && !live.includes(sessionId)) live.push(sessionId);
+    }
     return live;
   }
 
   /** The request id of a session's in-flight turn, if any. */
   currentRequestId(sessionId: string): string | undefined {
     return this.pendingOrigin.has(sessionId) ? this.turnRequestIds.get(sessionId) : undefined;
+  }
+
+  private approvalConversation(sessionId: string, backend: AgentBackend): ApprovalConversation {
+    const id = this.approvalConversationId(backend)!;
+    const existing = this.approvalConversations.get(sessionId);
+    if (existing?.id === id) return existing;
+    const conversation = { id, messages: [] };
+    this.approvalConversations.set(sessionId, conversation);
+    return conversation;
+  }
+
+  private recordApprovalSteering(sessionId: string, message: Message, requestId: string, conversationId: string): void {
+    const messageId = (message.payload.metadata as { steeringMessageId?: string } | undefined)?.steeringMessageId;
+    if (messageId && message.from === 'user' && hasApprovalWording(message)) {
+      const textDigest = createHash('sha256').update(String(message.payload.instruction ?? '')).digest('hex');
+      this.fire('session.approvalSteeringAdmitted', sessionId, 'message', { messageId, requestId, conversationId, textDigest });
+    }
+  }
+
+  private approvalConversationId(backend: AgentBackend): string | undefined {
+    return this.backendConversationIdentities.get(backend)?.conversation ?? this.backendLaunchIds.get(backend);
+  }
+
+  approvalConversationIdentity(sessionId: string): string | undefined {
+    const backend = this.backends.get(sessionId);
+    return backend && this.approvalConversationId(backend);
+  }
+
+  approvalTaskContext(sessionId: string): ApprovalTaskContext | undefined {
+    const requestId = this.currentRequestId(sessionId);
+    return requestId ? this.approvalTasks.get(requestId) : undefined;
   }
 
   captureDelegatedAccess(sessionId: string, requestId: string): { coordinatorId: string; current(): boolean } | undefined {
@@ -5995,7 +6289,11 @@ export class SessionManager {
     this.pendingTurnModel.delete(sessionId);
     this.pendingTurnTier.delete(sessionId);
     this.pendingTurnExecutionIdentity.delete(sessionId);
-    this.cancelQueuedTaskWork(sessionId, undefined, disposition, coordinatorStop);
+    if (this.pmAwaitingPerson.has(sessionId)) {
+      if (!this.hostExit && !this.shuttingDown) this.rejectQueuedTurns(sessionId, reason, undefined, this.isWaitingPmMessage);
+    } else {
+      this.cancelQueuedTaskWork(sessionId, undefined, disposition, coordinatorStop);
+    }
 
     const finished = this.taskTokens.endTurn(sessionId);
     if (finished) {
@@ -6401,10 +6699,11 @@ export class SessionManager {
 
   private isOrdinaryNativeRequest(msg: Message): boolean {
     const metadata = msg.payload.metadata;
-    return msg.from !== 'unode' && !metadata?.steer && !metadata?.autoWake && !metadata?.taskContinuation;
+    // A message the person sent to steer a turn that has ended is an ordinary request of theirs.
+    return msg.from !== 'unode' && (!metadata?.steer || msg.from === 'user') && !metadata?.autoWake && !metadata?.taskContinuation;
   }
 
-  private deliverTurn(sessionId: string, msg: Message): void {
+  private deliverTurn(sessionId: string, msg: Message, recovery?: PmRecovery): void {
     if (this.replacementFirstMessages.get(sessionId) === msg.id) this.replacementFirstMessages.delete(sessionId);
     if (!this.admitWorkflowMessage(msg, 'delivery')) {
       this.releaseQueuedTask(sessionId, msg);
@@ -6432,9 +6731,9 @@ export class SessionManager {
       queueMicrotask(() => this.flushInbox(sessionId));
       return;
     }
-    if (this.refreshIdleTeamFileAuthority(sessionId, () => this.flushInbox(sessionId), msg)) return;
+    if (!recovery && this.refreshIdleTeamFileAuthority(sessionId, () => this.flushInbox(sessionId), msg)) return;
     const ordinaryRequest = this.isOrdinaryNativeRequest(msg);
-    if (this.awaitsOrdinaryNativeResume(backend) && !ordinaryRequest) {
+    if (!recovery && this.awaitsOrdinaryNativeResume(backend) && !ordinaryRequest) {
       const queue = this.inbox.get(sessionId) ?? [];
       queue.push(msg);
       this.inbox.set(sessionId, queue);
@@ -6611,19 +6910,23 @@ export class SessionManager {
       requestId = randomUUID();
       this.taskTokens.startRoot(sessionId, turnText.slice(0, 160), requestId);
       this.spendCall((spend) => spend.beginRequest(requestId, sessionId));
-      const admittedMetadata = msg.payload.metadata as { historyId?: unknown } | undefined;
+      const admittedMetadata = msg.payload.metadata as { historyId?: unknown; approvalHistoryGoal?: unknown } | undefined;
       const historyId = admittedMetadata?.historyId;
+      const approvalConversationId = admittedMetadata?.approvalHistoryGoal === true && hasApprovalWording(msg)
+        ? this.approvalConversationId(backend) : undefined;
       this.fire('session.requestAdmitted', sessionId, 'message', {
         requestId, ...(typeof historyId === 'string' && /^[A-Za-z0-9._:-]{1,200}$/.test(historyId) ? { historyId } : {}),
+        ...(approvalConversationId ? { approvalConversationId } : {}),
       });
     } else {
       // Inherit the task id bound at dispatch (markPending already reserved the active slot there).
       // v0.9.100: a grant continuation takes over the slot reserved when it was decided.
       const continuationTask = msg.from === 'unode' ? this.pendingContinuationTask.get(sessionId) : undefined;
       if (continuationTask) this.pendingContinuationTask.delete(sessionId);
-      const taskId = this.pendingMsgTask.get(msg.id) ?? continuationTask;
+      const taskId = recovery?.taskId ?? this.pendingMsgTask.get(msg.id) ?? continuationTask;
       this.pendingMsgTask.delete(msg.id);
       this.taskTokens.startInheritedByTask(sessionId, taskId);
+      if (recovery) recovery.slotTaken = true;
       const inherited = this.pendingMsgRequest.get(msg.id)
         ?? (msg.from === 'unode' ? this.pendingWakeRequest.get(sessionId) : undefined);
       this.pendingMsgRequest.delete(msg.id);
@@ -6638,6 +6941,20 @@ export class SessionManager {
       }
     }
     this.turnRequestIds.set(sessionId, requestId);
+    if (msg.from === 'user' || hasApprovalWording(msg)) {
+      const conversation = this.approvalConversation(sessionId, backend);
+      const queued = this.queuedApprovalTasks.get(msg)?.get(sessionId);
+      const approvalTask = bindApprovalTaskMessage(msg, sessionId, requestId, conversation,
+        queued?.conversationId === conversation.id ? queued.task : undefined);
+      if (approvalTask) {
+        this.approvalTasks.set(requestId, approvalTask);
+        this.recordApprovalSteering(sessionId, msg, approvalTask.requestId, conversation.id);
+      }
+      const reachable = this.reachableRequestIds();
+      for (const id of this.approvalTasks.keys()) {
+        if (!reachable.has(id) && !this.requestOwned(id)) this.approvalTasks.delete(id);
+      }
+    }
     // v0.9.94: a request's limits are the ones configured when it begins, pinned by the turn that begins it. A
     // turn that continues a request never pins anything: a limit set meanwhile applies to the next request.
     if (!continuesRequest) this.limitsCall((limits) => limits.begin(requestId));
@@ -6711,6 +7028,8 @@ export class SessionManager {
       ...(hostCountedTurn ? { nativeCommandRequest: {
         sessionId, requestId, taskId: this.openTaskOf(sessionId, requestId),
         attemptId: taskAttempt?.attemptId, mode: normalizeChatMode(msg.payload.mode),
+        ...(nativeCommandReissue ? { settleMovedRetry: (candidate: NativeCommandReissue) =>
+          this.settleMovedNativeApproval(sessionId, msg, candidate) } : {}),
         authorityRevision: () => this.deps.nativeCommandAuthorityRevision?.(sessionId),
         // A queued continuation reaches the existing turn-start prompt when the request is at its limit.
         available: stage => this.backends.get(sessionId) === backend
@@ -6811,6 +7130,11 @@ export class SessionManager {
         return;
       }
       this.handOverTurn(sessionId, backend, turnEpoch, (verified) => {
+        if (recovery && (this.pmRecoveries.get(sessionId) !== recovery || info.config !== recovery.config
+          || this.teamFileAuthorityChanged(sessionId) || this.hostExit || this.shuttingDown)) {
+          this.interrupt(sessionId, PM_RECOVERY_UNAVAILABLE);
+          return;
+        }
         const latest = this.deps.handoffJournal?.state(sessionId);
         const requiresClaim = !verified && latest?.current && handoffGate(latest,
           this.identityFor(info.config, info.config.backend ?? defaultBackendKind(info.config))?.identity,
@@ -7248,6 +7572,14 @@ export class SessionManager {
   }
 
   private flushInbox(sessionId: string): void {
+    if (this.pmAwaitingPerson.has(sessionId) && (this.hostExit || this.shuttingDown)) return;
+    const recovery = this.pmRecoveries.get(sessionId);
+    if (recovery) {
+      const info = this.sessions.get(sessionId);
+      if (recovery.phase === 'starting' && recovery.backend && this.backends.get(sessionId) === recovery.backend
+        && info?.status === 'idle') this.sendPmRecovery(info, recovery);
+      return;
+    }
     if (!this.isIdle(sessionId)) return;
     const first = this.replacementFirstMessages.get(sessionId);
     if (first) {
@@ -7261,6 +7593,14 @@ export class SessionManager {
     const info = this.sessions.get(sessionId);
     if (info && backend) this.noticeRestrictedWorkspace(info, backend);
     const awaitingNativeResume = this.awaitsOrdinaryNativeResume(backend);
+    if (this.pmAwaitingPerson.has(sessionId)) {
+      const queue = this.inbox.get(sessionId);
+      const index = queue?.findIndex(this.isWaitingPmMessage) ?? -1;
+      if (queue && index >= 0) {
+        this.deliverTurn(sessionId, queue.splice(index, 1)[0]);
+        return;
+      }
+    }
     if (!awaitingNativeResume && this.sendNativeCommandContinuation(sessionId)) return;
     if (!awaitingNativeResume && this.sendGrantContinuation(sessionId)) return;
     // v0.9.103 slice 2 (G3): an answer queued for a waiting attempt continues it before other queued work starts.
@@ -7282,8 +7622,9 @@ export class SessionManager {
    *  a turn is in flight and its origin must not be overwritten (see routeInbound). */
   private isIdle(sessionId: string): boolean {
     const backend = this.backends.get(sessionId);
-    return this.sessions.get(sessionId)?.status === 'idle' && !this.backendReplacements.has(sessionId) && !this.postTurnWork.has(sessionId) && !this.manualLaneWork.has(sessionId)
-      && (!backend || this.teamFileTurnReads.get(backend)?.state !== 'pending');
+    return this.sessions.get(sessionId)?.status === 'idle' && !this.pmRecoveries.has(sessionId) && !this.backendReplacements.has(sessionId) && !this.postTurnWork.has(sessionId) && !this.manualLaneWork.has(sessionId)
+      && (!this.pmAwaitingPerson.has(sessionId) || (!this.hostExit && !this.shuttingDown))
+      && (!backend || (!this.pmEnforcementStoppedBackends.has(backend) && this.teamFileTurnReads.get(backend)?.state !== 'pending'));
   }
 
   /**
@@ -7309,7 +7650,7 @@ export class SessionManager {
       const pin = this.pendingStartPins.get(next) ?? 'reuse';
       this.pendingStartPins.delete(next);
       if (info) info.pendingStart = false;
-      if (!info || info.status !== 'stopped') {
+      if (!info || (info.status !== 'stopped' && !(info.status === 'error' && this.pmAwaitingPerson.has(next)))) {
         if (info) this.fire('session.status', next, 'status_change', { status: info.status });
         continue; // removed, or already started by another path
       }
@@ -7398,10 +7739,22 @@ export class SessionManager {
     }
     const epoch = this.activeTurnEpochs.get(info.id) ?? this.currentTurnEpoch(info.id);
     switch (evt.kind) {
+      case 'pm_enforcement_stop':
+        if (isCoordinator(info.config, this.coordinatorId())) {
+          this.pmEnforcementStoppedBackends.add(backend);
+          this.pmAwaitingPerson.add(info.id);
+          if (evt.recovery) this.offerPmRecovery(info, backend, evt.recovery);
+        }
+        break;
+      case 'pm_recovery_unconfirmed':
+        if (this.pmRecoveries.get(info.id)?.previous === backend) this.abandonPmRecovery(info.id);
+        break;
       case 'nativeIdentity': {
         if (backend.snapshotKind !== 'claude' || !this.keepsPresentConversation(info.id, backend) || !validClaudeNative(evt.native)) break;
         this.nativeConversationUsed.add(info.id);
         info.backendSessionId = evt.native.sessionId;
+        this.confirmPmRecovery(info.id, backend);
+        if (!this.pmRecoveries.has(info.id) && !this.pmEnforcementStoppedBackends.has(backend)) this.releasePmEnforcement(info.id);
         const record = this.conversationRecordOf(backend, 'incomplete');
         if (!record) break;
         const open = this.openTurnRecords.get(info.id);
@@ -7437,6 +7790,9 @@ export class SessionManager {
         info.lastActiveAt = new Date().toISOString();
         this.fire('session.started', info.id, 'status_change', { status: 'idle' });
         this.flushInbox(info.id);
+        if (!this.pmRecoveries.has(info.id) && !backend.nativeResumePending?.() && !this.pmEnforcementStoppedBackends.has(backend)) {
+          this.releasePmEnforcement(info.id);
+        }
         this.resumeReviewContinuations(info.id);
         break;
 
@@ -7466,6 +7822,13 @@ export class SessionManager {
       }
 
       case 'turn_input_delivered':
+        {
+          const recovery = this.pmRecoveries.get(info.id);
+          if (recovery?.backend === backend && recovery.message === this.pendingOrigin.get(info.id)) {
+            recovery.inputSent = true;
+            this.confirmPmRecovery(info.id, backend);
+          }
+        }
         this.completeRecoveryNoticeDelivery(info.id, evt);
         this.completeInputDelivery(info.id, evt);
         break;
@@ -7551,6 +7914,14 @@ export class SessionManager {
 
       case 'provider_compaction':
         if (this.turnTiming.providerCompaction(info.id, evt.phase)) this.publishTurnPhase(info.id);
+        break;
+
+      case 'provider_reconnecting':
+        if (this.turnTiming.providerReconnecting(info.id, evt.active)) this.publishTurnPhase(info.id);
+        break;
+
+      case 'provider_stopping':
+        if (this.turnTiming.providerStopping(info.id)) this.publishTurnPhase(info.id);
         break;
 
       case 'response_retry':
@@ -7732,6 +8103,11 @@ export class SessionManager {
       case 'turn_complete': {
         // The first terminal consumes this origin/epoch. Diagnostics may follow, but not another result.
         if (!this.pendingOrigin.has(info.id) || !this.activeTurnEpochs.has(info.id)) break;
+        const pmRecovery = this.pmRecoveries.get(info.id);
+        const recoveringPm = pmRecovery?.previous === backend;
+        if (!recoveringPm && pmRecovery?.backend === backend) {
+          this.abandonPmRecovery(info.id, true);
+        }
         const progress = this.workerTaskProgress.finish(info.id, evt.result);
         if (progress) {
           this.fire('session.taskProgress', info.id, 'message', {
@@ -7848,7 +8224,7 @@ export class SessionManager {
         // A safety/budget stop is deliberately neither success nor failure. Preserve the existing
         // fallback streak: resetting it would hide a preceding provider failure, while incrementing it
         // could silently switch models after two healthy safety stops.
-        if (evt.result.stop?.state !== 'stopped' && !evt.result.gatewayRedirectRefused) {
+        if (!recoveringPm && evt.result.stop?.state !== 'stopped' && !evt.result.gatewayRedirectRefused) {
           this.recordTurnOutcome(info, evt.result.isError);
         }
         this.sampleCost();
@@ -7869,7 +8245,7 @@ export class SessionManager {
         if (commandTask) this.taskTokens.markPending(commandTask);
         const grantContinues = this.settleGrantNoticesAtTurnEnd(info, turnOrigin,
           evt.result.isError || !!evt.result.unresolvedReason || evt.result.stop?.state === 'stopped');
-        const continuesInTurn = grantContinues || waitingForCommand;
+        const continuesInTurn = recoveringPm || grantContinues || waitingForCommand;
         // v0.9.103 slice 2 (G3): with an exchange of its attempt owed, a teammate's turn end is a waiting checkpoint; an
         // error, a stop or a budget limit stays terminal and closes those exchanges undelivered. The waiting attempt keeps
         // its task slot: reserved again before this turn's own slot is released below.
@@ -7891,7 +8267,7 @@ export class SessionManager {
         if (finished) {
           this.fire('session.taskTokens', info.id, 'message', { taskId: finished.id });
         }
-        info.status = 'idle';
+        info.status = this.pmEnforcementStoppedBackends.has(backend) ? 'running' : 'idle';
         info.currentTask = undefined;
 
         // Persist the agent's conversation after each turn so a later restart resumes its context. The turn has
@@ -8058,7 +8434,12 @@ export class SessionManager {
             origin?.correlationId ?? origin?.id,
           );
         }
-        this.fire('session.status', info.id, 'status_change', { status: 'idle' });
+        // The stopped turn's error is already recorded. From now on only the recovery can settle this continuation.
+        if (recoveringPm && this.pmRecoveries.get(info.id) === pmRecovery) {
+          pmRecovery.announcedContinuation = true;
+          try { this.deps.continuationDecided?.(info.id, pmRecovery.origin.correlationId ?? pmRecovery.origin.id); } catch { /* A reporting failure never stops the turn. */ }
+        }
+        this.fire('session.status', info.id, 'status_change', { status: info.status });
         // Worktree fan-out: let the host merge this agent's worktree now that its turn is done.
         if (!postTurn && !waitingForCommand) void Promise.resolve(this.deps.onTurnComplete?.(info.id, true)).catch(() => undefined);
         this.flushInbox(info.id);
@@ -8102,6 +8483,9 @@ export class SessionManager {
         break;
 
       case 'exit': {
+        const recovery = this.pmRecoveries.get(info.id);
+        const failedPmStart = recovery?.phase === 'starting' && recovery.backend === backend;
+        const exitEpoch = this.currentTurnEpoch(info.id);
         // The process is gone, and with it what it reported about its model and about steering.
         info.observedModel = undefined;
         info.steerConfirmed = undefined;
@@ -8238,18 +8622,32 @@ export class SessionManager {
         this.activeTurnEpochs.delete(info.id);
         this.pendingInputDeliveries.delete(info.id);
         this.incompletePlanActivity.delete(info.id);
-        if (wasUnexpected && exitedBeforeReady) {
-          this.rejectQueuedTurns(info.id, info.errorMessage ?? 'The agent process exited before it was ready.');
+        if (wasUnexpected && exitedBeforeReady && !failedPmStart) {
+          this.rejectQueuedTurns(info.id, info.errorMessage ?? 'The agent process exited before it was ready.', undefined,
+            this.pmAwaitingPerson.has(info.id) ? this.isWaitingPmMessage : undefined);
         }
         this.backends.delete(info.id);
         this.cancelBackgroundCompaction(info.id);
         this.clearConsentStartSignal(info.id, backend);
         this.backendDisposers.get(info.id)?.();
         this.backendDisposers.delete(info.id);
+        const resumePm = recovery?.previous === backend && this.pmRecoveries.get(info.id) === recovery
+          && evt.stopReason === 'pm-enforcement' && evt.treeSeenStopped === true && !this.hostExit && !this.shuttingDown;
+        if (resumePm) {
+          recovery.native = backend.snapshot?.()?.claudeNative;
+          recovery.phase = 'starting';
+        }
+        else if (recovery && this.pmRecoveries.get(info.id) === recovery) this.abandonPmRecovery(info.id, recovery.backend === backend);
         this.fire('session.stopped', info.id, 'stop', { exitCode: evt.code });
 
+        if (resumePm && this.pmRecoveries.get(info.id) === recovery) {
+          void this.start(info.id, { onDemand: true, pin: 'reuse' }).catch(() => undefined);
+        } else if ((evt.stopReason === 'pm-enforcement' || failedPmStart) && this.currentTurnEpoch(info.id) === exitEpoch) {
+          this.startWaitingPm(info.id);
+        }
         // Basic crash recovery: bounded backoff if configured. Unconfirmed exits are recorded, not a restart lock.
-        if (wasUnexpected && evt.stopReason !== 'pm-enforcement' && info.config.autoRestart && info.restartCount < 5) {
+        if (!recovery && wasUnexpected && evt.stopReason !== 'pm-enforcement' && !this.pmAwaitingPerson.has(info.id)
+          && info.config.autoRestart && info.restartCount < 5) {
           info.restartCount++;
           setTimeout(() => {
             this.start(info.id, { onDemand: true, pin: 'reuse' }).catch(() => undefined);

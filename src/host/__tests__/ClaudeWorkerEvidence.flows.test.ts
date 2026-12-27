@@ -32,8 +32,8 @@ import type { AgentBackend, BackendEvent, BackendEventHandler, ConversationSnaps
 import { OrchestrationHostAdapter, type CoordinatorRuntimePort, type OrchestrationEvidencePort } from '../orchestration/OrchestrationHostAdapter';
 import { SessionManager } from '../../session/SessionManager';
 import { RequestCloseoutStore } from '../../observability/RequestCloseoutStore';
-import { projectRequestSummary } from '../../observability/RequestCloseout';
-import { jobUsageLookup, noJobUsage } from '../../observability/JobOutcomeUsage';
+import { noJobUsage } from '../../observability/JobOutcomeUsage';
+import { ResultCardProjection } from '../../observability/ResultCardProjection';
 import { ChatViewProvider, type ChatViewDeps } from '../../views/ChatViewProvider';
 import { bootWebviewScript, type WebviewElement } from '../../views/__tests__/support/webviewBoot';
 import { parseChatTurnTrigger, parseChatVerbatim, parseDelegationCounts } from '../../views/chatHistory';
@@ -577,7 +577,13 @@ async function chatHost(options: { parentReadScope?: boolean } = {}) {
   productionWiring('keepRequestCloseout', { ...closeoutPublication, sessionManager: h.mgr, requestCloseoutStore: store, outputChannel, taskHistory: undefined,
     localReadScopeConsent: { endPathAccessRequest: () => undefined }, taskResumeRefs: { endRequest: () => undefined } });
   const currentRequestSummaryView = productionWiring('currentRequestSummaryView', {
-    spendHost: undefined, jobUsageLookupCache: undefined, jobUsageLookup, noJobUsage, projectRequestSummary, sessionManager: h.mgr });
+    resultCards: new ResultCardProjection({
+      ledger: () => undefined, closeout: (agent, turn) => store.viewOfTurn(agent, turn),
+      coordinatorId: () => h.mgr.coordinatorId(), agentName: id => h.mgr.get(id)?.config.name,
+      participationName: id => id, usage: () => noJobUsage, workspaceRoot: () => undefined,
+      physicalPath: file => file, effectPath: () => undefined,
+    }),
+  });
   // This host keeps no run ledger, so there is no Job outcome refresh waiting for a reply to bring forward.
   const deliverReply = productionWiring('deliverReply', { get chatViewProvider() { return chat; }, flushJobOutcomeSync: () => undefined });
   chat = new ChatViewProvider({} as never, {

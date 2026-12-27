@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs';
 import ts from 'typescript';
 import { describe, expect, it, vi } from 'vitest';
 import { ModelCatalog } from '../models/ModelCatalog';
+import { CLI_LATEST_HOST } from '../backend/cliRuntime';
 import { describePurposes, planModelPicker, unapprovedHosts } from '../models/metadataPlan';
 
 // Run the actual extension functions without activating VS Code or starting any CLI/model request.
@@ -30,8 +31,10 @@ function harness() {
     agentBuilderModelOption: (value: any, price?: string) => ({ ...value, ...(price ? { price } : {}) }), modelPriceLabel: () => undefined,
     discoveredContextWindows: new Map(), contextWindowDiscoveryKey: (a: string, b: string) => a + b,
     configuredSetting: () => '', pricingSources: async () => [], refreshPrices: vi.fn(async () => {}),
+    offerListedMemberModels: vi.fn(async () => {}),
     planModelPicker, unapprovedHosts, describePurposes,
     hasMetadataConsent: (name: string) => approved.has(name), declinedMetadataHosts: declined,
+    CLI_LATEST_HOST, recordCliUpdateHostBlock: vi.fn(async () => {}),
     consentGrants: { grant: (_kind: string, name: string) => { approved.add(name); return true; } },
     persistConsentGrants: vi.fn(async () => {}),
     vscode: { window: { showQuickPick: vi.fn(async (items: any[], options: any) => {
@@ -40,6 +43,7 @@ function harness() {
   };
   host.requestMetadataConsent = extensionFunction('requestMetadataConsent', host);
   host.ensureModelPickerConsent = extensionFunction('ensureModelPickerConsent', host);
+  host.builderCatalogOption = extensionFunction('builderCatalogOption', host);
   const list = extensionFunction('agentBuilderListModels', host);
   return { host, catalog, approved, questions, requests, list, answer: (value: 'allow' | 'escape') => { answer = value; } };
 }

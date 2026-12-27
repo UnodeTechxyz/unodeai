@@ -1,6 +1,6 @@
 # UnodeAi Wiki · AI teams for office work and coding
 
-Version covered: UnodeAi 1.0.8
+Version covered: UnodeAi 1.0.9
 
 Use UnodeAi to analyze Excel and CSV files, draft and review Word documents, prepare PDF reports, and build PowerPoint decks with editable charts. Choose one agent for a small task or have a project manager coordinate a team for finance, marketing, sales, procurement, contracts and compliance, or business operations. For coding, agents can fix bugs, build features and run your project’s tests, with a second agent reviewing the diff.
 
@@ -97,7 +97,9 @@ Open **UnodeAi: Open Settings** and select **Providers**. **Setup guide** at the
 
 **Command-line tools.** On the **Claude CLI** or **Codex CLI** card, **Check** records the selected program's installed version. **Choose program…** opens the program picker. **Sign in…** fills in the login command. The card says **Type Enter in the terminal to sign in.** **Update…** appears when an update is available. Open **Details** for version observations and **Install help…** or **How to update…** where offered.
 
-**Managed Codex (Windows x64).** For existing managed installations, **Codex program:** can offer **My installed Codex** and **Managed copy (UnodeAi downloads and checks it)**. Use **Update now** or **Update automatically** when available. With **My installed Codex** selected, these controls are in **Details**. The card shows recovery actions for the current state. Look under **Details** for **Reset managed copy…** when available.
+**Update notices.** When an agent starts in a trusted project, UnodeAi can look up the latest version of its Claude Code or Codex program at most once every 24 hours. If your own CLI needs permission, VS Code asks **Check once a day for new Claude Code and Codex versions?** Choose **Check for updates** or **No thanks**. Each program can show one update notice every seven days. A dismissed question can return after seven days. Choose **Update** or **Skip this version** in the notice. Clear **Tell me about updates** on either CLI card to turn off both lookups and notices.
+
+**Managed Codex (Windows x64).** For existing managed installations, **Codex program:** can offer **My installed Codex** and **Managed copy (UnodeAi downloads and checks it)**. Choose **Update now** or **Update** in a VS Code notice to install a newer version. With **My installed Codex** selected, look in **Details** for managed controls and **Reset managed copy…**, when available.
 
 **Defaults.** **New agents use** sets the connection for new agents. If **New agents use** is unset, UnodeAi tries the Project Manager’s connection if available, or the first agent’s if there is no Project Manager. It then looks for a key for Unode, Roam, OpenRouter or another registered service, in that order. Next it looks for Claude Code, then Codex. If it finds no connection, it offers setup. The form also sets **Image generation**, **Transcription**, **Reply suggestions** and **Voice input**. A successful change shows **Saved.** After a successful Unode **Test**, **Use Unode where nothing is chosen** can fill unset choices for new agents, images and transcription.
 
@@ -107,7 +109,8 @@ Open **UnodeAi: Open Settings** and select **Providers**. **Setup guide** at the
 
 ## Chat, dictation and connection keys
 
-- Chat stays in place while a member writes a file. Scroll up in Sidebar or Workbench to keep reading while progress updates arrive.
+- Chat keeps following new messages while you type, even if your draft grows or an approval card opens. Scroll up in sidebar Chat or the Workbench to read older messages while new ones arrive. Choose **Back to latest** above the message box to return to the newest message and follow new messages again.
+- In a delegated task, **Copy task row** includes the displayed **Context supplied** list when available. It lists each source’s kind, name, location and size in bytes. Under **Show details**, **Copy file list** copies the paths marked **Delivered**, one per line, in the order shown.
 - Live dictation batches audio while checking the selected connection. Slow credential checks on a busy computer can delay audio briefly. **Stop** releases the microphone and then waits for the final transcript.
 - Built-in API agents use the current key on their next message. Gateway key edits made in this window can apply on the next turn. Restart the agent if Chat asks after an edit in another window. To restore a missing gateway key, open **Settings > Providers** and choose **Paste key…** on its card.
 
@@ -669,13 +672,19 @@ plays only after you have typed or clicked in a visible chat view since that vie
 
 **Job outcome (0.9.93).** When a coordinator's job closes, Chat shows one **Job outcome · Host-observed** card after the coordinator's final reply, in the sidebar and in the Workbench. The card shows how the job closed, what the declared checks showed, how many files changed, what the job cost and how long it took. Open it to see eight sections. Every figure is something UnodeAi recorded while the job ran. Nothing is taken from what an agent wrote, and `Verified` appears only when a declared check was seen to pass. When something was not recorded, the card says so: a missing price shows as `cost unavailable`, never `$0`. A job with a stopped or interrupted task is `Partial`. Since 0.9.100 so is a job with any other unfinished task, such as one waiting for your decision, rejected, sent back or without a result: it never reads `Complete` beside `1 task unfinished`. If you stop the last running task of a job while its coordinator is idle, the job ends there, and its card appears at once. **Continue unfinished work** drafts a new request and shows it to you first. Nothing resumes by itself. The card is never sent to a model. Its times are local and include the time zone. The evidence report, the run evidence pack and the worker progress report state that their times are UTC.
 
+The task card says **Result returned** when the member finished the required work and the only reason the task is still unfinished is that the coordinator asked for changes, rejected the result, deferred the decision or handed it to you.
+
 **Request summary (0.9.94).** Every turn that hands control back to you gets one **Request summary · Observed by UnodeAi** card, in the sidebar and in the Workbench. The card appears after the item that ended the turn. It shows how the turn ended, what UnodeAi saw it do, what changed, whether UnodeAi ran the verification command, what the turn cost and how long it took. Open it to see nine sections. The first word comes from what UnodeAi observed, never from the reply. `Answered` means that a reply was delivered, not that it is right. `Verified` appears only when UnodeAi itself ran the configured verification command in that turn and the command exited 0. Where UnodeAi cannot see, the card says so (`more possible`, `not observed on this route`, `coverage limited`). A missing price shows tokens only, never `$0`. A turn shows one card. The turn that closes a team job shows that job's Job outcome instead. A turn that ends with no final reply keeps the reasoning it showed, labelled **Work shown; no conclusion recorded**, and its card reads `No conclusion recorded`. If you stop a coordinator in a job before it has replied, the job ends there once nothing in it is still running.
 
 **Request limits (0.9.94).** Two optional User Settings, `unode.requestLimits.providerTurns` and `unode.requestLimits.tokens`, set limits for a single request, teammates included. The first limits the request's model requests. The second limits its raw tokens (input plus output, not a cost). Reaching a limit cuts nothing off. UnodeAi holds the next step it controls, and one card in Chat asks **Stop request** or **Continue request**. Continue gives one more allowance of the same size. If there is no answer within 15 minutes, the request stops and the card is settled. A model request is counted at the moment it is allowed to leave, so two teammates cannot both take the last one. On the Claude CLI and Codex routes, UnodeAi can neither count nor hold the model requests that the CLI makes inside a turn. Instead, it counts each turn it starts as one host-counted turn. On those routes, the limit therefore takes effect at the next tool call that UnodeAi mediates, or at the start of the next turn. In that case, the card also says that the totals may be a lower bound.
 
 **One meaning, from the permission to the card (0.9.95).** A scope entry may name one existing file, and it then grants exactly that file. Before, such an entry was accepted, but every write was refused. If a request never got an answer, because the window closed or the provider failed, it is not sent again after a restart. Instead, you see a line such as `Your earlier request was interrupted and was not resumed. Send it again if you still want it.` Only your new request runs. A coordinator can mark a review of one workspace file. UnodeAi then lets the review close only if the file has not changed since dispatch. A delegation card counts each task once. A superseded or retried attempt shows as `in history`. An attempt whose file changes were all refused is blocked, not complete. After a coordinator's turn, the line that UnodeAi adds says which decisions are owed. It leaves checks and completion to the Job outcome, which now says `Task checks passed` for the checks a task declared. The Request summary now says `Finished — not checked by UnodeAi` where it used to say `Completed — not verified`.
 
-**Progress during silence.** PM and worker turns on all routes continue through silence. The transcript shows the current activity; after 20 seconds without an observed event it shows how long it has been quiet and a host-written summary of recorded operations, files, dispatches and pending work. A running tool, compaction or approval retains its specific status. The summary updates in place without requesting a model summary, freezing later records or replaying work. Use **Stop** to end the task; normal completion and real provider errors still settle normally. Old deadline cards remain readable, but silence no longer creates one. The team candidate list, Claude first-request team tools and **Generate Evidence Report** remain unchanged.
+**Progress during silence.** PM and worker turns on all routes continue through silence. The transcript shows the current activity; after 20 seconds without an observed event it shows how long it has been quiet and a host-written summary of recorded operations, files, dispatches and pending work. A running tool, compaction or approval retains its specific status. The summary updates in place without requesting a model summary, freezing later records or replaying work. Use **Stop** to end the task. Old deadline cards remain readable, but silence no longer creates one. The team candidate list, Claude first-request team tools and **Generate Evidence Report** remain unchanged.
+
+If Codex is reconnecting after a connection break, Chat shows **Reconnecting** and the task continues. If Chat shows **Waiting for Codex to stop** after a failure, your next message waits. If the wait continues, choose **Stop**, then send a message to start the member again.
+
+If UnodeAi stops a Claude Code Project Manager because it cannot confirm a command ran, the Project Manager can check the effect and continue the same request once, with the same permissions. If it happens again or you choose **Stop**, it waits for you. Teammates can finish work already assigned. The Project Manager waits for you if it cannot resume the same conversation.
 
 Claude's old idle observation no longer stops its turn. Default OpenAI header, buffered-body and streaming
 waits also have no UnodeAi time ceiling; only a deliberate embedding time limit retains one. Stop still cancels
@@ -882,10 +891,9 @@ In Act mode, each Codex agent offers **Approve for me** (default), **Ask for app
 **Full access**, which removes the sandbox. The **Security** panel calls this profile **Full access (unsafe)**.
 Choose **Enable full access** to confirm it. Ask uses workspace-write, on-request, user review, and network
 off. Routine commands and workspace edits then run without a card. UnodeAi processes requests to run outside the
-sandbox. Under **Ask for approval**, requests that pass permission checks go straight to the card. Under **Approve
-for me**, UnodeAi can ask Codex to try inside its sandbox first. If the request still needs approval, UnodeAi may
-use a matching approval rule or automatic review for an eligible file command. Requests that still need your decision
-show the command on a card. The card can offer Read + Write to your team for one folder for this session, or network
+sandbox. It can ask Codex to try inside its sandbox first, and an earlier approval that still applies can answer a
+request. Under **Approve for me**, a second AI can check an eligible action before you are asked. Requests that still
+need your decision show the command on a card. The card can offer Read + Write to your team for one folder for this session, or network
 for this agent for this session. Session network access is kept in memory and can be removed in **Security**.
 Codex can read outside the workspace. Turning sandbox network off limits where a sandboxed command can send data.
 When Codex's own Computer Use is installed and on in your Codex settings, a Codex agent can operate apps on this
@@ -914,20 +922,18 @@ outside the Codex sandbox.
 fetch public HTTPS pages without a query or fragment on the approved hostname during this conversation. Web access
 settings, Workspace Trust and the agent's read permission still apply.
 
-Automatic review is on by default for eligible **Approve for me** requests. UnodeAi applies existing approvals and
-permission checks first. The reviewer can allow an eligible command outside the sandbox or leave the decision to you.
-If review cannot run, an eligible request goes to the ordinary card. The default uses Codex CLI if it already has
-permission to send data. In **Security**, use **Choose reviewer** to select Codex CLI or Claude CLI. The first notice
-names the CLI. Hover to see what is sent, where it goes, and the plan quota. Use **Turn off automatic review** in the
-same Security section.
+Under **Approve for me**, a second AI checks eligible actions that still need a decision after UnodeAi applies your
+permissions and existing approvals. It can allow the action once, send it back to the agent with advice, or ask you. If
+it cannot check, the ordinary approval card appears. **Automatic** tries a tested Claude Code model first, then DeepSeek V4.1 Flash if you have already allowed it on that API connection, then a tested Codex model. If you use only an API key, UnodeAi can use Flash when the connection offers it and you choose **Allow AI checks**.
+The check uses your Claude or ChatGPT plan, or your API key if you allow it.
+To pick another model or turn the check off, use **Choose reviewer** in **Security**. See
+[Choose the AI that checks commands](../../USAGE.md#choose-the-ai-that-checks-commands) for what is sent and who is billed.
 
 Install Codex and log in yourself first. Then choose the native executable under
 **Settings > Providers > Codex CLI > Choose program…**. It lists the installed programs without starting
 them, checks only the one you pick, and saves it only when you choose **Use this CLI**. `unode.codexCliPath` remains
-the equivalent User setting. If none was ever chosen, starting a Codex agent opens the same list (0.9.106), without
-the metadata question first: it looks up the latest npm version only if `registry.npmjs.org` is already allowed,
-and shows one looked up in the last ten minutes. With
-nothing chosen, nothing is started. The chat gives numbered steps to **Choose program…** on the **Providers** tab,
+the equivalent User setting. If none was ever chosen, starting a Codex agent opens the same list without looking up
+the latest release. With nothing chosen, nothing is started. The chat gives numbered steps to **Choose program…** on the **Providers** tab,
 and a notice offers **Open Settings: Providers**, which changes no setting. The agent is not marked Blocked, so the
 next request to it, the PM's included, asks again. If the PM gave it a task, that dispatch ends as refused, with its
 reason, which the PM's next turn sees. The task owes no decision, so later replies no longer end with "1 delegation
@@ -951,8 +957,9 @@ policy checks.
 problem they find. A deny-listed program requires a choice tied to its exact files and deny-list entry. A
 running member keeps its program until restarted.
 
-Existing managed Codex installations on Windows x64 use your Codex login and settings. See [Providers](#providers)
-for the program choice and update controls.
+Existing managed Codex installations on Windows x64 use your Codex login and settings. You start updates
+from [Providers](#providers) or the VS Code notice. If a managed version fails to start, UnodeAi checks that
+version again. For a new session, it can fall back to an eligible version it has already checked and used.
 
 In a new editor, **Load models from Codex** verifies the executable and the login, and asks for consent. It then
 runs an App Server that only lists models. That server runs from extension storage, not from the workspace.

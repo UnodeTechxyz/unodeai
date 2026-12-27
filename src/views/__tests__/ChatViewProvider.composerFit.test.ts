@@ -33,7 +33,7 @@ function chat(container: 'sidebar' | 'workbench' = 'sidebar') {
 
 /** A sidebar column: top bar 28, transcript (min 120, padding 4+4), approvals (margin-bottom 6), composer, Send row 41. */
 function column(options: { height: number; approvals?: number; floating?: boolean }) {
-  const { provider, html } = chat();
+  const { provider, html } = chat(options.floating ? 'workbench' : 'sidebar');
   const booted = bootWebviewScript(html);
   const el = (id: string) => booted.elements.get(id) as any;
   const input = el('input');
@@ -65,8 +65,118 @@ function column(options: { height: number; approvals?: number; floating?: boolea
     return { box: input.style.height, scrolls: input.style.overflowY, transcriptMin: transcript.style.minHeight || '',
       approvalsMax: approvals.style.maxHeight || '', approvalsScroll: approvals.style.overflowY || '' };
   };
-  return { typed };
+  return { typed, booted, input, transcript, approvals };
 }
+
+/** Layout reads flush the temporary styles and clamp scrollTop before the final resize is delivered. */
+function scrollingColumn(height: number, floating = false) {
+  const observers = new Map<unknown, () => void>();
+  vi.stubGlobal('ResizeObserver', class {
+    constructor(private readonly callback: () => void) {}
+    observe(element: unknown) { observers.set(element, this.callback); }
+  });
+  const { booted, transcript, input, approvals, typed } = column({ height, floating });
+  const latest = booted.elements.get('backToLatest')!;
+  let reserved = 0;
+  let top = 0;
+  let draftScrollHeight = 46;
+  transcript.scrollHeight = 5106;
+  const boxHeight = () => Number.parseFloat(input.style.height) || 46;
+  const viewport = () => Math.max(Number.parseFloat(transcript.style.minHeight) || 120,
+    height - 123 - reserved - (floating ? 0 : boxHeight()));
+  const maxScrollTop = () => transcript.scrollHeight - viewport();
+  const reflow = () => { top = Math.min(top, maxScrollTop()); };
+  const computedStyle = getComputedStyle;
+  vi.stubGlobal('getComputedStyle', (element: Element) => { reflow(); return computedStyle(element); });
+  Object.defineProperties(transcript, {
+    clientHeight: { get: () => { reflow(); return viewport(); } },
+    scrollTop: { get: () => { reflow(); return top; }, set: (value: number) => { top = Math.max(0, Math.min(value, maxScrollTop())); } },
+  });
+  Object.defineProperty(input, 'scrollHeight', {
+    get: () => { reflow(); return draftScrollHeight; },
+    set: (value: number) => { draftScrollHeight = value; },
+  });
+  transcript.scrollTo = ({ top: value }: { top: number }) => { transcript.scrollTop = value; };
+  approvals.getBoundingClientRect = () => ({ height: reserved });
+  const snapshot = () => ({ top: transcript.scrollTop, height: transcript.clientHeight,
+    gap: maxScrollTop() - transcript.scrollTop, latestHidden: latest.hidden });
+  const scroll = (gap: number, wheelUp = false) => {
+    transcript.scrollTop = maxScrollTop() - gap;
+    if (wheelUp) for (const listener of booted.listeners.wheel) listener({ deltaY: -8 });
+    booted.dispatchElementEvent(transcript, 'scroll');
+    return snapshot();
+  };
+  typed(46, '');
+  const resized = observers.get(transcript)!;
+  resized();
+  vi.advanceTimersByTime(500);
+  return {
+    snapshot, scroll,
+    type(scrollHeight: number, value = 'draft') { return { ...typed(scrollHeight, value), ...snapshot() }; },
+    resize(occupied: number) { reserved = occupied; resized(); return snapshot(); },
+    backToLatest() {
+      booted.dispatchElementEvent(latest, 'click');
+      vi.advanceTimersByTime(500);
+      return snapshot();
+    },
+  };
+}
+
+describe('composer measurement and transcript resize', () => {
+  afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); });
+
+  it('keeps following when typing after Back to latest in the short sidebar', () => {
+    vi.useFakeTimers();
+    const page = scrollingColumn(197);
+    expect(page.scroll(160)).toMatchObject({ height: 28, latestHidden: false });
+    expect(page.backToLatest()).toEqual({ top: 5078, height: 28, gap: 0, latestHidden: true });
+    expect(page.type(46)).toMatchObject({ top: 5078, height: 28, gap: 0, latestHidden: true });
+  });
+
+  it.each([{ gap: 24, wheelUp: true }, { gap: 70, wheelUp: false }])(
+    'restores the reader offset despite temporary clamping ($gap px from bottom, wheel pause $wheelUp)', ({ gap, wheelUp }) => {
+      vi.useFakeTimers();
+      const page = scrollingColumn(197);
+      page.scroll(0);
+      const before = page.scroll(gap, wheelUp);
+      expect(before.latestHidden).toBe(false);
+      expect(page.type(46)).toMatchObject(before);
+    },
+  );
+
+  it('uses the former viewport height when following a resize and keeps both kinds of away reader in place', () => {
+    vi.useFakeTimers();
+    const page = scrollingColumn(480);
+    const bottom = page.scroll(0);
+    expect.soft(page.resize(90)).toEqual({ top: bottom.top + 90, height: bottom.height - 90, gap: 0, latestHidden: true });
+    page.resize(0);
+    page.scroll(0);
+    const away = page.scroll(70);
+    expect.soft(page.resize(90)).toMatchObject({ top: away.top, gap: 160, latestHidden: false });
+    page.resize(0);
+    page.scroll(0);
+    const paused = page.scroll(24, true);
+    expect.soft(page.resize(90)).toMatchObject({ top: paused.top, gap: 114, latestHidden: false });
+
+    page.scroll(0);
+    const near = page.scroll(24);
+    expect(page.resize(85)).toMatchObject({ top: near.top, gap: 19 });
+  });
+
+  it('follows a growing and shrinking draft in the column and keeps the floating Workbench fit', () => {
+    vi.useFakeTimers();
+    const sidebar = scrollingColumn(480);
+    const start = sidebar.scroll(0);
+    expect.soft(sidebar.type(160, 'A draft\nwith several lines')).toMatchObject({ box: '160px',
+      height: start.height - 114, gap: 0, latestHidden: true });
+    expect.soft(sidebar.type(46, '')).toMatchObject({ ...start, box: '46px' });
+
+    const workbench = scrollingColumn(720, true);
+    const floating = workbench.scroll(0);
+    expect(workbench.type(250, 'A draft\nwith several lines')).toMatchObject({ ...floating, box: '200px', transcriptMin: '' });
+    expect(workbench.type(46, '')).toMatchObject({ ...floating, box: '46px' });
+  });
+});
 
 describe('v0.9.106 the message box keeps Send in view where it is part of the column', () => {
   afterEach(() => { vi.unstubAllGlobals(); });

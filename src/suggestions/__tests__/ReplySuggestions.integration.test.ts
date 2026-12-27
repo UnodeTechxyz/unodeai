@@ -223,9 +223,12 @@ describe('ReplySuggestionService', () => {
     ['codex-cli', 'codex-cli-default', 'Codex CLI'],
   ] as const)('uses one subscription request through %s and reports disappearance inline', async (provider, modelId, displayName) => {
     const model = { connectionId: provider, modelId };
-    const connection = { connectionId: provider, revision: 3, displayName, textApi: false, cliInstalled: true };
+    const actualModel = provider === 'codex-cli' ? 'gpt-6.1-luna' : modelId;
+    const connection = { connectionId: provider, revision: 3, displayName, textApi: false, cliInstalled: true,
+      cliModels: [{ id: 'gpt-6.1-luna' }] };
     const runCli = vi.fn<NonNullable<ReplySuggestionServiceDeps['runCli']>>(async request => {
       expect(request.provider).toBe(provider);
+      expect(request.modelId).toBe(actualModel);
       expect(request.transcript).toContain('Fixed it in parser.ts');
       if (!request.admit()) throw new Error('budget');
       request.onSpawn();
@@ -240,11 +243,11 @@ describe('ReplySuggestionService', () => {
     expect(h.egress).toEqual([]);
     await flush(h.spend);
     expect(beginUsage).toHaveBeenCalledWith(expect.objectContaining({
-      modelId, route: { connectionId: provider, connectionName: displayName, route: 'subscription' }, purpose: 'reply-suggestion',
+      modelId: actualModel, route: { connectionId: provider, connectionName: displayName, route: 'subscription' }, purpose: 'reply-suggestion',
     }));
     const events = h.ledger.snapshot().events.map(({ event }) => event);
     expect(events.filter(event => event.kind === 'usage-unit-start')).toEqual([
-      expect.objectContaining({ connectionId: provider, modelId, providerAttempts: 1 }),
+      expect.objectContaining({ connectionId: provider, modelId: actualModel, providerAttempts: 1 }),
     ]);
     expect(events).toContainEqual(expect.objectContaining({ kind: 'coverage-gap', reason: 'no-terminal-usage' }));
     expect(events.some(event => event.kind === 'usage-receipt')).toBe(false);
@@ -435,8 +438,9 @@ it.each([
   let finish!: (text: string) => void;
   const h = setup({
     model: { connectionId: provider, modelId },
-    connection: { connectionId: provider, cliInstalled: true, textApi: false },
+    connection: { connectionId: provider, cliInstalled: true, textApi: false, cliModels: [{ id: 'gpt-6.1-luna' }] },
     runCli: async request => {
+      expect(request.modelId).toBe(provider === 'codex-cli' ? 'gpt-6.1-luna' : 'haiku');
       if (!request.admit()) throw new Error('refused');
       request.onSpawn();
       signal = request.signal;

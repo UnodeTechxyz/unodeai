@@ -44,6 +44,7 @@ function fixture(agent: ChatAgent = selected, setAutonomy = vi.fn(async (_id: st
 }
 
 const items = (boot: ReturnType<typeof bootWebviewScript>) => boot.elements.get('autonomyMenu')!.children as unknown as WebviewElement[];
+const positions = (boot: ReturnType<typeof bootWebviewScript>) => items(boot).filter(item => item.getAttribute('role') === 'menuitemradio');
 const key = (k: string) => ({ key: k, preventDefault: vi.fn() });
 
 it('renders mode titles and accessible descriptions for session actions', () => {
@@ -106,7 +107,7 @@ describe('the chat input Autonomy menu (v0.9.100)', () => {
       expect(button.disabled).toBe(false);
       expect(button.getAttribute('aria-label')).toBe('Autonomy: Approve for me');
       expect(boot.elements.get('autonomyMenu')!.hidden).toBe(true);
-      const rendered = items(boot);
+      const rendered = positions(boot);
       expect(rendered.map(item => (item.children as unknown as WebviewElement[])[0].textContent))
         .toEqual(['Approve for me', 'Ask for approval', 'Full access']);
       expect(rendered.map(item => item.getAttribute('role'))).toEqual(['menuitemradio', 'menuitemradio', 'menuitemradio']);
@@ -156,6 +157,8 @@ describe('the chat input Autonomy menu (v0.9.100)', () => {
     expect(boot.activeElement()).toBe(items(boot)[1]);
     boot.dispatchElementEvent(menuElement, 'keydown', key('ArrowUp'));
     boot.dispatchElementEvent(menuElement, 'keydown', key('ArrowUp'));
+    expect(boot.activeElement()).toBe(items(boot)[3]);
+    boot.dispatchElementEvent(menuElement, 'keydown', key('ArrowUp'));
     expect(boot.activeElement()).toBe(items(boot)[2]);
     boot.dispatchElementEvent(menuElement, 'keydown', key('Escape'));
     expect(menuElement.hidden).toBe(true);
@@ -166,6 +169,22 @@ describe('the chat input Autonomy menu (v0.9.100)', () => {
     boot.dispatchElementEvent(menuElement, 'keydown', key('Enter'));
     expect(boot.postedMessages.filter((msg: any) => msg.command === 'setAutonomy'))
       .toEqual([{ command: 'setAutonomy', agentId: 'selected', choice: 'review' }]);
+    expect(menuElement.hidden).toBe(true);
+  });
+
+  it('opens the command reviewer settings from the final keyboard item', () => {
+    const { boot } = fixture();
+    const button = boot.elements.get('autonomyButton')!;
+    const menuElement = boot.elements.get('autonomyMenu')!;
+    boot.dispatchElementEvent(button, 'keydown', key('ArrowDown'));
+    boot.dispatchElementEvent(menuElement, 'keydown', key('End'));
+    const reviewer = items(boot).at(-1)!;
+    expect(boot.activeElement()).toBe(reviewer);
+    expect(reviewer.getAttribute('role')).toBe('menuitem');
+    expect(reviewer.textContent).toBe('AI that checks commands');
+    boot.dispatchElementEvent(menuElement, 'keydown', key('Enter'));
+    expect(boot.postedMessages).toContainEqual({ command: 'pickApprovalReviewer', page: expect.any(String) });
+    expect(boot.postedMessages.some((msg: any) => msg.command === 'setAutonomy')).toBe(false);
     expect(menuElement.hidden).toBe(true);
   });
 
@@ -182,6 +201,7 @@ describe('the chat input Autonomy menu (v0.9.100)', () => {
     expect(boot.postedMessages.filter((msg: any) => msg.command === 'setAutonomy')).toEqual([]);
     expect(menuElement.hidden).toBe(false);
     boot.dispatchElementEvent(menuElement, 'keydown', key('End'));
+    boot.dispatchElementEvent(menuElement, 'keydown', key('ArrowUp'));
     expect(boot.activeElement()).toBe(refused);
     boot.dispatchElementEvent(menuElement, 'keydown', key('Enter'));
     expect(boot.postedMessages.filter((msg: any) => msg.command === 'setAutonomy')).toEqual([]);
@@ -210,7 +230,7 @@ describe('the chat input Autonomy menu (v0.9.100)', () => {
       ? { ...item, description: "Codex's own saved setting: Full access. No sandbox and no approval prompts. " + item.description } : item) };
     const { boot } = fixture({ ...selected, backend: 'codex', codexPermissionProfile: 'full-access', autonomyMenu: codexMenu });
     expect(boot.elements.get('autonomyButton')!.textContent).toBe('Full access');
-    expect(items(boot).map(item => item.getAttribute('aria-checked'))).toEqual(['false', 'false', 'true']);
+    expect(positions(boot).map(item => item.getAttribute('aria-checked'))).toEqual(['false', 'false', 'true']);
     expect((items(boot)[2].children as unknown as WebviewElement[])[1].textContent).toContain('No sandbox and no approval prompts.');
     expect(boot.elements.get('codexPermissionControl')!.hidden).toBe(true);
   });

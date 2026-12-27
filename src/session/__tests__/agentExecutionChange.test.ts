@@ -30,8 +30,9 @@ describe('agentExecutionChanged', () => {
     expect(computed).toBeGreaterThan(0);
     expect(committed).toBeGreaterThan(computed);
     expect(told).toBeGreaterThan(committed);
-    // The only caller: every agent edit reaches configEdited with the fact.
-    expect(source.split('sessionManager.configEdited(').length - 1).toBe(1);
+    // The other caller is the user's one-click model switch, which supplies its known edit facts.
+    expect(source).toContain('await sessionManager.configEdited(config.id, { backendKindChanged: false, executionChanged: true, modelOnly: true });');
+    expect(source.split('sessionManager.configEdited(').length - 1).toBe(2);
   });
 
   it('distinguishes a pure model edit from a mixed execution or presentation edit', () => {

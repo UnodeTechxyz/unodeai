@@ -207,6 +207,25 @@ for (const container of ['sidebar', 'workbench'] as const) {
       expect(row).not.toContain(cap);
     });
 
+    it.each([
+      ['needs-rework', 'Coordinator asked for changes'],
+      ['deferred', 'Coordinator deferred'],
+      ['superseded', 'Coordinator replaced the task'],
+      ['abandoned', 'Coordinator abandoned the task'],
+      ['rejected', 'Coordinator changed the result to Rejected'],
+    ])('shows the %s decision above attempt details', (decision, label) => {
+      const rejected = decision === 'rejected';
+      const h = setup([{ kind: 'delegation', id: 'decision', renderKey: 'decision', coordinatorName: 'PM',
+        done: 1, partial: 0, blocked: 0, items: [{
+          agentName: 'Writer', status: rejected ? 'coordinator-rejected' : decision, coordinatorDisposition: decision,
+          attemptCard: { title: 'Deliverables saved', lines: [], evidence: ['Checks passed'], files: [] },
+        }] }]);
+      const row = nodes(h.root).find((node) => node.className === 'delegation-row')!;
+      expect(nodes(row).find(node => node.className === 'delegation-status ' + (rejected ? 'coordinator-rejected' : 'coordinator-neutral'))?.textContent).toBe(label);
+      expect(nodes(h.root).some(node => node.className === (rejected ? 'dot err' : 'dot unknown'))).toBe(true);
+      expect(h.copy('Copy task row')).toContain(label);
+    });
+
     it('shows and copies review evidence above details without a green card dot', () => {
       const text = 'Review \u00b7 6 findings, 5 with citations';
       const inputs = 'Required inputs read: 2 of 3';
@@ -225,6 +244,89 @@ for (const container of ['sidebar', 'workbench'] as const) {
       expect(nodes(h.root).find((node) => node.className === 'dot unknown')).toBeDefined();
       expect(h.copy('Copy task row')).toContain(text);
       expect(h.copy('Copy delegation summary')).toContain(inputs);
+    });
+
+    it('copies only the context metadata displayed on the selected attempt', () => {
+      const h = setup([{ kind: 'delegation', id: 'context', renderKey: 'context', items: [
+        { agentName: 'Builder', status: 'done', historical: 'retried', contextSources: [
+          { kind: 'user-attachment', label: 'Old brief', location: 'Chat attachment', bytes: 12 },
+        ] },
+        { agentName: 'Builder', status: 'done', contextSources: [
+          { kind: 'user-attachment', label: 'Current brief', location: 'Chat attachment', bytes: 2420, text: 'PRIVATE-SENTINEL' },
+          { kind: 'project-knowledge', label: 'Project guide', location: 'Workspace', bytes: 315 },
+        ] },
+        { agentName: 'Legacy', status: 'done', contextMissing: 'Context sources unavailable for this attempt.' },
+      ] }]);
+      const rows = nodes(h.root).filter(node => node.className === 'delegation-row');
+      const displayed = nodes(rows[1]).filter(node => node.className === 'context-entry-meta').map(node => node.textContent);
+      expect(displayed).toEqual([
+        'user attachment · Current brief · Chat attachment · ' + (2420).toLocaleString() + ' bytes',
+        'project knowledge · Project guide · Workspace · 315 bytes',
+      ]);
+      const copy = h.copy('Copy task row', 1);
+      expect(copy.split('\n').slice(-3)).toEqual(['Context supplied:', ...displayed.map(line => '- ' + line)]);
+      expect(copy).not.toMatch(/Old brief|PRIVATE-SENTINEL/);
+      expect(h.copy('Copy task row', 2)).not.toMatch(/Context supplied|Context sources unavailable/);
+      expect(h.copy('Copy delegation summary')).not.toMatch(/Context supplied|Old brief|Current brief|Project guide/);
+    });
+
+    it('copies delivered paths in display order without labels or file references', () => {
+      const first = 'deliveries/z final.md';
+      const second = 'deliveries/a[1].md';
+      const pending = { text: 'Still needed · pending.md' };
+      const h = setup([{ kind: 'delegation', id: 'deliveries', renderKey: 'deliveries', items: [
+        { agentName: 'Builder', status: 'done', attemptCard: { title: 'Partially delivered', lines: [], evidence: [], files: [
+          { text: 'Delivered · ' + first, deliveryPath: first, reference: 'private-reference' },
+          pending,
+          { text: 'Delivered · ' + second, deliveryPath: second },
+        ] } },
+        { agentName: 'Pending', status: 'working', attemptCard: { title: 'In progress', lines: [], evidence: [], files: [pending] } },
+        { agentName: 'Legacy', status: 'done' },
+      ] }]);
+      expect(h.buttons('Copy file list')).toHaveLength(1);
+      const [button] = h.buttons('Copy file list');
+      expect(button.textContent).toBe('Copy file list');
+      expect(h.click(button, true)).toBe(first + '\n' + second);
+    });
+
+    it('returns to the latest message and restores following after the reader scrolls up', () => {
+      const initial = { kind: 'message', id: 'before', from: 'pm', text: 'Earlier message' };
+      const h = setup([initial]);
+      const button = h.page.elements.get('backToLatest')!;
+      expect(h.html).toMatch(/<button id="backToLatest" type="button"[^>]* hidden>Back to latest<\/button>/);
+      let height = 700;
+      Object.assign(h.root, { clientHeight: 300, scrollHeight: height, scrollTop: 400,
+        scrollTo: ({ top }: { top: number }) => { h.root.scrollTop = Math.min(top, height - 300); } });
+      const scroll = () => h.page.dispatchElementEvent(h.root, 'scroll', {});
+      scroll();
+      expect(button.hidden).toBe(true);
+      vi.advanceTimersByTime(500);
+      for (const listener of h.page.listeners.wheel) listener({ deltaY: -30 });
+      h.root.scrollTop = 370;
+      scroll();
+      expect(button.hidden).toBe(false);
+
+      const rows = [initial, { ...initial, id: 'new', text: 'Incoming message' }];
+      const receive = () => h.page.listeners.message[0]({
+        data: projectionFixture(h.page, (h.provider as any).currentState(), rows.map((row, index) => ({ ...row, seq: index + 1, ts })), false, { delta: true }),
+      });
+      h.root.scrollHeight = height = 710;
+      receive();
+      vi.advanceTimersByTime(500);
+      expect(h.root.scrollTop).toBe(370);
+      expect(nodes(h.root).map(node => node.textContent)).toContain('Incoming message');
+      expect(button.hidden).toBe(false);
+
+      (button.focus as () => void)();
+      h.page.dispatchElementEvent(button, 'click', { detail: 0 });
+      expect(h.root.scrollTop).toBe(410);
+      expect(button.hidden).toBe(true);
+      expect(h.page.activeElement()).toBe(h.root);
+
+      h.root.scrollHeight = height = 730;
+      rows.push({ ...initial, id: 'next', text: 'Next message' });
+      receive();
+      expect(h.root.scrollTop).toBe(430);
     });
 
     it('escapes inline Markdown in short fields', () => {

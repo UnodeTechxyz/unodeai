@@ -512,6 +512,24 @@ export interface RunRecord extends StoredRunRecord {
   droppedTurns: number;
 }
 
+/** Ignore the activity log, lease renewals and progress details that the Job outcome never renders. */
+function jobOutcomeRecordFacts(run: RunRecord) {
+  const { activity: _activity, droppedActivityItems: _droppedActivity, outcomeRepairs: _repairs, contextReceipts: _context,
+    contentReceipts: _content, objective: _objective, reviewObservations: _reviewObservations,
+    continuationPending: _continuation, delegations, awaitingAccess, ...record } = run;
+  const { owner: _waitOwner, since: _since, updatedAt: _updatedAt, abandoned: _abandoned, ...access } = awaitingAccess ?? {};
+  return {
+    ...record,
+    ...(awaitingAccess ? { awaitingAccess: access } : {}),
+    delegations: delegations.map(({ owner: _owner, instruction: _instruction, pmWakes: _wakes, progress, ...delegation }) => ({
+      ...delegation,
+      observedWork: !!progress && progress.agentId === delegation.agentId && progress.correlationId === delegation.handle
+        && (progress.modelRequests > 0 || progress.toolCalls > 0),
+      reviewStopped: progress?.terminalState === 'stopped',
+    })),
+  };
+}
+
 type FieldPolicy = {
   /** Fields copied into RunSummary; derived summary fields live in RUN_SUMMARY_DERIVED. */
   summary?: true;
@@ -1269,6 +1287,46 @@ export class RunLedger {
     return structuredClone(this.records);
   }
 
+  retainedRunIds(): ReadonlySet<string> {
+    return new Set(this.records.map(run => run.id));
+  }
+
+  /** Detached references in the same order as the retained runs, including closed runs. */
+  delegationRunRefs(): Array<{ coordinatorId: string; handle: string }> {
+    return this.records.flatMap(run => run.delegations.map(task => ({ coordinatorId: run.coordinatorId, handle: task.handle })));
+  }
+
+  coordinatorOfDelegation(handle: string): string | undefined {
+    return this.findDelegation(handle)?.run.coordinatorId;
+  }
+
+  delegationOwnership(coordinatorId: string, handle: string): { owner?: RunDelegationOwner } | undefined {
+    const row = this.findCoordinatorDelegation(coordinatorId, handle)?.delegation;
+    return row ? { owner: row.owner && { ...row.owner } } : undefined;
+  }
+
+  /** Facts used by result recovery and delivery. The first match is kept even if it is closed or foreign. */
+  resultDeliveryFacts(handle: string, revision: number, coordinatorId?: string) {
+    const located = coordinatorId === undefined ? this.findDelegation(handle) : this.findCoordinatorDelegation(coordinatorId, handle);
+    const task = located?.delegation;
+    if (!task) return undefined;
+    const result = task.resultHistory?.find(row => row.ref.revision === revision);
+    return {
+      agentId: task.agentId,
+      settledAt: task.settledAt,
+      delivered: task.delivery?.state === 'delivered',
+      recovery: task.resultRecovery,
+      reservedRevision: task.resultReservation?.ref.revision,
+      result: result && {
+        attemptId: result.attemptId,
+        settledEventId: result.settledEventId,
+        conflict: !!result.conflict,
+        scope: result.decisionScopes?.at(-1)?.state,
+        decision: result.decision?.value,
+      },
+    };
+  }
+
   /** Closed runs' closeouts for the cards on screen. Read on every change, so it copies no records. */
   closedRunCloseouts(): RunCardCloseout[] {
     const closeouts: RunCardCloseout[] = [];
@@ -1406,6 +1464,29 @@ export class RunLedger {
   get(id: string): RunRecord | undefined {
     const record = this.records.find((candidate) => candidate.id === id);
     return record ? structuredClone(record) : undefined;
+  }
+
+  /** The mutable ledger is never exposed to a card reader. Only presentation facts are compared on a hit. */
+  jobOutcomeFacts(id: string) {
+    const run = this.records.find(candidate => candidate.id === id);
+    if (!run) return undefined;
+    const chain = this.requestRunsOf({ ...run });
+    const runs = [run, ...chain];
+    return {
+      signature: JSON.stringify(runs.map(jobOutcomeRecordFacts)),
+      coordinatorId: run.coordinatorId,
+      closingTurnId: run.closingTurnId,
+      usageUnitIds: run.turns.flatMap(turn => turn.state === 'recorded' && turn.usageUnitId ? [turn.usageUnitId] : []),
+    };
+  }
+
+  /** Read all records needed to build this card in one detached snapshot. Activity is a separate surface. */
+  jobOutcomeRuns(id: string): { run?: RunRecord; chain: RunRecord[] } {
+    const found = this.records.find(candidate => candidate.id === id);
+    if (!found) return { chain: [] };
+    const run = { ...found, activity: [] };
+    const chain = this.requestRunsOf(run).map(row => row === found ? run : { ...row, activity: [] });
+    return structuredClone({ run, chain });
   }
 
   observeMessage(message: Message): void {

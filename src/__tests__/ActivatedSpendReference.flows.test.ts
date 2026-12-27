@@ -4,10 +4,39 @@ vi.mock('vscode', async () => (await import('./support/activatedVscode')).activa
 import { context, fakeFetch, installActivatedExtension } from './support/activatedHarness';
 import { recordPanels } from './support/setupGuidePage';
 import { SettingsPanel } from '../views/SettingsPanel';
+import { DashboardProvider } from '../views/DashboardProvider';
 
 await context.globalState.update('unode.metadataConsentHosts', [{ host: 'www.unodetech.xyz' }]);
 const panels = recordPanels(host);
 installActivatedExtension(host, () => {});
+
+it('does not render the closed Dashboard when its snapshot finishes after a replacement opens', async () => {
+  let resolveOld!: (html: string) => void;
+  const pending = new Promise<string>(resolve => { resolveOld = resolve; });
+  const render = vi.spyOn(DashboardProvider.prototype, 'getDashboardHtml').mockReturnValueOnce(pending);
+  const show = host.commands.get('unode.showDashboard')!;
+  const initial = show();
+  try {
+    await vi.waitFor(() => expect(render).toHaveBeenCalledOnce());
+    const closed = panels.findLast(p => p.viewType === 'unodeDashboard')!;
+    closed.dispose();
+    const writeClosed = vi.fn(() => { throw new Error('Webview is disposed'); });
+    Object.defineProperty(closed.webview, 'html', { set: writeClosed });
+    render.mockResolvedValueOnce('replacement dashboard');
+    await show();
+    const replacement = panels.findLast(p => p.viewType === 'unodeDashboard')!;
+    expect(replacement).not.toBe(closed);
+    resolveOld('closed dashboard');
+    await initial;
+    expect(writeClosed).not.toHaveBeenCalled();
+    expect(replacement.webview.html).toBe('replacement dashboard');
+  } finally {
+    resolveOld('');
+    await initial;
+    render.mockRestore();
+    panels.findLast(p => p.viewType === 'unodeDashboard')?.dispose();
+  }
+});
 
 it('marks only the winning Unode capture in activated Spend Settings', async () => {
   const model = { model_name: 'spend-reference-fixture', quota_type: 0, model_ratio: 1, cache_ratio: 0 };

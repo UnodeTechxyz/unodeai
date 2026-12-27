@@ -63,7 +63,8 @@ function fixture(configs = [agent('a'), agent('b')], configured: AutonomyMode = 
     // v0.9.101 (the access table): a change of an agent's reach re-judges its rows.
     accessInputsChanged: () => undefined,
     firstTrustedInteraction: Promise.resolve(),
-    autonomyDefaults: defaults, agentAutonomyGenerations: new Map<string, number>(), agentAutonomyDecisionGenerations: new Map<string, number>(),
+    autonomyDefaults: defaults, askRulesUpdated: () => false,
+    agentAutonomyGenerations: new Map<string, number>(), agentAutonomyDecisionGenerations: new Map<string, number>(),
     codexAutonomyPendingTurns: new Map<string, string>(), expectedAutonomySetting: undefined as unknown,
     codexNativePolicySnapshots: new Map<string, { turnId: string; profile: string; current(): string; pythonCache?: string }>(),
     lastAutonomyUserSetting: configured as string,

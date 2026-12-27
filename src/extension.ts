@@ -18,7 +18,7 @@ import * as vscode from 'vscode';
 import { setCodeNavigationHost } from './navigation/CodeNavigation';
 import { VscodeCodeNavigation } from './host/VscodeCodeNavigation';
 import { ImageConnectionRegistry } from './image/ImageConnectionRegistry';
-import { MediaCapabilityAuthority } from './media/MediaCapabilityAuthority';
+import { MEDIA_CAPABILITIES_KEY, MediaCapabilityAuthority } from './media/MediaCapabilityAuthority';
 import { resolveLiveDictationRoute, declaredTranscriptionRoute, transcriptionRouteForModel } from './media/DeclaredTranscriptionRoute';
 import { createSyntheticQualificationScope, SYNTHETIC_QUALIFICATION_LABEL, type SyntheticQualificationProvenance,
   type SyntheticQualificationScope } from './image/NativeImageTestQualification';
@@ -136,7 +136,7 @@ import { TaskInputResolver, type TaskAttemptCard } from './backend/TaskContract'
 import { TaskCheckpointStore } from './backend/TaskCheckpoints';
 import { bindWorkspaceRootIdentity, workspaceRootIdentity, type WorkspaceRootBinding } from './state/WorkspaceRootIdentity';
 import { savedBatchesDeletePrompt, savedBatchesDocument, savedBatchesPick, workProductLabel } from './views/savedTaskBatches';
-import { TeamPolicyStore, reviewPolicyMode } from './policy/TeamPolicy';
+import { TEAM_POLICY_STATE_KEY, TEAM_POLICY_MODE_STATE_KEY, TEAM_POLICY_CHANGE_LEDGER_KEY, TeamPolicyStore, reviewPolicyMode } from './policy/TeamPolicy';
 import { effectivePolicyView, type EffectivePolicyView } from './settings/EffectivePolicyView';
 import { hostFileToolCapabilities } from './host/HostFileToolCapabilities';
 import { evaluateReviewPolicy, type ReviewPolicyPreflightDecision } from './policy/ReviewPolicyPreflight';
@@ -206,7 +206,7 @@ import { TeamViewProvider } from './views/TeamViewProvider';
 import { queuedStartNotice } from './session/QueuedStart';
 import { DashboardProvider } from './views/DashboardProvider';
 import { MessageLogProvider } from './views/MessageLogProvider';
-import { ChatRepairState, ChatViewProvider, type ChatContainer } from './views/ChatViewProvider';
+import { ChatMemberPolicyCache, ChatRepairState, ChatViewProvider, type ChatAgent, type ChatContainer } from './views/ChatViewProvider';
 import { ChatDraftMirror } from './views/chatDraftMirror';
 import { parseChatTurnTrigger, parseChatVerbatim, parseDelegationCounts } from './views/chatHistory';
 import { ApprovalDecisionBroker, ApprovalRequest, ParticipantOutcome, settleOnAbort, showRequestLimitCard, toolApprovalLabel } from './views/approvals';
@@ -270,7 +270,7 @@ import {
 import { WorkflowEngine } from './workflow/WorkflowEngine';
 import { createPersistentWorkflowEngine } from './workflow/WorkflowRecovery';
 import { TierController } from './workflow/TierController';
-import { SecretsManager } from './secrets/SecretsManager';
+import { SecretsManager, secretStorageKey } from './secrets/SecretsManager';
 import {
   storeUserInitiatedProviderKey,
   completeUserInitiatedProviderKey,
@@ -381,6 +381,9 @@ import { AgentCommandPolicy } from './backend/AgentCommandPolicy';
 import { createAgentCommandPolicy, createClaudeBackend, type ClaudeBackendBaseDeps } from './host/claudeBackendComposition';
 import { UnrequestedTurnOffers } from './host/unrequestedTurnOffer';
 import { CheckpointOperation, CommandApprovalDecision, CommandApprover, RESTART_FOR_WORKSPACE_TRUST, WorkspaceTools, WriteApprover } from './backend/WorkspaceTools';
+import { commandApprovalWithReview, type ApprovalRoute, type HostCommandReviewPorts, type ObservedOutwardAction,
+  type OutsideReadReviewPorts } from './security/ApprovalRouting';
+import { fitApprovalReviewTranscript, parseApprovalReviewReply, reviewApproval, type ApprovalReviewRequest, type ApprovalReviewDecision } from './security/ApprovalReview';
 import type { ContentReceiptObservation } from './content/ContentReceipt';
 import {
   formatPromptedCommandLog,
@@ -416,7 +419,7 @@ import {
   providerRefForConnectionId,
   routeForConnectionId,
 } from './routes/ConnectionRegistry';
-import { hasUnavailableConnectionRepair, migrateAgentConfigOrRepair, RouteMigrationError } from './routes/RouteMigration';
+import { hasUnavailableConnectionRepair, migrateAgentConfigOrRepair, RouteMigrationError, withRouteModel } from './routes/RouteMigration';
 import {
   assertAgentCapabilityCompatibility,
   capabilityViolations,
@@ -449,6 +452,7 @@ import { fullAccessTargetRoot } from './backend/FullFileAccess';
 import { CodexSessionNetwork } from './host/codexSessionNetwork';
 
 let autonomyDefaults: AutonomyDefaultConsent | undefined;
+let askRulesUpdated = (): boolean => false;
 let autonomyPolicyGeneration = 0;
 const agentAutonomyGenerations = new Map<string, number>();
 const agentAutonomyDecisionGenerations = new Map<string, number>();
@@ -583,6 +587,12 @@ import { documentSkillRuntime } from './skills/DocumentSkillRuntime';
 import { ExecutableSkillHost, type ExecutableSkillApprovalRequest } from './skills/ExecutableSkillHost';
 import { installedSkillRunnerPath } from './skills/installedSkillRunnerPath';
 import { ModelCatalog, ModelInfo } from './models/ModelCatalog';
+import { discoverClaudeModels } from './backend/ClaudeModelDiscovery';
+import { CLAUDE_MODEL_INVENTORY_KEY, cachedClaudeModels, claudePickerModels, rememberClaudeModels,
+  restoreClaudeModelInventory, type ClaudeModelInventoryEntry } from './models/ClaudeModelInventory';
+import { latestFamilyModel, newerFamilyModel } from './models/ModelFamily';
+import { memberModelUpdate, modelOriginAfterSave } from './models/MemberModelDefault';
+import { CliInventoryRefresh, shouldRefreshCodexInventory } from './host/CliInventoryRefresh';
 import { resolveModelCatalogBaseUrl } from './models/modelCatalogBaseUrl';
 import { intentionallyUnknownPriceLabel, ModelPricing, ModelPrice } from './models/ModelPricing';
 import { SpendHost } from './host/SpendHost';
@@ -616,7 +626,10 @@ import {
 import { BalanceService } from './models/BalanceService';
 import { repairPriceMultipliers, type PriceMultiplierReadRepairResult } from './models/PriceMultiplierReadRepair';
 import { MetadataRedirectSlots, type MetadataRedirectReporter } from './models/MetadataRedirectNotice';
-import { createMetadataTransport } from './host/MetadataTransport';
+import { createCliVersionMetadataTransport, createMetadataTransport } from './host/MetadataTransport';
+import { CHECK_FOR_CLI_UPDATES, CLI_UPDATE_PERMISSION_QUESTION, CliUpdateNoticeStore, checkCliUpdateNotice,
+  cliUpdateNoticesOn, DECLINE_CLI_UPDATES, knownCliVersion, setCliUpdateNotices, SKIP_CLI_VERSION, UPDATE_CLI } from './host/CliUpdateNotices';
+import { missingCandidateHosts } from './host/managedCli/updater/currentCandidate';
 import { deactivateHost } from './host/HostDeactivation';
 import { registerCommand } from './host/CommandRegistration';
 import { registerUnodeSidebarViews } from './host/ViewRegistration';
@@ -647,12 +660,13 @@ import { managedPolicyPresentation, managedPolicyLines, managedPolicyNotice, aut
 import { AdminPolicyLoader, createAdminPolicyAdapter } from './settings/AdminPolicyLoader';
 import { ReplySuggestionService, type SuggestionConnection } from './suggestions/ReplySuggestionService';
 import { CLI_TEXT_MODELS, cliTextProvider, curatedTextModels, TEXT_MODEL_REQUIRED, TEXT_MODEL_UNAVAILABLE,
-  textModelProblem, type TextModelCatalog } from './suggestions/CuratedTextModels';
-import { runReplySuggestionCli } from './suggestions/ReplySuggestionCli';
-import { codexReviewDetails, reviewCodexCommand,
-  type CodexReviewer } from './security/CodexAutomaticReview';
-import { attemptCommandReview, reviewWritesInScope, type CodexReviewRequest } from './backend/CodexReview';
-import { codexReviewEnabled } from './settings/AuthoritySettings';
+  textModelProblem, type TextModelCatalog, type TextModelEvidence } from './suggestions/CuratedTextModels';
+import { replySuggestionCliEnvironment, reviewerEffort, runReplySuggestionCli, type CliReviewModel } from './suggestions/ReplySuggestionCli';
+import { selectApprovalReviewer, type ApprovalReviewerFacts, type ApprovalReviewerSelection } from './security/ApprovalReviewerSelection';
+import { qualifyLatestReviewerModel, QUALIFIED_APPROVAL_REVIEWER_MODELS } from './security/ApprovalReviewerModels';
+import { sendOneTextRequest } from './backend/oneRequestTextTransport';
+import { ReviewAttemptError, reviewRateLimitSeen } from './backend/CodexReview';
+import { commandReviewerChoice } from './settings/AuthoritySettings';
 import { ProjectCommandApprovals } from './settings/ProjectCommandApprovals';
 import { CodexCommandApprovals } from './settings/CodexCommandApprovals';
 import { codexCommandRuleHelp } from './backend/codexCommandRules';
@@ -687,26 +701,20 @@ import {
 import { MODEL_DEFAULT_SETTING_SUFFIXES, ModelParamResolver, modelParamDefaultLabels, reasoningEffortBaseline } from './params/ModelParamResolver';
 import {
   jobContinuationRequest,
-  jobOutcomeView,
-  projectJobOutcome,
   renderJobOutcomeMarkdown,
-  unavailableJobOutcome,
-  type JobOutcomeV1,
   type JobOutcomeViewV1,
   type JobUsageLookup,
 } from './observability/JobOutcome';
 import type { JobOutcomeCardAction } from './views/chatWebviewProtocol';
 import { jobOutcomeAnchor } from './observability/JobOutcomeAnchor';
 import { jobUsageLookup, noJobUsage } from './observability/JobOutcomeUsage';
+import { ResultCardProjection } from './observability/ResultCardProjection';
 import {
   closingTurnCloseout,
-  displayedJobOutcomeView,
-  projectRequestSummary,
   requestLimitSection,
   type FileRestoreOutcome,
   type RequestChangesObservation,
   type RequestCloseoutRecordV1,
-  type RequestSummaryViewV1,
 } from './observability/RequestCloseout';
 import { RequestCloseoutStore } from './observability/RequestCloseoutStore';
 import {
@@ -779,11 +787,8 @@ import {
   RunRouteReceipt,
   type RunHostIdentity,
   type RunOwnershipReconciliationDecision,
-  type RunRecord,
 } from './observability/RunLedger';
 import { recordCheckpointFileChange } from './observability/CheckpointFileChange';
-import { projectReviewLoop, reviewLoopSection } from './observability/ReviewLoopProjection';
-import { isReviewSetV1 } from './backend/ReviewFindings';
 import {
   RUN_OWNER_HEARTBEAT_INTERVAL_MS,
   maintainRunOwnershipTick,
@@ -913,11 +918,18 @@ let dashboardProvider: DashboardProvider;
 let dashboardPanel: vscode.WebviewPanel | undefined;
 let dashboardRefreshTimer: ReturnType<typeof setTimeout> | undefined;
 /** Re-render the Dashboard panel if it's open. */
-async function refreshDashboardPanel(): Promise<void> {
-  if (!dashboardPanel) { return; }
+async function refreshDashboardPanel(reportOpenFailure = false): Promise<void> {
+  const panel = dashboardPanel;
+  if (!panel) return;
   try {
-    dashboardPanel.webview.html = await dashboardProvider.getDashboardHtml(dashboardPanel.webview);
-  } catch { /* a refresh failure must never throw into an event handler */ }
+    const webview = panel.webview;
+    const html = await dashboardProvider.getDashboardHtml(webview, () => dashboardPanel === panel);
+    if (dashboardPanel === panel) webview.html = html;
+  } catch (error) {
+    if (dashboardPanel !== panel) return;
+    if (reportOpenFailure) throw error; // The open command's guard logs and reports its failure.
+    outputChannel.error(`[Dashboard] Could not render the panel. ${String(error)}`);
+  }
 }
 /**
  * Coalesce Dashboard re-renders. Usage events arrive per streamed chunk; rebuilding the whole webview that
@@ -1248,10 +1260,14 @@ let worktreeCoordinator: WorktreeCoordinator | undefined;
 /** Shared across all coordinator agents so parallel file-ownership claims are workspace-global. */
 const taskClaims = new TaskClaimRegistry();
 let commandPolicy: CommandPolicy;
+let chatPolicySettingsRevision = 0;
 let mcpHub: MCPHub;
 let modelCatalog: ModelCatalog | undefined;
 /** v0.9.96: Codex account models per program and version; the 0.9.95 list keyed by version alone is not read. */
 let codexModelCache: CodexModelCacheV2 = EMPTY_CODEX_MODEL_CACHE;
+let claudeModelInventory: ClaudeModelInventoryEntry[] = [];
+const claudeInventoryRefresh = new CliInventoryRefresh();
+const codexInventoryRefresh = new CliInventoryRefresh();
 /** v0.9.96: the CLI versions UnodeAi measured, by program. A check starts that program; listing never does. */
 const CLI_RUNTIME_CHECKS_KEY = 'unode.cliRuntimeChecks.v1';
 const EXTERNAL_CLI_DIAGNOSTICS_KEY = 'unode.externalCliDiagnostics.v1';
@@ -1261,6 +1277,21 @@ const CLI_LATEST_VERSIONS_KEY = 'unode.cliLatestVersions.v1';
 let cliLatestVersions: Partial<Record<CliRuntimeProvider, { version: string; checkedAt: string }>> = {};
 /** A lookup younger than this is reused, so one action does not ask npm twice. */
 const CLI_LATEST_REUSE_MS = 10 * 60_000;
+function cliUpdateNoticeStore(): CliUpdateNoticeStore | undefined {
+  const root = extensionContext?.globalStorageUri.fsPath;
+  return root ? new CliUpdateNoticeStore(root) : undefined;
+}
+
+async function recordCliUpdateHostBlock(blocked: boolean): Promise<void> {
+  try {
+    await cliUpdateNoticeStore()?.change(state => {
+      state.hostBlocked = blocked;
+      return true;
+    });
+  } catch {
+    outputChannel.warn('Could not save the registry preference for CLI update notices.');
+  }
+}
 /** v0.9.96: the Claude CLI program each agent's current process was started with. */
 const claudeLaunchByAgent = new Map<string, ClaudeCliLaunch>();
 /** v0.9.96: provider errors already offered a CLI repair, so one failure is offered once. */
@@ -1401,7 +1432,7 @@ function managedCodexCardView(host: CliRuntimeHost['host'], status?: ReturnType<
 
 /**
  * After the first trusted interaction: complete an interrupted Reset, record policy-disabled versions,
- * and start the updater and maintenance schedules for a previously enrolled store.
+ * and schedule maintenance for a previously enrolled store.
  */
 function startManagedCodex(): Promise<void> | undefined {
   let managed: CliRuntimeHost['managed'];
@@ -1428,7 +1459,6 @@ function startManagedCodex(): Promise<void> | undefined {
       outputChannel.warn(`Managed Codex could not be checked at start: ${error instanceof Error ? error.message : String(error)}`);
     }
     if (hostShutdown.started) return;
-    store.updater.start();
     scheduleManagedCodexTidy(store);
   })();
 }
@@ -1509,8 +1539,9 @@ function cliRuntimeHost(): CliRuntimeHost {
     onManagedNotice: text => { void showResultNotice('warning', text); },
     onManagedCandidate: version => managedCodexPanel()?.currentCandidate(version),
     onManagedDiscoveryFailure: detail => managedCodexPanel()?.setTask({ phase: 'discovery-failed', detail }),
-    onManagedQualificationFailure: (version, detail) => managedCodexPanel()?.setTask(detail === undefined ? undefined : { phase: 'qualification-failed', version, detail }),
-    onManagedMissingHosts: () => { void managedCodexPanel()?.allowMetadataHosts(); },
+    onManagedQualificationFailure: (version, detail) => {
+      managedCodexPanel()?.setTask(detail === undefined ? undefined : { phase: 'qualification-failed', version, detail });
+    },
     onManagedTask: (event) => managedCodexPanel()?.taskEvent(event),
     previousDiagnostics: () => extensionContext?.globalState.get<unknown>(EXTERNAL_CLI_DIAGNOSTICS_KEY),
     onExternalDiagnostic: async (record) => {
@@ -1977,7 +2008,7 @@ interface ModelEgressScope {
  * Who a model egress decision is for. `askIfDeclined: false`: work the person did not start, which a standing
  * decline refuses without asking again.
  */
-interface EgressOrigin { agentId?: string; sessionId?: string; askIfDeclined?: false; purpose?: 'reply-suggestion' }
+interface EgressOrigin { agentId?: string; sessionId?: string; askIfDeclined?: false; purpose?: 'reply-suggestion'; existingOnly?: true }
 
 async function ensureEgressConsent(
   url: string,
@@ -1992,6 +2023,8 @@ async function ensureEgressConsent(
     ? 'this connection'
     : displayNameForProviderId(scope.profileId, effectiveConnectionRegistry);
   const declineKey = modelDeclineKey(scope.profileId, target.destination);
+  if (origin.existingOnly) return !consentDeclines.has(declineKey)
+    && consentGrants.hasModel(scope.profileId, target.destination, scope.profileRevision);
   return resolveImpliedConsent({
     granted: () => consentGrants.hasModel(scope.profileId, target.destination, scope.profileRevision),
     declined: () => consentDeclines.has(declineKey),
@@ -2158,6 +2191,7 @@ async function repositoryCliLaunchApproval(
   { cwd, effectiveHome }: RepositoryCliLaunchContext,
   requester: string,
   origin: { agentId?: string; sessionId?: string } = {},
+  existingOnly?: true,
 ): Promise<RepositoryCliLaunchApproval> {
   if (!firstWorkspaceRoot()) throw new Error('Open a workspace folder before starting a CLI agent.');
   const workspaceRoot = workspaceRootForCliCwd(
@@ -2196,6 +2230,7 @@ async function repositoryCliLaunchApproval(
         await persistRepositoryCliTrust({ ...stored!, digest: inspection.digest });
       }
     } else {
+      if (existingOnly) throw new Error('Repository configuration needs approval before Claude can resume.');
       const cliName = kind === 'claude' ? 'Claude Code' : 'Codex CLI';
       const summary = inspection.summary.length > 0
         ? inspection.summary.map((line) => `• ${line}`).join('\n')
@@ -2394,9 +2429,14 @@ function getModelCatalog(): ModelCatalog {
 
 /** The cached list of the Codex program UnodeAi would start now, unless that program was since measured at another version. */
 function cachedCodexAccountModels(): CodexAccountModel[] {
+  const managed = cliRuntime?.managed ? cliSettingsSelection('codex-cli') : undefined;
+  if (managed?.managed) {
+    const version = managed.installed?.version;
+    return version ? cachedCodexModelsFor(codexModelCache, managed.program, version, sameHostPath)?.models ?? [] : [];
+  }
   let program: string | undefined;
   try {
-    program = configuredCodexCliPath() || undefined;
+    program = configuredCodexCliPath() || suggestionCliProgram('codex-cli')?.executable;
   } catch {
     program = undefined;
   }
@@ -2466,6 +2506,13 @@ function staticCatalogModels(connectionId: string): ModelInfo[] {
   const registered = (effectiveConnectionRegistry.connectionProfile(connectionId)?.catalogModels ?? []).map(
     (model): ModelInfo => ({ id: model.id, name: model.name, vision: model.vision, source: 'static' }),
   );
+  if (connectionId === 'claude-cli') {
+    const live = claudePickerModels(currentClaudeInventory()?.models ?? []).map((model): ModelInfo => ({
+      ...model, vision: registered.find(row => row.id === model.id)?.vision, source: 'account',
+    }));
+    const liveIds = new Set(live.map(model => model.id));
+    return [...live, ...registered.filter(model => !liveIds.has(model.id))];
+  }
   if (connectionId === 'codex-cli') {
     const discovered = cachedCodexAccountModels();
     if (discovered.length > 0) {
@@ -2486,9 +2533,61 @@ async function rememberCodexAccountModels(models: readonly CodexAccountModel[], 
     program, cliVersion, capturedAt: new Date().toISOString(), models: [...models],
   }, sameHostPath);
   await extensionContext?.globalState.update(CODEX_MODEL_CACHE_KEY_V2, codexModelCache);
-  modelCatalog?.clearCache();
   AgentBuilderPanel.refreshCurrent();
   SettingsPanel.refreshCurrent();
+  void offerListedMemberModels('codex-cli');
+}
+
+function currentClaudeInventory(): ClaudeModelInventoryEntry | undefined {
+  const program = currentCliRuntime('claude-cli').program;
+  if (!program) return undefined;
+  const version = lastCliRuntimeCheck('claude-cli', program)?.version;
+  return version ? cachedClaudeModels(claudeModelInventory, program, version, sameHostPath) : undefined;
+}
+
+async function refreshClaudeInventory(launch: ClaudeCliLaunch, measuredVersion: string | undefined, manual: boolean,
+  reviewCurrent?: () => boolean): Promise<boolean> {
+  if (launch.shell || !vscode.workspace.isTrusted || hostShutdown.started || workspaceBinding.isStale()) return false;
+  const program = launch.executable;
+  const stamp = cliProgramStamp(program);
+  if (!stamp) return false;
+  const selected = () => !hostShutdown.started && !workspaceBinding.isStale() && vscode.workspace.isTrusted
+    && cliProgramStamp(program) === stamp
+    && (!reviewCurrent || reviewCurrent())
+    && (!manual || sameHostPath(currentCliRuntime('claude-cli').program ?? '', program));
+  const checked = lastCliRuntimeCheck('claude-cli', program)?.version;
+  const known = measuredVersion && compareCliVersions(measuredVersion, measuredVersion) === 0 ? measuredVersion : checked;
+  if (known && compareCliVersions(known, '2.1.358') === -1) return false;
+  return claudeInventoryRefresh.run(JSON.stringify([program, stamp, known ?? 'unmeasured']), manual, async () => {
+    if (!selected()) return false;
+    const version = known ?? await checkClaudeCliVersion(program, false);
+    // Older builds fall back to the bundled catalog. This is the first measured hook-free invocation.
+    const supported = compareCliVersions(version, '2.1.358');
+    if (!selected() || supported === undefined) return false;
+    if (supported < 0) {
+      if (!known) await recordCliRuntimeCheck({ provider: 'claude-cli', program, version, stamp, checkedAt: new Date().toISOString() });
+      return false;
+    }
+    if (!manual && checked === version && cachedClaudeModels(claudeModelInventory, program, version, sameHostPath)) return true;
+    const models = await discoverClaudeModels({ executable: program, neutralParent: cliCheckFolder(),
+      workspaceRoots: (vscode.workspace.workspaceFolders ?? []).map(folder => folder.uri.fsPath),
+      env: replySuggestionCliEnvironment('claude-cli', process.env), isCurrent: selected });
+    if (!models.length || !selected()) return false;
+    claudeModelInventory = rememberClaudeModels(claudeModelInventory, { program, version, models }, sameHostPath);
+    await extensionContext?.globalState.update(CLAUDE_MODEL_INVENTORY_KEY, claudeModelInventory);
+    await recordCliRuntimeCheck({ provider: 'claude-cli', program, version, stamp, checkedAt: new Date().toISOString() });
+    AgentBuilderPanel.refreshCurrent();
+    void offerListedMemberModels('claude-cli');
+    return true;
+  }, !!reviewCurrent);
+}
+
+async function loadClaudeModelsForPicker(providerId: string): Promise<{ models: AgentBuilderModelOption[]; message: string }> {
+  let refreshed = false;
+  try { refreshed = await refreshClaudeInventory(currentClaudeLaunch(), undefined, true); } catch { /* bundled catalog */ }
+  const models = await agentBuilderListModels(providerId, undefined, 'Agent Builder model picker',
+    { allowRemote: false, isCurrent: () => true });
+  return { models, message: refreshed ? 'Claude model list refreshed.' : 'Claude did not return a model list. Saved and bundled choices are available.' };
 }
 
 function getPricing(): ModelPricing {
@@ -2608,8 +2707,10 @@ async function requestMetadataConsent(
         `${opts.requester ?? 'Model metadata request'}: ${describePurposes(p)}`,
       ) || changed;
       declinedMetadataHosts.delete(p.host);
+      if (p.host === CLI_LATEST_HOST) await recordCliUpdateHostBlock(false);
     } else {
       declinedMetadataHosts.add(p.host);
+      if (p.host === CLI_LATEST_HOST) await recordCliUpdateHostBlock(true);
     }
   }
   if (changed) {
@@ -2632,6 +2733,10 @@ function revokeEgressConsent(
   mediaKind?: MediaConsentKind,
   modelScope?: { profileId: string; destination: string; profileRevision: number },
 ): void {
+  if (kind === 'metadata' && host === CLI_LATEST_HOST) {
+    declinedMetadataHosts.add(host);
+    void recordCliUpdateHostBlock(true);
+  }
   if (kind === 'codex') {
     // v0.9.99: a revoke is an explicit decline. It survives, so the next Codex start asks instead of re-granting.
     if (consentDeclines.add(codexDeclineKey(host))) void persistConsentDeclines();
@@ -2876,14 +2981,16 @@ const workspaceTrustActions = {
   executeCommand: (command: string) => vscode.commands.executeCommand(command),
 };
 
-export async function activate(context: vscode.ExtensionContext) {
+type InjectedApprovalReviewer = (agentId: string, request: ApprovalReviewRequest) => Promise<ApprovalReviewDecision | undefined>;
+
+export async function activate(context: vscode.ExtensionContext, injectedApprovalReviewer?: InjectedApprovalReviewer) {
   rosterPersistence = 'loading';
-  const activation = activateHost(context);
+  const activation = activateHost(context, injectedApprovalReviewer);
   activationFinished = activation;
   return activation;
 }
 
-async function activateHost(context: vscode.ExtensionContext) {
+async function activateHost(context: vscode.ExtensionContext, injectedApprovalReviewer?: InjectedApprovalReviewer) {
   currentFileNavigationLocation = () => fileNavigationLocation(
     (vscode.workspace.workspaceFolders ?? []).map((folder) => folder.uri.scheme),
     isFileBackedStorageScheme(context.globalStorageUri.scheme), vscode.env.remoteName,
@@ -2913,7 +3020,7 @@ async function activateHost(context: vscode.ExtensionContext) {
     message => { outputChannel.warn(message); void showResultNotice('warning', message); });
   stopAdminPolicy = stopPolicyLoader;
   try {
-    return await activateWithAdminPolicy(context, workspaceTrustNotice, adminPolicyLoader, stopPolicyLoader);
+    return await activateWithAdminPolicy(context, workspaceTrustNotice, adminPolicyLoader, stopPolicyLoader, injectedApprovalReviewer);
   } catch (error) {
     await deactivate().catch(() => undefined);
     stopPolicyLoader();
@@ -2926,6 +3033,7 @@ async function activateWithAdminPolicy(
   workspaceTrustNotice: ActivationWorkspaceTrustNotice,
   adminPolicyLoader: AdminPolicyLoader,
   stopPolicyLoader: () => void,
+  injectedApprovalReviewer?: InjectedApprovalReviewer,
 ) {
   const policyStatus = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 99);
   policyStatus.command = { command: 'unode.openSettings', title: 'Review managed permissions', arguments: ['team'] };
@@ -2946,12 +3054,19 @@ async function activateWithAdminPolicy(
   const stopPolicyUi = adminPolicyLoader.watch(refreshPolicyStatus);
   stopAdminPolicy = () => { stopPolicyUi(); stopPolicyLoader(); };
   context.subscriptions.push(policyStatus, { dispose: stopAdminPolicy },
-    vscode.workspace.onDidChangeConfiguration(event => { if (event.affectsConfiguration('unode')) { updatePolicyStatus(); SettingsPanel.refreshManagedPolicyCurrent(); } }));
+    vscode.workspace.onDidChangeConfiguration(event => {
+      if (event.affectsConfiguration('unode')) {
+        chatPolicySettingsRevision++;
+        updatePolicyStatus();
+        SettingsPanel.refreshManagedPolicyCurrent();
+      }
+    }));
   activatedSkillRunnerPath = installedSkillRunnerPath(context.extensionUri.fsPath);
   // v0.9.110 (N1): definitions and references come from this editor's language service, on every route.
   setCodeNavigationHost(new VscodeCodeNavigation());
   autonomyDefaults = new AutonomyDefaultConsent(context.globalState);
   codexModelCache = restoreCodexModelCacheV2(context.globalState.get<unknown>(CODEX_MODEL_CACHE_KEY_V2));
+  claudeModelInventory = restoreClaudeModelInventory(context.globalState.get<unknown>(CLAUDE_MODEL_INVENTORY_KEY));
   cliRuntimeChecks = restoreCliRuntimeChecks(context.globalState.get<unknown>(CLI_RUNTIME_CHECKS_KEY));
   const previousDiagnostics = context.globalState.get<unknown>(EXTERNAL_CLI_DIAGNOSTICS_KEY);
   if (Array.isArray(previousDiagnostics)) {
@@ -3054,6 +3169,7 @@ async function activateWithAdminPolicy(
     }
     sessionManager?.workspaceTrustGranted();
     accessInputsChanged();
+    chatViewProvider?.refresh();
     SetupGuidePanel.refreshCurrent();
     void ensureMigratedWorktreesRepaired();
     outputChannel.info('Workspace trusted — mounting referenced MCP servers.');
@@ -3177,9 +3293,8 @@ async function activateWithAdminPolicy(
     workspaceId: firstWorkspaceRoot() ? workspaceRootIdentity(firstWorkspaceRoot()!, boundWorkspaceIdentity) : '',
     assertCurrent: () => { if (workspaceBinding.isStale() || hostShutdown.started) throw new Error('Result workspace changed'); },
     owns: (id, handle) => {
-      const run = runLedger.snapshot().find(row => row.coordinatorId === id && row.delegations.some(item => item.handle === handle));
-      const row = run?.delegations.find(item => item.handle === handle);
-      return !!run && !!row && (row.owner?.hostInstanceId === runHostIdentity.hostInstanceId
+      const row = runLedger.delegationOwnership(id, handle);
+      return !!row && (row.owner?.hostInstanceId === runHostIdentity.hostInstanceId
         || !row.owner || Date.now() - Date.parse(row.owner.heartbeatAt) >= 30000);
     },
     archive: (identity, text) => {
@@ -3549,7 +3664,7 @@ async function activateWithAdminPolicy(
       },
       recordDisposition: (event) => {
         runLedger.recordDisposition(event);
-        const coordinatorId = runLedger.snapshot().find(run => run.delegations.some(row => row.handle === event.handle))?.coordinatorId;
+        const coordinatorId = runLedger.coordinatorOfDelegation(event.handle);
         if (coordinatorId) resultDeliveryHost.archiveDecided(coordinatorId, event.handle);
         orchestrationProgress.recordDisposition(
           event.handle,
@@ -3764,18 +3879,22 @@ async function activateWithAdminPolicy(
   // v0.9.110 S1: one suggestion request after an answer, on the model chosen in User Settings, accounted under the
   // answer's request: its own Spend unit and the root request's remaining limit tranche. None sends nothing.
   const runTextCli = (request: {
-    provider: CliRuntimeProvider; transcript: string; systemPrompt?: string; signal: AbortSignal;
-    admit(): boolean; onSpawn(): void; onUsage?(usage: import('./backend/AgentBackend').TurnUsage): void;
+    provider: CliRuntimeProvider; modelId?: string; commandReview?: CliReviewModel;
+    routeCurrent?(): boolean; transcript: string; systemPrompt?: string; signal: AbortSignal;
+    admit(): boolean; onSpawn(): void; onUsage?(usage: import('./backend/AgentBackend').TurnUsage): void; onModel?(model: string): void;
   }) => {
       const { provider, signal } = request;
       const identity = suggestionCliProgram(provider);
+      const allowed = (executable: string) => request.routeCurrent?.() ?? suggestionCliEgressGranted(provider, executable);
       return runReplySuggestionCli({
         ...request,
+        codexVersion: provider === 'codex-cli' && identity ? lastCliRuntimeCheck(provider, identity.executable)?.version : undefined,
+        log: line => outputChannel.warn(line),
         admit: executable => {
           const current = suggestionCliProgram(provider);
           return !!identity && !!current && sameHostPath(identity.executable, executable)
             && sameHostPath(current.executable, executable) && identity.stamp === current.stamp
-            && suggestionCliEgressGranted(provider, executable) && request.admit();
+            && allowed(executable) && request.admit();
         },
       }, {
         env: process.env,
@@ -3785,7 +3904,7 @@ async function activateWithAdminPolicy(
           beforeStart: async executable => {
             signal.throwIfAborted();
             if (!identity || !sameHostPath(identity.executable, executable) || identity.stamp !== cliProgramStamp(executable)
-              || !suggestionCliEgressGranted(provider, executable)) throw new Error('CLI suggestion egress is not authorized');
+              || !allowed(executable)) throw new ReviewAttemptError('refused-before-start');
           },
         }, spawn),
       });
@@ -3832,59 +3951,394 @@ async function activateWithAdminPolicy(
     SettingsPanel.refreshCurrent();
   }));
   const reviewPreferenceKey = 'unode.codexReview.preference';
-  const reviewNoticeKey = 'unode.codexReview.noticeShown';
-  type ReviewPreference = { enabled?: boolean; model?: MediaModel; binding?: string };
+  const reviewNoticeKey = 'unode.codexReview.taskMessagesNoticeShown';
+  // `automatic`: Automatic was the project's own choice before Turn off.
+  type ReviewPreference = { enabled?: boolean; model?: MediaModel; binding?: string; automatic?: true };
   let reviewPreference = rootWorkspaceState.get<ReviewPreference>(reviewPreferenceKey) ?? {};
-  let reviewNoticeShown = rootWorkspaceState.get<boolean>(reviewNoticeKey) === true;
+  // Read when it is needed: another open window can change the choice for all projects. A choice that could not be
+  // saved applies in this window until the saved one changes.
+  const savedGlobalReview = () => context.globalState.get<ReviewPreference>(reviewPreferenceKey) ?? {};
+  let unsavedGlobalReview: { choice: ReviewPreference; saved: string } | undefined;
+  const globalReviewPreference = () => unsavedGlobalReview?.saved === JSON.stringify(savedGlobalReview())
+    ? unsavedGlobalReview.choice : savedGlobalReview();
+  let reviewAuthorityToken = {};
+  const savedReviewNotices = rootWorkspaceState.get<unknown>(reviewNoticeKey);
+  const reviewNoticeShown = new Set<string>(Array.isArray(savedReviewNotices)
+    ? savedReviewNotices.filter((value): value is string => typeof value === 'string') : []);
   const reviewOperations = new Set<AbortController>();
   const reviewWorkspaceCurrent = () => !!firstWorkspaceRoot() && !workspaceBinding.isStale()
     && vscode.workspace.isTrusted && !hostShutdown.started;
-  const reviewEnabled = () => codexReviewEnabled(reviewPreference.enabled);
-  const saveReviewPreference = async (next: ReviewPreference) => {
+  const reviewChoice = () => commandReviewerChoice(reviewPreference, globalReviewPreference());
+  const reviewEnabled = () => reviewChoice() !== 'off';
+  const askMigrationKey = 'unode.approvalReview.askMigration.v1';
+  const askMigrationNoticeKey = 'unode.approvalReview.askMigrationNoticeShown.v1';
+  const askReviewSettings = ['commandApproval', 'writeApproval'] as const;
+  type AskReviewSetting = typeof askReviewSettings[number];
+  type KeptAsk = { choice: 'review'; previous: Partial<Record<AskReviewSetting, 'all' | 'none' | null>> };
+  const keptAsk = () => {
+    const saved = context.globalState.get<'updated' | KeptAsk>(askMigrationKey);
+    return typeof saved === 'object' && saved?.choice === 'review' ? saved : undefined;
+  };
+  const askConfiguration = () => vscode.workspace.getConfiguration('unode');
+  let askMigration = rootWorkspaceState.get<'review' | 'updated'>(askMigrationKey);
+  if (!askMigration && persistence.loadAgents().length === 0
+      && (configuredSetting<string>('autonomy', 'workspace') !== 'review' || context.globalState.get(askMigrationKey) === 'updated')) {
+    askMigration = 'updated';
+    void Promise.resolve(rootWorkspaceState.update(askMigrationKey, askMigration)).catch(() => undefined);
+  }
+  const currentAskMigration = () => keptAsk() ? 'review'
+    : askMigration === 'review' && context.globalState.get(askMigrationKey) === 'updated' ? 'updated' : askMigration;
+  askRulesUpdated = () => currentAskMigration() === 'updated' && reviewWorkspaceCurrent();
+  let askMigrationOffered = rootWorkspaceState.get<boolean>(askMigrationNoticeKey) === true;
+  let askMigrationPrompt: Promise<void> | undefined;
+  const openAskSettings = (action: string | undefined) => {
+    if (action === 'Open Settings') void vscode.commands.executeCommand('workbench.action.openSettings', '@ext:unode.unodeai approval');
+  };
+  const offerAskMigration = async (fromSettings = false) => {
+    if (!reviewWorkspaceCurrent() || currentAskMigration() === 'updated' || (!fromSettings && currentAskMigration())) return;
+    if (askMigrationPrompt) return askMigrationPrompt;
+    askMigrationOffered = true;
+    askMigrationPrompt = (async () => {
+      const shown = vscode.window.showInformationMessage(
+        'With the new Ask for approval rules, project edits, tests, builds, lint and verified deletes can run without asking. Approvals can carry over for ordinary pushes and package installs. You can keep reviewing every change in all your projects.',
+        'Keep reviewing every change', 'Use new approval rules',
+      );
+      void Promise.resolve(rootWorkspaceState.update(askMigrationNoticeKey, true)).catch(() => undefined);
+      const choice = await shown;
+      if (!reviewWorkspaceCurrent() || !choice) return;
+      if (choice === 'Keep reviewing every change') {
+        if (!keptAsk()) {
+          const previous: KeptAsk['previous'] = {};
+          if (configuredSetting<CommandApprovalMode>('commandApproval', 'all') === 'all') {
+            previous.commandApproval = readExplicitUserAuthoritySetting<'all'>(askConfiguration(), 'commandApproval') ?? null;
+          }
+          if (configuredSetting('writeApproval', 'none') === 'none') {
+            previous.writeApproval = readExplicitUserAuthoritySetting<'none'>(askConfiguration(), 'writeApproval') ?? null;
+          }
+          const entries = askReviewSettings.filter(key => key in previous).map(key => [key, 'ask'] as const);
+          await writeGuardedDefaults(askConfiguration, updateUserAuthoritySetting, entries, () => true);
+          await context.globalState.update(askMigrationKey, { choice: 'review', previous } satisfies KeptAsk);
+        }
+        askMigration = 'review';
+      } else if (choice === 'Use new approval rules') {
+        const previous = keptAsk()?.previous;
+        if (previous) {
+          for (const key of askReviewSettings) {
+            const saved = previous[key];
+            const expected = key === 'commandApproval' ? 'all' : 'none';
+            if ((saved !== null && saved !== expected)
+              || readExplicitUserAuthoritySetting(askConfiguration(), key) !== 'ask') continue;
+            // One setting may be locked. Restore the other independently and surface any Ask that remains.
+            await writeGuardedDefaults(askConfiguration, updateUserAuthoritySetting, [[key, saved ?? undefined]], () => true)
+              .catch(() => undefined);
+          }
+        }
+        await context.globalState.update(askMigrationKey, 'updated');
+        askMigration = 'updated';
+        const commandAsk = configuredSetting<CommandApprovalMode>('commandApproval', 'all') === 'ask';
+        const writeAsk = configuredSetting<'none' | 'ask'>('writeApproval', 'none') === 'ask';
+        const admin = activeAdminPolicy();
+        const retained = [
+          ...(commandAsk ? ['command approval in User Settings'] : []),
+          ...(writeAsk ? ['file edit approval in User Settings'] : []),
+          ...(admin?.autonomy === 'review' || admin?.commands?.mode === 'ask' || admin?.writes === 'ask' ? ['organization policy'] : []),
+        ];
+        if (retained.length) void vscode.window.showInformationMessage(
+          `The new approval rules apply where your settings allow. Review is still required by ${retained.join(', ')}.`,
+          'Open Settings',
+        ).then(openAskSettings);
+      }
+      await rootWorkspaceState.update(askMigrationKey, askMigration);
+      reloadCommandPolicy();
+      chatViewProvider?.refresh();
+      SecurityPanel.refreshIfOpen();
+    })().catch(() => {
+      void vscode.window.showWarningMessage('UnodeAi could not save your approval choice. Check command and file edit approval in User Settings.',
+        'Open Settings').then(openAskSettings);
+    }).finally(() => { askMigrationPrompt = undefined; });
+    return askMigrationPrompt;
+  };
+  const askReuseEnabled = () => {
+    if (activeAdminPolicy()?.autonomy === 'review') return false;
+    if (!currentAskMigration() && !askMigrationOffered) void offerAskMigration().catch(() => undefined);
+    return askRulesUpdated() && configuredSetting<CommandApprovalMode>('commandApproval', 'all') !== 'ask';
+  };
+  const saveReviewPreference = async (next: ReviewPreference, global = false) => {
     if (!reviewWorkspaceCurrent()) return;
-    reviewPreference = next;
+    const unsaved = global ? { choice: next, saved: JSON.stringify(savedGlobalReview()) } : undefined;
+    if (unsaved) unsavedGlobalReview = unsaved;
+    else reviewPreference = next;
+    reviewAuthorityToken = {};
     for (const operation of reviewOperations) operation.abort();
     chatViewProvider?.refresh();
     SecurityPanel.refreshIfOpen();
-    try { await rootWorkspaceState.update(reviewPreferenceKey, next); }
-    catch { outputChannel.warn('The automatic review change could only be saved for this window.'); }
-  };
-  const cliReviewer = (provider: CliRuntimeProvider) => {
-    const program = suggestionCliProgram(provider);
-    if (!program) return undefined;
-    const destination = provider === 'codex-cli' ? 'https://api.openai.com' : CLAUDE_SUGGESTION_DESTINATION;
-    const current = () => {
-      const live = suggestionCliProgram(provider);
-      return !!live && sameHostPath(live.executable, program.executable) && live.stamp === program.stamp
-        && suggestionCliEgressGranted(provider, program.executable);
-    };
-    return { model: { connectionId: provider, modelId: CLI_TEXT_MODELS[provider].modelId },
-      label: CLI_TEXT_MODELS[provider].label, destination, current, route: { kind: 'cli' as const, provider },
-      binding: JSON.stringify([provider, program.executable, program.stamp]) };
-  };
-  const reviewRoute = async () => {
-    const selected = reviewPreference.model;
-    if (!selected) {
-      const codex = cliReviewer('codex-cli');
-      return codex?.current() ? codex : undefined;
+    try {
+      await (global ? context.globalState : rootWorkspaceState).update(reviewPreferenceKey, next);
+      if (unsaved && unsavedGlobalReview === unsaved) unsavedGlobalReview = undefined;
+    } catch {
+      if (unsaved) unsaved.saved = JSON.stringify(savedGlobalReview());
+      outputChannel.warn('The automatic review change could only be saved for this window.');
     }
-    const cli = cliTextProvider(selected.connectionId);
-    const result = cli && cliReviewer(cli);
-    return result && result.binding === reviewPreference.binding && result.model.modelId === selected.modelId
-      ? result : undefined;
   };
-  const reviewSpendRoute = (reviewer: CodexReviewer) => ({
-    connectionId: reviewer.model.connectionId,
-    connectionName: displayNameForProviderId(reviewer.model.connectionId, effectiveConnectionRegistry),
-    route: 'subscription' as const,
-  });
-  const reviewEstimate = (reviewer: CodexReviewer) => reviewer.route.provider === 'codex-cli'
-    ? 'Uses one short request from your ChatGPT plan quota' : 'Uses one short request from your Claude plan quota';
-  const automaticReview = async (agentId: string, request: CodexReviewRequest) => {
+  /** Turn off and Turn on keep the project's own choice. Without one, Turn on follows the choice for all projects. */
+  const setReviewEnabled = (enabled: boolean) => {
+    const { enabled: was, automatic, ...own } = reviewPreference;
+    if (!enabled) return saveReviewPreference({ ...own, enabled, ...(automatic || (was && !own.model) ? { automatic: true } : {}) });
+    const follow = !own.model && !automatic && commandReviewerChoice({}, globalReviewPreference()) !== 'off';
+    return saveReviewPreference(follow ? {} : { ...own, enabled });
+  };
+  const reviewNoticeKeysState = 'unode.approvalReview.modelNotices.v1';
+  const reviewNoticeKeys = new Set(rootWorkspaceState.get<string[]>(reviewNoticeKeysState) ?? []);
+  const apiReviewConsentState = 'unode.approvalReview.apiConsent.v1';
+  const apiReviewConsents = new Map(rootWorkspaceState.get<[string, boolean][]>(apiReviewConsentState) ?? []);
+  // This only shortlists IDs with an existing allow somewhere. The binding below proves consent on the live connection.
+  const previouslyAllowedReviewerIds = () => {
+    const ids = new Set<string>();
+    for (const [stored, allowed] of apiReviewConsents) {
+      if (allowed !== true) continue;
+      let modelId: unknown;
+      try {
+        const value: unknown = JSON.parse(stored);
+        if (Array.isArray(value)) modelId = value[1];
+      } catch { continue; }
+      if (typeof modelId === 'string' && QUALIFIED_APPROVAL_REVIEWER_MODELS.includes(modelId)) ids.add(modelId);
+    }
+    return ids;
+  };
+  const apiReviewBinding = (connection: SuggestionConnection, destination: string, key: string) =>
+    createHash('sha256').update(JSON.stringify([connection.connectionId, connection.revision, destination, key])).digest('hex');
+  const apiReviewConnectionCurrent = (connection: SuggestionConnection): boolean => {
+    const live = suggestionConnection(connection.connectionId);
+    return !!live?.textApi && live.revision === connection.revision && live.endpointBase === connection.endpointBase
+      && live.apiKeySecretName === connection.apiKeySecretName;
+  };
+  const activeApiReviewConsents = new Map<string, Promise<void>>();
+  const reviewCredentialRevisions = new Map<string, number>();
+  const reviewCredentialRevision = (name: string) => reviewCredentialRevisions.get(secretStorageKey(name)) ?? 0;
+  type ApiReviewCredential = { connection: SuggestionConnection; key: string; destination: string;
+    binding: string; secretName: string; secretRevision: number };
+  type ReviewInventoryLoad = { loader: ModelCatalog; controller: AbortController; waiters: number };
+  const reviewInventories = new Map<string, { binding: string; connection: SuggestionConnection; secretName: string; secretRevision: number;
+    loading?: ReviewInventoryLoad; models?: readonly TextModelEvidence[] }>();
+  context.subscriptions.push(context.secrets.onDidChange(({ key }) => {
+    reviewCredentialRevisions.set(key, (reviewCredentialRevisions.get(key) ?? 0) + 1);
+    for (const [id, inventory] of reviewInventories) {
+      if (secretStorageKey(inventory.secretName) !== key) continue;
+      reviewInventories.delete(id);
+      inventory.loading?.controller.abort();
+    }
+  }));
+  const reviewCredentialCurrent = ({ connection, secretName, secretRevision }: ApiReviewCredential) =>
+    apiReviewConnectionCurrent(connection) && reviewCredentialRevision(secretName) === secretRevision;
+  const readApiReviewCredential = async (connection: SuggestionConnection): Promise<ApiReviewCredential | undefined> => {
+    const target = connection.endpointBase && canonicalDestination(connection.endpointBase);
+    const secretName = connection.apiKeySecretName;
+    if (!connection.textApi || !target || !secretName) return undefined;
+    const secretRevision = reviewCredentialRevision(secretName);
+    const key = await secrets.get(secretName).catch(() => undefined);
+    if (!key) return undefined;
+    const credential = { connection, key, destination: target.destination,
+      binding: apiReviewBinding(connection, target.destination, key), secretName, secretRevision };
+    return reviewCredentialCurrent(credential) ? credential : undefined;
+  };
+  const reviewInventoryCurrent = (credential: ApiReviewCredential) => {
+    const { connection } = credential;
+    const base = connection.endpointBase;
+    return !!base && base === resolveModelCatalogBaseUrl(connection.connectionId, effectiveConnectionRegistry)
+      && reviewCredentialCurrent(credential) && hasMetadataConsent(hostOf(base));
+  };
+  const reviewInventoryFor = ({ connection, binding, secretName, secretRevision }: ApiReviewCredential) => {
+    const inventory = reviewInventories.get(connection.connectionId);
+    return inventory?.binding === binding && inventory.connection.endpointBase === connection.endpointBase
+      && inventory.secretName === secretName && inventory.secretRevision === secretRevision ? inventory : undefined;
+  };
+  const loadReviewInventory = async (credential: ApiReviewCredential, signal: AbortSignal) => {
+    if (signal.aborted || !reviewInventoryCurrent(credential)) return undefined;
+    const { connection, binding, key, secretName, secretRevision } = credential;
+    const id = connection.connectionId;
+    let inventory = reviewInventoryFor(credential);
+    if (!inventory) {
+      inventory = { binding, connection, secretName, secretRevision,
+        models: suggestionCatalog(connection, key).availableModels };
+      reviewInventories.set(id, inventory);
+    }
+    if (inventory.models !== undefined) return inventory.models;
+    if (!inventory.loading) {
+      const controller = new AbortController();
+      const loader = new ModelCatalog(() => [], (url, init) => metadataFetch(url, { ...init, signal: controller.signal }), {
+        requireEndpoint: true, canReadMetadata: url => hasMetadataConsent(hostOf(url)), onRedirect: reportProviderRedirect,
+      });
+      inventory.loading = { loader, controller, waiters: 0 };
+    }
+    const loading = inventory.loading;
+    loading.waiters++;
+    try {
+      const models = await loading.loader.list(id, connection.endpointBase, key, { signal }).catch(() => undefined);
+      if (!signal.aborted && reviewInventoryCurrent(credential) && reviewInventoryFor(credential) === inventory) {
+        // Only reviewers reuse the successful list beyond the general catalog's freshness window.
+        inventory.models = models;
+        return models;
+      }
+      return undefined;
+    } finally {
+      // Every caller has its own lifetime. A request with no remaining callers can no longer fill the list.
+      if (--loading.waiters === 0) {
+        inventory.loading = undefined;
+        loading.controller.abort();
+      }
+    }
+  };
+  const cliReviewDeclined = (provider: CliRuntimeProvider) => provider === 'codex-cli'
+    ? consentDeclines.has(codexDeclineKey('api.openai.com'))
+    : consentDeclines.has(modelDeclineKey('direct', canonicalDestination(CLAUDE_SUGGESTION_DESTINATION)!.destination));
+  const configuredCliReview = (provider: CliRuntimeProvider) => {
+    const program = suggestionCliProgram(provider);
+    const cached = provider === 'codex-cli' ? cachedCodexAccountModels() : currentClaudeInventory()?.models;
+    const models = cached?.length ? cached : undefined;
+    return { signedIn: !!program && (cliReviewDeclined(provider) || !!models?.length
+      || suggestionCliEgressGranted(provider, program.executable)), models, program };
+  };
+  const refreshReviewCli = async (provider: CliRuntimeProvider, fact: ReturnType<typeof configuredCliReview>) => {
+    const program = fact.program;
+    if (fact.models || !program || !fact.signedIn || cliReviewDeclined(provider)
+      || !suggestionCliEgressGranted(provider, program.executable)) return fact;
+    const allowed = () => {
+      const live = suggestionCliProgram(provider);
+      return reviewEnabled() && reviewWorkspaceCurrent() && !!live
+        && sameHostPath(live.executable, program.executable) && live.stamp === program.stamp
+        && !cliReviewDeclined(provider) && suggestionCliEgressGranted(provider, program.executable);
+    };
+    if (provider === 'claude-cli') {
+      try { await refreshClaudeInventory(currentClaudeLaunch(), undefined, false, allowed); } catch { /* try the next reviewer */ }
+    } else {
+      const selected = cliSettingsSelection(provider);
+      if (selected.managed) return fact;
+      const version = selected.installed?.version ?? lastCliRuntimeCheck(provider, program.executable)?.version;
+      await refreshChangedCodexInventory(program.executable, version, allowed, undefined, true).catch(() => undefined);
+    }
+    const refreshed = configuredCliReview(provider);
+    return allowed() ? refreshed : { ...refreshed, models: undefined };
+  };
+  const pickApprovalReviewer = async () => {
+    const held = reviewAuthorityToken;
+    const location = await vscode.window.showQuickPick([
+      { label: 'This project', global: false }, { label: 'All projects', global: true },
+    ], { title: 'AI that checks commands', placeHolder: 'Where should this choice apply?' });
+    if (!location || held !== reviewAuthorityToken || !reviewWorkspaceCurrent()) return;
+    type ReviewerItem = vscode.QuickPickItem & { choice?: ReviewPreference };
+    const rows: ReviewerItem[] = [
+      { label: 'Automatic', choice: { enabled: true } }, { label: 'Off', choice: { enabled: false } },
+    ];
+    const automatic = rows[0];
+    const notTested = new Set<string>();
+    if (currentAskMigration() !== 'updated') rows.push({ label: 'Review changes to Ask for approval' });
+    if (!location.global) rows.unshift({ label: 'Use the global choice', choice: {} });
+    for (const provider of ['claude-cli', 'codex-cli'] as const) {
+      if (!configuredCliReview(provider).signedIn) continue;
+      const payment = provider === 'codex-cli' ? 'Uses your ChatGPT plan quota' : 'Uses your Claude plan quota';
+      const models = provider === 'codex-cli' ? cachedCodexAccountModels() : currentClaudeInventory()?.models ?? [];
+      if (provider === 'claude-cli') {
+        const newer = qualifyLatestReviewerModel({ kind: 'claude-cli', signedIn: true,
+          models: currentClaudeInventory()?.models ?? [] }).newerUntested;
+        if (newer) notTested.add(newer.modelId);
+      } else {
+        const offered = cachedCodexAccountModels();
+        const qualified = latestFamilyModel('gpt-6.1-terra', offered.filter(model => QUALIFIED_APPROVAL_REVIEWER_MODELS.includes(model.id)));
+        const newer = qualified ? newerFamilyModel(qualified.id, offered) : latestFamilyModel('gpt-6.1-terra', offered);
+        if (newer) notTested.add(newer.id);
+      }
+      rows.push(...models.map(model => ({ label: model.name, description: CLI_TEXT_MODELS[provider].label,
+        detail: payment, choice: { enabled: true, model: { connectionId: provider, modelId: model.id } } })));
+    }
+    const choice = reviewChoice();
+    const active = typeof choice === 'string' ? (choice === 'off' ? 'Off' : 'Automatic') : choice.modelId;
+    const picker = vscode.window.createQuickPick<ReviewerItem>();
+    picker.title = 'AI that checks commands';
+    picker.placeholder = `Current choice: ${active}`;
+    const discovery = new AbortController();
+    const pickerCurrent = () => !discovery.signal.aborted && held === reviewAuthorityToken && reviewWorkspaceCurrent();
+    const profiles = effectiveConnectionRegistry.profiles;
+    const apiRows = new Map<string, { rows: ReviewerItem[]; newer?: string }>();
+    const rowKey = (row: ReviewerItem) => row.choice?.model
+      ? JSON.stringify([row.choice.model.connectionId, row.choice.model.modelId]) : row.label;
+    const refresh = () => {
+      const active = (picker.activeItems ?? []).map(rowKey);
+      const updated = profiles.flatMap(profile => apiRows.get(profile.id) ?? []);
+      const untested = new Set([...notTested, ...updated.flatMap(group => group.newer ?? [])]);
+      picker.items = rows.map(row => row === automatic
+        ? { ...row, detail: untested.size ? `Not tested for Automatic: ${[...untested].join(', ')}` : undefined }
+        : row).concat(updated.flatMap(group => group.rows));
+      const retained = active.flatMap(key => picker.items.find(row => rowKey(row) === key) ?? []);
+      if (retained.length) picker.activeItems = retained;
+    };
+    const picked = await new Promise<ReviewerItem | undefined>(resolve => {
+      const finish = (item: ReviewerItem | undefined) => {
+        if (discovery.signal.aborted) return;
+        discovery.abort();
+        resolve(item);
+      };
+      picker.onDidAccept(() => finish(picker.selectedItems[0]));
+      picker.onDidHide(() => finish(undefined));
+      refresh();
+      picker.busy = true;
+      picker.show();
+      void Promise.all(profiles.map(async profile => {
+        const connection = suggestionConnection(profile.id);
+        if (!connection) return;
+        const credential = await readApiReviewCredential(connection);
+        if (!credential || !pickerCurrent()) return;
+        const catalog = suggestionCatalog(connection, credential.key);
+        const show = (models?: readonly TextModelEvidence[]) => {
+          const newer = qualifyLatestReviewerModel({ kind: 'deepseek-flash', models: models ?? [] }).newerUntested;
+          apiRows.set(profile.id, { newer: newer?.modelId, rows: (models ?? catalog.staticModels)
+            .filter(model => model.writesText !== false)
+            .map(model => ({ label: model.id, description: connection.displayName, detail: 'Billed to your API key',
+              choice: { enabled: true, model: { connectionId: profile.id, modelId: model.id } } })) });
+          refresh();
+        };
+        show(reviewInventoryCurrent(credential) ? reviewInventoryFor(credential)?.models ?? catalog.availableModels : undefined);
+        const models = await loadReviewInventory(credential, discovery.signal);
+        if (models !== undefined && pickerCurrent() && reviewInventoryCurrent(credential)) show(models);
+      })).finally(() => { if (pickerCurrent()) picker.busy = false; }).catch(() => undefined);
+    }).finally(() => picker.dispose());
+    if (!picked || held !== reviewAuthorityToken || !reviewWorkspaceCurrent()) return;
+    if (!picked.choice) {
+      await offerAskMigration(true);
+      return;
+    }
+    const model = picked.choice.model;
+    const connection = model && suggestionConnection(model.connectionId);
+    const target = connection?.endpointBase && canonicalDestination(connection.endpointBase);
+    let resetConsent = false;
+    if (model && connection?.textApi && connection.apiKeySecretName && target) {
+      const revision = reviewCredentialRevision(connection.apiKeySecretName);
+      const key = await secrets.get(connection.apiKeySecretName);
+      if (held !== reviewAuthorityToken || !reviewWorkspaceCurrent()) return;
+      if (key && apiReviewConnectionCurrent(connection) && reviewCredentialRevision(connection.apiKeySecretName) === revision) {
+        const consentKey = JSON.stringify([apiReviewBinding(connection, target.destination, key), model.modelId]);
+        if (apiReviewConsents.get(consentKey) === false) resetConsent = apiReviewConsents.delete(consentKey);
+      }
+    }
+    if (resetConsent) {
+      void Promise.resolve(rootWorkspaceState.update(apiReviewConsentState, [...apiReviewConsents]))
+        .catch(() => outputChannel.warn('The automatic review change could only be saved for this window.'));
+    }
+    await saveReviewPreference(picked.choice, location.global);
+  };
+  type SelectedReviewCli = Extract<ApprovalReviewerSelection, { kind: 'reviewer'; route: 'cli' }>;
+  class ReviewCliExit extends ReviewAttemptError {
+    constructor(readonly reviewer: SelectedReviewCli, readonly program: NonNullable<ReturnType<typeof suggestionCliProgram>>, exitCode?: number) {
+      super('exit-code', exitCode);
+    }
+  }
+  const automaticReview = async (agentId: string, request: ApprovalReviewRequest, previousError?: ReviewAttemptError) => {
     const requestId = sessionManager.currentRequestId(agentId);
     const chat = chatViewProvider;
     if (!requestId || !chat || !reviewEnabled() || !reviewWorkspaceCurrent()) return undefined;
-    const preference = reviewPreference;
+    const preference = reviewChoice();
+    const selectedModel = typeof preference === 'object' ? preference : undefined;
+    const failedCli = preference === 'automatic' && previousError instanceof ReviewCliExit ? previousError : undefined;
+    const authority = reviewAuthorityToken;
     const controller = new AbortController();
     controller.signal.addEventListener('abort', request.chooseManually, { once: true });
     reviewOperations.add(controller);
@@ -3892,57 +4346,288 @@ async function activateWithAdminPolicy(
     const pin = ceiling.pinAuxiliaryParent(requestId);
     let closeChoice: (() => void) | undefined;
     let dispatchedAt: number | undefined;
+    let destinationCurrent: (() => boolean) | undefined;
+    const current = () => !signal.aborted && request.current() && authority === reviewAuthorityToken
+      && reviewEnabled() && reviewWorkspaceCurrent() && sessionManager.currentRequestId(agentId) === requestId;
     try {
-      return await reviewCodexCommand({ ...request, signal }, {
-        reviewer: reviewRoute,
-        current: () => preference === reviewPreference && reviewEnabled() && reviewWorkspaceCurrent()
-          && sessionManager.currentRequestId(agentId) === requestId,
-        estimate: reviewEstimate,
-        runCli: runTextCli,
-        started: (reviewer, cost) => {
-          dispatchedAt = Date.now();
-          if (!reviewNoticeShown && chat.postRuntimeNoticeOnce(agentId, 'codex-review:intro',
-            `Commands are checked by ${reviewer.label} before they run.`, {
-              codexReview: { kind: 'notice', help: codexReviewDetails({ destination: reviewer.destination, cost }) },
-            })) {
-            reviewNoticeShown = true;
-            void Promise.resolve(rootWorkspaceState.update(reviewNoticeKey, true)).catch(() => undefined);
-          }
-          closeChoice = chat.offerCodexReviewChoice(agentId, request.chooseManually);
-        },
-        account: (reviewer, tokens) => {
-          const id = 'codex-review-' + randomUUID();
-          let reservation: import('./host/RequestCeiling').AuxiliaryReservation | undefined;
-          return {
-            id,
-            admit: () => {
-              const reserved = ceiling.tryReserveAuxiliary(pin, id, tokens);
-              if (!reserved.ok) return false;
-              reservation = reserved.reservation;
-              limitMeter.beginUsageUnit({ usageUnitId: id, requestId, agentId: reservation.meterAgentId }, 'request');
-              spendSafely(() => spendHost?.coordinator.beginUsageUnit({
-                usageUnitId: id, requestId, agentId, modelId: reviewer.model.modelId,
-                route: reviewSpendRoute(reviewer), purpose: 'automatic-review',
-              }));
-              return reservation.confirmBeforeSend();
-            },
-            sent: () => {
-              limitMeter.noteModelRequest(id);
-              spendSafely(() => spendHost?.coordinator.noteModelRequest(id));
-            },
-            finish: usage => {
-              if (!reservation) return undefined;
+      const conversation = sessionManager.approvalConversationIdentity(agentId);
+      const stored = conversation ? await taskHistory?.store()
+        .then(store => store?.approvalTaskMessages(agentId, conversation)).catch(() => undefined) : undefined;
+      if (!current() || conversation !== sessionManager.approvalConversationIdentity(agentId)) return undefined;
+      const approvalMessageKey = ({ requestId, at, text, correction }: ApprovalReviewRequest['taskMessages'][number]) =>
+        JSON.stringify([requestId, correction ? at : null, text]);
+      const liveMessages = new Set(request.taskMessages.map(approvalMessageKey));
+      const taskMessages = [...(stored ?? []).filter(message => !liveMessages.has(approvalMessageKey(message))), ...request.taskMessages];
+      const verdict = await reviewApproval({ ...request, taskMessages, signal, current }, async ({ systemPrompt, transcript }) => {
+        const cliFacts = { 'codex-cli': configuredCliReview('codex-cli'), 'claude-cli': configuredCliReview('claude-cli') };
+        if (failedCli) cliFacts[failedCli.reviewer.provider] = { ...cliFacts[failedCli.reviewer.provider], signedIn: false };
+        const declined = new Set<string>();
+        for (const provider of ['codex-cli', 'claude-cli'] as const) if (cliReviewDeclined(provider)) declined.add(provider);
+        const apiCredentials = new Map<string, ApiReviewCredential>();
+        const facts: Omit<ApprovalReviewerFacts, 'apiConnections'> = {
+          savedChoice: preference, clis: cliFacts, declinedConnectionIds: declined, shownNoticeKeys: reviewNoticeKeys,
+        };
+        const select = (apiConnections: ApprovalReviewerFacts['apiConnections'] = [], clis = facts.clis) =>
+          selectApprovalReviewer({ ...facts, clis, apiConnections });
+        const actionable = (result: ReturnType<typeof select>) =>
+          result.kind === 'reviewer' || result.reason === 'api-consent-required';
+        const explicitCli = selectedModel && cliTextProvider(selectedModel.connectionId);
+        if (explicitCli || preference === 'automatic') {
+          const first = explicitCli || 'claude-cli';
+          cliFacts[first] = await refreshReviewCli(first, cliFacts[first]);
+          if (!current()) return undefined;
+        }
+        let selection = select();
+        if (selectedModel ? !explicitCli
+          : preference === 'automatic' && !(selection.kind === 'reviewer' && selection.provider === 'claude-cli')) {
+          // A Claude installation with no usable reviewer must not suppress the API-only route.
+          // Codex's no-new-question rule applies even if its account list is missing.
+          if (!selectedModel) cliFacts['claude-cli'] = { ...cliFacts['claude-cli'], signedIn: false };
+          const codexSignedIn = !selectedModel && cliFacts['codex-cli'].signedIn && !declined.has('codex-cli');
+          const allowedIds = [...previouslyAllowedReviewerIds()];
+          const hasAllowedFlash = allowedIds.some(id => latestFamilyModel('deepseek-v4-flash', [{ id }]));
+          const skipApi = (failedCli || codexSignedIn) && !allowedIds.length
+            || codexSignedIn && !hasAllowedFlash && selection.kind === 'reviewer';
+          const profiles = skipApi ? [] : effectiveConnectionRegistry.profiles;
+          const credentials = (await Promise.all(profiles.map(async profile => {
+            if (selectedModel && profile.id !== selectedModel.connectionId) return undefined;
+            const connection = suggestionConnection(profile.id);
+            const target = connection?.endpointBase && canonicalDestination(connection.endpointBase);
+            if (!connection?.apiKeySecretName || !target || !connection.textApi) return undefined;
+            if (consentDeclines.has(modelDeclineKey(profile.id, target.destination))) declined.add(profile.id);
+            return readApiReviewCredential(connection).catch(() => undefined);
+          }))).filter(credential => credential !== undefined);
+          if (!current()) return undefined;
+          const consentFor = ({ binding }: ApiReviewCredential, modelId: string) =>
+            apiReviewConsents.get(JSON.stringify([binding, modelId]));
+          const candidates = credentials.map(credential => {
+            const { connection, key } = credential;
+            apiCredentials.set(connection.connectionId, credential);
+            const mayReadInventory = reviewInventoryCurrent(credential);
+            const models = mayReadInventory ? reviewInventoryFor(credential)?.models : undefined;
+            return { credential, models: !codexSignedIn && (mayReadInventory || selectedModel)
+              ? models ?? suggestionCatalog(connection, key).availableModels : undefined };
+          });
+          const selectAvailable = (clis = facts.clis) => select(candidates.filter(({ credential }) => reviewCredentialCurrent(credential))
+            .map(({ credential, models }) => {
+              const { connectionId } = credential.connection;
+              const consented = (selectedModel ? [selectedModel.modelId] : allowedIds)
+                .filter(id => consentFor(credential, id) === true);
+              const offered = selectedModel ? models : [
+                ...(models ?? []).filter(row => failedCli ? consentFor(credential, row.id) === true : consentFor(credential, row.id) !== false),
+                ...consented.filter(id => !models?.some(row => row.id === id)).map(id => ({ id })),
+              ];
+              return { connectionId, provider: connectionId, models: offered, consentedModelIds: new Set(consented) };
+            }), clis);
+          selection = selectAvailable();
+          if (!actionable(selection) && codexSignedIn) {
+            cliFacts['codex-cli'] = await refreshReviewCli('codex-cli', cliFacts['codex-cli']);
+            selection = selectAvailable();
+            if (!actionable(selection)) {
+              // An unavailable Codex must not prevent a check under an existing exact API grant.
+              // With no usable CLI, consider those grants without reading metadata or offering a new consent.
+              const fallback = selectAvailable({});
+              if (fallback.kind === 'reviewer') selection = fallback;
+            }
+          } else if (!actionable(selection) && !selectedModel && !failedCli) {
+            const loads = candidates.filter(({ credential, models }) => models === undefined
+              && !declined.has(credential.connection.connectionId) && reviewInventoryCurrent(credential));
+            if (loads.length) {
+              const discovery = new AbortController();
+              const discoverySignal = AbortSignal.any([signal, discovery.signal]);
               try {
-                if (usage) limitMeter.settleUsageUnit(id, usage);
-                else limitMeter.closeUsageUnit(id);
-                const actual = spendSafely(() => spendHost?.coordinator.settleUsageUnit(id, usage));
-                return actual?.costUsd === undefined || actual.costBasis === 'api-equivalent' ? undefined
-                  : (actual.costBasis === 'billed' ? 'Billed $' : 'Estimated from reported usage $') + actual.costUsd.toFixed(8);
-              } finally { reservation.end(); }
-            },
-          };
-        },
+                selection = await new Promise<ReturnType<typeof select>>(resolve => {
+                  let remaining = loads.length;
+                  for (const candidate of loads) {
+                    void loadReviewInventory(candidate.credential, discoverySignal).catch(() => undefined).then(models => {
+                      if (discoverySignal.aborted) {
+                        resolve(selectAvailable());
+                        return;
+                      }
+                      candidate.models = models;
+                      const available = selectAvailable();
+                      if (--remaining === 0 || actionable(available)) resolve(available);
+                    });
+                  }
+                });
+              } finally { discovery.abort(); }
+            }
+          }
+          if (!current()) return undefined;
+        }
+        const retrySameCli = failedCli && selection.kind !== 'reviewer' ? failedCli : undefined;
+        if (retrySameCli) selection = retrySameCli.reviewer;
+        if (selection.kind === 'ordinary-card' && selection.reason !== 'api-consent-required') {
+          if (explicitCli && selection.reason === 'declined') {
+            return JSON.stringify({ decision: 'ask', reason: 'You declined AI checks with this CLI, so this one is yours to decide.' });
+          }
+          if ('noticeKey' in selection && selection.noticeKey) {
+            const notice = selection.reason === 'explicit-unavailable'
+              ? 'Your chosen AI that checks commands is unavailable. You can choose a model in Settings.'
+              : 'No suitable AI model was found to check commands. You can choose a model in Settings.';
+            if (current() && chat.postRuntimeNoticeOnce(agentId, selection.noticeKey, notice)) {
+              reviewNoticeKeys.add(selection.noticeKey);
+              void Promise.resolve(rootWorkspaceState.update(reviewNoticeKeysState, [...reviewNoticeKeys])).catch(() => undefined);
+            }
+          }
+          return undefined;
+        }
+        const reviewer = selection.kind === 'reviewer' ? selection : selection.candidate;
+        const credentials = apiCredentials.get(reviewer.connectionId);
+        const connectionName = displayNameForProviderId(reviewer.connectionId, effectiveConnectionRegistry);
+        const payment = reviewer.route === 'api' ? 'Usage is billed to your API key.'
+          : reviewer.provider === 'codex-cli' ? 'This uses your ChatGPT plan quota.' : 'This uses your Claude plan quota.';
+        const disclose = `${connectionName} (${reviewer.modelId}) receives the proposed action, available facts and your task messages. This can send your messages to a different provider than the one running the agent. ${payment}`;
+        const consentKey = credentials && JSON.stringify([credentials.binding, reviewer.modelId]);
+        const program = reviewer.route === 'cli' ? retrySameCli?.program ?? cliFacts[reviewer.provider].program : undefined;
+        const cliCurrent = () => {
+          if (reviewer.route !== 'cli' || !program || cliReviewDeclined(reviewer.provider)) return false;
+          const live = suggestionCliProgram(reviewer.provider);
+          return !!live && live.stamp === program.stamp && sameHostPath(live.executable, program.executable);
+        };
+        const apiBindingCurrent = () => !!credentials && reviewWorkspaceCurrent()
+          && reviewCredentialCurrent(credentials)
+          && !consentDeclines.has(modelDeclineKey(reviewer.connectionId, credentials.destination));
+        const apiCurrent = () => !!consentKey && apiReviewConsents.get(consentKey) === true && apiBindingCurrent();
+        const apiDeclined = () => !!consentKey && apiReviewConsents.get(consentKey) === false && apiBindingCurrent();
+        if (selection.kind === 'ordinary-card' && credentials && consentKey && !apiReviewConsents.has(consentKey)) {
+          let pending = activeApiReviewConsents.get(consentKey);
+          if (!pending) {
+            pending = (async () => {
+              const choice = await blockingPrompt(attentionAppearance('model-egress'), () => vscode.window.showWarningMessage(
+                `Allow this AI to check commands?\n\n${disclose}`, { modal: true }, 'Do not allow', 'Allow AI checks',
+              ), pausingTurnClock({ agentId, sessionId: agentId }));
+              // The permission answer belongs to the connection. The command still has its own deadline below.
+              if (choice !== 'Allow AI checks' && choice !== 'Do not allow') return;
+              if (!apiBindingCurrent() || await secrets.get(credentials.secretName) !== credentials.key || !apiBindingCurrent()) return;
+              apiReviewConsents.set(consentKey, choice === 'Allow AI checks');
+              await rootWorkspaceState.update(apiReviewConsentState, [...apiReviewConsents]);
+            })().finally(() => activeApiReviewConsents.delete(consentKey));
+            activeApiReviewConsents.set(consentKey, pending);
+          }
+          await pending;
+        }
+        if (credentials && await secrets.get(credentials.connection.apiKeySecretName!) !== credentials.key) return undefined;
+        if (!current()) return undefined;
+        if (apiDeclined()) {
+          return JSON.stringify({ decision: 'ask',
+            reason: 'AI checks for this model are not allowed, but you can ask again by choosing it under “AI that checks commands”.' });
+        }
+        if (!(reviewer.route === 'cli' ? cliCurrent() : apiCurrent())) return undefined;
+        destinationCurrent = reviewer.route === 'cli' ? cliCurrent : apiCurrent;
+        if (!reviewNoticeShown.has(reviewer.connectionId)) {
+          if (!chat.postRuntimeNoticeOnce(agentId, `codex-review:task-messages:${reviewer.connectionId}`, disclose, {
+            codexReview: { kind: 'notice', help: 'Turn off AI command checks from this notice.' },
+          })) return undefined;
+          reviewNoticeShown.add(reviewer.connectionId);
+          void Promise.resolve(rootWorkspaceState.update(reviewNoticeKey, [...reviewNoticeShown])).catch(() => undefined);
+        }
+        closeChoice = chat.offerCodexReviewChoice(agentId, request.chooseManually);
+        const id = 'codex-review-' + randomUUID();
+        let reservation: import('./host/RequestCeiling').AuxiliaryReservation | undefined;
+        let usage: import('./backend/AgentBackend').TurnUsage | undefined;
+        const admit = () => {
+          if (!current() || !(reviewer.route === 'cli' ? cliCurrent() : apiCurrent())) return false;
+          const reserved = ceiling.tryReserveAuxiliary(pin, id);
+          if (!reserved.ok) return false;
+          reservation = reserved.reservation;
+          limitMeter.beginUsageUnit({ usageUnitId: id, requestId, agentId: reservation.meterAgentId }, 'request');
+          spendSafely(() => spendHost?.coordinator.beginUsageUnit({
+            usageUnitId: id, requestId, agentId, modelId: reviewer.modelId,
+            route: { connectionId: reviewer.connectionId, connectionName,
+              route: reviewer.route === 'cli' ? 'subscription' : 'gateway' },
+            purpose: 'automatic-review',
+          }));
+          return reservation.confirmBeforeSend();
+        };
+        const sent = () => {
+          dispatchedAt = Date.now();
+          limitMeter.noteModelRequest(id);
+          spendSafely(() => spendHost?.coordinator.noteModelRequest(id));
+        };
+        const started = Date.now();
+        let reportedModel: string | undefined;
+        const effort = reviewer.provider === 'claude-cli'
+          ? reviewerEffort(currentClaudeInventory()?.models.find(model => model.id === reviewer.modelId
+            || model.resolvedModel === reviewer.modelId)?.supportedEffortLevels)
+          : reviewerEffort(cachedCodexAccountModels().find(model => model.id === reviewer.modelId)?.reasoningEfforts);
+        let logged = false;
+        const log = (outcome: string, exitCode?: number) => {
+          if (logged) return;
+          logged = true;
+          teamApprovalTiming.reviewOutcome(outcome);
+          const modelForLog = /^[A-Za-z0-9][A-Za-z0-9._-]*(?:\/[A-Za-z0-9][A-Za-z0-9._-]*)?$/.test(reviewer.modelId)
+            ? reviewer.modelId : '<model-id>';
+          const rateLimit = reviewer.provider === 'codex-cli' ? ` rateLimitSeen=${reviewRateLimitSeen(signal)}` : '';
+          outputChannel.info(
+            `[approval-review] route=${reviewer.route} model=${modelForLog} effort=${reviewer.route === 'cli' ? effort : 'provider'} reportedModel=${reportedModel ?? 'unreported'} outcome=${outcome}${exitCode === undefined ? '' : ' exitCode=' + exitCode} preparationMs=${(dispatchedAt ?? Date.now()) - started} totalMs=${Date.now() - started}${rateLimit}`);
+        };
+        const logExpiredAttempt = () => {
+          if (signal.reason instanceof ReviewAttemptError) {
+            const reason = signal.reason.reason;
+            log(reason === 'timeout' && reviewRateLimitSeen(signal) ? 'rate-limited' : reason, signal.reason.exitCode);
+          }
+        };
+        signal.addEventListener('abort', logExpiredAttempt, { once: true });
+        try {
+          const window = resolveContextWindow({ model: reviewer.modelId,
+            measuredContextWindow: discoveredContextWindow(reviewer.connectionId, reviewer.modelId) });
+          const fittedTranscript = fitApprovalReviewTranscript(transcript, window.tokens);
+          if (fittedTranscript === undefined) {
+            log('context-too-large');
+            return JSON.stringify({ decision: 'ask', reason: 'This request and its corrections exceed the AI check’s context window. This one is yours to decide.' });
+          }
+          let text: string;
+          if (reviewer.route === 'cli') {
+            text = await runTextCli({ provider: reviewer.provider, commandReview: { modelId: reviewer.modelId, effort },
+              routeCurrent: cliCurrent, transcript: fittedTranscript, systemPrompt, signal, admit, onSpawn: sent,
+              onUsage: value => { usage = value; }, onModel: model => { reportedModel = model; } });
+          } else {
+            if (!credentials?.connection.endpointBase) throw new ReviewAttemptError('refused-before-start');
+            const { connection, key } = credentials;
+            const endpointBase = connection.endpointBase!;
+            const protocol = textProtocol({ connectionId: connection.connectionId, profileRevision: connection.revision,
+              endpointBase, model: reviewer.modelId }, false);
+            const result = await sendOneTextRequest({
+              url: endpointBase + (protocol === 'responses' ? '/responses' : '/chat/completions'), apiKey: key,
+              body: textProtocolRequest(protocol, reviewer.modelId, [
+                { role: 'system', content: systemPrompt }, { role: 'user', content: fittedTranscript },
+              ]), scope: { profileId: connection.connectionId, profileRevision: connection.revision }, signal, onRequestSent: sent,
+            }, {
+              approveEgress: async () => { if (!apiCurrent()) throw new ReviewAttemptError('refused-before-start'); },
+              finalCheck: admit, cancelled: () => new ReviewAttemptError('refused-before-start'), fetch: oneTextRequestFetch,
+            });
+            if (!result.ok) throw new ReviewAttemptError('transport-failed');
+            const completion = (() => {
+              try { return textProtocolCompletion(protocol, result.text); }
+              catch { throw new ReviewAttemptError('invalid-reply'); }
+            })();
+            text = completion.text;
+            usage = summaryCompletionUsage(completion.data);
+          }
+          if (!(reviewer.route === 'cli' ? cliCurrent() : apiCurrent())) return undefined;
+          log(parseApprovalReviewReply(text).decision);
+          return text;
+        } catch (error) {
+          if (error instanceof ReviewAttemptError) log(error.reason, error.exitCode);
+          else if (!signal.aborted) log('transport-failed');
+          if (preference === 'automatic' && reviewer.route === 'cli' && program && !signal.aborted
+            && error instanceof ReviewAttemptError && error.reason === 'exit-code') {
+            throw new ReviewCliExit(reviewer, program, error.exitCode);
+          }
+          throw error;
+        } finally {
+          signal.removeEventListener('abort', logExpiredAttempt);
+          if (reservation) {
+            try {
+              if (usage) limitMeter.settleUsageUnit(id, usage);
+              else limitMeter.closeUsageUnit(id);
+              spendSafely(() => spendHost?.coordinator.settleUsageUnit(id, usage));
+            } finally { reservation.end(); }
+          }
+        }
       });
+      return verdict && destinationCurrent ? { ...verdict, current: destinationCurrent } : verdict;
     } finally {
       if (dispatchedAt !== undefined) teamApprovalTiming.reviewed(Date.now() - dispatchedAt);
       closeChoice?.();
@@ -4115,6 +4800,10 @@ async function activateWithAdminPolicy(
 
   // The backend factory decides "how an agent runs", keyed off config.backend (falling back to
   // a provider-based default). Add codex/gemini/etc. factories here as they land.
+  const packageSessionApprovals = new Set<'package-network'>();
+  const approvalConversationState = new Map<string, {
+    memoryKey?: string; decisions: Set<string>; outward?: { conversationId: string; entries: ObservedOutwardAction[] };
+  }>();
   const createBackend = (config: AgentConfig, launchId: string, registry = effectiveConnectionRegistry): AgentBackend => {
     if (config.importedTeamMember?.folderLimit !== undefined) config = enforceImportedTeamScope(config, portableTeamScope());
     if (config.importedTeamMember?.folderScopeUnavailable) {
@@ -4373,31 +5062,87 @@ async function activateWithAdminPolicy(
       return tools;
     };
     const approveForAgent: CommandApprover = async (command, context) => {
-      const fallback = (reason?: string) => requestCommandApproval(command, scopedConfig.name,
-        reason ? { ...context, warning: [reason, context.warning].filter(Boolean).join('\n\n') } : context, approvalOrigin);
-      const scope = context.reviewScope;
-      const cwd = context.cwd;
-      if (!scope || !cwd || context.dangerous || context.outward || context.outwardUnknownReason || context.installNote
-        || context.singleUse && !scope.verifiedTargets || context.forcePrompt) return fallback();
+      return requestCommandApproval(command, scopedConfig.name, context, approvalOrigin);
+    };
+    const routeName = kind === 'openai-compat' ? 'api' : kind === 'codex' ? 'codex' : 'claude';
+    const conversationId = () => sessionManager.approvalConversationIdentity(scopedConfig.id);
+    const approvalState = approvalConversationState.get(scopedConfig.id) ?? { decisions: new Set<string>() };
+    approvalConversationState.set(scopedConfig.id, approvalState);
+    const taskContext = () => sessionManager.approvalTaskContext(scopedConfig.id);
+    const taskWorkBranches = new WeakMap<NonNullable<ReturnType<typeof taskContext>>, ReturnType<WorktreeCoordinator['approvalWorkBranch']>>();
+    const approvalRoute: ApprovalRoute = {
+      reviewer: (request, previousError) => injectedApprovalReviewer
+        ? injectedApprovalReviewer(scopedConfig.id, request) : automaticReview(scopedConfig.id, request, previousError),
+      taskContext,
+      reviewAuthority: () => reviewEnabled() && reviewWorkspaceCurrent() ? reviewAuthorityToken : undefined,
+      workBranch: () => {
+        const task = taskContext();
+        if (!task) return undefined;
+        if (!taskWorkBranches.has(task)) taskWorkBranches.set(task, worktreeCoordinator?.approvalWorkBranch(scopedConfig.id));
+        return taskWorkBranches.get(task);
+      },
+      previousOutwardActions: () => approvalState.outward && approvalState.outward.conversationId === conversationId()
+        ? approvalState.outward.entries : [],
+      captureOutwardResult: () => {
+        const conversation = conversationId();
+        const requestId = sessionManager.approvalTaskContext(scopedConfig.id)?.requestId;
+        return effects => {
+          if (!conversation || !requestId || conversation !== conversationId()
+            || !sessionManager.isCurrentBackendLaunch(scopedConfig.id, launchId)) return;
+          if (approvalState.outward?.conversationId !== conversation) approvalState.outward = { conversationId: conversation, entries: [] };
+          approvalState.outward.entries.push({ requestId, effects });
+        };
+      },
+    };
+    const captureHumanApprovalCurrent = () => {
+      const turn = sessionManager.currentTurnId(scopedConfig.id);
+      const folderAccess = () => JSON.stringify((sessionManager.get(config.id)?.config ?? config).folderAccess);
+      const folders = folderAccess();
+      return () => !!turn && sessionManager.isCurrentBackendLaunch(scopedConfig.id, launchId)
+        && turn === sessionManager.currentTurnId(scopedConfig.id) && isTrustedForLaunch()
+        && folders === folderAccess() && sessionManager.currentTurnMode(scopedConfig.id) !== 'plan'
+        && agentCommandPolicy.approvalMode !== 'none' && effectiveAdminPermission('commands', 'allow') === 'allow';
+    };
+    const captureApprovalCurrent = () => {
       const turn = sessionManager.currentTurnId(scopedConfig.id);
       const authority = fullFileAccessRevision();
-      const policy = agentCommandPolicy.revocationRevision;
-      const current = () => !!turn && sessionManager.isCurrentBackendLaunch(scopedConfig.id, launchId)
+      const policy = agentCommandPolicy.approvalRevision;
+      return () => !!turn && sessionManager.isCurrentBackendLaunch(scopedConfig.id, launchId)
         && turn === sessionManager.currentTurnId(scopedConfig.id) && authority === fullFileAccessRevision()
-        && currentAutonomy().requested === 'workspace' && agentCommandPolicy.revocationRevision === policy
-        && agentCommandPolicy.approvalMode !== 'none' && agentCommandPolicy.approvalMode !== 'ask'
-        && activeAdminPolicy()?.commands?.mode !== 'ask' && !context.signal?.aborted;
-      const reviewed = await attemptCommandReview({ command, cwd, current, reason: scope.reason ?? '',
-        scope: { writableRoots: scope.writeRoots, sandbox: scope.sandbox,
-          namedPaths: [], verifiedTargets: scope.verifiedTargets ?? [] } },
-      request => automaticReview(scopedConfig.id, request), Date.now() + HUMAN_APPROVAL_WINDOW_MS, context.signal);
-      if (reviewed && 'receipt' in reviewed && current() && reviewed.current()
-        && reviewWritesInScope(reviewed.writeLocations ?? [], scope.writeRoots)) {
-        chatViewProvider?.postCodexReviewReceipt(scopedConfig.id, reviewed.receipt);
-        return { allow: true, approvalCurrent: () => current() && reviewed.current()
-          && reviewWritesInScope(reviewed.writeLocations ?? [], scope.writeRoots) };
-      }
-      return fallback(reviewed && 'ask' in reviewed ? reviewed.ask : undefined);
+        && policy === agentCommandPolicy.approvalRevision && isTrustedForLaunch();
+    };
+    const mayReview = () => !!approvalRoute.reviewAuthority?.() && currentAutonomy().requested === 'workspace'
+      && agentCommandPolicy.approvalMode !== 'none' && agentCommandPolicy.approvalMode !== 'ask'
+      && activeAdminPolicy()?.commands?.mode !== 'ask' && sessionManager.currentTurnMode(scopedConfig.id) !== 'plan';
+    const askMemory = {
+      asking: () => currentAutonomy().requested === 'review' && agentCommandPolicy.approvalMode !== 'none'
+        && effectiveAdminPermission('commands', 'allow') === 'allow' && askReuseEnabled(),
+      remembersPushes: () => ['review', 'workspace'].includes(currentAutonomy().requested)
+        && agentCommandPolicy.approvalMode !== 'none' && sessionManager.currentTurnMode(scopedConfig.id) !== 'plan'
+        && effectiveAdminPermission('commands', 'allow') === 'allow'
+        && configuredSetting<CommandApprovalMode>('commandApproval', 'all') !== 'ask'
+        && (currentAutonomy().requested === 'workspace' || askReuseEnabled()),
+      currentConversation: () => {
+        const conversation = conversationId();
+        const key = conversation && JSON.stringify([conversation, personFullFileAccessRevision(),
+          agentCommandPolicy.revocationRevision]);
+        if (approvalState.memoryKey !== key) {
+          approvalState.memoryKey = key;
+          approvalState.decisions.clear();
+        }
+        return key;
+      },
+      decisions: approvalState.decisions,
+      packageSession: packageSessionApprovals,
+    };
+    const commandReview: HostCommandReviewPorts = { route: approvalRoute, captureCurrent: captureApprovalCurrent,
+      captureHumanCurrent: captureHumanApprovalCurrent, mayReview, timeoutMs: () => HUMAN_APPROVAL_WINDOW_MS, askMemory };
+    const approveCliHostCommand = commandApprovalWithReview({ ...commandReview, backend: routeName, human: approveForAgent });
+    const outsideReadReview: OutsideReadReviewPorts = { route: approvalRoute, backend: routeName,
+      captureCurrent: captureApprovalCurrent, timeoutMs: () => HUMAN_APPROVAL_WINDOW_MS,
+      mayReviewPath: named => mayReview() && ![...requestAccessItems.targets.values()].some(target =>
+        target.request.requestId === sessionManager.currentRequestId(scopedConfig.id) && target.decision === 'declined'
+        && (target.kind === 'Folder' ? isPathInsideOrEqual(target.named, named) : samePath(target.named, named))),
     };
     // A write is asked for in the agent's name too. Without the origin the card belongs to no agent, and the
     // person's wait counts as that agent's tool time.
@@ -4432,7 +5177,7 @@ async function activateWithAdminPolicy(
         mayWrite: cliMayWrite,
         mayExecute: cliMayExecute,
         commandPolicy: agentCommandPolicy,
-        requestCommandApproval: approveForAgent,
+        requestCommandApproval: approveCliHostCommand,
         livePathAccess,
         fullFileAccess,
         fullFileAccessRevision,
@@ -4461,6 +5206,8 @@ async function activateWithAdminPolicy(
         onDocumentWritten: (receipt, requestId) => sessionManager.noteDocumentWritten(requestId, receipt),
       })
       : undefined;
+    hostFileTools?.setOutsideReadReview(outsideReadReview);
+    hostFileTools?.setOutwardApprovalRoute(approvalRoute);
     // v0.9.108 (L1): the person's Export PDF: this agent's authority, read when it is clicked, for tools of its own.
     // Its approvals and file effects name no request or turn of the agent; its native restrictions are the agent's
     // backend's, read for the mode the chat shows now.
@@ -4513,9 +5260,13 @@ async function activateWithAdminPolicy(
       };
     });
     // One read-scope prompt can have several agents waiting on it. Each waits with its own turn clock paused.
+    const allowsImpliedFolderRead = () => {
+      const policy = currentAutonomy();
+      return policy.requested !== 'review' || !policy.updatedAsk;
+    };
     const localReadConsentForAgent: LocalReadScopeConsentGate = {
-      ensure: (root) => localReadScopeConsent.ensure(root, pausingTurnClock(approvalOrigin)),
-      granted: (root) => localReadScopeConsent.isGranted(root),
+      ensure: (root) => localReadScopeConsent.ensure(root, pausingTurnClock(approvalOrigin), allowsImpliedFolderRead()),
+      granted: (root) => localReadScopeConsent.isGranted(root, allowsImpliedFolderRead()),
     };
     const executableSkills = new ExecutableSkillHost({
       registry: agentSkillRegistry,
@@ -4649,7 +5400,9 @@ async function activateWithAdminPolicy(
             maxRedelegations: configuredSetting<number>('gate.maxRedelegations', DEFAULT_COMPLETION_GATE_CONFIG.maxRedelegations),
           })
         : undefined;
-      const engine: EngineOptions = {
+      const engine: EngineOptions & { commandReview: HostCommandReviewPorts; outsideReadReview: OutsideReadReviewPorts } = {
+        commandReview,
+        outsideReadReview,
         diagnostics: configuredSetting<boolean>('engine.postWriteDiagnostics', true)
           ? (paths) => collectFileDiagnostics(paths, agentCwd)
           : undefined,
@@ -4799,9 +5552,9 @@ async function activateWithAdminPolicy(
           const turnId = sessionManager.currentTurnId(config.id);
           if (turnId) codexTurnWriteScopes.set(config.id, { turnId, scope, told: new Set() });
         },
-        // Codex uses its native "Ask for approval" profile. The global Commands/Writes selectors
-        // govern UnodeAi-hosted tools and Claude's hook bridge, not routine Codex actions.
-        writeApprovalAsk: () => true,
+        // These choices apply to surfaced requests. Work inside the native sandbox may never ask the host.
+        writeApprovalAsk: () => currentAutonomy().codexWriteReview,
+        retryInsideSandboxUnderAsk: () => currentAutonomy().ordinaryProjectCommands,
         fileWrites,
         hostFileTools,
         hostReadFile: codexReadCapable(scopedConfig.allowedTools, scopedConfig.toolCeiling),
@@ -4811,6 +5564,7 @@ async function activateWithAdminPolicy(
         // refuses, as this agent's other file tools do.
         hostReadAccess: {
           livePathAccess,
+          outsideReadReview,
           onFileOutsideRoot: (target, access) => fileOutsideRoot(target, 'refused', access),
           // v0.9.105 (audit of b7493e24, F1): the reader's permanent roots are the configured ones; a Read + Write grant
           // folder is in `access` for the native sandbox only, and reaches the reader live, so a revocation ends it.
@@ -4838,6 +5592,7 @@ async function activateWithAdminPolicy(
         },
         // The list belongs to the program that returned it (v0.9.96).
         onModels: (models, cliVersion, program) => (cliVersion ? rememberCodexAccountModels(models, program.executable, cliVersion) : undefined),
+        onProgramStarted: (executable, version) => startCliUpdateNotice('codex-cli', executable, version),
         commandApprovals: codexCommandApprovals,
         commandWorkspaceRoots: () => vscode.workspace.workspaceFolders?.filter(folder => isFileBackedStorageScheme(folder.uri.scheme))
           .map(folder => folder.uri.fsPath) ?? [],
@@ -4848,7 +5603,8 @@ async function activateWithAdminPolicy(
             && effectiveAdminPermission('commands', 'allow') === 'allow')
             && !verdict.dangerous && !verdict.organizationDenied;
         },
-        automaticReview: request => automaticReview(scopedConfig.id, request),
+        approvalReview: approvalRoute,
+        approvalAskMemory: askMemory,
         recordAutomaticReview: (receipt, activity) =>
           chatViewProvider?.postCodexReviewReceipt(scopedConfig.id, receipt, activity),
         requestApproval: (request) => requestCodexApproval(scopedConfig.name, request, approvalOrigin, {
@@ -4925,6 +5681,7 @@ async function activateWithAdminPolicy(
       resolveClaudeLaunch: async (start) => {
         const resolved = await cliRuntimeHost().resolver.resolveExternal({
           provider: 'claude-cli', sessionId: scopedConfig.id, pin: start.pin, onPending: start.onPending,
+          ...(start.existingOnly ? { existingOnly: true } : {}),
         });
         const launch: ClaudeCliLaunch = {
           executable: resolved.executable,
@@ -4933,8 +5690,10 @@ async function activateWithAdminPolicy(
           origin: configuredSetting<string>('claudeCliPath', '').trim() ? 'configured' : 'legacy',
         };
         claudeLaunchByAgent.set(scopedConfig.id, launch);
-        return launch;
+        void refreshClaudeInventory(launch, resolved.version, false);
+        return { ...launch, version: resolved.version };
       },
+      onProgramStarted: (executable, version) => startCliUpdateNotice('claude-cli', executable, version),
       // v0.9.99: "Always allow this tool" for this agent's own MCP and newer native tools survives restarts.
       toolAlwaysAllow: agentToolAlwaysAllow?.forAgent(scopedConfig.id),
       fullFileAccess,
@@ -4945,10 +5704,12 @@ async function activateWithAdminPolicy(
       webAccess,
       publicSearchOff: () => memberSearchOff(scopedConfig.id),
       transcription,
-      onBeforeRepositoryConfig: (context) => repositoryCliLaunchApproval('claude', context, scopedConfig.name, approvalOrigin),
+      onBeforeRepositoryConfig: (context, existingOnly) =>
+        repositoryCliLaunchApproval('claude', context, scopedConfig.name, approvalOrigin, existingOnly),
       // Egress consent: confirm the destination host once before the claude CLI is spawned (nothing sent
       // otherwise). Claude agents reach Anthropic via the user's own `claude` CLI config (api.anthropic.com).
-      onBeforeEgress: (onPending) => egressGate('https://api.anthropic.com', onPending, egressRequester, undefined, approvalOrigin),
+      onBeforeEgress: (onPending, existingOnly) => egressGate('https://api.anthropic.com', onPending, egressRequester, undefined,
+        existingOnly ? { ...approvalOrigin, existingOnly } : approvalOrigin),
       assertResolvedRoute: routeBoundary,
       // NOTE: additional read roots are NOT handed to the claude CLI. `--add-dir` grants read+write (subject
       // to permission mode), which would break the "writes stay in the working folder" invariant. Claude
@@ -4985,6 +5746,7 @@ async function activateWithAdminPolicy(
     claudeDeps.delegationContentAssets = delegationContentAssets;
     claudeDeps.taskInputResolver = taskInputResolver;
     claudeDeps.hostFileTools = hostFileTools;
+    claudeDeps.outsideReadReview = outsideReadReview;
     return createClaudeBackend(scopedConfig, mcpConfig, resolveRouteModelParams(scopedConfig), claudeDeps, {
       liveConfig: () => sessionManager.get(config.id)?.config ?? config,
       autonomyPolicy: (live) => agentAutonomyPolicy(live),
@@ -4992,6 +5754,7 @@ async function activateWithAdminPolicy(
       // (named for this agent), as for OpenAI-compatible agents.
       commandPolicy: agentCommandPolicy,
       approveCommand: approveForAgent,
+      commandReview,
       isTrusted: isTrustedForLaunch,
       workspaceTrustHint,
       requestToolApproval: (request) => requestClaudeToolApproval(scopedConfig.name, request, approvalOrigin),
@@ -5112,6 +5875,7 @@ async function activateWithAdminPolicy(
       createBackend,
       resolveEnv,
       prepareBackendStart: prepareManagedIntegrations,
+      prepareDefaultModelForStart: refreshMemberModelForStart,
       refreshImportedTeamAuthority,
       // Worktree fan-out (v0.6.x): isolate eligible agents in their own worktree. When NOT isolated, root
       // the agent at the CURRENT workspace folder — never a stale per-agent workingDirectory pinned at
@@ -5199,7 +5963,11 @@ async function activateWithAdminPolicy(
       },
       // v0.9.89 field fix: every route is told where its file tools reach. Not a grant.
       readScopeGuidance: (config) => fileReachGuidance(config),
-      userRequestStarted: (config, text) => offerNamedOutsidePaths(config, text),
+      userRequestStarted: (config, text) => {
+        offerNamedOutsidePaths(config, text);
+        if (!askMigration && !askMigrationOffered && activeAdminPolicy()?.autonomy !== 'review'
+            && agentAutonomyPolicy(config).requested === 'review') void offerAskMigration().catch(() => undefined);
+      },
       continuationDecided: (coordinatorId, correlationId) => {
         runLedger.beginContinuation(coordinatorId, correlationId);
         void persistRunLedger().catch((error) => outputChannel.warn(`[run-ownership] run snapshot save failed: ${String(error)}`));
@@ -5207,6 +5975,10 @@ async function activateWithAdminPolicy(
       continuationAbandoned: (coordinatorId, correlationId) => {
         runLedger.abandonContinuation(coordinatorId, correlationId);
         void persistRunLedger().catch((error) => outputChannel.warn(`[run-ownership] run snapshot save failed: ${String(error)}`));
+      },
+      resumePmAfterEnforcement: (coordinatorId) => {
+        orchestrationHost.resumeHeldCoordinator(coordinatorId);
+        resultDeliveryHost.resumeDirected(coordinatorId);
       },
       threadRunOpen: (coordinatorId, correlationId) => runLedger.threadRunOpen(coordinatorId, correlationId),
       // v0.9.101 (H2a): work that waits for access keeps its request owned, and the person's Stop ends it.
@@ -5483,7 +6255,10 @@ async function activateWithAdminPolicy(
       accessTable.inputsChanged();
       SettingsPanel.refreshTeamCurrent();
       teamViewProvider?.refresh();
-      if (changed) AgentBuilderPanel.refreshCurrent();
+      if (changed) {
+        AgentBuilderPanel.refreshCurrent();
+        chatViewProvider?.refresh();
+      }
     }).catch(() => { if (agentRosterEdits.admissionAllowed) SettingsPanel.refreshTeamCurrent(); });
   };
   teamConfigurationWatcher.onDidChange(refreshTeamConfiguration);
@@ -5666,7 +6441,8 @@ async function activateWithAdminPolicy(
   });
   sessionManager.on('session.workProduct', () => { teamViewProvider?.refresh(); });
   for (const event of ['session.turnEnded', 'session.stopped', 'session.removed'] as const) {
-    sessionManager.on(event, ({ sessionId }) => {
+    sessionManager.on(event, ({ sessionId, timestamp }) => {
+      if (orchestrationProgress.recordReworkExecution(sessionId, undefined, timestamp)) publishDelegationProgress();
       const pythonCache = codexNativePolicySnapshots.get(sessionId)?.pythonCache;
       codexNativePolicySnapshots.delete(sessionId);
       if (pythonCache) SecurityPanel.refreshIfOpen();
@@ -5752,11 +6528,16 @@ async function activateWithAdminPolicy(
   context.subscriptions.push(
     { dispose: () => { void taskHistory?.store().then((store) => store?.dispose()); } },
     vscode.window.onDidChangeWindowState((state) => {
-      if (state.focused) taskHistory?.reconcileAll(sessionManager.getAll().map((session) => session.config.id));
+      if (!state.focused) return;
+      taskHistory?.reconcileAll(sessionManager.getAll().map((session) => session.config.id));
+      if (resultCards.refreshPaths()) scheduleJobOutcomeSync();
     }),
   );
   sessionManager.on('session.requestAdmitted', (e) => {
-    if (e.data?.historyId) taskHistory?.requestAdmitted(e.sessionId, e.data.historyId, e.data.requestId);
+    if (e.data?.historyId) taskHistory?.requestAdmitted(e.sessionId, e.data.historyId, e.data.requestId, e.data.approvalConversationId);
+  });
+  sessionManager.on('session.approvalSteeringAdmitted', (e) => {
+    if (e.data) taskHistory?.approvalSteeringAdmitted(e.sessionId, e.data);
   });
   const reportProblem = new ReportProblemPanel(context);
   context.subscriptions.push(reportProblem);
@@ -5805,6 +6586,7 @@ async function activateWithAdminPolicy(
   const attemptCards = new Map<string, { attempt?: Attempt; state?: string; card?: ReturnType<typeof attemptCard> }>();
   let cardLedgerRevision = runLedger.delegationPresentationRevision;
   let cardPolicyState = adminPolicyStatus();
+  const chatMemberPolicies = new ChatMemberPolicyCache();
   chatViewProvider = new ChatViewProvider(context.extensionUri, {
     approvalCardsVisible: cards => {
       const now = Date.now();
@@ -5815,7 +6597,8 @@ async function activateWithAdminPolicy(
     },
     readPmReminderResult: (id, ref) => resultDeliveryHost.readSavedReminderResult(id, ref),
     codexReviewEnabled: reviewEnabled,
-    turnOffCodexReview: () => saveReviewPreference({ ...reviewPreference, enabled: false }),
+    pickApprovalReviewer,
+    turnOffCodexReview: () => setReviewEnabled(false),
     delegationAttemptCard: (item, viewer) => {
       const policyState = adminPolicyStatus();
       if (cardLedgerRevision !== runLedger.delegationPresentationRevision || cardPolicyState !== policyState) {
@@ -5940,36 +6723,7 @@ async function activateWithAdminPolicy(
       attentionResultWaiters.get(result.id)?.(result);
       attentionSignal?.noteResult(result);
     },
-    listAgents: () => sessionManager.getAll().map((s) => {
-      const kind = s.config.backend ?? defaultBackendKind(s.config, effectiveConnectionRegistry);
-      const policyRead = adminPolicyStatus()?.kind !== 'not-read';
-      const codexPermission = policyRead && kind === 'codex' ? codexPermissionForAgent(s.config) : undefined;
-      return {
-      id: s.config.id,
-      name: s.config.name,
-      role: s.config.role,
-      icon: s.config.icon,
-      backend: kind,
-      codexPermissionProfile: codexPermission?.effective,
-      codexPermissionCapReason: codexPermission?.capReason,
-      autonomyMenu: policyRead ? autonomyMenuForAgent(s.config, kind) : undefined,
-      effectivePolicy: policyRead ? effectivePolicyForAgent(s.config) : undefined,
-      status: s.status,
-      pendingStart: s.pendingStart,
-      // v0.9.103 §3.8: a route that steers only once its process confirms it (Claude) promises it only then.
-      canSteer: agentCanSteer(connectionProfileForAgent(s.config, effectiveConnectionRegistry)?.capabilities, s.steerConfirmed),
-      currentTask: s.currentTask,
-      routeLabel: connectionProfileForAgent(s.config, effectiveConnectionRegistry)?.presentation.displayName,
-      model: s.config.model,
-      ...(s.observedModel ? { observedModel: s.observedModel } : {}),
-      costUsd: s.usage?.costUsd,
-      turns: s.usage?.turns,
-      ...(s.usage?.costBasis ? { costBasis: s.usage.costBasis } : {}),
-      ...(s.usage?.partial ? { costPartial: true } : {}),
-      ...(s.usage?.unknownTurns ? { unknownTurns: s.usage.unknownTurns } : {}),
-      consentMessage: s.consentMessage,
-      };
-    }),
+    listAgents: () => listChatMembers(chatMemberPolicies, context.globalState),
     onSendRejected: ({ clause, requestedAgentId, selectedAgentId, requestId }) => {
       outputChannel.warn(
         `[chat] composer send rejected: clause=${clause}; requestedAgentId=${requestedAgentId || '(empty)'}; ` +
@@ -6026,7 +6780,8 @@ async function activateWithAdminPolicy(
     delegationWaitingResults: (agentId) => sessionManager.pendingAsyncDelegationWakeCount(agentId),
     // v0.9.99: a Send waiting in the composer for its files is a message being prepared from its click.
     beginPreparation: (agentId) => userRequestPreparations.begin(agentId),
-    send: async (agentId, text, mode, userAttachments, turnEpoch, history, origin) => {
+    send: async (agentId, text, mode, userAttachments, turnEpoch, history, origin, approvalWording) => {
+      const receivedAt = Date.now();
       // There was once a preflight here that regex-scanned the user's PROSE for an absolute path outside
       // the agent's root and refused the turn before the model ever saw it. It was removed, on purpose.
       //
@@ -6075,14 +6830,15 @@ async function activateWithAdminPolicy(
             userAttachments,
             contextManifestSources,
             delegationContentSources,
-            metadata: { turnEpoch, ...(history ? { historyId: history.historyId } : {}) },
-          }, 'normal', origin);
+            metadata: { turnEpoch, ...(history ? { historyId: history.historyId,
+              approvalHistoryGoal: origin === 'typed-send' && (approvalWording ?? text) === text } : {}) },
+          }, 'normal', origin, { text: approvalWording ?? text, at: receivedAt });
         },
       });
     },
-    interject: (agentId, text) => {
+    interject: (agentId, text, entry, mode) => {
       localReadScopeConsent.beginUserRequest();
-      return sessionManager.interjectAgent(agentId, text);
+      return sessionManager.interjectAgent(agentId, text, entry, mode);
     },
     interrupt: (agentId) => {
       // v0.9.99: Stop also ends a message still being prepared; it is not sent, and the chat says so.
@@ -6112,7 +6868,7 @@ async function activateWithAdminPolicy(
         // reply, kept as a progress note on the task; its task goes on.
         const waitingNote = msg.type === 'task.status' && !!(msg.payload.metadata as { taskWaiting?: unknown } | undefined)?.taskWaiting;
         if (msg.type === 'task.complete' || msg.type === 'task.partial' || msg.type === 'system.error' || waitingNote) {
-          const metadata = msg.payload.metadata as { turnId?: unknown; delegationReceipt?: unknown; turnTrigger?: unknown; verbatim?: unknown; responseOutcome?: unknown; turnOutcome?: unknown; interruption?: unknown } | undefined;
+          const metadata = msg.payload.metadata as { turnId?: unknown; delegationReceipt?: unknown; turnTrigger?: unknown; verbatim?: unknown; responseOutcome?: unknown; turnOutcome?: unknown; interruption?: unknown; continuesInTurn?: unknown } | undefined;
           const delegationReceipt = parseDelegationCounts(metadata?.delegationReceipt);
           const verbatim = parseChatVerbatim(metadata?.verbatim);
           const responseOutcome = parseResponseOutcome(metadata?.responseOutcome);
@@ -6133,6 +6889,7 @@ async function activateWithAdminPolicy(
             fromName: resolveAgentName(msg.from),
             text: replyText,
             isError: replyIsError,
+            ...(msg.type === 'system.error' && metadata?.continuesInTurn === true ? { continuingAfterError: true as const } : {}),
             ...(replyIsError && parseTurnInterruption(metadata?.interruption) ? { interruption: parseTurnInterruption(metadata?.interruption) } : {}),
             ...(runtimeNotice ? { runtimeNotice } : {}),
             ...(msg.type === 'task.partial' || waitingNote
@@ -6460,27 +7217,15 @@ async function activateWithAdminPolicy(
 
   const reviewSecurity = {
     actions: {
-      setCodexReviewEnabled: (enabled: boolean) => saveReviewPreference({ ...reviewPreference, enabled }),
-      pickCodexReviewer: async () => {
-        const rows = (['codex-cli', 'claude-cli'] as const).flatMap(provider => cliReviewer(provider) ?? []);
-        const picked = await vscode.window.showQuickPick([
-          { label: 'Default', index: undefined },
-          ...rows.map((reviewer, index) => ({ label: reviewer.label, description: reviewer.destination,
-            detail: reviewEstimate(reviewer), index })),
-        ], { placeHolder: 'Choose a reviewer for Codex commands' });
-        if (!picked) return;
-        const reviewer = picked.index === undefined ? undefined : rows[picked.index];
-        await saveReviewPreference({ enabled: reviewPreference.enabled,
-          ...(reviewer ? { model: reviewer.model, binding: reviewer.binding } : {}) });
-      },
+      setCodexReviewEnabled: setReviewEnabled,
+      pickCodexReviewer: pickApprovalReviewer,
     },
     state: async () => {
       if (!reviewWorkspaceCurrent()) return undefined;
-      const reviewer = await reviewRoute();
+      const choice = reviewChoice();
       return {
-        enabled: reviewEnabled(), label: reviewer?.label ?? 'No reviewer available',
-        help: reviewer ? codexReviewDetails({ destination: reviewer.destination,
-          cost: reviewEstimate(reviewer) }) : 'Commands use the approval card',
+        enabled: choice !== 'off', label: typeof choice === 'string' ? (choice === 'off' ? 'Off' : 'Automatic') : choice.modelId,
+        help: 'Choose the AI that checks commands under Autonomy.',
       };
     },
   };
@@ -7348,7 +8093,7 @@ function openRulesEditor(presetBody?: string): void {
     setReviewPolicyFromHumanPanel: async (mode) => { const changed = await teamPolicyStore.setModeFromHumanPanel(mode); SecurityPanel.refreshIfOpen(); SetupGuidePanel.refreshCurrent(); chatViewProvider?.refresh(); return changed; },
     latestPolicyChangeAt: () => teamPolicyStore.changes().at(-1)?.recordedAt,
     canSave: () => !!firstWorkspaceRoot() && sameWorkspaceRoot(currentRulesFile.path, rulesFile?.path),
-  });
+  }).catch(error => outputChannel.error(`[Team Rules] Could not render the panel. ${String(error)}`));
 }
 
 /** The Rules-button menu: edit the rules yourself, or replace them with one of the prepared presets. */
@@ -7586,6 +8331,8 @@ async function requestCommandApproval(
   const request: Omit<ApprovalRequest, 'id'> = {
     kind: 'command', agentName, command, template, warning, safeCommandOffer: hasSafeCommandOffer,
     shellLabel: shell.label,
+    ...(context.conversationApproval ? { conversationApproval: context.conversationApproval } : {}),
+    ...(context.packageSessionApproval ? { packageSessionApproval: context.packageSessionApproval } : {}),
     ...(persistedGrammar ? {} : { singleUseOnly: true }),
     ...origin,
   };
@@ -7593,7 +8340,8 @@ async function requestCommandApproval(
   const { startedAtMs: approvalStartedAt, outcome } = await timedApproval(origin, () => {
     native = openNativeCommandApproval(request, HUMAN_APPROVAL_WINDOW_MS, context.nativeReissue);
     return native?.outcome ?? abortableBrokeredApproval(request, HUMAN_APPROVAL_WINDOW_MS,
-      () => nativeCommandApprovalChoice(command, template, warning, hasSafeCommandOffer, shell.label, !persistedGrammar), context.signal);
+      () => nativeCommandApprovalChoice(command, template, warning, hasSafeCommandOffer, shell.label, !persistedGrammar,
+        context.conversationApproval, context.packageSessionApproval), context.signal);
   });
   if (outcome.settledBy === 'host-disposed' && context.signal?.aborted) {
     // The host closed the card because the command can no longer run. Nobody decided anything.
@@ -7615,7 +8363,7 @@ async function requestOutwardActionApproval(command: string, effects: readonly P
   context: CommandApprovalContext, origin: { agentId?: string; sessionId?: string }): Promise<CommandApprovalDecision> {
   if (context.signal?.aborted) return { allow: false, withdrawn: true };
   const detail = [
-    'Approve only this outward action. No session, project or tool-wide permission is granted.',
+    context.conversationApproval ? '' : 'Approve only this outward action. No session, project or tool-wide permission is granted.',
     ...effects.map(effect => `${effect.kind}: ${effect.destination}\nContent: ${effect.content}`),
     context.outwardUnknownReason || effects.length === 0
       ? `Destination and content could not be determined before running: ${context.outwardUnknownReason ?? 'The exact effect is unavailable for this recognized action.'}` : '',
@@ -7623,8 +8371,9 @@ async function requestOutwardActionApproval(command: string, effects: readonly P
     context.warning ?? '', `Command: ${command}`, `Shell: ${context.shell.label}`, `Folder: ${context.cwd}`,
   ].filter(Boolean).map(value => redactApprovalPreview(value)).join('\n\n');
   const { startedAtMs, outcome } = await timedApproval(origin, () => abortableBrokeredApproval({ kind: 'tool',
-    agentName, toolName: 'Outward action', toolDetail: detail, singleUseOnly: true, ...origin }, HUMAN_APPROVAL_WINDOW_MS,
-    () => nativeExactEffectApprovalChoice(agentName, 'Outward action', detail), context.signal));
+    agentName, toolName: 'Outward action', toolDetail: detail, singleUseOnly: true,
+    conversationApproval: context.conversationApproval, ...origin }, HUMAN_APPROVAL_WINDOW_MS,
+    () => nativeExactEffectApprovalChoice(agentName, 'Outward action', detail, context.conversationApproval), context.signal));
   const allow = outcome.settledBy === 'human' && outcome.action === 'once' && !context.signal?.aborted;
   if (outcome.settledBy === 'host-disposed' && context.signal?.aborted) {
     sessionManager.recordApprovalOutcome(origin.sessionId ?? origin.agentId, Date.now() - startedAtMs, true);
@@ -7673,9 +8422,10 @@ async function requestExactSingleUseDecision(request: OverwriteDecisionRequest, 
 }
 
 /** A two-choice native fallback; it offers none of the ordinary command/write latches. */
-async function nativeExactEffectApprovalChoice(agentName: string, title: string, detail: string): Promise<{ action: string }> {
-  const DENY = 'Deny'; const ONCE = 'Allow once';
-  const answer = await vscode.window.showWarningMessage(`${agentName}: ${title}\n\n${detail}`, { modal: true }, DENY, ONCE);
+async function nativeExactEffectApprovalChoice(agentName: string, title: string, detail: string, conversationApproval?: string): Promise<{ action: string }> {
+  const DENY = 'Deny'; const ONCE = conversationApproval ? 'Allow in this conversation' : 'Allow once';
+  const answer = await vscode.window.showWarningMessage([ `${agentName}: ${title}`, conversationApproval, detail ].filter(Boolean).join('\n\n'),
+    { modal: true }, DENY, ONCE);
   if (answer === ONCE) return { action: 'once' };
   return { action: 'deny' };
 }
@@ -7770,23 +8520,25 @@ async function nativeCommandApprovalChoice(
   safeCommandOffer = false,
   shellLabel?: string,
   singleUseOnly = false,
+  conversationApproval?: string,
+  packageSessionApproval?: string,
 ): Promise<{ action: string; note?: string }> {
-  const ONCE = 'Allow once';
+  const ONCE = packageSessionApproval ? 'Allow this session' : conversationApproval ? 'Allow in this conversation' : 'Allow once';
   const SESSION = 'Allow this session';
   const PROJECT = 'Allow for project';
   const SAFE = 'Enable safe commands';
   const DENY = 'Deny';
   const DENY_NOTE = 'Deny with note…';
   const choice = await vscode.window.showWarningMessage(
-    `${warning ? `${warning}\n\n` : ''}An agent wants to run a command:\n\n${command}`
+    `${[warning, packageSessionApproval || conversationApproval].filter(Boolean).map(line => line + '\n\n').join('')}An agent wants to run a command:\n\n${command}`
       + `${shellLabel ? `\n\nShell: ${shellLabel}` : ''}`
       + `${template && !singleUseOnly ? `\n\nProject approval pattern: ${template}` : ''}`,
     { modal: true },
     DENY,
     ONCE,
-    ...(singleUseOnly ? [] : [SESSION, PROJECT]),
-    ...(safeCommandOffer && !singleUseOnly ? [SAFE] : []),
-    DENY_NOTE
+    ...(singleUseOnly ? [] : packageSessionApproval ? [PROJECT] : [SESSION, PROJECT]),
+    ...(safeCommandOffer && !singleUseOnly && !packageSessionApproval ? [SAFE] : []),
+    ...(packageSessionApproval ? [] : [DENY_NOTE])
   );
   if (choice === ONCE) { return { action: 'once' }; }
   if (choice === SESSION) { return { action: 'session' }; }
@@ -9218,14 +9970,7 @@ function workspaceRoot(): string {
 
 /** Same host-owned resolution used by the backend; repository and VS Code settings are not inputs. */
 function codexPermissionForAgent(config: AgentConfig, mode: 'plan' | 'act' = 'act') {
-  const primaryRoot = config.workingDirectory || workspaceRoot();
-  const roots = resolveEffectiveRoots({
-    grants: config.folderAccess,
-    fallbackPrimaryRoot: primaryRoot,
-    fallbackReadRoots: [primaryRoot],
-    workspaceRoots: (vscode.workspace.workspaceFolders ?? []).map((folder) => folder.uri.fsPath),
-    isTrusted: vscode.workspace.isTrusted,
-  });
+  const roots = codexRootsForAgent(config);
   return resolveCodexPermissionProfile({
     configured: autonomyForAgent(config, mode).codexProfile,
     mode,
@@ -9234,6 +9979,71 @@ function codexPermissionForAgent(config: AgentConfig, mode: 'plan' | 'act' = 'ac
     writeRoots: writeRootsForTrust(roots.writeRoots, vscode.workspace.isTrusted),
     allowedTools: config.allowedTools,
     toolCeiling: config.toolCeiling,
+  });
+}
+
+function codexRootsForAgent(config: AgentConfig) {
+  const primaryRoot = config.workingDirectory || workspaceRoot();
+  return resolveEffectiveRoots({
+    grants: config.folderAccess,
+    fallbackPrimaryRoot: primaryRoot,
+    fallbackReadRoots: [primaryRoot],
+    workspaceRoots: (vscode.workspace.workspaceFolders ?? []).map(folder => folder.uri.fsPath),
+    isTrusted: vscode.workspace.isTrusted,
+  });
+}
+
+function listChatMembers(cache: ChatMemberPolicyCache, globalState: vscode.Memento): ChatAgent[] {
+  const members = sessionManager.getAll();
+  cache.retain(new Set(members.map(member => member.id)));
+  const administration = adminPolicyStatus();
+  const policyRead = administration?.kind !== 'not-read';
+  const renderer = localApplications.current();
+  const shared = [
+    chatPolicySettingsRevision, administration, effectiveConnectionRegistry, vscode.workspace.isTrusted, firstWorkspaceRoot(),
+    commandPolicy.approvalRevision, projectCommandApprovals.isExecutionEnabled(), autonomyDefaults?.effective('full-access'),
+    askRulesUpdated(),
+    rootWorkspaceState.get(TEAM_POLICY_STATE_KEY), rootWorkspaceState.get(TEAM_POLICY_MODE_STATE_KEY),
+    rootWorkspaceState.get(TEAM_POLICY_CHANGE_LEDGER_KEY), globalState.get(MEDIA_CAPABILITIES_KEY),
+    renderer && JSON.stringify(renderer.applications.map(app => [app.id, app.name, app.installed, app.candidate_operations])),
+  ];
+  return members.map(s => {
+    const config = s.config;
+    const kind = config.backend ?? defaultBackendKind(config, effectiveConnectionRegistry);
+    const route = connectionProfileForAgent(config, effectiveConnectionRegistry);
+    const mode = sessionManager.currentTurnMode(config.id) ?? chatViewProvider?.getAgentMode(config.id) ?? 'act';
+    const native = kind === 'codex' ? codexNativePolicySnapshots.get(config.id) : undefined;
+    const nativeProfile = native && native.turnId === sessionManager.currentTurnId(config.id) ? native.profile : undefined;
+    // A saved folder can disappear or change type independently of settings. Keep that observation live.
+    const writableGrant = policyRead && kind === 'codex' && config.folderAccess?.length
+      ? codexRootsForAgent(config).writeRoots.length > 0 : undefined;
+    const rendered = cache.read(config.id, [...shared, kind, route?.presentation.displayName, mode, nativeProfile,
+      sessionManager.currentTurnHasTaskScope(config.id), kind === 'codex' && codexSessionNetwork.get(config.id).allowed,
+      writableGrant, JSON.stringify([
+        config.model, config.provider.providerId, config.route?.connectionId, config.autonomyMode, config.codexPermissionProfile,
+        config.workingDirectory, config.folderAccess, config.importedTeamMember?.folderLimit, config.allowedTools,
+        config.toolCeiling, config.executePreference, config.commandNarrowing, config.publicSearch, config.mediaModels?.imageGeneration,
+      ]),
+    ], () => {
+      const codex = policyRead && kind === 'codex' ? codexPermissionForAgent(config) : undefined;
+      return {
+        backend: kind, routeLabel: route?.presentation.displayName,
+        codexPermissionProfile: codex?.effective, codexPermissionCapReason: codex?.capReason,
+        autonomyMenu: policyRead ? autonomyMenuForAgent(config, kind) : undefined,
+        effectivePolicy: policyRead ? effectivePolicyForAgent(config) : undefined,
+      };
+    });
+    return {
+      ...rendered,
+      id: config.id, name: config.name, role: config.role, icon: config.icon,
+      status: s.status, pendingStart: s.pendingStart, currentTask: s.currentTask, consentMessage: s.consentMessage,
+      canSteer: agentCanSteer(route?.capabilities, s.steerConfirmed),
+      model: config.model, ...(s.observedModel ? { observedModel: s.observedModel } : {}),
+      costUsd: s.usage?.costUsd, turns: s.usage?.turns,
+      ...(s.usage?.costBasis ? { costBasis: s.usage.costBasis } : {}),
+      ...(s.usage?.partial ? { costPartial: true } : {}),
+      ...(s.usage?.unknownTurns ? { unknownTurns: s.usage.unknownTurns } : {}),
+    };
   });
 }
 
@@ -9287,7 +10097,7 @@ function managedPermissions(config?: AgentConfig) {
     web: config?.publicSearch === 'off' ? 'off' : configuredSetting('webAccess', 'allow'),
     autonomy, memberAutonomy: isAutonomyMode(config?.autonomyMode) ? config.autonomyMode : undefined,
     effectiveAutonomy: policy ? (config?.backend ?? defaultBackendKind(config!, effectiveConnectionRegistry)) === 'codex' ? autonomyModeForCodexProfile(policy.codexProfile) : policy.requested : undefined,
-    effectiveWrite: policy?.limits.some(limit => ['file-write tool Off', 'Plan is read only', 'Workspace Trust is read only'].includes(limit)) ? 'off' : policy ? policy.writeReview ? 'ask' : 'none' : autonomy === 'review' ? 'ask' : undefined,
+    effectiveWrite: policy?.limits.some(limit => ['file-write tool Off', 'Plan is read only', 'Workspace Trust is read only'].includes(limit)) ? 'off' : policy ? policy.writeReview ? 'ask' : 'none' : autonomy === 'review' && !askRulesUpdated() ? 'ask' : undefined,
   });
 }
 
@@ -9299,6 +10109,7 @@ function agentAutonomyPolicy(config: AgentConfig, mode: 'plan' | 'act' = session
     taskScoped: sessionManager?.currentTurnHasTaskScope(config.id),
     commandMode: commandPolicy?.approvalMode ?? configuredSetting('commandApproval', 'all'),
     writeApproval: configuredSetting('writeApproval', 'none'),
+    updatedAsk: askRulesUpdated(),
   });
 }
 
@@ -9374,7 +10185,7 @@ function autonomyMenuForAgent(config: AgentConfig, backend: string) {
   else if (organizationReviewsCommands) limits.add('independent command review or narrowing');
 
   const readOnly = limits.has('Plan is read only') || limits.has('Workspace Trust is read only');
-  if (policy.writeReview && (isCodex || selected !== 'review') && !readOnly && !limits.has('file-write tool Off')) {
+  if (policy.writeReview && (policy.updatedAsk || isCodex || selected !== 'review') && !readOnly && !limits.has('file-write tool Off')) {
     limits.add('independent write review');
   } else {
     limits.delete('independent write review');
@@ -9394,7 +10205,7 @@ function autonomyMenuForAgent(config: AgentConfig, backend: string) {
 
   return { selected,
     items: AUTONOMY_MENU_MODES.map(item => ({
-      mode: item, label: AUTONOMY_MENU_LABEL[item], description: autonomyMenuDescription(item, backend),
+      mode: item, label: AUTONOMY_MENU_LABEL[item], description: autonomyMenuDescription(item, backend, policy.updatedAsk),
       ...(autonomyChoiceManagedRefusal(item) ? { refused: true } : {}),
     })),
     limits: Object.entries(AUTONOMY_MENU_LIMITS).filter(([key]) => limits.has(key)).map(([key, limit]) =>
@@ -9432,7 +10243,10 @@ function effectivePolicyForAgent(config: AgentConfig): EffectivePolicyView {
   const webAccess = config.publicSearch === 'off' ? 'off' : normalizeWebAccessPolicy(configuredSetting('webAccess', DEFAULT_WEB_ACCESS_POLICY));
   return effectivePolicyView({ agentId: config.id,
     connection: `${connectionProfileForAgent(config, effectiveConnectionRegistry)?.presentation.displayName ?? config.provider.providerId} / ${config.model}`,
+    askApproval: (native ? native.configured === 'ask-for-approval' : autonomy.requested === 'review')
+      ? autonomyMenuDescription('review', kind, autonomy.updatedAsk) : undefined,
     hostCommands: commandsAvailable ? commands.approvalMode : 'none',
+    ordinaryProjectCommands: commandsAvailable && autonomy.ordinaryProjectCommands,
     commandExplicit: settingExplicit('commandApproval') || !!config.commandNarrowing || projectCommandApprovals.isExecutionEnabled(),
     commandSource: managed.commands ?? 'Command settings, the agent’s allowed tools and folders, Plan mode and Workspace Trust',
     hostWrite: writesAvailable ? autonomy.writeReview ? 'ask' : 'automatic' : 'off',
@@ -11990,9 +12804,7 @@ async function chooseMissingCliProgram(provider: CliRuntimeProvider): Promise<vo
   if (!vscode.workspace.isTrusted || hostShutdown.started || workspaceBinding.isStale()) return;
   const label = CLI_PROVIDER_LABEL[provider];
   try {
-    // v0.9.106 (retest R3): the list comes first. The latest version is looked up only if registry.npmjs.org is already
-    // allowed; the metadata question is left to Choose program in Settings.
-    await chooseCliRuntime(provider, cliRuntimePort(provider, `An agent needs a ${label} to start: choose one`, 'only-if-allowed'));
+    await chooseCliRuntime(provider, cliRuntimePort(provider, `An agent needs a ${label} to start: choose one`, 'skip'));
   } catch (error) {
     outputChannel.warn(`UnodeAi could not ask for a ${label}: ${error instanceof Error ? error.message : String(error)}`);
   }
@@ -12030,19 +12842,8 @@ async function chooseCliExecutable(connectionOrProviderId: string, generation?: 
   if (choiceStillSelected && choice?.latest && compareCliVersions(choice.version, choice.latest) === -1) {
     void offerCliUpdate(provider, choice.version, choice.latest, chosenGeneration);
   }
-  if (provider === 'codex-cli' && choice?.changed && choiceStillSelected) {
-    const pick = await vscode.window.showInformationMessage(
-      `Codex models are listed per program. Refresh the list from the selected Codex CLI?`,
-      'Refresh models from Codex',
-    );
-    if (pick === 'Refresh models from Codex' && cliSelectionCurrent(provider, chosenGeneration)) {
-      try {
-        const result = await loadCodexModelsForPicker('codex');
-        void showResultNotice('information', result.message);
-      } catch (error) {
-        void showResultNotice('warning', `UnodeAi could not refresh Codex models: ${error instanceof Error ? error.message : String(error)}`);
-      }
-    }
+  if (provider === 'codex-cli' && choice && choiceStillSelected) {
+    void refreshChangedCodexInventory(choice.program, choice.version, () => cliSelectionCurrent(provider, chosenGeneration));
   }
   return choice?.changed ? 'changed' : 'unchanged';
 }
@@ -12077,21 +12878,21 @@ function currentCliRuntime(provider: CliRuntimeProvider): CurrentCliRuntime {
 }
 
 /**
- * `latestLookup`: `ask` asks for registry.npmjs.org in the metadata consent prompt when it is not allowed yet, as
- * Choose program in Settings always did. `only-if-allowed` never asks: without that consent the latest version is
- * not looked up (v0.9.106, the list an agent's start opens).
+ * The program picker opened by a start omits its version lookup. After the agent starts the
+ * update notice owns any background lookup and applies its own consent and timing.
  */
 function cliRuntimePort(
   provider: CliRuntimeProvider,
   title = `Check / choose the ${CLI_PROVIDER_LABEL[provider]}`,
-  latestLookup: 'ask' | 'only-if-allowed' = 'ask',
+  latestLookup: 'ask' | 'skip' = 'ask',
   current?: () => boolean,
 ): CliRuntimeChooserPort {
   const label = CLI_PROVIDER_LABEL[provider];
   const backendKind = provider === 'claude-cli' ? 'claude' : 'codex';
   return {
     current: () => currentCliRuntime(provider),
-    latest: () => lookUpLatestCliVersion(provider, 'Choose program', latestLookup, current),
+    latest: () => latestLookup === 'skip' ? Promise.resolve({ note: `The latest ${label} version was not looked up.` })
+      : lookUpLatestCliVersion(provider, 'Choose program', current),
     candidates: (): CliRuntimeCandidate[] => provider === 'claude-cli'
       ? discoverClaudeCliCandidates(process.env)
       : [
@@ -12210,7 +13011,6 @@ async function confirmCliRuntime(question: CliRuntimeConfirmation): Promise<bool
 async function lookUpLatestCliVersion(
   provider: CliRuntimeProvider,
   requester: string,
-  consent: 'ask' | 'only-if-allowed' = 'ask',
   current: () => boolean = () => true,
   force = false,
 ): Promise<CliLatestLookup> {
@@ -12219,10 +13019,6 @@ async function lookUpLatestCliVersion(
   const known = cliLatestVersions[provider];
   if (!force && known && Date.now() - Date.parse(known.checkedAt) < CLI_LATEST_REUSE_MS) {
     return { version: known.version, note: `Latest published on npm: ${label} ${known.version}.` };
-  }
-  // v0.9.106 (retest R3): the list an agent's start opens asks nothing before it. Not allowed yet: not looked up.
-  if (consent === 'only-if-allowed' && !hasMetadataConsent(CLI_LATEST_HOST)) {
-    return { note: `The latest ${label} version was not looked up.` };
   }
   await requestMetadataConsent(
     [{ host: CLI_LATEST_HOST, purposes: ['cli-version'], authenticated: false }],
@@ -12306,8 +13102,74 @@ async function offerCliUpdate(provider: CliRuntimeProvider, version: string, lat
   if (pick === 'Update…') await showCliUpdateInstructions(provider === 'claude-cli' ? 'anthropic' : 'codex', generation);
 }
 
+function startCliUpdateNotice(provider: CliRuntimeProvider, executable: string, reportedVersion: string | undefined): void {
+  void Promise.resolve().then(async () => {
+    if (!vscode.workspace.isTrusted || hostShutdown.started || workspaceBinding.isStale()) return;
+    const store = cliUpdateNoticeStore();
+    if (!store || !cliUpdateNoticesOn(store.read())) return;
+    const selected = cliSettingsSelection(provider);
+    if (!selected.program || !selected.stamp || !sameHostPath(realpathSync.native(selected.program), realpathSync.native(executable))) return;
+    const version = selected.managed ? knownCliVersion(reportedVersion, selected.installed?.version)
+      : knownCliVersion(reportedVersion, lastCliRuntimeCheck(provider, selected.program)?.version,
+        cliRuntimeHost().diagnostic(provider, realpathSync.native(selected.program))?.version);
+    if (!version) return;
+    const generation = cliGenerations[provider].observe(selected.identity);
+    const current = () => vscode.workspace.isTrusted && cliSelectionCurrent(provider, generation);
+    await refreshAdminPolicy();
+    let latestVersion: string | undefined;
+    await checkCliUpdateNotice(store, {
+      program: selected.managed ? 'managed-codex' : createHash('sha256').update(provider + '\0' + realpathSync.native(executable)).digest('hex'),
+      label: provider === 'codex-cli' ? 'Codex' : 'Claude Code',
+      version,
+      managed: selected.managed === true,
+      current,
+      permission: () => {
+        if (declinedMetadataHosts.has(CLI_LATEST_HOST)
+          || effectiveAdminWebAccess(configuredSetting<'ask' | 'allow' | 'off'>('webAccess', DEFAULT_WEB_ACCESS_POLICY)) === 'off') return 'blocked';
+        if (!selected.managed) return hasMetadataConsent(CLI_LATEST_HOST) ? 'allowed' : 'ask';
+        const view = cliRuntimeHost().managed?.control.read();
+        return view?.kind === 'readable' && view.authority === 'ok' && view.snapshot.record.selection === 'managed'
+          && view.snapshot.record.enrollment && missingCandidateHosts(view.snapshot.record.enrollment.consentedHosts).length === 0
+          ? 'allowed' : 'blocked';
+      },
+      ask: () => Promise.resolve(vscode.window.showInformationMessage(CLI_UPDATE_PERMISSION_QUESTION, CHECK_FOR_CLI_UPDATES, DECLINE_CLI_UPDATES)),
+      latest: async allowed => {
+        const fetchVersion = createCliVersionMetadataTransport(allowed);
+        const controller = new AbortController();
+        const timeout = setTimeout(() => controller.abort(), CLI_LATEST_LIMITS.timeoutMs);
+        try {
+          const response = await fetchVersion(cliLatestVersionUrl(provider), { signal: controller.signal });
+          if (!response.ok) throw new Error('Registry version lookup failed.');
+          latestVersion = parseNpmLatestVersion(provider, await readBoundedText(response, CLI_LATEST_LIMITS.bytes));
+          return latestVersion;
+        } finally { clearTimeout(timeout); }
+      },
+      announce: message => Promise.resolve(vscode.window.showInformationMessage(message, UPDATE_CLI, SKIP_CLI_VERSION)),
+      changed: () => { void showResultNotice('information', 'The selected program changed.'); },
+      update: async () => {
+        if (!selected.managed) {
+          const result = await showCliUpdateInstructions(provider === 'claude-cli' ? 'anthropic' : 'codex', generation, false, latestVersion);
+          if (result === STALE_PROVIDER_ACTION) void showResultNotice('information', 'The selected program changed.');
+          return;
+        }
+        const panel = managedCodexPanel();
+        if (!panel) return;
+        panel.card(cliRuntimeHost().host);
+        const previous = selected.installed?.version;
+        const result = await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title: 'Updating Codex…' },
+          progress => panel.act('update-now', undefined, current, message => progress.report({ message })));
+        refreshSelectedManagedCodexInventory(previous);
+        if (result === STALE_PROVIDER_ACTION) void showResultNotice('information', 'The selected program changed.');
+        else if (result.kind === 'error') void showResultNotice('warning', result.text);
+        else void showResultNotice('information', result.text);
+      },
+    });
+  }).catch(() => outputChannel.warn('Could not check for a CLI update notice.'));
+}
+
 /** How to update the installation UnodeAi starts. The command is copied, or typed in a terminal; UnodeAi runs none. */
-async function showCliUpdateInstructions(connectionOrProviderId: string, generation?: number, inline = false): Promise<ProviderActionOutcome> {
+async function showCliUpdateInstructions(connectionOrProviderId: string, generation?: number, inline = false,
+  noticedVersion?: string): Promise<ProviderActionOutcome> {
   const provider = cliProviderForConnection(connectionOrProviderId);
   if (!provider) return { kind: 'denied', text: 'Update… are unavailable.' };
   const label = CLI_PROVIDER_LABEL[provider];
@@ -12327,7 +13189,8 @@ async function showCliUpdateInstructions(connectionOrProviderId: string, generat
   }
   const program = current.program;
   const instructions = cliUpdateInstructions(provider, program, current.source ?? 'chosen file');
-  const latest = await lookUpLatestCliVersion(provider, 'Update…', 'ask', stillCurrent);
+  const latest = noticedVersion ? { note: `Latest published on npm: ${label} ${noticedVersion}.` }
+    : await lookUpLatestCliVersion(provider, 'Update…', stillCurrent);
   if (!stillCurrent()) return STALE_PROVIDER_ACTION;
   const measured = lastCliRuntimeCheck(provider, program)?.version;
   // The command is written for this shell, and the terminal is started with this shell, whatever the default is then.
@@ -12452,7 +13315,7 @@ async function checkManagedSettingsCli(connectionId: string, generation: number)
   cliChecking.set(provider, generation);
   SettingsPanel.refreshCurrent();
   try {
-    const result = await lookUpLatestCliVersion(provider, 'Settings CLI Check', 'ask', () => cliSelectionCurrent(provider, generation));
+    const result = await lookUpLatestCliVersion(provider, 'Settings CLI Check', () => cliSelectionCurrent(provider, generation));
     if (!cliSelectionCurrent(provider, generation)) return STALE_PROVIDER_ACTION;
     if (result.denied) return { kind: 'denied', text: 'Release server access declined.' };
     if (!result.version) return { kind: 'error', text: "Couldn't look up the latest Codex CLI version." };
@@ -12508,7 +13371,7 @@ async function checkOrChooseExternalCli(
   const port = cliRuntimePort(provider, `Choose the ${label} program`, 'ask', current);
   port.latest = async () => {
     try {
-      latest = await lookUpLatestCliVersion(provider, choose ? 'Choose program' : 'Check', 'ask', current, true);
+      latest = await lookUpLatestCliVersion(provider, choose ? 'Choose program' : 'Check', current, true);
     } catch (error) {
       outputChannel.warn(`${label} latest lookup failed: ${String(error)}`);
       latest = { note: 'The latest version could not be looked up.', reason: 'the lookup failed' };
@@ -12579,7 +13442,9 @@ async function checkOrChooseExternalCli(
       externalCliProblems.set(provider, { generation: selectedGeneration, reason });
       return { kind: 'error', text: prefix + `Could not check ${label}: ${reason}.`, refresh: true };
     }
+    const previousVersion = cliRuntimeChecks.find(check => check.provider === provider && sameHostPath(check.program, choice.program))?.version;
     await recordCliRuntimeCheck({ provider, program: choice.program, version, checkedAt: diagnostic.checkedAt, stamp });
+    if (provider === 'codex-cli') void refreshChangedCodexInventory(choice.program, version, sameProgram, previousVersion);
     const measured = choice.changed ? `Selected ${label} ${version} at ${choice.program}.` : `${label} ${version}.`;
     if (!sameProgram()) return { kind: 'stale', text: prefix + 'The program selection changed. Check again.', refresh: true };
     if (!latest?.version) {
@@ -12691,10 +13556,55 @@ function codexSelectionCurrent(selection: CodexModelSelection): boolean {
   if (hostShutdown.started || workspaceBinding.isStale()) return false;
   if (configuredSetting<string>('codexCliPath', '').trim() !== selection.setting) return false;
   try {
-    const program = configuredCodexCliPath();
-    return !!selection.stamp && sameHostPath(program, selection.program) && cliProgramStamp(program) === selection.stamp;
+    const program = selection.setting ? configuredCodexCliPath() : suggestionCliProgram('codex-cli')?.executable;
+    return !!program && !!selection.stamp && sameHostPath(program, selection.program) && cliProgramStamp(program) === selection.stamp;
   } catch {
     return false;
+  }
+}
+
+async function refreshChangedCodexInventory(program: string, version: string | undefined, isCurrent: () => boolean,
+  previous?: string, forReview = false): Promise<void> {
+  const earlier = cachedCodexModelsFor(codexModelCache, program, undefined, sameHostPath);
+  const allowed = () => isCurrent() && vscode.workspace.isTrusted && !hostShutdown.started && !workspaceBinding.isStale()
+    && !consentDeclines.has(codexDeclineKey('api.openai.com'))
+    && codexEgressConsent.has('api.openai.com', canonicalCodexExecutablePath(program));
+  if (!allowed() || (!forReview && (!version
+    || !shouldRefreshCodexInventory(earlier?.cliVersion ?? previous, version, earlier?.cliVersion === version, true)))) return;
+  const selected = cliSettingsSelection('codex-cli');
+  const selectedProgram = selected.program ?? (forReview && !selected.settingValue ? suggestionCliProgram('codex-cli')?.executable : undefined);
+  const stamp = selectedProgram && cliProgramStamp(selectedProgram);
+  if (!selectedProgram || !sameHostPath(selectedProgram, program) || !stamp) return;
+  const current = () => allowed() && cliSettingsSelection('codex-cli').identity === selected.identity;
+  await codexInventoryRefresh.run(JSON.stringify([program, stamp, version]), false, async () => {
+    if (!current()) return false;
+    let measured = version;
+    if (selected.managed) {
+      await loadCodexModelsForPicker('codex', { isCurrent: current });
+    } else {
+      const facts = await cliRuntimeHost().facts('codex-cli', program);
+      if (!facts.closure || !current() || (facts.verdict === 'blocked-bad' && !facts.runAnyway)) return false;
+      const codexLaunch = codexLaunchPlanResolver(facts.closure, cliRuntimeHost().hasher);
+      measured ??= await verifyCodexCli(program, process.env, codexLaunch);
+      if (!current()) return false;
+      await loadCodexModelsForPicker('codex', { selection: { setting: selected.settingValue, program, version: measured,
+        stamp, ...(codexLaunch ? { codexLaunch } : {}) }, isCurrent: current });
+    }
+    const inventory = measured ? cachedCodexModelsFor(codexModelCache, program, measured, sameHostPath) : undefined;
+    const found = !!inventory && (!forReview || inventory !== earlier);
+    if (measured && found && !selected.managed && current() && !lastCliRuntimeCheck('codex-cli', program)) {
+      await recordCliRuntimeCheck({ provider: 'codex-cli', program, version: measured, stamp, checkedAt: new Date().toISOString() });
+      AgentBuilderPanel.refreshCurrent();
+    }
+    return found;
+  }, forReview);
+}
+
+function refreshSelectedManagedCodexInventory(previous = codexModelCache.entries[0]?.cliVersion): void {
+  const selected = cliSettingsSelection('codex-cli');
+  if (selected.managed && selected.program && selected.installed?.version) {
+    void refreshChangedCodexInventory(selected.program, selected.installed.version,
+      () => cliSettingsSelection('codex-cli').identity === selected.identity, previous);
   }
 }
 
@@ -13400,6 +14310,10 @@ function wireEvents(): void {
   });
   sessionManager.on('session.status', (event) => {
     teamApprovalTiming.working(event.sessionId, event.data?.status === 'running' && !approvalTimingWaits.has(event.sessionId), Date.now());
+    const runningHandle = event.data?.status === 'running' ? sessionManager.currentTurnCorrelationId(event.sessionId) : undefined;
+    if (orchestrationProgress.recordReworkExecution(event.sessionId, runningHandle, event.timestamp)) {
+      publishDelegationProgress();
+    }
     teamViewProvider?.refresh();
     chatViewProvider?.refresh();
     updateStopBadgeTooltip(sessionManager.getAll());
@@ -13435,7 +14349,7 @@ function wireEvents(): void {
     agentName: (sessionId) => sessionManager.get(sessionId)?.config.name,
     isCurrentLaunch: (sessionId, launchId) => sessionManager.isCurrentBackendLaunch(sessionId, launchId),
     sendPersonMessage: (sessionId, text) => {
-      if (!chatViewProvider?.submitUserRequest(sessionId, text)) {
+      if (!chatViewProvider?.submitUserRequest(sessionId, text, 'Continue')) {
         void showResultNotice('warning', sessionManager.handoffAdmissionReason(sessionId) ?? 'That agent is working on another request; nothing was sent.');
       }
     },
@@ -13696,6 +14610,7 @@ function wireEvents(): void {
 /** Persist the run ledger separately from the rolling message store. Open runs survive host restart. */
 let jobOutcomeSyncTimer: ReturnType<typeof setTimeout> | undefined;
 let jobUsageLookupCache: { aggregate: object; lookup: JobUsageLookup } | undefined;
+let revisingCloseoutsForCards = false;
 
 /**
  * v0.9.103: a reply is shown together with what it closed. The run ledger reads a coordinator's reply before Chat does
@@ -13726,7 +14641,7 @@ function flushJobOutcomeSync(): void {
 
 /** One refresh for a burst of ledger or spend changes. It reads and renders; it changes no run. */
 function scheduleJobOutcomeSync(): void {
-  if (jobOutcomeSyncTimer) return;
+  if (jobOutcomeSyncTimer || revisingCloseoutsForCards) return;
   jobOutcomeSyncTimer = setTimeout(() => {
     jobOutcomeSyncTimer = undefined;
     try {
@@ -13744,10 +14659,14 @@ function syncJobOutcomes(): void {
     return anchor ? [anchor] : [];
   });
   // The records first: a Job outcome reads the limit facts of its closing turn's record, as they are now.
-  syncRequestCloseoutRuns();
-  chatViewProvider.upsertJobOutcomeAnchors(anchors);
-  chatViewProvider.refreshJobOutcomes();
-  chatViewProvider.refreshRequestSummaries();
+  revisingCloseoutsForCards = true;
+  try {
+    syncRequestCloseoutRuns();
+  } finally {
+    revisingCloseoutsForCards = false;
+  }
+  resultCards.retainRuns(runLedger.retainedRunIds());
+  chatViewProvider.refreshJobOutcomes(anchors);
 }
 
 /**
@@ -13760,7 +14679,7 @@ function syncRequestCloseoutRuns(): void {
   if (!requestCloseoutStore || !runLedger || !sessionManager) return;
   const runs = requestCloseoutRunSource(runLedger);
   for (const session of sessionManager.getAll()) {
-    for (const record of requestCloseoutStore.list(session.id)) {
+    for (const record of requestCloseoutStore.view(session.id)) {
       const revised = reviseForRunNow(record, runs);
       if (revised) requestCloseoutStore.upsert(revised);
       // The limit facts of the record's request as they are now: after an answer of the person, when the
@@ -13787,101 +14706,40 @@ function requestCloseoutRunSource(ledger: RunLedger): RequestCloseoutRunSource {
   };
 }
 
-/**
- * v0.9.94: the Request summary of one top-level turn as Chat shows it. Projected from the stored record and the
- * spend records each time it is asked for. Nothing is run, fetched, checked or written to produce it.
- */
-function currentRequestSummaryView(record: RequestCloseoutRecordV1): RequestSummaryViewV1 {
-  let usage: JobUsageLookup = noJobUsage;
-  try {
-    const aggregate = spendHost?.coordinator.aggregateForRead();
-    if (aggregate) {
-      if (jobUsageLookupCache?.aggregate !== aggregate) jobUsageLookupCache = { aggregate, lookup: jobUsageLookup(aggregate) };
-      usage = jobUsageLookupCache.lookup;
-    }
-  } catch {
-    usage = noJobUsage;
-  }
-  return projectRequestSummary(record, {
-    usage,
-    agentName: (agentId) => sessionManager?.get(agentId)?.config.name,
-    rootIsCoordinator: sessionManager?.coordinatorId() === record.rootAgentId,
-  });
+const resultCards = new ResultCardProjection({
+  ledger: () => runLedger,
+  workspaceRoot: firstWorkspaceRoot,
+  agentName: id => sessionManager?.get(id)?.config.name,
+  participationName: resolveAgentName,
+  coordinatorId: () => sessionManager?.coordinatorId(),
+  closeout: (agentId, turnId) => requestCloseoutStore?.viewOfTurn(agentId, turnId),
+  usage: currentJobUsage,
+  physicalPath,
+  effectPath: requestEffectPath,
+});
+
+function currentRequestSummaryView(record: RequestCloseoutRecordV1) {
+  return resultCards.summaryView(record);
 }
 
-/**
- * v0.9.93: the Job outcome of one run as every surface shows it: Chat's card, its expanded state and the
- * evidence report. Projected from the stored run and the spend records each time it is asked for. Nothing is
- * run, fetched, checked or written to produce it.
- *
- * v0.9.94: with the limit facts of the request, from the closeout record of the run's closing turn. They are
- * added here and nowhere else, so no surface shows the outcome without them.
- */
+/** Job outcomes in Chat and evidence reports share the same projection. */
 function currentJobOutcomeView(runId: string, anchor: 'anchored' | 'conflict' = 'anchored'): JobOutcomeViewV1 {
-  const labels = { agentName: (agentId: string) => sessionManager?.get(agentId)?.config.name };
-  if (anchor === 'conflict') return jobOutcomeView(unavailableJobOutcome(runId, 'anchor-conflict'), labels);
-  return withReviewLoop(displayedRunOutcomeView(runId, labels), runLedger?.get(runId), labels.agentName);
+  return resultCards.jobView(runId, anchor);
 }
 
-/** The run's own view, with the limit facts of its closing turn. */
-function displayedRunOutcomeView(runId: string, labels: { agentName: (agentId: string) => string | undefined }): JobOutcomeViewV1 {
-  return displayedJobOutcomeView(jobOutcomeView(currentJobOutcome(runId), labels), runLedger?.get(runId), storedRequestCloseout);
-}
-
-/**
- * v0.9.106: the request's review loop, as a Review section after Checks: every finding of its reviews with its derived
- * state, the reviews whose findings are not linked, and the files the request's own agent changed that no review was
- * bound to. Derived on each read from the run ledger and the closing turn's record; it stores nothing and starts nothing.
- */
-function withReviewLoop(view: JobOutcomeViewV1, run: RunRecord | undefined, agentName: (agentId: string) => string | undefined): JobOutcomeViewV1 {
-  if (!run || !view.available || !runLedger) return view;
-  try {
-    const chain = runLedger.requestRunsOf(run);
-    const loop = projectReviewLoop(chain);
-    const delegations = chain.flatMap((entry) => entry.delegations);
-    const root = firstWorkspaceRoot();
-    const reviewed = new Set(delegations.flatMap((delegation) => (delegation.reviewSets ?? []).filter(isReviewSetV1)
-      .flatMap((set) => set.review.target && root ? [path.relative(root, set.review.target.lexicalPath).split(path.sep).join('/')] : [])));
-    const closing = run.closingTurnId ? storedRequestCloseout(run.coordinatorId, run.closingTurnId) : undefined;
-    const own = (closing?.observations.changes.files ?? []).filter((file) => file.origin === 'own' && !file.restore && !reviewed.has(file.path))
-      .map((file) => file.path);
-    const section = reviewLoopSection(loop, { agentName, unreviewedOwnFiles: own,
-      reviewerOf: (handle) => delegations.find((delegation) => delegation.handle === handle)?.agentId });
-    if (!section) return view;
-    const after = view.sections.findIndex((entry) => entry.title === 'Checks');
-    const sections = [...view.sections];
-    const review = sections.findIndex((entry) => entry.title === 'Review');
-    if (review >= 0) sections[review] = { ...section, rows: [...sections[review].rows, ...section.rows] };
-    else sections.splice(after >= 0 ? after + 1 : sections.length, 0, section);
-    return { ...view, sections };
-  } catch {
-    return view;
-  }
-}
-
-/** The closeout record kept for one agent's turn. */
 function storedRequestCloseout(agentId: string, terminalTurnId: string): RequestCloseoutRecordV1 | undefined {
   return requestCloseoutStore?.ofTurn(agentId, terminalTurnId);
 }
 
-/** The projection behind that view. Reads the stored run and the spend records; changes neither. */
-function currentJobOutcome(runId: string): JobOutcomeV1 {
-  let usage: JobUsageLookup = noJobUsage;
+function currentJobUsage(): JobUsageLookup {
   try {
     const aggregate = spendHost?.coordinator.aggregateForRead();
     if (aggregate) {
       if (jobUsageLookupCache?.aggregate !== aggregate) jobUsageLookupCache = { aggregate, lookup: jobUsageLookup(aggregate) };
-      usage = jobUsageLookupCache.lookup;
+      return jobUsageLookupCache.lookup;
     }
-  } catch {
-    usage = noJobUsage;
-  }
-  const root = firstWorkspaceRoot();
-  const run = runLedger?.get(runId);
-  return projectJobOutcome(runId, run, usage, (recorded) => {
-    if (!root || !path.isAbsolute(recorded)) return undefined;
-    try { return requestEffectPath(physicalPath(path.resolve(root)), physicalPath(recorded)); } catch { return undefined; }
-  }, run && runLedger?.requestRunsOf(run), resolveAgentName);
+  } catch { /* Spend might not be available in this window. */ }
+  return noJobUsage;
 }
 
 /**
@@ -13927,7 +14785,7 @@ async function pickClosedRun(title: string): Promise<string | undefined> {
  * or replayed, and the closed run is not changed.
  */
 async function continueUnfinishedWork(coordinatorId: string, runId: string): Promise<void> {
-  const outcome = currentJobOutcome(runId);
+  const outcome = resultCards.currentOutcome(runId);
   if (outcome.state !== 'available' || outcome.remaining.state !== 'some') {
     void showResultNotice('information', 'UnodeAi: this job has no recorded unfinished work to continue.');
     return;
@@ -13945,7 +14803,7 @@ async function continueUnfinishedWork(coordinatorId: string, runId: string): Pro
     'Start new request',
   );
   if (choice !== 'Start new request') return;
-  if (chatViewProvider.submitUserRequest(coordinatorId, request)) return;
+  if (chatViewProvider.submitUserRequest(coordinatorId, request, 'Start a new request for the unfinished work.')) return;
   const held = sessionManager.handoffAdmissionReason(coordinatorId);
   if (held) { void showResultNotice('warning', held); return; }
   // The coordinator is in a turn: a request is never injected into running work. The text waits in the composer.
@@ -14434,7 +15292,7 @@ function registerCommands(context: vscode.ExtensionContext, reportProblem: Repor
     );
     dashboardPanel = panel;
     panel.onDidDispose(() => { if (dashboardPanel === panel) { dashboardPanel = undefined; dashboardFocusSpend = false; } });
-    panel.webview.html = await dashboardProvider.getDashboardHtml(panel.webview);
+    await refreshDashboardPanel(true);
   }));
 
   // "Latest tasks" panel N control (command-URI link from the scripts-disabled dashboard). Clamps to a
@@ -14938,7 +15796,9 @@ function registerCommands(context: vscode.ExtensionContext, reportProblem: Repor
       listModels: (providerId, baseUrl, discovery) => agentBuilderListModels(providerId, baseUrl, 'Agent Builder model picker', discovery),
       chooseMediaModel: (capability, current) => pickMemberMediaModel(capability, current, undefined, undefined, agentId),
       setNativeImageSwitch: async (on) => { await nativeImageSwitch?.set(on); },
-      loadModels: (providerId) => loadCodexModelsForPicker(providerId),
+      loadModels: (providerId) => connectionIdForProviderId(providerId, effectiveConnectionRegistry) === 'claude-cli'
+        ? loadClaudeModelsForPicker(providerId) : loadCodexModelsForPicker(providerId),
+      defaultModelForRole: agentBuilderDefaultModel,
       save: (payload) => reviewCurrent() ? handleAgentBuilderSave(payload, context.extensionUri, reviewCurrent, undefined, undefined, focus === 'tools')
         : Promise.resolve({ ok: false, message: 'The team settings changed. Open the agent’s settings from Team.' }),
       pickIcon: () => pickAgentBuilderIcon(),
@@ -15824,7 +16684,8 @@ function registerCommands(context: vscode.ExtensionContext, reportProblem: Repor
       showResultNotice('warning', 'No agents configured. Add an agent first.');
       return;
     }
-    return dialogs.showSendMessageDialog(dialogDeps(), agents.map((a) => a.config), request);
+    return dialogs.showSendMessageDialog(dialogDeps(), agents.map((a) => a.config), request,
+      (id, instruction, files) => userRequests.submit(id, 'task.assign', { instruction, files }));
   }));
 
   // v0.9.106 (first use, design §3.1): with no agent the Chat opens on its goal box, where the person writes the goal
@@ -16201,10 +17062,28 @@ function registerCommands(context: vscode.ExtensionContext, reportProblem: Repor
       externalCliAction: runExternalCliAction,
       cliUpdateRow: settingsCliUpdateRow,
       cliCheck: checkManagedSettingsCli,
+      cliUpdateNoticesEnabled: () => {
+        try { return cliUpdateNoticesOn(cliUpdateNoticeStore()?.read() ?? { programs: {} }); } catch { return false; }
+      },
+      saveCliUpdateNotices: async (enabled) => {
+        const store = cliUpdateNoticeStore();
+        if (!store) return { kind: 'error', text: "Couldn't save update notices." };
+        let blocked = false;
+        await store.change(state => {
+          setCliUpdateNotices(state, enabled);
+          blocked = enabled && state.hostBlocked === true;
+          return true;
+        });
+        return { kind: 'ok', refresh: true, text: blocked
+          ? 'Saved. Update checks stay off because access to registry.npmjs.org was declined. After a window reload, choose Check to allow it.' : 'Saved.' };
+      },
       managedCodexAction: async (action, key, generation, progress) => {
         const panel = managedCodexPanel();
-        return panel ? panel.act(action, key, () => cliSelectionCurrent('codex-cli', generation), progress)
-          : { kind: 'denied', text: 'Managed Codex is unavailable.' };
+        if (!panel) return { kind: 'denied', text: 'Managed Codex is unavailable.' };
+        const previous = cliSettingsSelection('codex-cli').installed?.version;
+        const result = await panel.act(action, key, () => cliSelectionCurrent('codex-cli', generation), progress);
+        refreshSelectedManagedCodexInventory(previous);
+        return result;
       },
       // Reuse the Agent Builder's live model source so the tier-matrix datalists suggest each provider's real ids.
       listModels: (providerId, baseUrl) => agentBuilderListModels(providerId, baseUrl, 'Settings Smart picker'),
@@ -17050,7 +17929,7 @@ async function chooseTeamRoleModel(connectionId: string): Promise<string | undef
   const profile = connectionProfile(connectionId, effectiveConnectionRegistry);
   if (!profile || profile.availability !== 'available') return undefined;
   if (profile.authKind === 'claude-cli' || profile.authKind === 'codex-cli') {
-    const picked = await vscode.window.showQuickPick(profile.catalogModels.map(model => ({ label: model.id, description: model.name, model: model.id })),
+    const picked = await vscode.window.showQuickPick(staticCatalogModels(connectionId).map(model => ({ label: model.id, description: model.name, model: model.id })),
       { title: `${profile.presentation.displayName} — local model choices`, placeHolder: 'Choose a local model ID, or cancel and type one in the role row' });
     return picked?.model;
   }
@@ -17600,6 +18479,9 @@ function dialogDeps(
     workflowEngine,
     secrets,
     modelCatalog: getModelCatalog(),
+    freshDefaultModel,
+    defaultModelChanged: notifyDefaultModelChanged,
+    cliCatalogModels: staticCatalogModels,
     pricing: getPricing(),
     output: outputChannel,
     commandPolicy, projectCommandApprovals, reloadCommandPolicy, refreshPrices, ensureModelPickerConsent,
@@ -17853,7 +18735,7 @@ async function agentBuilderViewModel(extensionUri: vscode.Uri, agentId?: string,
       claudeSubagentsAvailable: profile.backendKind === 'claude',
       name: profile.presentation.displayName,
       baseUrl: profile.presentation.endpointDefault,
-      models: staticCatalogModels(profile.id).map((model) => agentBuilderModelOption(model)),
+      models: staticCatalogModels(profile.id).map((model) => builderCatalogOption(model, profile.id)),
       runtimeLabel: profile.presentation.runtimeLabel,
       billingLabel: profile.presentation.billingLabel,
       privacySummary: profile.presentation.privacySummary,
@@ -17878,7 +18760,7 @@ async function agentBuilderViewModel(extensionUri: vscode.Uri, agentId?: string,
       mcpAvailable: c.mcp,
       coordinatorAvailable: c.coordinator,
       capabilitySummary: `Plan ${c.plan ? 'available' : 'unavailable'}; Act ${c.act ? 'available' : 'unavailable'}; commands ${c.command ? c.commandApproval : 'unavailable'}.`,
-      modelLoadAction: profile.catalogKind === 'codex-cli' ? 'codex-cli' as const : undefined,
+      modelLoadAction: profile.catalogKind === 'codex-cli' || profile.catalogKind === 'claude-cli' ? profile.catalogKind : undefined,
     }];
   });
   const capabilities = Object.values(SKILL_LIBRARY).map((skill) => ({
@@ -17918,6 +18800,7 @@ async function agentBuilderViewModel(extensionUri: vscode.Uri, agentId?: string,
   }
   return {
     mode: agent ? 'edit' : 'new',
+    askApproval: agent ? effectivePolicyForAgent(agent).askApproval : undefined,
     importedTeam: !!agent?.importedTeamMember && !agent.importedTeamMember.locallyAuthored,
     importedCommandsLocked: !!agent?.importedTeamMember && !agent.importedTeamMember.commandsAvailable,
     importedToolBlocks,
@@ -18152,6 +19035,7 @@ function suggestionConnection(connectionId: string): SuggestionConnection | unde
     displayName: profile.presentation.displayName,
     textApi,
     ...(cli ? { cliInstalled: !!suggestionCliProgram(cli) } : {}),
+    ...(cli === 'codex-cli' ? { cliModels: cachedCodexAccountModels() } : {}),
     ...(endpointBase ? { endpointBase } : {}),
     ...(profile.apiKeySecretName ? { apiKeySecretName: profile.apiKeySecretName } : {}),
   };
@@ -18554,8 +19438,12 @@ async function agentBuilderListModels(
     return staticCatalogModels(connectionId).map((model) => agentBuilderModelOption(model));
   }
   if (profile.catalogKind === 'claude-cli' && discovery) {
-    return (await getModelCatalog().list(connectionId, undefined, undefined, { cachedOnly: true }))
-      .map(model => agentBuilderModelOption(model, modelPriceLabel(model.id, connectionId)));
+    const cached = await getModelCatalog().list(connectionId, undefined, undefined, { cachedOnly: true });
+    const rows = [...cached.filter(model => model.source === 'user'), ...staticCatalogModels(connectionId),
+      ...cached.filter(model => model.source === 'catalog')];
+    const shown = new Map<string, ModelInfo>();
+    for (const row of rows) if (!shown.has(row.id)) shown.set(row.id, row);
+    return [...shown.values()].map(model => builderCatalogOption(model, connectionId));
   }
   // Don't let a slow /api/pricing (or an extra pricing source) hang the model dropdown: wait briefly
   // for live (discounted) prices, but fall through after 1.5s and return models with whatever prices are
@@ -18591,6 +19479,7 @@ async function agentBuilderListModels(
       discoveredContextWindows.set(contextWindowDiscoveryKey(connectionId, model.id), model.measuredContextWindow);
     }
   }
+  if (!discovery || discovery.isCurrent()) void offerListedMemberModels(connectionId);
   // Our price table is the gateway's pricing — it applies to the Roam AND Unode gateways (both fetch
   // /api/pricing into the same table), but NOT to a model served by another provider (e.g. gpt-4o billed by
   // OpenAI directly), so don't show a misleading gateway price there. Selected defaults with an unverified
@@ -18598,8 +19487,175 @@ async function agentBuilderListModels(
   return models.map((model) => agentBuilderModelOption(model, modelPriceLabel(model.id, connectionId)));
 }
 
+function builderCatalogOption(model: ModelInfo, connectionId: string): AgentBuilderModelOption {
+  return agentBuilderModelOption(model, modelPriceLabel(model.id, connectionId),
+    connectionId === 'claude-cli' && model.source === 'account' ? 'Claude CLI model list' : undefined);
+}
+
+async function liveModelsForMember(connectionId: string): Promise<readonly Pick<ModelInfo, 'id' | 'name' | 'writesText'>[]> {
+  if (connectionId === 'claude-cli') {
+    return (currentClaudeInventory()?.models ?? []).map(row => ({ id: row.resolvedModel ?? row.id, name: row.name }));
+  }
+  if (connectionId === 'codex-cli') return cachedCodexAccountModels();
+  const profile = connectionProfile(connectionId, effectiveConnectionRegistry);
+  const base = resolveModelCatalogBaseUrl(connectionId, effectiveConnectionRegistry);
+  if (!modelCatalog || !profile?.apiKeySecretName || !base || profile.availability !== 'available') return [];
+  const key = await secrets.get(profile.apiKeySecretName).catch(() => undefined);
+  const current = connectionProfile(connectionId, effectiveConnectionRegistry);
+  if (!key || current?.revision !== profile.revision || current.apiKeySecretName !== profile.apiKeySecretName
+    || resolveModelCatalogBaseUrl(connectionId, effectiveConnectionRegistry) !== base) return [];
+  return modelCatalog.cachedEndpointModels(connectionId, base, key) ?? [];
+}
+
+async function freshDefaultModel(connectionId: string, seed: string): Promise<string> {
+  const offered = await liveModelsForMember(connectionId);
+  const newer = newerFamilyModel(seed, offered);
+  if (newer) return newer.id;
+  if (offered.some(row => row.id === seed && row.writesText !== false)) return seed;
+  return latestFamilyModel(seed, offered)?.id ?? seed;
+}
+
+function agentBuilderModelSeed(providerId: string, roleKey: string): string | undefined {
+  const connectionId = connectionIdForProviderId(providerId, effectiveConnectionRegistry);
+  const profile = connectionId && connectionProfile(connectionId, effectiveConnectionRegistry);
+  if (!profile || profile.availability !== 'available') return undefined;
+  const template = Object.hasOwn(ROLE_TEMPLATES, roleKey) ? ROLE_TEMPLATES[roleKey] : undefined;
+  if (connectionId.startsWith('custom:')) return profile.catalogModels[0]?.id;
+  return template ? modelForRole(template, providerId) : DEFAULT_MODEL_TIERS.standard[providerId];
+}
+
+async function agentBuilderDefaultModel(providerId: string, roleKey: string): Promise<string | undefined> {
+  const connectionId = connectionIdForProviderId(providerId, effectiveConnectionRegistry);
+  const seed = agentBuilderModelSeed(providerId, roleKey);
+  return connectionId && seed ? freshDefaultModel(connectionId, seed) : undefined;
+}
+
+const memberModelNoticeKeys = new WeakMap<RootScopedWorkspaceState, Set<string>>();
+const openMemberModelOffers = new WeakMap<RootScopedWorkspaceState, Set<string>>();
+type MemberModelInventoryRow = Pick<ModelInfo, 'id' | 'name' | 'writesText'>;
+
+function markMemberModelNotices(notices: readonly string[]): Set<string> {
+  const storage = rootWorkspaceState;
+  if (!storage) return new Set();
+  const name = 'unode.memberModelNotices.v1';
+  let keys = memberModelNoticeKeys.get(storage);
+  if (!keys) {
+    const saved = storage.get<unknown>(name);
+    keys = new Set(Array.isArray(saved) ? saved.filter(value => typeof value === 'string') : []);
+    memberModelNoticeKeys.set(storage, keys);
+  }
+  const fresh = new Set(notices.filter(key => !keys.has(key)));
+  for (const key of fresh) keys.add(key);
+  if (fresh.size) void Promise.resolve(storage.update(name, [...keys])).catch(() => undefined);
+  return fresh;
+}
+
+function notifyDefaultModelChanged(connectionId: string, _previous: string, model: string): void {
+  const connection = connectionProfile(connectionId, effectiveConnectionRegistry);
+  if (!connection || !markMemberModelNotices([JSON.stringify(['default', connectionId, model])]).size) return;
+  const price = getPricing().priceInfoFor(model, connectionId)?.price;
+  const rate = price ? ` ($${price.input}/$${price.output} per 1M input/output tokens)` : '';
+  void Promise.resolve(vscode.window.showInformationMessage(
+    `${connection.presentation.displayName} now uses ${model}${rate} for members following that default.`,
+  )).catch(() => undefined);
+}
+
+async function offerListedMemberModels(connectionId: string, inventory?: readonly MemberModelInventoryRow[], targetModelId?: string): Promise<void> {
+  if (rosterPersistence !== 'ready' || hostShutdown.started || workspaceBinding.isStale()) return;
+  try {
+    const listed = inventory ?? await liveModelsForMember(connectionId);
+    if (rosterPersistence !== 'ready' || hostShutdown.started || workspaceBinding.isStale()) return;
+    const offers = new Map<string, { model: MemberModelInventoryRow; members: AgentConfig[] }>();
+    for (const member of sessionManager.getAll()) {
+      const { config } = member;
+      if (config.route?.connectionId !== connectionId || config.routeRepair || config.modelOrigin === 'default') continue;
+      const candidate = memberModelUpdate(config, listed);
+      if (!candidate || (targetModelId && candidate.model.id !== targetModelId)) continue;
+      const { model } = candidate;
+      const group = offers.get(model.id);
+      if (group) group.members.push(config);
+      else offers.set(model.id, { model, members: [config] });
+    }
+    for (const { model, members } of offers.values()) showMemberModelOffer(connectionId, model, members);
+  } catch { /* An advisory notice does not interfere with inventory discovery. */ }
+}
+
+function saveMemberModel(config: AgentConfig, connectionId: string, modelId: string, origin: 'default' | 'chosen',
+  isCurrent: () => boolean): Promise<boolean> {
+  const session = sessionManager.get(config.id);
+  if (session?.config !== config) return Promise.resolve(false);
+  const memberSnapshot = JSON.stringify(config);
+  let rosterCurrent: (() => boolean) | undefined;
+  const current = () => {
+    // commit first checks this inside the roster lane, after earlier saves have published.
+    rosterCurrent ??= agentRosterEdits.capture();
+    return rosterCurrent() && !hostShutdown.started && sessionManager.get(config.id)?.config === config
+      && JSON.stringify(config) === memberSnapshot && isCurrent();
+  };
+  const next = withRouteModel({ ...config, modelOrigin: origin }, modelId);
+  return agentRosterEdits.commit(next, config, current, () => { session.config = next; }, async () =>
+    (await liveModelsForMember(connectionId)).some(row => row.id === modelId && row.writesText !== false));
+}
+
+function showMemberModelOffer(connectionId: string, model: MemberModelInventoryRow, members: AgentConfig[]): void {
+  const storage = rootWorkspaceState;
+  if (!storage) return;
+  const groupKey = JSON.stringify([connectionId, model.id]);
+  const open = openMemberModelOffers.get(storage) ?? new Set<string>();
+  openMemberModelOffers.set(storage, open);
+  if (open.has(groupKey)) return;
+  const keys = members.map(config => JSON.stringify(['member', config.id, connectionId, model.id]));
+  const fresh = markMemberModelNotices(keys);
+  const offered = members.filter((_, index) => fresh.has(keys[index]))
+    .map(config => ({ config, snapshot: JSON.stringify(config) }));
+  if (!offered.length) return;
+
+  const [{ config: first }] = offered;
+  const label = model.name ?? model.id;
+  const action = offered.length === 1 ? `Switch to ${model.id}` : 'Switch these members';
+  const message = offered.length === 1 ? `${label} is available. ${first.name} uses ${first.model}.`
+    : `${label} is available. ${offered.length} members use an earlier version.\n${offered.map(({ config }) => config.name).join(', ')}`;
+  open.add(groupKey);
+  void vscode.window.showInformationMessage(message, action).then(async choice => {
+    if (choice !== action) return;
+    let switched = 0;
+    for (const { config, snapshot } of offered) {
+      const current = () => storage === rootWorkspaceState && !workspaceBinding.isStale() && JSON.stringify(config) === snapshot;
+      if (!current() || !await saveMemberModel(config, connectionId, model.id, 'chosen', current).catch(() => false)) continue;
+      switched++;
+      try {
+        await sessionManager.configEdited(config.id, { backendKindChanged: false, executionChanged: true, modelOnly: true });
+      } catch {
+        outputChannel.warn('[member models] A running member could not apply its saved model change.');
+      }
+    }
+    if (switched) {
+      teamViewProvider?.refresh();
+      chatViewProvider?.refresh();
+    }
+    if (switched !== offered.length) {
+      const changed = offered.length === 1 ? 'The member could not be switched.' : 'Some members could not be switched.';
+      void showResultNotice('information', `${changed} Open Agent Builder to check their models.`);
+    }
+  }).then(() => open.delete(groupKey), () => open.delete(groupKey));
+}
+
+async function refreshMemberModelForStart(config: AgentConfig, stillStarting: () => boolean): Promise<void> {
+  const connectionId = config.route?.connectionId;
+  if (!connectionId || config.routeRepair || hostShutdown.started || workspaceBinding.isStale()) return;
+  const inventory = await liveModelsForMember(connectionId);
+  const offer = memberModelUpdate(config, inventory);
+  if (!offer || !stillStarting()) return;
+  const { model } = offer;
+  if (offer.kind === 'offer') await offerListedMemberModels(connectionId, inventory, model.id);
+  else if (await saveMemberModel(config, connectionId, model.id, 'default', () => stillStarting() && config.modelOrigin === 'default')) {
+    notifyDefaultModelChanged(connectionId, config.model, model.id);
+  }
+}
+
 async function loadCodexModelsForPicker(
   providerId: string,
+  background?: { selection?: CodexModelSelection; isCurrent(): boolean },
 ): Promise<{ models: AgentBuilderModelOption[]; message: string }> {
   const connectionId = connectionIdForProviderId(providerId, effectiveConnectionRegistry);
   const profile = connectionId ? connectionProfile(connectionId, effectiveConnectionRegistry) : undefined;
@@ -18609,15 +19665,19 @@ async function loadCodexModelsForPicker(
   // v0.9.97: with managed Codex set up and selected, the list comes from the managed version new sessions use, started
   // through its admission like any managed start.
   const runtime = cliRuntimeHost();
-  if (runtime.managed && managedChoice(runtime.managed.store.status()).kind === 'managed') {
+  if (!background?.selection && runtime.managed && managedChoice(runtime.managed.store.status()).kind === 'managed') {
     if (!extensionContext) throw new Error('UnodeAi extension storage is unavailable.');
     const storage = extensionContext.globalStorageUri.fsPath;
     // The version's lease is given up only after the list's process tree was seen to stop.
     const { value: models, started } = await runTransientCliUse((spawn) => runtime.resolver.startTransient({
       provider: 'codex-cli',
-      beforeStart: (executable) => codexEgressGate(undefined, 'Agent Builder model loader', executable),
+      beforeStart: (executable) => {
+        if (!background) return codexEgressGate(undefined, 'Agent Builder model loader', executable);
+        if (!background.isCurrent() || !codexEgressConsent.has('api.openai.com', canonicalCodexExecutablePath(executable))) throw new CodexSelectionChangedError();
+        return Promise.resolve();
+      },
     }, spawn), (program) => loadCodexAccountModels({
-      assertCurrent: () => { if (hostShutdown.started || workspaceBinding.isStale()) throw new CodexSelectionChangedError(); },
+      assertCurrent: () => { if (hostShutdown.started || workspaceBinding.isStale() || background && !background.isCurrent()) throw new CodexSelectionChangedError(); },
       binaryPath: program.executable,
       ...(program.codexLaunch ? { codexLaunch: program.codexLaunch } : {}),
       neutralWorkingDirectory: path.join(storage, 'codex-model-discovery'),
@@ -18631,7 +19691,9 @@ async function loadCodexModelsForPicker(
       }) as typeof cpSpawn,
       onStopped: program.stopped,
     }), (line) => outputChannel.warn(line));
-    if (models.length > 0 && started.version) await rememberCodexAccountModels(models, started.executable, started.version);
+    if (models.length > 0 && started.version && (!background || background.isCurrent())) {
+      await rememberCodexAccountModels(models, started.executable, started.version);
+    }
     return {
       models: await agentBuilderListModels(providerId),
       message: models.length > 0 ? `${models.length} model${models.length === 1 ? '' : 's'} loaded from managed Codex ${started.version ?? ''}.` : 'Managed Codex returned no account models. Nothing was saved.',
@@ -18640,9 +19702,9 @@ async function loadCodexModelsForPicker(
   // The version and login are checked before network consent: a failed local check creates neither a consent grant
   // nor an App Server process. The selection is confirmed again before each later step (see refreshCodexModels).
   return refreshCodexModels({
-    select: () => configuredOrChosenCodexExecutable(),
-    stillSelected: (selection) => codexSelectionCurrent(selection),
-    consent: (program) => codexEgressGate(undefined, 'Agent Builder model loader', program),
+    select: () => background ? Promise.resolve(background.selection) : configuredOrChosenCodexExecutable(),
+    stillSelected: (selection) => codexSelectionCurrent(selection) && (!background || background.isCurrent()),
+    consent: (program) => background ? Promise.resolve() : codexEgressGate(undefined, 'Agent Builder model loader', program),
     discover: (program, assertCurrent, codexLaunch) => {
       if (!extensionContext) throw new Error('UnodeAi extension storage is unavailable.');
       return loadCodexAccountModels({
@@ -18849,6 +19911,14 @@ async function handleAgentBuilderSave(
   const systemPrompt = applyPlaybooks(payload.systemPrompt, payload.playbooks, catalog.skills);
   const existing = payload.id ? sessionManager.get(payload.id) : undefined;
   if (payload.id && !existing) return { ok: false, message: 'Agent no longer exists. No changes were saved.' };
+  if (existing && existing.config.route?.connectionId === connectionId && payload.modelEdited !== true) {
+    // The form can still show a default that was replaced while it was open.
+    payload = { ...payload, model: existing.config.model };
+  }
+  const seed = !existing && !payload.modelEdited ? agentBuilderModelSeed(payload.providerId, payload.roleKey) : undefined;
+  const recommended = seed ? await freshDefaultModel(connectionId, seed) : undefined;
+  const usingDefault = seed !== undefined && (payload.model === seed || payload.model === recommended);
+  if (usingDefault && recommended) payload = { ...payload, model: recommended };
   const imported = existing?.config.importedTeamMember;
   const editSource = existing?.config;
   const importedSourceCurrent = imported && existing ? async () => {
@@ -18989,6 +20059,7 @@ async function handleAgentBuilderSave(
   const capabilityProbe = {
     ...(existing?.config ?? {}),
     provider: { ...provider },
+    model: payload.model,
     role,
     skills,
     allowedTools: requestedTools,
@@ -19045,6 +20116,10 @@ async function handleAgentBuilderSave(
   }
   config.provider = { ...provider };
   config.model = payload.model;
+  const modelOrigin = modelOriginAfterSave(existing?.config, payload.model,
+    payload.modelEdited === true || !!existing && existing.config.route?.connectionId !== connectionId, usingDefault);
+  if (modelOrigin) config.modelOrigin = modelOrigin;
+  else delete config.modelOrigin;
   config.route = routeForConnectionId(connectionId, payload.model, effectiveConnectionRegistry);
   config.backend = profileForSave.backendKind;
   if (profileForSave.kind === 'openai-compatible') {
@@ -19236,6 +20311,7 @@ async function handleAgentBuilderSave(
 
   const committed = await agentRosterEdits.commit(config, undefined, rosterCurrent, () => { sessionManager.create(config); });
   if (!committed) return { ok: false, message: 'The team changed while saving. This agent was not added; reopen the builder and try again.' };
+  if (usingDefault && seed && seed !== config.model) notifyDefaultModelChanged(connectionId, seed, config.model);
   return { ok: true, message: `Added ${config.name} to your team.${contextWindowNotice}`, addedMember: { agentId: config.id, name: config.name } };
 }
 
@@ -19276,7 +20352,8 @@ async function handleMarketplaceInstall(
     const shippedTemplate = entry.roleTemplateKey && Object.hasOwn(ROLE_TEMPLATES, entry.roleTemplateKey)
       ? ROLE_TEMPLATES[entry.roleTemplateKey] : undefined;
     const connection = dialogs.newAgentConnection(installDeps, creation.providerKey, shippedTemplate ?? { tier: entry.tier, model: entry.model });
-    const model = connection.model || await chooseModelForConnection(connection.selection.connectionId);
+    const model = connection.model ? await freshDefaultModel(connection.selection.connectionId, connection.model)
+      : await chooseModelForConnection(connection.selection.connectionId);
     if (!model || !rosterCurrent()) return { ok: false, message: 'No agent was added.' };
     const config = toAgentConfig(entry, {
       name: dialogs.uniqueAgentName(installDeps, entry.name),
@@ -19284,6 +20361,7 @@ async function handleMarketplaceInstall(
       model,
     });
     dialogs.applyNewAgentConnection(config, connection.selection, installDeps);
+    config.modelOrigin = connection.model ? 'default' : 'chosen';
     // A marketplace entry ships a preferred icon like a role template does, and lands in a roster that
     // already exists — so it deduplicates on the same rule as every other creation path.
     config.icon = distinctAgentIcon(config.icon, rosterIcons());
@@ -19315,6 +20393,7 @@ async function handleMarketplaceInstall(
     } else if (!await agentRosterEdits.commit(config, undefined, rosterCurrent, () => sessionManager.create(config))) {
       return { ok: false, message: 'The team changed while saving. Reopen the marketplace; no agent was added.' };
     }
+    if (connection.model && connection.model !== model) notifyDefaultModelChanged(connection.selection.connectionId, connection.model, model);
     const suggested = entry.suggestedMcpServers?.length
       ? ` Suggested integrations: ${entry.suggestedMcpServers.join(', ')}; none was configured or granted.`
       : '';

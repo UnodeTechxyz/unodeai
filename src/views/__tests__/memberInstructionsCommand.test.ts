@@ -11,7 +11,7 @@ it.each(['instructions', 'smart-compaction', 'unknown'])('the actual builder com
   visit(source); expect(callback).toBeDefined(); const createOrShow = vi.fn();
   const js = ts.transpileModule('const invoke = ' + callback!.getText(source), { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
   const host = { guard: (run: () => Promise<unknown>) => run(), AgentBuilderPanel: { createOrShow }, context: { extensionUri: {} },
-    pickMemberMediaModel: vi.fn() };
+    pickMemberMediaModel: vi.fn(), agentBuilderDefaultModel: vi.fn() };
   const invoke = new Function('host', `with(host) { ${js}; return invoke; }`)(host);
   await invoke({ agentId: 'member-id', focus }); expect(createOrShow).toHaveBeenCalledOnce();
   expect(createOrShow.mock.calls[0].slice(2)).toEqual(['member-id', focus === 'unknown' ? undefined : focus]);

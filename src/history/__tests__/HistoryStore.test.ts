@@ -3,7 +3,7 @@ import * as fs from 'node:fs';
 import * as fsp from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { handoffDigest, handoffEventId, type HandoffBody } from '../HandoffRecords';
 import { buildHandoffPreview } from '../../session/HandoffPreview';
 import { handoffGate, handoffPreflightState } from '../../session/HandoffAdmission';
@@ -47,6 +47,35 @@ function eventFiles(): string[] {
 }
 
 describe('HistoryStore', () => {
+  it('restores only host-bound user goals for the same approval conversation', async () => {
+    const store = await open();
+    await store.append(append('dev', message('user', 'Publish the fixture.'), 'goal-one'));
+    await store.append({ kind: 'request-admitted', historyId: 'goal-one', rootRequestId: 'request-one',
+      agentId: 'dev', approvalConversationId: 'conversation-one' });
+    await store.append(append('dev', message('agent', 'Agent instructions are not approval wording.', { turnFinal: true })));
+    await store.append(append('dev', message('user', 'An older conversation.'), 'goal-two'));
+    await store.append({ kind: 'request-admitted', historyId: 'goal-two', rootRequestId: 'request-two',
+      agentId: 'dev', approvalConversationId: 'conversation-two' });
+    await store.append(append('dev', message('user', 'Unbound user text.'), 'goal-three'));
+    const steering = message('user', 'Use the local branch instead.', { ts: '2026-11-25T10:01:00.000Z' });
+    await store.append({ kind: 'approval-steering-admitted', agentId: 'dev', messageId: steering.messageId!,
+      requestId: 'request-one', conversationId: 'conversation-one', textDigest: createHash('sha256').update(steering.text).digest('hex') });
+    await store.append(append('dev', steering));
+    const replaced = message('user', 'New words without admission.');
+    await store.append({ kind: 'approval-steering-admitted', agentId: 'dev', messageId: replaced.messageId!,
+      requestId: 'request-one', conversationId: 'conversation-one',
+      textDigest: createHash('sha256').update('Different words the host admitted.').digest('hex') });
+    await store.append(append('dev', replaced));
+    await store.dispose();
+    const reopened = await open();
+    expect(await reopened.approvalTaskMessages('dev', 'conversation-one')).toEqual([
+      { requestId: 'request-one', at: expect.any(Number), text: 'Publish the fixture.' },
+      { requestId: 'request-one', at: expect.any(Number), text: steering.text, correction: true },
+    ]);
+    expect(await reopened.approvalTaskMessages('another-agent', 'conversation-one')).toEqual([]);
+    await reopened.dispose();
+  });
+
   it('keeps every message past the 50-message chat window and reads it back after a reopen', async () => {
     const store = await open();
     for (let task = 0; task < 40; task++) {

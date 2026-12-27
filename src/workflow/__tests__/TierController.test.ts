@@ -21,8 +21,8 @@ describe('TierController (P2 cost-arbitrage hot-swap)', () => {
       { id: 'pm1', role: 'pm', providerId: 'roam' },
     ]);
     const changes = ctrl.applyTiers({ 'senior-dev': 'premium' });
-    expect(changes).toEqual([{ agentId: 'dev1', role: 'senior-dev', tier: 'premium', model: 'claude-opus-5-5' }]);
-    expect(models.get('dev1')).toBe('claude-opus-5-5');
+    expect(changes).toEqual([{ agentId: 'dev1', role: 'senior-dev', tier: 'premium', model: 'claude-opus-5-6' }]);
+    expect(models.get('dev1')).toBe('claude-opus-5-6');
     expect(models.get('pm1')).toBe('initial'); // untouched
   });
 

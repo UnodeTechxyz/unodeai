@@ -56,7 +56,7 @@ import { showResultNotice } from './resultNotice';
 import { describeTeamEntry, type TeamLibraryEntry, type TeamLibraryRef } from './state/TeamLibrary';
 import { smartCompactionChoiceLabel } from './compaction/SmartCompactionPreview';
 import type { TeamFileDocument } from './state/TeamFileSchema';
-import { parseTeamRoleConnections, teamRoleModel, type TeamRoleConnectionChoice, type TeamConnectionPlan, type TeamConnectionForm } from './roles/TeamConnectionPlan';
+import { parseTeamRoleConnections, type TeamRoleConnectionChoice, type TeamConnectionPlan, type TeamConnectionForm } from './roles/TeamConnectionPlan';
 
 /** Icons the roster is already wearing. Read fresh at each creation, because a crew preset creates
  *  its agents one at a time and each must see the ones before it. */
@@ -70,6 +70,10 @@ export interface DialogDeps {
   workflowEngine: WorkflowEngine;
   secrets: SecretsManager;
   modelCatalog: ModelCatalog;
+  /** Select a newer text model from already available metadata on the same connection. */
+  freshDefaultModel?: (connectionId: string, model: string) => Promise<string>;
+  defaultModelChanged?: (connectionId: string, previous: string, model: string) => void;
+  cliCatalogModels?: (connectionId: string) => readonly Pick<ModelInfo, 'id' | 'name'>[];
   pricing: ModelPricing;
   commandPolicy: CommandPolicy;
   projectCommandApprovals: ProjectCommandApprovalWriter;
@@ -462,13 +466,16 @@ export async function instantiateTeam(
   const prepared = await prepareTeam(d, roleKeys, isCurrent, false, includeStandaloneSolo);
   if (!prepared || !isCurrent()) return [];
   for (const config of prepared.members) d.sessionManager.create(config);
+  for (const { connectionId, before, after } of prepared.defaultsChanged) d.defaultModelChanged?.(connectionId, before, after);
   await finishTeamCreation(d, prepared.providerKey, label, d.captureRosterTarget?.() ?? (() => true));
   return prepared.members;
 }
 
 /** Prepare the entire candidate before changing the live roster. Cancelling either picker is inert. */
 async function prepareTeam(d: DialogDeps, roleKeys: (keyof typeof ROLE_TEMPLATES)[],
-  isCurrent: () => boolean, replacing: boolean, includeStandaloneSolo = true): Promise<{ members: AgentConfig[]; providerKey: string } | undefined> {
+  isCurrent: () => boolean, replacing: boolean, includeStandaloneSolo = true): Promise<{
+  members: AgentConfig[]; providerKey: string; defaultsChanged: { connectionId: string; before: string; after: string }[];
+} | undefined> {
   // Teams add a standalone Solo for one-off tasks. First use leaves it out when its connection no longer exists.
   // TeamTools excludes Solo from the PM's delegation roster.
   const roster = includeStandaloneSolo && !roleKeys.includes('solo') ? [...roleKeys, 'solo'] : roleKeys;
@@ -529,10 +536,17 @@ async function prepareTeam(d: DialogDeps, roleKeys: (keyof typeof ROLE_TEMPLATES
   }
   if (!isCurrent()) return undefined;
   const created: AgentConfig[] = [];
+  const defaultsChanged: Array<{ connectionId: string; before: string; after: string }> = [];
   const occupied = replacing ? [] : d.sessionManager.getAll().map(session => session.config);
   for (const [index, roleKey] of roster.entries()) {
     const template = ROLE_TEMPLATES[roleKey];
     const roleChoice = choices.get(index); const roleSelection = selections[index];
+    const connectionId = roleSelection.connection.connectionId;
+    const seed = initialModelForConnection(template, roleSelection.key, roleSelection.connection);
+    const chosen = roleChoice?.model ?? (connectionId === selection.connectionId ? crewModelOverride : undefined);
+    const model = chosen ?? (await d.freshDefaultModel?.(connectionId, seed) ?? seed);
+    if (!isCurrent()) return undefined;
+    if (!chosen && model !== seed) defaultsChanged.push({ connectionId, before: seed, after: model });
     // No setWorkingDirectory: the runtime resolves the root per session (SessionInfo.runtimeWorkingDirectory).
     const config = new AgentConfigBuilder(template.role)
       .fromTemplate(roleKey)
@@ -541,9 +555,10 @@ async function prepareTeam(d: DialogDeps, roleKeys: (keyof typeof ROLE_TEMPLATES
       .setProviderRef(roleSelection.connection.provider)
       // Provider-aware: for 'anthropic' this resolves the role's tier to a Claude model. For a custom
       // gateway, crewModelOverride is the one model the user chose above (applied to every role).
-      .setModel(teamRoleModel(roleChoice, selection.connectionId, crewModelOverride, initialModelForConnection(template, roleSelection.key, roleSelection.connection)))
+      .setModel(model)
       .setAutoApprove(false)
       .build();
+    config.modelOrigin = chosen ? 'chosen' : 'default';
     if (!roleChoice && crewMeasuredContextWindow?.model === config.model) {
       config.measuredContextWindow = crewMeasuredContextWindow;
     }
@@ -559,7 +574,7 @@ async function prepareTeam(d: DialogDeps, roleKeys: (keyof typeof ROLE_TEMPLATES
     }
   }
   const primary = roster.indexOf('pm');
-  return { members: created, providerKey: selections[primary >= 0 ? primary : 0]?.key ?? providerKey };
+  return { members: created, providerKey: selections[primary >= 0 ? primary : 0]?.key ?? providerKey, defaultsChanged };
 }
 
 async function finishTeamCreation(d: DialogDeps, providerKey: string, label: string, isCurrent: () => boolean): Promise<void> {
@@ -788,6 +803,7 @@ export async function createTeamFromPreset(d: DialogDeps, selectedAction?: TeamA
   } else {
     for (const config of prepared.members) d.sessionManager.create(config);
   }
+  for (const { connectionId, before, after } of prepared.defaultsChanged) d.defaultModelChanged?.(connectionId, before, after);
   await finishTeamCreation(d, prepared.providerKey, action.preset.teamLabel, d.captureRosterTarget?.() ?? (() => true));
   return prepared.members;
 }
@@ -855,7 +871,8 @@ export async function createSoloAgent(d: DialogDeps, isCurrent = () => true): Pr
   // Custom gateways have no built-in catalog, so initialModelForConnection would pin the solo template's
   // fixed id and 404. Ask for a model (same picker the Add-Agent flow uses); abort on cancel. Built-in
   // gateways keep their tier-resolved model with no extra prompt.
-  let soloModel = d.explicitConnection?.model ?? initialModelForConnection(template, providerKey, selection);
+  const seed = initialModelForConnection(template, providerKey, selection);
+  let soloModel = d.explicitConnection?.model ?? seed;
   let soloPickedModel: PickedModel | undefined;
   if (isDynamicCustomConnection(selection.connectionId) && !d.explicitConnection?.model) {
     const secretName = selection.profile.apiKeySecretName;
@@ -865,6 +882,8 @@ export async function createSoloAgent(d: DialogDeps, isCurrent = () => true): Pr
     soloModel = picked.id;
     soloPickedModel = picked;
   }
+  const chosenModel = !!(d.explicitConnection?.model || soloPickedModel);
+  if (!chosenModel) soloModel = await d.freshDefaultModel?.(selection.connectionId, seed) ?? seed;
   const config = new AgentConfigBuilder(template.role)
     .fromTemplate('solo')
     .setName(uniqueAgentName(d, template.name))
@@ -874,6 +893,7 @@ export async function createSoloAgent(d: DialogDeps, isCurrent = () => true): Pr
     .setAutoApprove(false)
     .build();
   if (soloPickedModel) { applyPickedContextWindow(config, soloPickedModel, config.name); }
+  config.modelOrigin = chosenModel ? 'chosen' : 'default';
   applySelectedConnection(config, selection, d);
   const removed = adaptGeneratedConfigToConnection(d, config);
   const rejected = assertCreatableConfig(d, config);
@@ -883,6 +903,7 @@ export async function createSoloAgent(d: DialogDeps, isCurrent = () => true): Pr
   }
   if (!isCurrent()) return undefined;
   d.sessionManager.create(config);
+  if (!chosenModel && soloModel !== seed) d.defaultModelChanged?.(selection.connectionId, seed, soloModel);
   d.output.info(`Solo agent created: ${config.name} (model ${config.model}).`);
   if (removed.length > 0) {
     void showResultNotice('information', `${config.name} uses a read-only connection. ${removed.join(', ')} will not be available.`);
@@ -945,7 +966,8 @@ export async function showAddAgentDialog(d: DialogDeps): Promise<AgentConfig | u
 
   // Provider-aware in every case: for 'anthropic' this resolves the role's tier to the CURRENT Claude model
   // (e.g. claude-sonnet-5-5) rather than leaving the template's stale hardcoded `model`.
-  builder.setModel(initialModelForConnection(template, providerKey, selection));
+  const seed = initialModelForConnection(template, providerKey, selection);
+  builder.setModel(await d.freshDefaultModel?.(selection.connectionId, seed) ?? seed);
 
   const config = builder.build();
   applySelectedConnection(config, selection, d);
@@ -967,7 +989,7 @@ export async function showAddAgentDialog(d: DialogDeps): Promise<AgentConfig | u
     config.model = model.id;
     applyPickedContextWindow(config, model, selection.profile.presentation.displayName);
   } else {
-    const models = selection.profile.catalogModels;
+    const models = d.cliCatalogModels?.(selection.connectionId) ?? selection.profile.catalogModels;
     const modelPick = await vscode.window.showQuickPick(
       [...models].sort((a, b) => Number(b.id === config.model) - Number(a.id === config.model))
         .map((model) => ({ label: model.id, description: model.name })),
@@ -979,6 +1001,7 @@ export async function showAddAgentDialog(d: DialogDeps): Promise<AgentConfig | u
     if (!modelPick) { return undefined; }
     config.model = modelPick.label;
   }
+  config.modelOrigin = 'chosen';
   config.route = routeForConnectionId(selection.connectionId, config.model, d.connectionResolver ?? BUILTIN_CONNECTION_REGISTRY);
 
   d.sessionManager.create(config);
@@ -1073,7 +1096,7 @@ export async function showEditAgentDialog(d: DialogDeps, agentId: string): Promi
     if (field.key === 'model') {
       // setModel updates the live config so the change applies on the next turn (in-process).
       if (!d.sessionManager.setModel(agentId, picked.id)) { cfg.model = picked.id; }
-      applyPickedContextWindow(cfg, picked, profile?.presentation.displayName ?? providerKey);
+      applyPickedContextWindow(d.sessionManager.get(agentId)?.config ?? cfg, picked, profile?.presentation.displayName ?? providerKey);
     } else {
       cfg.fallbackModel = picked.id;
     }
@@ -1087,7 +1110,8 @@ export async function showEditAgentDialog(d: DialogDeps, agentId: string): Promi
 export async function showSendMessageDialog(
   d: DialogDeps,
   targets: AgentConfig[],
-  request?: unknown
+  request?: unknown,
+  submitUserTask?: (agentId: string, instruction: string, files: string[]) => Message,
 ): Promise<Message | undefined> {
   const direct = parseDirectSendRequest(request, targets);
   if (direct) {
@@ -1118,7 +1142,9 @@ export async function showSendMessageDialog(
   if (!message) { return undefined; }
 
   const files = vscode.window.activeTextEditor ? [vscode.window.activeTextEditor.document.uri.fsPath] : [];
-  const sent = d.messageBus.send('user', targetPick.targetId, 'task.assign', { instruction: message, files }, 'normal');
+  const sent = submitUserTask
+    ? submitUserTask(targetPick.targetId, message, files)
+    : d.messageBus.send('user', targetPick.targetId, 'task.assign', { instruction: message, files }, 'normal');
   d.output.info(`Message sent to ${targetPick.targetId}: ${message.slice(0, 80)}`);
   return sent;
 }
@@ -1374,7 +1400,7 @@ export async function showRunWorkflowDialog(d: DialogDeps): Promise<void> {
 
   let run: WorkflowInstance;
   try {
-    run = await d.workflowEngine.runSelection(workflow, { request: seed });
+    run = await d.workflowEngine.runSelection(workflow, { request: seed }, seed);
   } catch (error) {
     if (!(error instanceof WorkflowLaunchError)) throw error;
     const label = error.repair === 'picker' ? 'Run Workflow' : error.repair === 'add-agent' ? 'Add agent' : 'Edit Workflow';

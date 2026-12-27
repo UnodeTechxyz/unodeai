@@ -1,9 +1,12 @@
 import { attemptCommandReview, commandNamesCliHome, commandReviewNamedPaths, reviewWritesInScope, type CommandReviewer } from './CodexReview';
+import { commandReviewNeedsLocalDecision, PACKAGE_NETWORK_APPROVAL_NOTICE, prepareRememberedPush, reviewPendingCommand, type ApprovalAskMemory, type ApprovalRoute, type OutsideReadReviewPorts } from '../security/ApprovalRouting';
+import { prepareOutwardCommand } from './OutwardActionPreparation';
 import { commandReviewHasCredentials } from '../security/CodexAutomaticReview';
-import { proveOrdinaryDelete } from './ShellCommandGate';
+import { ordinaryPackageNetwork, proveOrdinaryDelete } from './ShellCommandGate';
 import { posixScopedCodexBody, posixSystemRmArgv } from './PosixCodexCommandAdapter';
 import { windowsScopedCodexBody } from './WindowsCodexSandboxAdapter';
 import { inspectCommand, literalDeleteProofTargets } from './CommandPolicy';
+import { isOrdinaryProjectCheck } from './AgentCommandPolicy';
 import { adminPolicyIdentity, adminPolicyInstalled, refreshAdminPolicy, watchNativeAdminRestrictions, effectiveAdminPermission } from '../settings/AuthoritySettings';
 import { NativeCommandReissue, NATIVE_COMMAND_OUTCOME_UNKNOWN, type NativeCommandInvocation } from './NativeCommandReissue';
 import { CodexForegroundFailure, type CodexForegroundObservation } from './CodexForegroundObservation';
@@ -482,6 +485,8 @@ export interface CodexApprovalRequest {
   workingDirectory?: string;
   sandboxDiagnostic?: CodexSandboxCrossingDiagnostic;
   reviewReason?: string;
+  conversationApproval?: string;
+  packageSessionApproval?: string;
   reviewWriteLocations?: readonly string[];
   statedPurpose?: string;
   namedPaths?: readonly string[];
@@ -819,6 +824,8 @@ export interface CodexBackendDeps {
   automaticReviewAllowed?: (command: string, shell: ReturnType<typeof codexPolicyShell>, ordinaryDelete?: boolean, opaque?: boolean) => boolean;
   commandWorkspaceRoots?: () => readonly string[];
   automaticReview?: CommandReviewer;
+  approvalReview?: ApprovalRoute;
+  approvalAskMemory?: ApprovalAskMemory;
   recordAutomaticReview?: (receipt: import('./CodexReview').CodexReviewReceipt, activity?: import('./CodexReview').CodexReviewActivity) => void;
   siteRead?: {
     enabled: () => boolean;
@@ -835,9 +842,11 @@ export interface CodexBackendDeps {
   /** v0.9.102 (§15.3): whether Grant access could be offered for this agent now; a card offers no folder otherwise. */
   canOfferFolderGrant?: () => boolean;
   /** Optional embedding policy for eligible escalation callbacks; production Codex does not use the composer Commands setting. */
-  commandPolicy?: Pick<CommandPolicy, 'check' | 'approvalMode'> & Partial<Pick<CommandPolicy, 'approvalRevision'>>;
-  /** Optional embedding mode for eligible file callbacks; production Codex always binds this to Ask. */
+  commandPolicy?: Pick<CommandPolicy, 'check' | 'approvalMode'> & Partial<Pick<CommandPolicy, 'approvalRevision' | 'revocationRevision'>>;
+  /** Review ordinary file callbacks surfaced by App Server. */
   writeApprovalAsk?: () => boolean;
+  /** The project uses the new Ask rules and the host's command policy allows them. */
+  retryInsideSandboxUnderAsk?: () => boolean;
   /** Record every before-state before App Server is allowed to apply the pending change. */
   prepareFileCheckpoint?: (changes: readonly CodexFileChange[]) => Promise<{ ok: boolean; note?: string }>;
   /**
@@ -849,6 +858,7 @@ export interface CodexBackendDeps {
   onControlFiles?: (locations: readonly SecurityControlArtifactLocation[]) => void;
   /** Account-visible model list discovered only after Codex consent and App Server initialization. */
   onModels?: (models: readonly CodexAccountModel[], cliVersion: string | undefined, program: { executable: string; identityKey: string }) => Promise<void> | void;
+  onProgramStarted?: (executable: string, version: string | undefined) => void;
   /**
    * v0.9.97: the host's grant-checked reader for the sources a coordinator handed to this agent. Codex has no host
    * content reader tool, so a source it may read goes into the turn's own input, and one it may not is named in the
@@ -928,6 +938,7 @@ export interface CodexBackendDeps {
    * refused read offered nothing, and only a Read + Write folder grant ever reached it.
    */
   hostReadAccess?: {
+    outsideReadReview?: OutsideReadReviewPorts;
     livePathAccess?: LivePathAccess;
     onFileOutsideRoot?: (target: string, access?: 'read' | 'readwrite') => void;
     /**
@@ -1019,6 +1030,8 @@ export class CodexBackend implements AgentBackend {
   /** v0.9.99: the content ids of long tool results this agent received and the host kept for it to read on. */
   private readonly keptToolResultIds = new Set<string>();
   private turnId: string | undefined;
+  private failedTurn: LiveTurnResult | undefined;
+  private exitingProcess = false;
   private turnRun?: object;
   private closedTurnRun?: object;
   private nativeCompactionItems = new Set<string>();
@@ -1102,7 +1115,7 @@ export class CodexBackend implements AgentBackend {
   /** Presence-only design §3.1: the turn whose native permission was taken away while it ran. */
   private nativeNarrowedTurn: { threadId: string; turnId: string } | undefined;
   /** The one native stop request of a turn, whichever reason asked first (§3.1, §3.3). */
-  private nativeInterruptedTurn: { threadId: string; turnId: string } | undefined;
+  private nativeInterruptedTurn: { threadId: string; turnId: string; launch: ChildProcess; refused: boolean } | undefined;
   private nativeNarrowingWatch: ReturnType<typeof setInterval> | undefined;
   /** Generated-asset notes the model could not get in their own turn; given at the start of the next one. */
   private nativeImageNotes: string[] = [];
@@ -1145,8 +1158,8 @@ export class CodexBackend implements AgentBackend {
   /** v0.9.102 (R2): this turn's last failed sandbox attempt, for the card's network option. */
   private lastSandboxFailure: { turnRun: object | undefined; command: string; output: string;
     diagnosticAttempt?: CodexSandboxAttempt } | undefined;
-  /** A redirect's note, sent after its decline is written, only while the turn and Approve for me still hold. */
-  private readonly redirectSteers = new WeakMap<JsonObject, CodexDeclineNoteScope & { networkAllowed: boolean }>();
+  /** A redirect's note, sent after its decline is written, while its turn and profile still hold. */
+  private readonly redirectSteers = new WeakMap<JsonObject, CodexDeclineNoteScope & { networkAllowed: boolean; underAsk: boolean }>();
   /**
    * v0.9.97: why an App Server tree this backend started is not known to have stopped. Set when App Server ends by
    * itself, since its end says nothing about the processes it started, and when a stop of its tree is not seen to
@@ -1159,6 +1172,7 @@ export class CodexBackend implements AgentBackend {
   /** Admitted App Server routes that explicitly refused image input during this session. */
   private readonly refusedImageRoutes = new Set<string>();
   private turnStartActivity = false;
+  private reconnecting = false;
   private turnImages: string[] = [];
   private officeVisualResponses = new WeakMap<object, OfficeVisualPacket>();
   /** v0.9.97: the model App Server said the current thread uses, at its last start or resume. */
@@ -1319,6 +1333,11 @@ export class CodexBackend implements AgentBackend {
     this.retireSessionTemp();
     await this.killRunningProcess();
     await this.nativeMcpDiscoveryStop;
+    if (this.failedTurn) {
+      this.failedTurn = undefined;
+      this.pendingFileChanges.clear();
+      this.abandonAllowedNativeChanges();
+    }
     this.turnId = undefined;
     this.activeAttachments = undefined;
     // Account for owned host helpers as well as App Server; unknown Office application export alone is not a failed helper Stop.
@@ -1346,9 +1365,7 @@ export class CodexBackend implements AgentBackend {
     const turnId = this.turnId;
     this.managedToolAbortController?.abort();
     if (!threadId || !turnId || !this.proc) return;
-    void this.request('turn/interrupt', { threadId, turnId }).catch((error) => {
-      this.emit({ kind: 'log', stream: 'stderr', line: `Codex turn interrupt failed: ${String(error)}` });
-    });
+    this.interruptNativeTurn(threadId, turnId, true);
   }
 
   interject(text: string): boolean {
@@ -1722,6 +1739,7 @@ export class CodexBackend implements AgentBackend {
     await this.discoverAccountModels();
     if (!this.stopped && this.proc) {
       this.program?.startSucceeded?.();
+      if (this.program) this.deps?.onProgramStarted?.(this.program.executable, this.cliVersion);
       const unreadablePath = this.repositoryLaunchApproval?.unreadablePath;
       if (unreadablePath && !this.restrictedNoticeSent) {
         this.restrictedNoticeSent = true;
@@ -1929,6 +1947,7 @@ export class CodexBackend implements AgentBackend {
     this.completedReviewRationales.clear();
     this.acceptedEscapeItems.clear();
     this.reviewedItems.clear();
+    this.approvedOutwardResults.clear();
     this.cardedEscapeItems.clear();
     this.outwardNotices.clear();
     this.turnNetwork = false;
@@ -2414,11 +2433,26 @@ export class CodexBackend implements AgentBackend {
   }
 
   /** One stop request per turn for native reasons, sent only while that turn is the live process's current turn. */
-  private interruptNativeTurn(threadId: string, turnId: string): void {
-    if (this.nativeInterruptedTurn?.threadId === threadId && this.nativeInterruptedTurn.turnId === turnId) return;
-    if (!this.proc || this.threadId !== threadId || this.turnId !== turnId) return;
-    this.nativeInterruptedTurn = { threadId, turnId };
-    void this.request('turn/interrupt', { threadId, turnId }).catch(() => undefined);
+  private interruptNativeTurn(threadId: string, turnId: string, reportFailure = false): void {
+    const launch = this.proc;
+    if (!launch || this.threadId !== threadId || this.turnId !== turnId) return;
+    const prior = this.nativeInterruptedTurn;
+    if (prior?.launch === launch && prior.threadId === threadId && prior.turnId === turnId) return;
+    const stop = { threadId, turnId, launch, refused: false };
+    this.nativeInterruptedTurn = stop;
+    void this.request('turn/interrupt', { threadId, turnId }).catch((error) => {
+      if (asObject(error).jsonRpcError === true && this.nativeInterruptedTurn === stop && this.proc === launch
+        && launch.exitCode == null && !this.exitingProcess && !this.stopped && this.threadId === threadId && this.turnId === turnId) {
+        stop.refused = true;
+        if (this.failedTurn) {
+          this.finishFailedTurn();
+          return;
+        }
+      }
+      if (reportFailure && !this.failedTurn) {
+        this.emit({ kind: 'log', stream: 'stderr', line: `Codex turn interrupt failed: ${String(error)}` });
+      }
+    });
   }
 
   /**
@@ -2887,7 +2921,7 @@ export class CodexBackend implements AgentBackend {
       const error = asObject(message.error);
       // The JSON-RPC code travels with the error: an unknown method is a capability answer, not a failure.
       pending.reject(Object.assign(providerResponseInterruption(new Error(String(error.message ?? 'Codex App Server request failed.')), 'native-turn'),
-        { code: typeof error.code === 'number' && Number.isSafeInteger(error.code) ? error.code : undefined }));
+        { jsonRpcError: true, code: typeof error.code === 'number' && Number.isSafeInteger(error.code) ? error.code : undefined }));
     } else pending.resolve(message.result);
   }
 
@@ -2896,6 +2930,10 @@ export class CodexBackend implements AgentBackend {
     const appServer = this.proc;
     const pending = this.turnStartItems;
     const params = asObject(rawParams);
+    const failedOnArrival = !!this.failedTurn;
+    const belongsToStoppedTurn = () => this.nativeInterruptedTurn !== undefined
+      && params.threadId === this.nativeInterruptedTurn.threadId && params.turnId === this.nativeInterruptedTurn.turnId
+      && this.turnId !== params.turnId;
     let approvalMayHaveBeenSent = false;
     const observeDenied = (observation: CodexForegroundObservation) => {
       if (!this.deps?.foreground || !owner || this.turnRun !== owner || this.closedTurnRun === owner || this.stopped
@@ -2905,15 +2943,31 @@ export class CodexBackend implements AgentBackend {
     };
     const answerEffect = (response: JsonObject) => {
       if (this.proc !== appServer) return;
+      if (this.failedTurn || belongsToStoppedTurn()) {
+        this.respond(id, commandDecision(false, method === 'execCommandApproval' || method === 'applyPatchApproval'));
+        return;
+      }
       if (response.decision === 'decline' || Object.hasOwn(asObject(response.decision), 'denied')) observeDenied('effect-denied');
       this.respondNativeApproval(id, response);
       this.siteApprovalReplies.get(response)?.();
     };
     if (adminPolicyInstalled()) await refreshAdminPolicy();
-    if (this.turnStartItems) this.turnStartActivity = true;
-    // An approval, a dynamic tool call or an elicitation: this attempt is never retried as blank.
-    this.replies?.noteActivity();
     try {
+      if (failedOnArrival || this.failedTurn || belongsToStoppedTurn()) {
+        if (this.proc !== appServer) return;
+        if (method === 'item/commandExecution/requestApproval') this.respond(id, commandDecision(false, false));
+        else if (method === 'execCommandApproval') this.respond(id, commandDecision(false, true));
+        else if (method === 'item/fileChange/requestApproval') this.respond(id, fileDecision(false, false));
+        else if (method === 'applyPatchApproval') this.respond(id, fileDecision(false, true));
+        else if (method === 'item/permissions/requestApproval') this.respond(id, deniedPermissions());
+        else if (method === 'mcpServer/elicitation/request') this.respond(id, { action: 'decline' });
+        else if (method === 'item/tool/call') this.respond(id, dynamicToolResponse(false, 'This Codex turn has failed.'));
+        else this.write({ jsonrpc: '2.0', id, error: { code: -32601, message: 'This Codex turn has failed.' } });
+        return;
+      }
+      if (this.turnStartItems) this.turnStartActivity = true;
+      // An approval, a dynamic tool call or an elicitation: this attempt is never retried as blank.
+      this.replies?.noteActivity();
       switch (method) {
         case 'item/commandExecution/requestApproval': {
           const rpcOwner = this.openCommandRpc(id, appServer, params);
@@ -2943,14 +2997,26 @@ export class CodexBackend implements AgentBackend {
             return;
           } finally { rpcOwner.close(); }
         }
-        case 'execCommandApproval':
-          answerEffect(await this.commandApproval(params, true)); return;
+        case 'execCommandApproval': {
+          const rpcOwner = this.openCommandRpc(id, appServer, params);
+          if (!rpcOwner) return;
+          try {
+            const response = await this.commandApproval(params, true, false, rpcOwner.current, rpcOwner.deadline, rpcOwner.signal);
+            if (!rpcOwner.current()) return;
+            const reply = this.scopedApprovalReplies.get(response);
+            if (!reply || reply.current()) answerEffect(response);
+            else if (reply.canReopen()) answerEffect(await this.commandApproval(params, true, true, rpcOwner.current, rpcOwner.deadline));
+            else answerEffect(commandDecision(false, true));
+          } finally { rpcOwner.close(); }
+          return;
+        }
         case 'item/fileChange/requestApproval':
           answerEffect(await this.fileApproval(params, false)); return;
         case 'applyPatchApproval':
           answerEffect(await this.fileApproval(params, true)); return;
         case 'item/permissions/requestApproval': {
-          const response = await this.permissionApproval(params);
+          let response = await this.permissionApproval(params);
+          if (this.failedTurn || belongsToStoppedTurn()) response = deniedPermissions();
           if (Object.keys(asObject(response.permissions)).length === 0) observeDenied('effect-denied');
           this.respond(id, response);
           return;
@@ -2961,7 +3027,8 @@ export class CodexBackend implements AgentBackend {
             this.respond(id, { action: 'decline' });
             return;
           }
-          this.respond(id, await this.mcpToolApproval(params)); return;
+          const response = await this.mcpToolApproval(params);
+          this.respond(id, this.failedTurn || belongsToStoppedTurn() ? { action: 'decline' } : response); return;
         case 'item/tool/call': {
           const response = await this.dynamicToolCall(params);
           const visual = this.officeVisualResponses.get(response);
@@ -3423,7 +3490,7 @@ export class CodexBackend implements AgentBackend {
   private unexpectedNativeImage(threadId: string, turnId: string): void {
     this.emit({ kind: 'runtime_notice', text: 'An image call appeared although native image generation was not offered in this turn, so a stop '
       + 'was requested. The image will not be added to the result, and it may have used ChatGPT plan quota.' });
-    void this.request('turn/interrupt', { threadId, turnId }).catch(() => undefined);
+    this.interruptNativeTurn(threadId, turnId);
   }
 
   /** v0.9.111: the native image tool's presence on the latest turn, if any was computed. */
@@ -3737,7 +3804,7 @@ export class CodexBackend implements AgentBackend {
    */
   private messageOriginCheck(): () => string | undefined {
     const run = this.turnId ? this.turnRun : undefined;
-    return () => (!run || !this.turnId || this.turnRun !== run || this.closedTurnRun === run
+    return () => (!run || this.failedTurn || !this.turnId || this.turnRun !== run || this.closedTurnRun === run
       ? 'the turn this message belonged to has ended.' : undefined);
   }
 
@@ -4253,6 +4320,7 @@ export class CodexBackend implements AgentBackend {
     current: () => boolean; canReopen: () => boolean; record: () => void; recordBeforeSend?: () => void; automatic?: true; reissue?: true;
   }>();
   private readonly reviewedItems = new Map<string, import('./CodexReview').CodexReviewReceipt>();
+  private readonly approvedOutwardResults = new Map<string, () => void>();
   private readonly sentCommandReissues = new Set<NativeCommandReissue>();
 
   private endCommandReissues(): void {
@@ -4293,7 +4361,9 @@ export class CodexBackend implements AgentBackend {
   private openCommandRpc(id: JsonRpcId, launch: CodexBackend['proc'], params: JsonObject) {
     const held = this.commandRpcs.get(id);
     if (held && held.launch === launch) return undefined;
-    const identityFields = () => [params.threadId, params.turnId, params.itemId, params.command, params.cwd, params.reason];
+    const identityFields = () => [params.threadId, params.turnId, params.itemId, params.command, params.cwd, params.reason,
+      params.conversationId, params.callId, JSON.stringify(params.commandActions), JSON.stringify(params.availableDecisions),
+      JSON.stringify(params.networkApprovalContext), JSON.stringify(params.proposedNetworkPolicyAmendments), params.environmentId];
     const identity = identityFields();
     const owner = { launch, ended: new AbortController() };
     this.commandRpcs.set(id, owner);
@@ -4341,6 +4411,18 @@ export class CodexBackend implements AgentBackend {
       return commandDecision(false, legacy, 'No host approval card is available in this profile.');
     }
     const shell = codexPolicyShell(transportedCommand, actionCommands);
+    const invocation = !legacy && !ordinaryOnly ? this.commandInvocation(params, transportedCommand, shell, currentRpc, ended) : undefined;
+    let reissue: NativeCommandReissue | undefined;
+    let consume: (() => boolean) | undefined;
+    if (invocation && !skipReissue) {
+      reissue = this.activeAttachments?.nativeCommandReissue;
+      consume = await reissue?.prepare(invocation);
+      if (!consume && invocation.request.settleMovedRetry) {
+        const candidate = await NativeCommandReissue.capture(invocation, deadline);
+        reissue = candidate && invocation.request.settleMovedRetry(candidate);
+        consume = await reissue?.prepare(invocation);
+      }
+    }
     // A request reaches this point only when Codex asks to cross its sandbox (an escalation). v0.9.102 (the Owner,
     // 2026-11-12): every escalation goes through one path, host refusals, then the sandbox-first redirect, then the
     // person's single-use card. No policy result accepts one by itself, the optional embedding policy's "allowed"
@@ -4396,23 +4478,31 @@ export class CodexBackend implements AgentBackend {
     // A verified shell wrapper can hide an already-blocked target (such as the working directory)
     // from the outer command verdict. It is ineligible for ordinary proof and for opaque review.
     floor ||= deleteCommand !== command && inspectCommand(deleteCommand, shell, true).kind === 'blocked';
-    if (!floor && classifyOutwardCommand(command, shell).operations.length > 0) floor = true;
+    const outwardCommand = posixBody ?? (shell.grammar === 'powershell'
+      ? windowsScopedCodexBody(transportedCommand, actionCommands) : undefined) ?? command;
+    // Only literal words shared by the provider shells may be analysed without a reported shell grammar.
+    const portablePush = /^git(?:\.exe)?[ \t]+push(?:[ \t]+[a-z0-9_./@:+\-=]+)*[ \t]*$/i.test(outwardCommand);
+    const outwardShell = shell.grammar === 'neutral' && portablePush
+      ? commandShellIdentity('bash', 'native-provider-command', { fingerprint: ['codex', 'literal-push-words'] }) : shell;
+    const portablePackage = /^[a-z][a-z0-9_.-]*(?:[ \t]+[a-z0-9_./@^~+-]+)+[ \t]*$/i.test(outwardCommand);
+    const packageShell = shell.grammar === 'neutral' && portablePackage
+      ? commandShellIdentity('bash', 'native-provider-command', { fingerprint: ['codex', 'literal-package-words'] }) : outwardShell;
+    const packageNetwork = ordinaryPackageNetwork(outwardCommand, packageShell);
+    const outward = classifyOutwardCommand(outwardCommand, outwardShell).operations;
+    const sharedReview = this.deps?.approvalReview;
+    const outwardFloor = outward.length > 0;
     const reason = stringValue(params.reason);
     const posixReviewBody = process.platform === 'win32' ? undefined : posixBody;
     const namedPaths = commandReviewNamedPaths(posixReviewBody ?? transportedCommand);
     const credentialFloor = commandReviewHasCredentials(transportedCommand, cwd ?? '', reason, ...namedPaths);
     const cliHomeFloor = !!cwd && !credentialFloor && commandNamesCliHome(transportedCommand, cwd);
-    const reviewFloor = floor || credentialFloor || cliHomeFloor;
-    const invocation = !legacy && !ordinaryOnly ? this.commandInvocation(params, transportedCommand, shell, currentRpc, ended) : undefined;
-    const reissue = skipReissue ? undefined : this.activeAttachments?.nativeCommandReissue;
-    if (invocation && reissue) {
-      const consume = await reissue.prepare(invocation);
-      if (consume) {
-        const response = commandDecision(true, false);
-        this.scopedApprovalReplies.set(response, { current: consume, canReopen: () => false, record: () => undefined, reissue: true,
-          recordBeforeSend: () => { this.sentCommandReissues.add(reissue); } });
-        return response;
-      }
+    const reviewFloor = floor || outwardFloor || credentialFloor || cliHomeFloor;
+    if (consume && reissue) {
+      const claim = reissue;
+      const response = commandDecision(true, false);
+      this.scopedApprovalReplies.set(response, { current: consume, canReopen: () => false, record: () => undefined, reissue: true,
+        recordBeforeSend: () => { this.sentCommandReissues.add(claim); } });
+      return response;
     }
     const heldPolicy = this.lastTurnStart?.sandboxPolicy;
     const sandboxDiagnostic = codexSandboxCrossingDiagnostic({
@@ -4429,21 +4519,25 @@ export class CodexBackend implements AgentBackend {
       networkRequested: !!stringValue(asObject(params.networkApprovalContext).host),
     });
     this.emit({ kind: 'log', stream: 'stderr', line: `Codex sandbox crossing ${JSON.stringify(sandboxDiagnostic)}` });
-    if (this.redirectsEscape(params, legacy, floor)) {
+    const askSandboxFirst = this.heldTurnProfile() === 'ask-for-approval' && !packageNetwork && !credentialFloor && !cliHomeFloor
+      && (ordinaryDelete !== undefined || inspectCommand(outwardCommand, packageShell).kind === 'opaque'
+        || isOrdinaryProjectCheck(outwardCommand, { shell: packageShell }));
+    if (this.redirectsEscape(params, legacy, floor || outwardFloor, askSandboxFirst)) {
       // The host kept it inside the boundary; nobody declined it. `scope`, not `consent`, so no receipt says the
       // person said no.
       // The network this redirect was decided under, read before anything else runs.
       const networkAllowed = this.sessionNetworkAllowed();
+      const underAsk = this.heldTurnProfile() === 'ask-for-approval';
       this.refuseItem(params, 'scope');
       this.emit({ kind: 'runtime_notice', text: CODEX_REDIRECT_LINE });
       const response = commandDecision(false, legacy, CODEX_REDIRECT_NOTE);
-      this.redirectSteers.set(response, { ...noteScope, networkAllowed });
+      this.redirectSteers.set(response, { ...noteScope, networkAllowed, underAsk });
       return response;
     }
     const programLabel = codexProgramLabel(transportedCommand);
     const cardedItem = stringValue(params.itemId);
     if (cardedItem) this.cardedEscapeItems.add(cardedItem);
-    const offerNetwork = this.cardOffersNetwork(params, transportedCommand);
+    const networkOffer = this.cardOffersNetwork(params, transportedCommand);
     const store = this.deps?.commandApprovals;
     const conversation = this.commandConversation;
     const launch = this.proc;
@@ -4454,7 +4548,7 @@ export class CodexBackend implements AgentBackend {
       && !this.nativeTurnFenced(this.threadId!, this.turnId);
     const localEnvironment = params.environmentId == null || params.environmentId === 'local';
     const prove = () => {
-      if (!store || legacy || floor || !cwd || offerNetwork || !localEnvironment
+      if (!store || legacy || floor || outwardFloor || !cwd || networkOffer || !localEnvironment
         || codexEscapeNeedsCard(params, false) || !liveRequest()) return undefined;
       if (params.availableDecisions != null && (!Array.isArray(params.availableDecisions) || !params.availableDecisions.includes('accept'))) return undefined;
       const access = this.currentAccess();
@@ -4495,9 +4589,66 @@ export class CodexBackend implements AgentBackend {
       ...(proof.prefix ? { project: codexCommandRuleHelp(proof.prefix) } : {}),
     } : undefined;
     const revision = store?.revision;
-    const site = !ordinaryOnly && !legacy && !floor && localEnvironment && liveRequest() && this.threadHasSiteRead()
+    const site = !ordinaryOnly && !legacy && !floor && !outwardFloor && localEnvironment && liveRequest() && this.threadHasSiteRead()
       && !codexEscapeNeedsCard({ ...params, networkApprovalContext: undefined, proposedNetworkPolicyAmendments: undefined }, false)
       ? codexCurlSite(transportedCommand, actionCommands, shell.grammar !== 'neutral') : undefined;
+    const askMemory = this.deps?.approvalAskMemory;
+    const conversationKey = askMemory?.currentConversation();
+    const pushProfile = this.heldTurnProfile();
+    const commandRevocation = policy?.revocationRevision;
+    const humanRefusal = () => {
+      if (currentRpc?.() !== true || !(legacy
+        ? this.declineScopeCurrent(noteScope) && !!this.turnRun && this.closedTurnRun !== this.turnRun : liveRequest())) {
+        return 'The request ended or changed before the command could run. Nothing was run.';
+      }
+      const verdict = policy?.check(command, { shell }) ?? noPolicyVerdict(command, shell);
+      if (verdict.organizationDenied || effectiveAdminPermission('commands', 'allow') !== 'allow') {
+        return 'Organization command policy no longer permits this command.';
+      }
+      if (verdict.disabled || policy?.revocationRevision !== commandRevocation) {
+        return 'Commands were turned off before the command could run. Nothing was run.';
+      }
+      if (this.hostCommandRefusal() || !this.hostAnswersApprovals()) {
+        return 'The current Autonomy, Folder Access or Workspace Trust no longer permits this command. Nothing was run.';
+      }
+      return undefined;
+    };
+    const memoryCurrent = () => !humanRefusal() && this.liveProfile() === pushProfile
+      && sharedReview?.requiresHuman?.(transportedCommand, cwd) !== true;
+    const pushCurrent = () => memoryCurrent() && !!conversationKey && askMemory?.currentConversation() === conversationKey
+      && (askMemory?.remembersPushes?.() ?? askMemory?.asking()) === true;
+    const eligiblePush = !ordinaryOnly && !floor && localEnvironment && (!params.availableDecisions
+      || Array.isArray(params.availableDecisions) && params.availableDecisions.includes('accept'));
+    const recordOutward = sharedReview?.captureOutwardResult?.();
+    const preparedOutward = cwd && eligiblePush && outwardFloor && !commandReviewNeedsLocalDecision(transportedCommand, cwd)
+      && (sharedReview || pushCurrent()) ? await prepareOutwardCommand({ command: outwardCommand, shell: outwardShell, cwd, signal: ended }) : undefined;
+    const preparedRequestCurrent = () => currentRpc?.() === true && this.declineScopeCurrent(noteScope)
+      && !this.hostCommandRefusal() && this.hostAnswersApprovals();
+    if (preparedOutward && !preparedRequestCurrent()) return commandDecision(false, legacy);
+    const rememberedPush = pushCurrent() && preparedOutward?.status === 'ready' ? prepareRememberedPush(preparedOutward.effects) : undefined;
+    const pushKey = rememberedPush && JSON.stringify([conversationKey, rememberedPush.key]);
+    const network = this.sessionNetworkState();
+    const packageCurrent = () => memoryCurrent() && pushProfile === 'ask-for-approval' && askMemory?.asking() === true
+      && (network.allowed || network.revision === 0) && this.sessionNetworkState().revision === network.revision;
+    const packageDecision = eligiblePush && !reviewFloor && !legacy && networkOffer && cwd && askMemory?.packageSession && packageCurrent()
+      && !codexEscapeNeedsCard({ ...params, networkApprovalContext: undefined }, false)
+      && packageNetwork;
+    const recordPreparedOutward = () => {
+      if (item && recordOutward && preparedOutward?.status === 'ready') {
+        this.approvedOutwardResults.set(item, () => recordOutward(preparedOutward.effects));
+      }
+    };
+    const remembered = pushKey
+      ? askMemory?.decisions.has(pushKey) && await preparedOutward?.revalidate() && pushCurrent()
+      : packageDecision && askMemory?.packageSession?.has(packageDecision) && packageCurrent();
+    if (remembered) {
+      const response = commandDecision(true, legacy);
+      recordPreparedOutward();
+      this.scopedApprovalReplies.set(response, { current: pushKey ? pushCurrent : packageCurrent,
+        canReopen: () => liveRequest(), record: () => undefined });
+      return response;
+    }
+    if (preparedOutward && !preparedRequestCurrent()) return commandDecision(false, legacy);
     const card: CodexApprovalRequest = {
       kind: 'command', title: 'Codex command',
       shellLabel: shell.label,
@@ -4507,23 +4658,74 @@ export class CodexBackend implements AgentBackend {
       ...(credentialFloor ? { reviewReason: 'The command may touch credentials.' }
         : cliHomeFloor ? { reviewReason: 'The command names a personal CLI settings folder.' } : {}),
       sandboxDiagnostic,
-      detail: [transportedCommand, `Shell: ${shell.label}`, typeof params.cwd === 'string' ? `Working directory: ${params.cwd}` : '', stringValue(params.reason)].filter(Boolean).join('\n\n'),
+      ...(rememberedPush ? { conversationApproval: rememberedPush.notice } : {}),
+      ...(packageDecision ? { packageSessionApproval: PACKAGE_NETWORK_APPROVAL_NOTICE } : {}),
+      detail: [transportedCommand, rememberedPush?.notice, `Shell: ${shell.label}`, typeof params.cwd === 'string' ? `Working directory: ${params.cwd}` : '', stringValue(params.reason)].filter(Boolean).join('\n\n'),
       command: transportedCommand, timeoutMs: this.approvalTimeoutMs(),
       ...(grantFolder ? { grantFolder } : {}),
-      ...(offerNetwork ? { offerNetwork: true, networkRevision: this.sessionNetworkState().revision } : {}),
+      ...(networkOffer ? { offerNetwork: true, networkRevision: network.revision } : {}),
       ...(proof ? { provenLocalEffect: proof.scope.effect } : {}),
       ...(ruleOffers ? { commandRules: ruleOffers } : {}),
       ...(site ? { siteReadHost: site.hostname } : {}),
     };
-    const review = this.deps?.automaticReview;
+    if (sharedReview && !ordinaryOnly && !floor && !site && localEnvironment) {
+      const live = () => currentRpc?.() === true && (legacy
+        ? !!this.turnRun && this.closedTurnRun !== this.turnRun && this.declineScopeCurrent(noteScope)
+          && (!params.conversationId || params.conversationId === this.threadId)
+        : liveRequest()) && !this.hostCommandRefusal() && this.hostAnswersApprovals();
+      const authority = () => JSON.stringify([this.currentAccess(), this.deps?.fullFileAccessRevision?.(),
+        policy?.approvalRevision, adminPolicyIdentity(), store?.revision, sharedReview.workBranch?.()]);
+      const originalAuthority = authority();
+      const mayAccept = () => legacy || params.availableDecisions == null
+        || Array.isArray(params.availableDecisions) && params.availableDecisions.includes('accept');
+      const current = () => live() && authority() === originalAuthority && mayAccept()
+        && sharedReview.requiresHuman?.(transportedCommand, cwd) !== true
+        && this.liveProfile() === 'approve-for-me' && this.heldTurnProfile() === 'approve-for-me'
+        && policy?.approvalMode !== 'ask' && policy?.approvalMode !== 'none'
+        && effectiveAdminPermission('commands', 'allow') === 'allow' && (!key || !store?.isDenied(this.config.id, key));
+      if (current() && !commandReviewNeedsLocalDecision(transportedCommand, cwd)) {
+        const result = await reviewPendingCommand({ route: sharedReview, command: transportedCommand, cwd,
+          facts: { route: 'codex', runsOutsideSandbox: true, filesystemWritesMayExtendOutsideProject: true,
+            ...(sandboxDiagnostic.origin === 'same-attempt-failure' ? { sameCommandFailedInSandbox: true } : {}),
+            networkDestination: stringValue(asObject(params.networkApprovalContext).host) || undefined,
+            writableRoots: deleteScope().writeRoots, verifiedDeleteTargets: ordinaryDelete, namedPaths,
+            folderSuggestion: grantFolder, unreadable: opaque, assignedBranch: sharedReview.workBranch?.()?.ref,
+            outwardEffects: preparedOutward?.status === 'ready' ? preparedOutward.effects : undefined,
+            outwardUncertainty: outwardFloor ? preparedOutward?.reason ?? 'The host prepared local Git effects where available. Native runtime settings may differ.' : undefined },
+          agentReason: reason, current, deadline, signal: ended });
+        if (adminPolicyInstalled()) await refreshAdminPolicy();
+        const deleteCurrent = !ordinaryDelete || JSON.stringify(ordinaryDelete) === JSON.stringify(await proveDelete());
+        const outwardCurrent = !preparedOutward || await preparedOutward.revalidate();
+        if (!live()) return commandDecision(false, legacy);
+        const decision = deleteCurrent && outwardCurrent ? result?.apply() : undefined;
+        if (result && decision) {
+          if (decision.decision === 'ask') card.reviewReason = decision.reason;
+          else if (decision.decision === 'return-to-agent') {
+            this.refuseItem(params, 'consent');
+            const advice = `Command not run. Approval reviewer advice: ${decision.advice}`;
+            const response = commandDecision(false, legacy, advice);
+            if (!legacy) this.declineNotes.set(response, { ...noteScope, text: advice });
+            return response;
+          } else {
+            const response = commandDecision(true, legacy);
+            recordPreparedOutward();
+            this.scopedApprovalReplies.set(response, {
+              automatic: true, current: result.current, canReopen: live, record: () => undefined,
+            });
+            return response;
+          }
+        }
+      }
+    }
+    const review = sharedReview ? undefined : this.deps?.automaticReview;
     const allowedChoice = Array.isArray(params.availableDecisions) && params.availableDecisions.includes('accept');
-    const deleteReview = !!ordinaryDelete && !floor && localEnvironment && !legacy && !offerNetwork
+    const deleteReview = !!ordinaryDelete && !floor && localEnvironment && !legacy && !networkOffer
       && !codexEscapeNeedsCard(params, false);
     const reviewPolicyCurrent = () => deleteReview && liveRequest() && !this.hostCommandRefusal()
       && this.liveProfile() === 'approve-for-me' && this.heldTurnProfile() === 'approve-for-me'
       && (policy?.check(deleteCommand, { shell, ordinaryDelete: true }) ?? noPolicyVerdict(deleteCommand, shell, true)).allowed;
     const opaqueReview = opaque && !proof && !ordinaryDelete && !reviewFloor && !legacy && localEnvironment
-      && !offerNetwork && !codexEscapeNeedsCard(params, false);
+      && !networkOffer && !codexEscapeNeedsCard(params, false);
     const opaquePolicyCurrent = () => opaqueReview && liveRequest() && !this.hostCommandRefusal() && this.hostAnswersApprovals()
       && this.liveProfile() === 'approve-for-me' && this.heldTurnProfile() === 'approve-for-me'
       && policy?.approvalMode !== 'ask' && policy?.approvalMode !== 'none'
@@ -4636,11 +4838,29 @@ export class CodexBackend implements AgentBackend {
         return commandDecision(false, legacy, 'Organization command policy no longer permits this command.');
       }
     }
-    const decision = this.lastingChoiceStillHolds(asked, grantFolder, offerNetwork, noteScope);
+    let approvalRefusal: string | undefined;
+    if (asked.allow && (rememberedPush || packageDecision)) {
+      const samePush = !rememberedPush || await preparedOutward?.revalidate();
+      const currentNetwork = this.sessionNetworkState();
+      approvalRefusal = humanRefusal() ?? (!samePush
+        ? 'The push destination, branch or proposed content changed while it was waiting. Nothing was run.'
+        : packageDecision && !asked.granted && !currentNetwork.allowed && currentNetwork.revision !== network.revision
+          ? 'Network was turned off for this member while the command was waiting. Nothing was run.' : undefined);
+      if (approvalRefusal) asked = { allow: false, noteOrigin: 'host', note: approvalRefusal };
+    }
+    const decision = this.lastingChoiceStillHolds(asked, grantFolder, networkOffer, noteScope);
+    if (decision.allow) {
+      if (decision.noteOrigin === 'human' && !decision.granted) {
+        if (pushKey && pushCurrent()) askMemory?.decisions.add(pushKey);
+        if (packageDecision && packageCurrent()) askMemory?.packageSession?.add(packageDecision);
+      }
+      recordPreparedOutward();
+    }
     // The card's own record is the fixed record: the program label and the choice, never the command or a target.
     if (this.declineScopeCurrent(noteScope)) {
       // A lasting choice that could not be put in place is the person's decline, with its reason in the chat.
       if (decision.lastingFailed && decision.note) this.emit({ kind: 'runtime_notice', text: decision.note });
+      if (approvalRefusal) this.emit({ kind: 'runtime_notice', text: approvalRefusal });
       const choice = !decision.allow ? (decision.noteOrigin === 'host' && !decision.lastingFailed ? 'expired' : 'declined')
         : decision.granted?.kind === 'folder' ? 'grant folder, then run once'
           : decision.granted?.kind === 'network' ? 'allow network, then run once' : 'run once';
@@ -4735,13 +4955,15 @@ export class CodexBackend implements AgentBackend {
 
   /**
    * v0.9.102 (R1): whether this escape is declined with the sandbox-first note instead of reaching the card. Only
-   * under Approve for me, held by the turn and still chosen now; only once per turn and only before a sandbox failure;
+   * under a sandbox-first profile, held by the turn and still chosen now; once per turn before a sandbox failure;
    * never for a floor, a network context or a request with a field this host has not measured. Deciding reserves the
    * turn's one redirect at once, before the decline is written.
    */
-  private redirectsEscape(params: JsonObject, legacy: boolean, floor: boolean): boolean {
+  private redirectsEscape(params: JsonObject, legacy: boolean, floor: boolean, eligibleUnderAsk: boolean): boolean {
     if (floor || codexEscapeNeedsCard(params, legacy)) return false;
-    if (this.heldTurnProfile() !== 'approve-for-me' || this.liveProfile() !== 'approve-for-me') return false;
+    const held = this.heldTurnProfile();
+    if (held !== this.liveProfile()) return false;
+    if (held !== 'approve-for-me' && !(held === 'ask-for-approval' && eligibleUnderAsk && this.deps?.retryInsideSandboxUnderAsk?.())) return false;
     const state = this.turnRedirectState();
     if (state.reserved || state.sandboxFailureSeen) return false;
     state.reserved = true;
@@ -4846,7 +5068,8 @@ export class CodexBackend implements AgentBackend {
     if (writes && prepared) await captureNativeFileChanges(writes, prepared);
     // Checkpoint persistence also waits. A stopped request or changed target cannot use the earlier decision.
     if (adminPolicyInstalled()) await refreshAdminPolicy();
-    const changed = (!reviewed && effectiveAdminPermission('writes', 'allow') === 'ask' ? 'Organization write approval became required. Nothing was changed.' : undefined)
+    const changed = (!reviewed && effectiveAdminPermission('writes', this.deps?.writeApprovalAsk?.() ? 'ask' : 'allow') === 'ask'
+      ? 'Write approval became required. Nothing was changed.' : undefined)
       ?? this.hostWriteRefusalText() ?? (writes && prepared ? await recheckNativeFileChanges(writes, prepared) : undefined);
     if (this.managedToolAbortController?.signal.aborted || changed) {
       if (prepared) await releaseNativeFileChanges(prepared);
@@ -5085,6 +5308,7 @@ export class CodexBackend implements AgentBackend {
       else this.hostReadTools.setWorkbookReader(this.workbookReader);
       // v0.9.105 (field smoke F8.3): the person's grants reach this reader too, and a refusal offers Grant access.
       this.hostReadTools.setLivePathAccess(this.deps?.hostReadAccess?.livePathAccess);
+      this.hostReadTools.setOutsideReadReview(this.deps?.hostReadAccess?.outsideReadReview);
       this.hostReadTools.setOutsideRootObserver(this.deps?.hostReadAccess?.onFileOutsideRoot);
       this.hostReadTools.setTurnWorkspaceAccess(this.activeAttachments?.taskWorkspaceAccess);
       this.hostReadTools.setDelegationContentSources([...(this.activeAttachments?.delegationContentSources ?? []), ...(this.activeAttachments?.receivedContentSources ?? [])]);
@@ -5150,7 +5374,7 @@ export class CodexBackend implements AgentBackend {
    * v0.9.103 (Codex's audit of db06e059, finding 2): sandbox-first notes decided before this turn's id arrived. They are
    * sent once the id is set, each checked again for its turn; the chat line already said the note was sent.
    */
-  private heldRedirects: Array<CodexDeclineNoteScope & { networkAllowed: boolean }> = [];
+  private heldRedirects: Array<CodexDeclineNoteScope & { networkAllowed: boolean; underAsk: boolean }> = [];
 
   private declineNoteScope(): CodexDeclineNoteScope {
     return { threadId: this.threadId, turnId: this.turnId, turnRun: this.turnRun, signal: this.managedToolAbortController?.signal };
@@ -5206,13 +5430,14 @@ export class CodexBackend implements AgentBackend {
    * sending: the turn is still current (thread, turn, run, stop), and Approve for me still holds (a stricter choice
    * made meanwhile suppresses it). A failure is told only for that same turn; the next escape is a card either way.
    */
-  private sendRedirectNote(scope: CodexDeclineNoteScope & { networkAllowed: boolean }): void {
+  private sendRedirectNote(scope: CodexDeclineNoteScope & { networkAllowed: boolean; underAsk: boolean }): void {
     // v0.9.103: as a decline note, a redirect decided before the turn's id arrived goes with the id the turn has now; if
     // the id has not arrived yet, it is held and sent when it does (runTurn), never dropped while the chat says it was sent.
     const turnId = scope.turnId ?? this.turnId;
     if (!this.declineScopeCurrent(scope) || !scope.threadId) return;
     if (!turnId) { this.heldRedirects.push(scope); return; }
-    if (this.liveProfile() !== 'approve-for-me') return;
+    if (this.liveProfile() !== (scope.underAsk ? 'ask-for-approval' : 'approve-for-me')) return;
+    if (scope.underAsk && !this.deps?.retryInsideSandboxUnderAsk?.()) return;
     // v0.9.102 (§15.2): network removed after the redirect was decided is a stricter choice: no note.
     if (scope.networkAllowed && !this.sessionNetworkAllowed()) return;
     // Codex's audit of 4a114bb6, F1: not into a turn being stopped for native reasons; told as a note that failed.
@@ -5229,7 +5454,7 @@ export class CodexBackend implements AgentBackend {
   }
 
   private async askUser(request: CodexApprovalRequest): Promise<CodexApprovalDecision> {
-    if (!this.deps?.requestApproval || this.stopped) return { allow: false };
+    if (!this.deps?.requestApproval || this.stopped || this.failedTurn) return { allow: false };
     const profile = this.resolvedProfile(this.currentAccess(), this.activeAttachments?.mode ?? 'act');
     // Full access promises no prompts and read-only has nothing to approve. v0.9.102: Approve for me shows the same
     // card as Ask. No profile uses Codex's reviewer now, so its "approve anyway" recovery is never offered.
@@ -5267,12 +5492,29 @@ export class CodexBackend implements AgentBackend {
 
   private respond(id: JsonRpcId, result: unknown): void { this.write({ jsonrpc: '2.0', id, result }); }
 
+  private setReconnecting(active: boolean): void {
+    if (this.reconnecting === active) return;
+    this.reconnecting = active;
+    this.emit({ kind: 'provider_reconnecting', active });
+  }
+
   private handleNotification(method: string, rawParams: unknown): void {
     const params = asObject(rawParams);
     if (method === 'serverRequest/resolved' && params.threadId === this.threadId
       && (typeof params.requestId === 'string' || typeof params.requestId === 'number')) {
       const owner = this.commandRpcs.get(params.requestId);
       if (owner?.launch === this.proc) owner?.ended.abort();
+      return;
+    }
+    if (this.failedTurn) {
+      if (params.threadId !== this.threadId) return;
+      if (method === 'turn/completed' && asObject(params.turn).id === this.turnId && !this.exitingProcess) {
+        this.finishFailedTurn();
+      } else if (params.turnId === this.turnId) {
+        const item = asObject(params.item);
+        if (method === 'item/completed' && item.type === 'fileChange') this.completeFileChange(item);
+        if (method === 'thread/tokenUsage/updated') this.observeTokenUsage(params);
+      }
       return;
     }
     if (this.turnStartItems && (method.startsWith('turn/') || method.startsWith('item/') || method === 'error')
@@ -5287,7 +5529,10 @@ export class CodexBackend implements AgentBackend {
     // The protocol currently exposes no function-argument delta; do not synthesize a heartbeat for one.
     if (method === 'item/reasoning/summaryTextDelta' || method === 'item/reasoning/textDelta'
       || method === 'item/plan/delta') {
-      if (typeof params.delta === 'string' && params.delta.length > 0) this.emit({ kind: 'provider_activity', activity: 'thinking' });
+      if (typeof params.delta === 'string' && params.delta.length > 0) {
+        if (this.itemOfCurrentTurn(params)) this.setReconnecting(false);
+        this.emit({ kind: 'provider_activity', activity: 'thinking' });
+      }
       return;
     }
     if (method === 'item/autoApprovalReview/started' || method === 'item/autoApprovalReview/completed') {
@@ -5327,6 +5572,7 @@ export class CodexBackend implements AgentBackend {
       const partIdentity = codexAgentMessagePartIdentity(params);
       this.replies?.noteText(delta);
       if (delta) {
+        this.setReconnecting(false);
         const separator = partIdentity && this.lastAgentMessagePart && partIdentity !== this.lastAgentMessagePart ? '\n\n' : '';
         this.turnText += separator + delta;
         if (separator) this.emit({ kind: 'assistant', text: separator });
@@ -5339,6 +5585,7 @@ export class CodexBackend implements AgentBackend {
       if (asObject(params.item).type === 'contextCompaction'
         && (!this.turnId || params.turnId !== this.turnId || params.threadId !== this.threadId)) return;
       if (!this.itemOfCurrentTurn(params)) return;
+      this.setReconnecting(false);
       if (this.nativeCompactionTurnId !== this.turnId) {
         this.nativeCompactionItems.clear();
         this.nativeCompactionTurnId = this.turnId;
@@ -5354,6 +5601,7 @@ export class CodexBackend implements AgentBackend {
       const turn = asObject(params.turn);
       if (this.turnId && typeof turn.id === 'string' && turn.id !== this.turnId) return;
       if (this.threadId && typeof params.threadId === 'string' && params.threadId !== this.threadId) return;
+      this.setReconnecting(false);
       const failed = turn.status === 'failed';
       // v0.9.90 §7: a completed attempt with nothing visible starts once more, unchanged, on the same thread,
       // before any host text is appended and without a turn completion in between.
@@ -5387,10 +5635,15 @@ export class CodexBackend implements AgentBackend {
     }
     if (method === 'error') {
       if (!this.itemOfCurrentTurn(params)) return;
+      if (params.willRetry === true) {
+        if (this.turnId) this.setReconnecting(true);
+        return;
+      }
       const error = asObject(params.error);
       const message = String(error.message ?? params.message ?? 'Codex turn failed.');
       this.recordImageRefusal(message);
-      this.failTurn(message, providerResponseInterruption(new Error(message), 'native-turn'), codexNativeErrorDetail(new Error(message), this.workspaceRoot));
+      this.failTurn(message, providerResponseInterruption(new Error(message), 'native-turn'),
+        codexNativeErrorDetail(new Error(message), this.workspaceRoot), true);
     }
   }
 
@@ -5400,6 +5653,20 @@ export class CodexBackend implements AgentBackend {
     const turnId = stringValue(params.turnId);
     if (!turnId || turnId === this.turnId) return true;
     return false;
+  }
+
+  private completeFileChange(item: JsonObject): void {
+    const itemId = stringValue(item.id);
+    const started = itemId ? this.pendingFileChanges.get(itemId) : undefined;
+    if (itemId) this.pendingFileChanges.delete(itemId);
+    const ok = item.status === 'completed';
+    const changes = started ?? parseFileChanges(item.changes);
+    this.turnEvidence.hadToolActions = true;
+    if (ok) for (const change of changes) this.turnEvidence.changedFiles.add(change.kind.move_path || change.path);
+    const allowed = itemId ? this.allowedNativeChanges.get(itemId) : undefined;
+    if (itemId) this.allowedNativeChanges.delete(itemId);
+    if (allowed && this.deps?.fileWrites) void settleNativeFileChanges(this.deps.fileWrites, allowed, ok).catch(() => undefined);
+    else if (ok && this.deps?.fileWrites) void noteUnpreparedNativeChanges(this.deps.fileWrites, this.workspaceRoot, changes.flatMap(unpreparedChanges)).catch(() => undefined);
   }
 
   private handleItem(method: string, item: JsonObject, identity: JsonObject = {}): void {
@@ -5494,6 +5761,9 @@ export class CodexBackend implements AgentBackend {
             output: stringValue(item.aggregatedOutput) };
         }
         const exitCode = typeof item.exitCode === 'number' ? item.exitCode : 1;
+        const recordOutward = this.approvedOutwardResults.get(itemId);
+        this.approvedOutwardResults.delete(itemId);
+        if (exitCode === 0 && this.acceptedEscapeItems.has(itemId)) recordOutward?.();
         const callId = this.toolCallIds.close(itemId);
         const review = this.reviewedItems.get(itemId);
         if (review) {
@@ -5514,17 +5784,8 @@ export class CodexBackend implements AgentBackend {
         this.emit({ kind: 'tool_use', callId: this.toolCallIds.open(itemId || undefined), name: 'file_change', input: { changes: item.changes } });
       }
       else {
-        const started = itemId ? this.pendingFileChanges.get(itemId) : undefined;
-        if (itemId) this.pendingFileChanges.delete(itemId);
         const ok = item.status === 'completed';
-        const changes = started ?? parseFileChanges(item.changes);
-        if (ok) for (const change of changes) {
-          this.turnEvidence.changedFiles.add(change.kind.move_path || change.path);
-        }
-        const allowed = itemId ? this.allowedNativeChanges.get(itemId) : undefined;
-        if (itemId) this.allowedNativeChanges.delete(itemId);
-        if (allowed && this.deps?.fileWrites) void settleNativeFileChanges(this.deps.fileWrites, allowed, ok).catch(() => undefined);
-        else if (ok && this.deps?.fileWrites) void noteUnpreparedNativeChanges(this.deps.fileWrites, this.workspaceRoot, changes.flatMap(unpreparedChanges)).catch(() => undefined);
+        this.completeFileChange(item);
         this.emit({ kind: 'tool_result', callId: this.toolCallIds.close(itemId), name: 'file_change', outcome: this.nativeItemFact(itemId, ok), summary: ok ? 'File change applied.' : `File change ${String(item.status)}.` });
       }
     }
@@ -5667,15 +5928,24 @@ export class CodexBackend implements AgentBackend {
     else this.releaseProcessTemp?.();
     this.releaseProcessTemp = undefined;
     this.retireSessionTemp();
+    this.exitingProcess = true;
     const tail = this.parser.flush();
     tail.objects.forEach((message) => this.handleMessage(message));
     tail.garbage.forEach((line) => this.emit({ kind: 'log', stream: 'stdout', line }));
     this.proc = undefined;
+    this.exitingProcess = false;
     this.started = false;
     this.cleanupNativeSkillRoot();
     this.rejectPending(new Error(message));
     this.dropCompaction(`Codex App Server exited with code ${code ?? 'unknown'} while compacting.`);
     if (!this.stopped) {
+      if (this.failedTurn) {
+        // Its queued successor waits for the existing restart path before sending.
+        this.started = true;
+        this.restartAppServer('Codex App Server exited while stopping a failed turn.');
+        this.finishFailedTurn();
+        return;
+      }
       // The session removes an exited backend before its start rejection is observed. Show the reason in chat here.
       if (restrictionUnverified) {
         this.emit({ kind: 'runtime_notice', text: message });
@@ -5715,6 +5985,7 @@ export class CodexBackend implements AgentBackend {
   private emitTurnTerminal(result: LiveTurnResult): void {
     if (this.turnRun && this.closedTurnRun === this.turnRun) return;
     this.closedTurnRun = this.turnRun;
+    this.reconnecting = false;
     this.endCommandReissues();
     this.activeAttachments?.nativeCommandReissue?.cancel();
     this.turnStartItems = undefined;
@@ -5742,20 +6013,35 @@ export class CodexBackend implements AgentBackend {
     } });
   }
 
-  private failTurn(message: string, source?: unknown, nativeDetail?: ReturnType<typeof interruptionDetail>): void {
-    if (this.stopped || this.turnRun && this.closedTurnRun === this.turnRun) return;
+  private failTurn(message: string, source?: unknown, nativeDetail?: ReturnType<typeof interruptionDetail>, nativeError = false): void {
+    if (this.stopped || this.failedTurn || this.turnRun && this.closedTurnRun === this.turnRun) return;
     const interruption = source !== undefined
       ? classifyTurnInterruption(source, { phase: 'native-turn', retry: 'native-unknown' }) : undefined;
     if (interruption?.kind === 'process-exited') this.observeForeground('process-failed');
     const detail = interruption ? nativeDetail ?? interruptionDetail(source) : undefined;
+    const result: LiveTurnResult = { text: interruption ? interruptionReason(interruption) : this.turnText || message,
+      isError: true, ...(interruption ? { interruption, interruptionDetail: detail } : {}), responseOutcome: { kind: 'error' } };
+    if (nativeError && this.proc && this.proc.exitCode == null && !this.exitingProcess && this.threadId && this.turnId) {
+      this.failedTurn = result;
+      this.setReconnecting(false);
+      this.managedToolAbortController?.abort();
+      this.interruptNativeTurn(this.threadId, this.turnId);
+    }
     this.emit({ kind: 'error', message: detail?.message ?? message });
     if (interruption && this.turnText) this.emit({ kind: 'assistant_delta', delta: this.turnText });
+    if (this.failedTurn && !this.nativeInterruptedTurn?.refused) {
+      this.emit({ kind: 'provider_stopping' });
+      return;
+    }
+    this.finishFailedTurn(result);
+  }
+
+  private finishFailedTurn(result = this.failedTurn): void {
+    if (!result) return;
+    this.failedTurn = undefined;
     const usage = this.attemptAttributedUsage(this.settleTurnUsage());
     this.pendingFileChanges.clear();
-    this.abandonAllowedNativeChanges();
-    this.emitTurnTerminal({ text: interruption ? interruptionReason(interruption) : this.turnText || message,
-      isError: true, ...(interruption ? { interruption, interruptionDetail: detail } : {}),
-      ...(usage ? { usage } : {}), responseOutcome: { kind: 'error' } });
+    this.emitTurnTerminal({ ...result, ...(usage ? { usage } : {}) });
   }
 
   private readonly foregroundObservations = new Set<CodexForegroundObservation>();
@@ -5996,7 +6282,7 @@ export class CodexBackend implements AgentBackend {
     if (!op.turnId || turnId !== op.turnId) return false;
     if (method === 'item/completed' && asObject(params.item).type === 'contextCompaction') op.sawItem = true;
     else if (method === 'thread/tokenUsage/updated') op.total = codexBreakdown(asObject(params.tokenUsage ?? params.usage).total) ?? op.total;
-    else if (method === 'error') op.error = stringValue(asObject(params.error).message) || stringValue(params.message) || op.error;
+    else if (method === 'error' && params.willRetry !== true) op.error = stringValue(asObject(params.error).message) || stringValue(params.message) || op.error;
     else if (method === 'turn/completed') this.endCompaction(op, asObject(params.turn));
     return true;
   }

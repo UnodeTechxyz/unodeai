@@ -243,7 +243,7 @@ describe('WorkflowEngine gated workflow (P2)', () => {
     // complete code -> gate runs runChecks (#1 fail) -> escalate to premium + retry code
     reply(bus, 'senior-dev', 'architect', 'task.complete', { instruction: 'v1' }, 'normal', inst.id);
     await flush();
-    expect(models.get('senior-dev')).toBe('claude-opus-5-5'); // escalated
+    expect(models.get('senior-dev')).toBe('claude-opus-5-6'); // escalated
     expect(assigns.at(-1)!.to).toBe('senior-dev'); // retried the code step
 
     // complete code again -> runChecks (#2 pass) -> drop to economy + advance to qa

@@ -67,6 +67,10 @@ export interface ApprovalRequest {
   paidSessionWebSearch?: boolean;
   /** This request may be approved only once; no session/project/tool-wide grant is offered. */
   singleUseOnly?: boolean;
+  /** Scope disclosed when the affirmative action is remembered in this conversation. */
+  conversationApproval?: string;
+  /** Disclosure for an ordinary package approval shared by the window. */
+  packageSessionApproval?: string;
   /** Recovery for a Codex auto-review denial; wording must not imply a broader grant. */
   approveAnyway?: boolean;
   /**

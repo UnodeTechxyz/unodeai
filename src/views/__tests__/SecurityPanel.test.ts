@@ -106,19 +106,21 @@ describe('renderSecurityHtml', () => {
     expect(legacy).toContain('Legacy grant: no executable bound; the next start records the program');
   });
 
-  it('describes Codex using its native permission profile instead of Commands/Writes', () => {
+  it('describes updated Ask, surfaced writes and the native Codex sandbox', () => {
     const html = render({
       ...base,
-      agents: [{ id: 'codex', name: 'Codex', backend: 'codex', folderAccess: [], mcpServers: [] }],
+      agents: [{ id: 'codex', name: 'Codex', backend: 'codex', folderAccess: [], mcpServers: [],
+        effectivePolicy: policyFixture({ askApproval: 'Codex tries commands inside its sandbox first. You decide when it needs approval.',
+          hostCommands: 'ask', ordinaryProjectCommands: true, hostWrite: 'automatic' }) }],
     });
-    expect(html).toContain('Ask for approval');
-    // v0.9.102 (the Owner, 2026-11-12): no profile uses Codex's own reviewer; reads are not confined.
-    expect(html).toContain('Approve for me (default; Codex is first asked to try inside its sandbox, then it is your card)');
-    expect(html).toContain('Codex reads are not confined');
+    expect(html).toContain('Ask for approval. Codex tries commands inside its sandbox first.');
+    expect(html).toContain('project checks and verified deletes can run. Other commands may ask');
+    expect(html).toContain('Routine UnodeAi file edits can run automatically.');
+    expect(html).toContain('Codex uses each agent’s native profile and can read any file your account can read, including credential files.');
     expect(html).not.toContain('auto-review');
     expect(html).toContain('Full access removes the sandbox');
-    expect(html).toContain('Plan and host ceilings use read-only');
-    expect(html).toContain('Codex CLI uses the native permission profile');
+    expect(html).toContain('Plan and host limits may make it read-only');
+    expect(html).toContain('These settings apply to UnodeAi tools and to Codex file requests that reach UnodeAi.');
     expect(html).not.toContain('Commands decides shell requests');
   });
 

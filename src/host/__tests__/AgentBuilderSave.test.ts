@@ -2,7 +2,10 @@ import { refreshAdminPolicy } from '../../settings/AuthoritySettings';
 import { readFileSync } from 'node:fs';
 import ts from 'typescript';
 import { describe, expect, it, vi } from 'vitest';
-import { AgentConfigBuilder, ROLE_TEMPLATES, SKILL_LIBRARY } from '../../roles/RoleConfig';
+import { AgentConfigBuilder, DEFAULT_MODEL_TIERS, modelForRole, ROLE_TEMPLATES, SKILL_LIBRARY } from '../../roles/RoleConfig';
+import { memberModelUpdate, modelOriginAfterSave } from '../../models/MemberModelDefault';
+import { latestFamilyModel, newerFamilyModel } from '../../models/ModelFamily';
+import { withRouteModel } from '../../routes/RouteMigration';
 import { SkillResolver } from '../../roles/SkillResolver';
 import { agentBuilderTools, builderCarriesInstanceTools } from '../../roles/AgentBuilderTools';
 import { AgentRosterEdits } from '../AgentRosterEdits';
@@ -13,12 +16,15 @@ import { applySavedPermissionRestore, savedCommandPreference, restoredCommandToo
 import { isExecutePreference } from '../../roles/BuiltinToolDefaults';
 import { describeAgentBuilderSaveProblem, parseAgentBuilderSavePayload, renderAgentBuilderHtml, type AgentBuilderViewModel } from '../../views/AgentBuilderPanel';
 import { parseSkillCatalog } from '../../marketplace/catalog';
-import { bootWebviewScript } from '../../views/__tests__/support/webviewBoot';
+import { bootWebviewScript, type WebviewElement } from '../../views/__tests__/support/webviewBoot';
 import * as vscode from 'vscode';
 import { PersistenceManager } from '../../state/PersistenceManager';
 import type { TeamFileDocument } from '../../state/TeamFileSchema';
 import { enforceImportedTeamScope, importedTeamBlocksTool, narrowImportedTeamMember, seedPortableTeamMembers } from '../../state/TeamRosterRestore';
 import { agentExecutionChanged, pureModelEdit } from '../../session/agentExecutionChange';
+import { SessionManager } from '../../session/SessionManager';
+import { MessageBus } from '../../bus/MessageBus';
+import { FakeWorker } from '../../session/__tests__/support/hostStopHarness';
 import { isCodexNativeImageBinding, parseAgentMediaModels } from '../../models/MediaModelSelection';
 import { pickMediaModelId } from '../../media/mediaCapabilityPrompts';
 import { MetadataRedirectSlots } from '../../models/MetadataRedirectNotice';
@@ -89,6 +95,9 @@ function fixture(current?: AgentConfig, backendKind = 'openai-compat') {
     notifyPmRosterChange: vi.fn(), backendKindChangeNotice: () => '',
     // v0.9.101 (H2a audit H2a-1): the real comparison, as the extension imports it.
     agentExecutionChanged, pureModelEdit,
+    modelOriginAfterSave, DEFAULT_MODEL_TIERS, modelForRole,
+    freshDefaultModel: vi.fn(async (_connectionId: string, seed: string) => seed),
+    notifyDefaultModelChanged: vi.fn(),
     // v0.9.101 (the access table): an agent edit re-judges its rows.
     accessInputsChanged: vi.fn(),
     parseAgentMediaModels,
@@ -98,7 +107,7 @@ function fixture(current?: AgentConfig, backendKind = 'openai-compat') {
     imageConnections: { invalidateMember: vi.fn(), modelForConnection: (id: string) => id === 'unode' ? 'gpt-image-2' : undefined,
       supportsModel: (id: string, modelId: string) => id === 'unode' && modelId === 'gpt-image-2' },
   };
-  const save = new Function('host', `with (host) { ${declaration('handleAgentBuilderSave')}; return handleAgentBuilderSave; }`)(host) as
+  const save = new Function('host', `with (host) { ${declaration('agentBuilderModelSeed')}; ${declaration('handleAgentBuilderSave')}; return handleAgentBuilderSave; }`)(host) as
     (payload: AgentBuilderSavePayload, uri: unknown, isCurrent?: () => boolean, preference?: SavedCommandPreference,
       sourceCurrent?: () => Promise<boolean>, reviewingImportedCommands?: boolean) => Promise<{ ok: boolean; message: string }>;
   const payload: AgentBuilderSavePayload = { ...(current ? { id: current.id } : {}), name: 'Edited contract agent', roleKey: 'contract-analyst',
@@ -108,6 +117,74 @@ function fixture(current?: AgentConfig, backendKind = 'openai-compat') {
 }
 
 describe('actual Agent Builder save boundary', () => {
+  it('uses a live same-family default even when an account only offers an earlier version', async () => {
+    const select = new Function('host', `with (host) { ${declaration('freshDefaultModel')}; return freshDefaultModel; }`)({
+      liveModelsForMember: async () => [{ id: 'gpt-6.1-sol' }, { id: 'gpt-5.6-terra' }], latestFamilyModel, newerFamilyModel,
+    });
+    await expect(select('openai', 'gpt-6.1-terra')).resolves.toBe('gpt-5.6-terra');
+  });
+  it.each([false, true])('only follows a model field the person left at its default (explicit: %s)', async explicit => {
+    const h = fixture();
+    h.payload.roleKey = 'pm';
+    h.payload.model = DEFAULT_MODEL_TIERS.premium.roam;
+    if (explicit) h.payload.modelEdited = true;
+    h.host.freshDefaultModel.mockResolvedValue('claude-opus-5-7');
+    await expect(h.save()).resolves.toMatchObject({ ok: true });
+    expect(h.writes[0][0]).toMatchObject({ model: explicit ? DEFAULT_MODEL_TIERS.premium.roam : 'claude-opus-5-7',
+      modelOrigin: explicit ? 'chosen' : 'default' });
+    expect(h.host.notifyDefaultModelChanged).toHaveBeenCalledTimes(explicit ? 0 : 1);
+  });
+  it.each([
+    { label: 'keeps the current default on a rename', edited: false, provider: 'roam', model: 'claude-opus-5-6', origin: 'default' },
+    { label: 'honors an explicit pick of the old default', edited: true, provider: 'roam', model: 'claude-opus-5-5', origin: 'chosen' },
+    { label: 'keeps the submitted model on a changed connection', edited: false, provider: 'unode', model: 'claude-opus-5-5', origin: 'chosen' },
+  ])('$label when the open form still shows the old default', async ({ edited, provider, model, origin }) => {
+    const current = modelMember('Contract Analyst', 'default').config;
+    const h = fixture(current);
+    const checkCapabilities = vi.fn(() => []);
+    const contextWindow = vi.fn(() => undefined);
+    Object.assign(h.host, { effectiveConnectionRegistry: BUILTIN_CONNECTION_REGISTRY, routeForConnectionId,
+      providerRefForConnectionId, connectionIdForProviderId, capabilityViolations: checkCapabilities, discoveredContextWindow: contextWindow });
+    const roleKey = 'contract-analyst';
+    const role = { id: roleKey, name: current.name, role: current.role, systemPrompt: current.systemPrompt,
+      skillIds: [], playbookIds: [], model: current.model, providerId: 'roam' };
+    const models = [{ id: current.model, name: 'Opus 5.5' }];
+    const view: AgentBuilderViewModel = {
+      mode: 'edit', agent: { ...role, id: current.id, roleKey, roleLabel: current.role, playbooks: [], mcpServers: [] },
+      roles: [role], providers: [{ id: 'roam', name: 'Roam', models }, { id: 'unode', name: 'Unode', models }],
+      capabilities: [], mcpServers: [], catalog: { agents: [], skills: [], mcp: [] }, skillLibraryUrl: '',
+    };
+    const page = bootWebviewScript(renderAgentBuilderHtml({ cspSource: 'fixture:' } as never, view), {
+      initialValues: { role: roleKey, name: current.name, provider: 'roam', model: current.model, systemPrompt: current.systemPrompt },
+    });
+    // The open form keeps its original model field while the host upgrades the roster entry.
+    h.sessions[0].config = withRouteModel(current, 'claude-opus-5-6');
+    page.elements.get('name')!.value = 'Renamed Analyst';
+    page.elements.get('provider')!.value = provider;
+    if (edited) {
+      page.dispatchElementEvent(page.elements.get('model')!, 'focus');
+      const option = page.elements.get('modelOptions')!.firstChild as WebviewElement;
+      expect(option.dataset).toMatchObject({ modelId: 'claude-opus-5-5' });
+      page.dispatchElementEvent(option, 'click');
+    }
+    for (const click of page.listeners.click ?? []) {
+      click({ target: { closest: (selector: string) => selector === '#saveButton' ? {} : null } });
+    }
+    const message = page.postedMessages.find((entry): entry is { command: 'save'; payload: unknown } =>
+      (entry as { command?: string }).command === 'save');
+    const parsed = parseAgentBuilderSavePayload(message?.payload, view);
+    expect(parsed).toMatchObject({ id: current.id, name: 'Renamed Analyst', providerId: provider, model: 'claude-opus-5-5' });
+    expect(parsed?.modelEdited).toBe(edited ? true : undefined);
+    Object.assign(h.payload, parsed);
+    await expect(h.save()).resolves.toMatchObject({ ok: true });
+    const expected = { name: 'Renamed Analyst', model, modelOrigin: origin, route: { connectionId: provider, modelId: model } };
+    expect(h.writes.at(-1)?.[0]).toMatchObject(expected);
+    expect(h.sessions[0].config).toMatchObject(expected);
+    expect(checkCapabilities).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ model, route: expect.objectContaining(expected.route) }),
+      BUILTIN_CONNECTION_REGISTRY);
+    expect(contextWindow).toHaveBeenCalledExactlyOnceWith(provider, model);
+    expect(h.host.sessionManager.editConversationDestination.mock.calls[0][1]).toMatchObject(expected);
+  });
   it.each([true, false])('renames a held Codex member without deciding its command review (file offers commands: %s)', async canReview => {
     const source = new AgentConfigBuilder().fromTemplate('contract-analyst').build();
     const limits = new Map([[source.id, canReview ? ['read', 'execute'] : ['read']]]);
@@ -760,6 +837,179 @@ describe('actual Agent Builder save boundary', () => {
     expect((await h.save(() => valid)).ok).toBe(false); expect(h.sessions[0].config).toBe(current);
     expect(current.allowedTools).toEqual(['read']); expect(h.persist).toHaveBeenCalledTimes(2);
   });
+});
+
+function modelMember(name: string, modelOrigin?: AgentConfig['modelOrigin'], connectionId = 'roam') {
+  const config = new AgentConfigBuilder('pm').fromTemplate('pm').setName(name).setModel('claude-opus-5-5').build();
+  return { id: config.id, config: { ...config, modelOrigin, route: routeForConnectionId(connectionId, config.model) } };
+}
+
+function modelOfferFixture(sessions: ReturnType<typeof modelMember>[], options: {
+  manager?: SessionManager; beforePersist?: () => Promise<void>;
+} = {}) {
+  const writes: AgentConfig[][] = [];
+  const keys = new Set<string>();
+  const notifications = vi.fn(async (_message: string, _action?: string) => undefined as string | undefined);
+  const showResultNotice = vi.fn();
+  const getAll = () => options.manager?.getAll() ?? sessions;
+  const agentRosterEdits = new AgentRosterEdits({ members: () => getAll().map(row => row.config), revision: () => 0,
+    currentWorkspace: () => true, persist: async rows => { await options.beforePersist?.(); writes.push(rows); } });
+  const sessionManager = { getAll, get: (id: string) => getAll().find(row => row.id === id), configEdited: vi.fn(async () => {}) };
+  const { startModel, offerModels } = new Function('host', `with (host) {
+    ${['markMemberModelNotices', 'notifyDefaultModelChanged', 'offerListedMemberModels', 'showMemberModelOffer',
+      'saveMemberModel', 'refreshMemberModelForStart'].map(name => declaration(name)).join('\n')}
+    return { startModel: refreshMemberModelForStart, offerModels: offerListedMemberModels };
+  }`)({ memberModelUpdate, withRouteModel, agentRosterEdits, sessionManager, rosterPersistence: 'ready',
+    liveModelsForMember: async () => [{ id: 'claude-opus-5-6', name: 'Opus 5.6' }],
+    hostShutdown: { started: false }, workspaceBinding: { isStale: () => false }, effectiveConnectionRegistry: {},
+    connectionProfile: () => ({ presentation: { displayName: 'Roam' } }),
+    getPricing: () => ({ priceInfoFor: () => ({ price: { input: 4, output: 20 } }) }),
+    openMemberModelOffers: new WeakMap(), memberModelNoticeKeys: new WeakMap(),
+    rootWorkspaceState: { get: () => [...keys], update: async (_: string, next: string[]) => {
+      next.forEach(key => keys.add(key));
+    } },
+    vscode: { window: { showInformationMessage: notifications } }, showResultNotice, teamViewProvider: undefined, chatViewProvider: undefined,
+  }) as { startModel(config: AgentConfig, current: () => boolean): Promise<void>; offerModels(connectionId: string): Promise<void> };
+  return { startModel, offerModels, notifications, showResultNotice, writes, configEdited: sessionManager.configEdited };
+}
+
+function modelStartFixture(sessions: ReturnType<typeof modelMember>[], beforePersist?: () => Promise<void>) {
+  const launched = new Map<string, AgentConfig>();
+  const manager = new SessionManager(8, new MessageBus(), {
+    createBackend: config => { launched.set(config.id, config); return new FakeWorker(config); },
+    resolveEnv: async () => ({}),
+    prepareDefaultModelForStart: (config, isCurrent) => fixture.startModel(config, isCurrent),
+  });
+  const fixture = modelOfferFixture(sessions, { manager, beforePersist });
+  for (const { config } of sessions) manager.create(config);
+  return { ...fixture, manager, launched, start: () => Promise.all(sessions.map(({ id }) => manager.start(id, { pin: 'take' }))) };
+}
+
+it.each([false, true])('moves four simultaneous starts to the same default (slow roster writes: %s)', async slow => {
+  const defaults = Array.from({ length: 4 }, (_, index) => modelMember(`Default ${index + 1}`, 'default'));
+  const h = modelStartFixture(defaults, slow ? () => new Promise(resolve => setTimeout(resolve, 20)) : undefined);
+  try {
+    await h.start();
+    for (const { id } of defaults) {
+      expect(h.launched.get(id)).toMatchObject({ model: 'claude-opus-5-6', route: { modelId: 'claude-opus-5-6' }, modelOrigin: 'default' });
+      expect(h.writes.at(-1)?.find(config => config.id === id)).toMatchObject({ model: 'claude-opus-5-6', route: { modelId: 'claude-opus-5-6' }, modelOrigin: 'default' });
+    }
+    expect(h.writes).toHaveLength(4);
+    expect(h.notifications).toHaveBeenCalledExactlyOnceWith('Roam now uses claude-opus-5-6 ($4/$20 per 1M input/output tokens) for members following that default.');
+  } finally { h.manager.dispose(); }
+});
+
+it('keeps a chosen model and a model without origin during a shared start', async () => {
+  const following = modelMember('Following', 'default');
+  const chosen = modelMember('Pinned', 'chosen');
+  const legacy = modelMember('Legacy');
+  const h = modelStartFixture([following, chosen, legacy]);
+  try {
+    await h.start();
+    expect(h.launched.get(following.id)?.model).toBe('claude-opus-5-6');
+    expect(h.writes).toHaveLength(1);
+    for (const member of [chosen, legacy]) {
+      const preserved = { model: 'claude-opus-5-5', route: { modelId: 'claude-opus-5-5' }, modelOrigin: member.config.modelOrigin };
+      expect(h.launched.get(member.id)).toMatchObject(preserved);
+      expect(h.writes[0].find(config => config.id === member.id)).toMatchObject(preserved);
+    }
+  } finally { h.manager.dispose(); }
+});
+
+it('keeps an edit, a removal and a new arrival during another member’s queued model write', async () => {
+  const first = modelMember('First', 'default');
+  const edited = modelMember('Edited', 'default');
+  const removed = modelMember('Removed', 'default');
+  const newcomer = modelMember('New arrival', 'chosen');
+  const other = modelMember('Other', 'default');
+  let finishWrite!: () => void;
+  const pendingWrite = new Promise<void>(resolve => { finishWrite = resolve; });
+  const beforePersist = vi.fn(async () => {}).mockReturnValueOnce(pendingWrite);
+  const h = modelStartFixture([first, edited, removed, other], beforePersist);
+  const started = h.start();
+  try {
+    await vi.waitFor(() => expect(beforePersist).toHaveBeenCalledOnce());
+    h.manager.get(edited.id)!.config.name = 'Edited during the write';
+    await h.manager.remove(removed.id);
+    const added = structuredClone(h.manager.create(newcomer.config).config);
+    finishWrite();
+    await started;
+    expect(h.manager.get(edited.id)?.config).toMatchObject({ name: 'Edited during the write', model: 'claude-opus-5-5' });
+    expect(h.manager.get(removed.id)).toBeUndefined();
+    expect(h.launched.has(removed.id)).toBe(false);
+    expect(h.launched.get(first.id)?.model).toBe('claude-opus-5-5');
+    expect(h.launched.get(other.id)?.model).toBe('claude-opus-5-6');
+    const saved = h.writes.at(-1)!;
+    expect(saved.find(config => config.id === edited.id)).toMatchObject({ name: 'Edited during the write', model: 'claude-opus-5-5' });
+    expect(saved.find(config => config.id === removed.id)).toBeUndefined();
+    expect(saved.find(config => config.id === newcomer.id)).toEqual(added);
+    expect(saved.find(config => config.id === first.id)?.model).toBe('claude-opus-5-5');
+    expect(saved.find(config => config.id === other.id)?.model).toBe('claude-opus-5-6');
+  } finally {
+    finishWrite();
+    await started;
+    h.manager.dispose();
+  }
+});
+
+it('upgrades only default members at start and offers one explicit switch to a single legacy member', async () => {
+  const first = modelMember('First', 'default');
+  const second = modelMember('Second', 'default');
+  const legacy = modelMember('Legacy');
+  const sessions = [first, second, legacy];
+  const { startModel, notifications, writes } = modelOfferFixture(sessions);
+  await startModel(first.config, () => false);
+  expect(writes).toHaveLength(0);
+  await startModel(first.config, () => true);
+  await startModel(second.config, () => true);
+  expect(sessions.slice(0, 2).map(row => row.config.model)).toEqual(['claude-opus-5-6', 'claude-opus-5-6']);
+  expect(notifications).toHaveBeenCalledExactlyOnceWith('Roam now uses claude-opus-5-6 ($4/$20 per 1M input/output tokens) for members following that default.');
+  await startModel(legacy.config, () => true);
+  await startModel(legacy.config, () => true);
+  expect(legacy.config.model).toBe('claude-opus-5-5');
+  expect(notifications).toHaveBeenLastCalledWith('Opus 5.6 is available. Legacy uses claude-opus-5-5.', 'Switch to claude-opus-5-6');
+  expect(notifications).toHaveBeenCalledTimes(2);
+  expect(writes).toHaveLength(2);
+  const pinned = modelMember('Pinned', 'chosen');
+  sessions.push(pinned);
+  notifications.mockResolvedValueOnce('Switch to claude-opus-5-6');
+  await startModel(pinned.config, () => true);
+  await vi.waitFor(() => expect(pinned.config).toMatchObject({
+    model: 'claude-opus-5-6', modelOrigin: 'chosen', route: { modelId: 'claude-opus-5-6' },
+  }));
+  expect(writes).toHaveLength(3);
+});
+
+it('groups ten members into one offer and switches only the unchanged members named in it', async () => {
+  const offered = Array.from({ length: 10 }, (_, i) => modelMember(`Member ${i + 1}`, i % 2 ? 'chosen' : undefined));
+  const otherConnection = modelMember('Other provider', 'chosen', 'unode');
+  const sessions = [...offered, otherConnection];
+  const { startModel, offerModels, notifications, showResultNotice, writes, configEdited } = modelOfferFixture(sessions);
+  let respond!: (choice: string) => void;
+  notifications.mockImplementationOnce(() => new Promise(resolve => { respond = resolve; }));
+  await Promise.all([startModel(offered[0].config, () => true), offerModels('roam')]);
+  const names = offered.map(row => row.config.name).join(', ');
+  expect(notifications).toHaveBeenCalledExactlyOnceWith(`Opus 5.6 is available. 10 members use an earlier version.\n${names}`,
+    'Switch these members');
+  expect(writes).toHaveLength(0);
+
+  // In-place and replacement edits both invalidate the member's snapshot. A late arrival was never named.
+  offered[0].config.name = 'Renamed';
+  offered[1].config = { ...offered[1].config, systemPrompt: 'Changed while the notice was open' };
+  const newcomer = modelMember('New member', 'chosen');
+  sessions.push(newcomer);
+  await offerModels('roam');
+  expect(notifications).toHaveBeenCalledTimes(1);
+  respond('Switch these members');
+  await vi.waitFor(() => expect(showResultNotice).toHaveBeenCalledExactlyOnceWith('information', 'Some members could not be switched. Open Agent Builder to check their models.'));
+  expect(writes).toHaveLength(8);
+  expect(configEdited).toHaveBeenCalledTimes(8);
+  for (const row of offered.slice(2)) expect(row.config).toMatchObject({ model: 'claude-opus-5-6', modelOrigin: 'chosen', route: { modelId: 'claude-opus-5-6' } });
+  for (const row of [...offered.slice(0, 2), otherConnection, newcomer]) expect(row.config.model).toBe('claude-opus-5-5');
+
+  await offerModels('roam');
+  expect(notifications).toHaveBeenLastCalledWith('Opus 5.6 is available. New member uses claude-opus-5-5.', 'Switch to claude-opus-5-6');
+  expect(notifications).toHaveBeenCalledTimes(2);
 });
 
 describe('v0.9.102 G1: a Builder save carries the agent own tools through the skill change (design 3.3, Owner 2026-11-10)', () => {

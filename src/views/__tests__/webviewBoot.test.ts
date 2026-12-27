@@ -455,6 +455,22 @@ describe('inline webview boot harness', () => {
       };
 
       const running = liveLine(phase);
+      const reconnect = liveLine({ ...phase, reconnecting: true, lastActivityAt: at(45_000) });
+      expect(reconnect.match(/Reconnecting/g)).toHaveLength(1);
+      expect(reconnect).not.toContain('No response');
+      expect(running).not.toContain('Reconnecting');
+      const booted = bootWebviewScript((provider as any).getHtml({ cspSource: 'test:' }));
+      const show = (running: boolean) => {
+        booted.listeners.message?.[0]?.({
+          data: projectionFixture(booted, { ...base, runningAgentIds: running ? ['dev'] : [],
+            turnPhases: running ? { dev: { ...phase, providerStopping: true, approvalPending: true } } : {} }, []),
+        });
+        return renderedText(booted.elements.get('transcript')).join('');
+      };
+      expect(show(true)).toContain('Waiting for Codex to stop');
+      expect(booted.elements.get('stop')?.hidden).toBe(false);
+      expect(booted.elements.get('stop')?.disabled).toBe(false);
+      expect(show(false)).not.toContain('Waiting for Codex to stop');
       expect(running).toContain('Working: waiting for Claude – 9s · turn 40s');
       expect(running).not.toMatch(/100s|69s/);
       expect(liveLine({ ...phase, lastActivityAt: at(19_000) })).toContain('Working: waiting for Claude');

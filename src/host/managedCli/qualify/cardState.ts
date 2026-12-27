@@ -165,7 +165,7 @@ export function managedCodexCard(input: CardInput): ManagedCodexCard {
     if (input.task) lines.push(taskRow(input.task, input.formatTime).line);
     if (facts.schedule.failure && input.task?.phase !== 'failed') {
       const failure = facts.schedule.failure;
-      lines.push(failureRow(failure.entryId.split('/')[0], failure.class, failure.detail, failure.retryAt, input.formatTime).line);
+      lines.push(failureRow(failure.entryId.split('/')[0], failure.class, failure.detail).line);
     }
     return { state: 'external-selected', lines, actions: [action('use-managed')] };
   }
@@ -176,7 +176,7 @@ export function managedCodexCard(input: CardInput): ManagedCodexCard {
 
   const failure = facts.schedule.failure;
   if (failure && !(task && task.phase === 'failed')) {
-    rows.push(failureRow(failure.entryId.split('/')[0], failure.class, failure.detail, failure.retryAt, input.formatTime));
+    rows.push(failureRow(failure.entryId.split('/')[0], failure.class, failure.detail));
   }
 
   for (const key of keys) {
@@ -187,7 +187,7 @@ export function managedCodexCard(input: CardInput): ManagedCodexCard {
     }
     const receipt = receiptForKey(policy, facts, key, host);
     if (receipt.kind === 'verified' && (facts.probes[key]?.closureDigest !== receipt.closureDigest || facts.probes[key]?.versionOutput !== receipt.entry.versionOutput)) {
-      rows.push({ priority: 60, state: 'verified', line: `Codex ${name(key)} is verified and will be checked before activation.`, actions: [action('update-now')] });
+      rows.push({ priority: 60, state: 'verified', line: `Codex ${name(key)} is verified. Choose Update now to check and activate it.`, actions: [action('update-now')] });
     }
   }
 
@@ -248,12 +248,12 @@ function taskRow(task: CardTask, formatTime: (iso: string) => string): Row {
     case 'elsewhere': return { priority: 10, state: 'elsewhere', line: `In progress in another window since ${formatTime(task.since)}`, actions: [] };
     case 'cancelled': return { priority: 15, state: 'cancelled', line: `The download of ${task.version} was cancelled.`, actions: [action('update-now')] };
     case 'qualification-failed': return { priority: 30, state: 'failed', line: `Checking ${task.version} failed: ${boundedDetail(task.detail)}.`, actions: [action('update-now')] };
-    case 'failed': return failureRow(task.version, task.failureClass, task.detail, task.retryAt, formatTime);
+    case 'failed': return failureRow(task.version, task.failureClass, task.detail);
   }
 }
 
-function failureRow(version: string, failureClass: ScheduleFailureClass, detail: string, retryAt: string | undefined, formatTime: (iso: string) => string): Row {
-  const next = retryAt ? `Next try at ${formatTime(retryAt)}.` : 'A different release will be checked when discovered.';
+function failureRow(version: string, failureClass: ScheduleFailureClass, detail: string): Row {
+  const next = 'Choose Update now to check again.';
   if (failureClass === 'store-full') {
     return { priority: 30, state: 'store-full', line: `The managed Codex store is full, so ${version} was not downloaded (${boundedDetail(detail)}). ${next}`, actions: [] };
   }

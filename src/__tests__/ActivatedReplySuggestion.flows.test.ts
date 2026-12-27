@@ -119,7 +119,7 @@ describe('reply suggestion in the activated window', () => {
       await config.update('codexCliPath', codex);
       await refresh();
       expect(row().html).toContain('>Claude CLI</option>');
-      expect(row().html).toMatch(/<option [^>]*title="Uses your ChatGPT plan quota\. Each suggestion is one CLI request that includes Codex's own instructions and your personal Codex instructions\."[^>]*>Codex CLI<\/option>/);
+      expect(row().html).toMatch(/<option [^>]*title="Uses your ChatGPT plan quota and the newest small Luna model on your account\. Suggestions are unavailable until a small model is listed\."[^>]*>Codex CLI<\/option>/);
       expect(transcription()).toContain('send audio files to Claude Code or Codex CLI for transcription');
       expect(transcription()).toContain('Choose a speech-to-text provider');
       expect(transcription()).not.toMatch(/<option[^>]*(?:claude-cli|codex-cli)/);

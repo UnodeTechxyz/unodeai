@@ -157,7 +157,7 @@ const SAFE_DEFAULT_LABELS = new Set([
   'Continue without project automation',
   'Skip',
   'Stay on current team',
-  'Use token reminders only',
+  'Count tokens only',
 ]);
 
 function files(dir) {
@@ -594,8 +594,8 @@ if (!FIXTURE_MODE && process.exitCode !== 1) {
         name: 'silent post-turn decision that sounds',
         source: `async function offerChoice() {
           requireAttention('k');
-          const choice = await vscode.window.showInformationMessage('Choose', { modal: true }, 'Use token reminders only', 'Use Unode');
-          if (choice !== 'Use Unode') return;
+          const choice = await vscode.window.showInformationMessage('Choose', { modal: true }, 'Count tokens only', 'Use Unode prices');
+          if (choice !== 'Use Unode prices') return;
           apply();
         }`,
         silent: [{ file: 'fixture.ts', fn: 'offerChoice', reason: 'test' }],

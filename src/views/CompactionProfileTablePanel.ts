@@ -52,7 +52,7 @@ export class CompactionProfileTablePanel {
     if (CompactionProfileTablePanel.current) {
       CompactionProfileTablePanel.current.deps = deps;
       CompactionProfileTablePanel.current.panel.reveal();
-      void CompactionProfileTablePanel.current.render();
+      CompactionProfileTablePanel.current.renderInBackground();
       return;
     }
     const panel = vscode.window.createWebviewPanel(
@@ -68,7 +68,7 @@ export class CompactionProfileTablePanel {
     this.panel = panel;
     this.panel.onDidDispose(() => this.dispose(), null, this.disposables);
     this.panel.webview.onDidReceiveMessage((msg) => this.onMessage(msg), null, this.disposables);
-    void this.render();
+    this.renderInBackground();
   }
 
   private async onMessage(msg: { command?: unknown; overrides?: unknown }): Promise<void> {
@@ -87,10 +87,12 @@ export class CompactionProfileTablePanel {
         const result = await this.deps.save(overrides);
         if (result.ok) {
           void showResultNotice('information', `UnodeAi: ${result.message}`);
-          this.panel.dispose();
+          if (CompactionProfileTablePanel.current === this) this.panel.dispose();
         } else {
           void showResultNotice('warning', `UnodeAi: ${result.message}`);
-          void this.panel.webview.postMessage({ command: 'problem', message: result.message });
+          if (CompactionProfileTablePanel.current === this) {
+            void this.panel.webview.postMessage({ command: 'problem', message: result.message });
+          }
         }
       }
     } catch (error) {
@@ -99,11 +101,19 @@ export class CompactionProfileTablePanel {
   }
 
   private async render(): Promise<void> {
-    this.panel.webview.html = renderCompactionProfileTableHtml(this.panel.webview, await this.deps.getViewModel());
+    const view = await this.deps.getViewModel();
+    if (CompactionProfileTablePanel.current !== this) return;
+    this.panel.webview.html = renderCompactionProfileTableHtml(this.panel.webview, view);
+  }
+
+  private renderInBackground(): void {
+    void this.render().catch(error => {
+      if (CompactionProfileTablePanel.current === this) console.error('[Team work-profile table] Could not render the panel.', error);
+    });
   }
 
   private dispose(): void {
-    CompactionProfileTablePanel.current = undefined;
+    if (CompactionProfileTablePanel.current === this) CompactionProfileTablePanel.current = undefined;
     this.disposables.forEach((d) => d.dispose());
     this.disposables = [];
   }

@@ -28,6 +28,8 @@ export interface PreparedOutwardEffect {
   /** Human-facing destination, with URL credentials/query/fragment removed. Not a log/ledger field. */
   readonly destination: string;
   readonly content: string;
+  /** Prepared direct Git push to exactly one branch with no force or delete semantics. */
+  readonly ordinaryPushRef?: string;
 }
 
 export interface PreparedOutwardCommand {
@@ -269,7 +271,9 @@ async function prepareGit(operation: ClassifiedOutwardCommand, reader: ProposalR
   const truthy = (setting: string | undefined) => setting !== undefined && !/^(?:false|no|off|0)$/i.test(setting);
   if (truthy(value('push.followtags')) && !flags.includes('--no-follow-tags')) throw new Unresolved('Use --no-follow-tags or publish explicit tag refs as a separate action.');
   if (truthy(value(`remote.${remote}.mirror`)) || value(`remote.${remote}.vcs`)
-    || truthy(value('push.recursesubmodules'))) throw new Unresolved('Disable implicit mirror, foreign-helper or submodule pushes, or prepare their exact effects separately.');
+    || truthy(value('push.recursesubmodules')) || truthy(value('submodule.recurse'))) {
+    throw new Unresolved('Disable implicit mirror, foreign-helper or submodule pushes, or prepare their exact effects separately.');
+  }
   const configured = config.has(`remote.${remote}.url`) || config.has(`remote.${remote}.pushurl`);
   const rawTargets = config.get(`remote.${remote}.pushurl`) ?? config.get(`remote.${remote}.url`);
   if (remote.includes('\n') || rawTargets?.some(target => /[\r\n]/.test(target))) {
@@ -286,6 +290,7 @@ async function prepareGit(operation: ClassifiedOutwardCommand, reader: ProposalR
     throw new Unresolved('A remote-helper command does not identify a fixed push destination. Use an explicit repository URL.');
   }
   const proposals: string[] = [];
+  const ordinaryRefs: string[] = [];
   const add = async (spec: string, deletion = false) => {
     const forced = spec.startsWith('+'); if (forced) spec = spec.slice(1);
     const at = spec.indexOf(':'); const source = at < 0 ? spec : spec.slice(0, at); let destination = at < 0 ? '' : spec.slice(at + 1);
@@ -300,6 +305,7 @@ async function prepareGit(operation: ClassifiedOutwardCommand, reader: ProposalR
     else if (!destination.startsWith('refs/') && full?.startsWith('refs/heads/')) destination = `refs/heads/${destination}`;
     else if (!destination.startsWith('refs/') && full?.startsWith('refs/tags/')) destination = `refs/tags/${destination}`;
     if (!destination.startsWith('refs/')) throw new Unresolved('Name the full destination ref, such as refs/heads/main.');
+    if (!forced && !full?.startsWith('refs/tags/') && destination.startsWith('refs/heads/')) ordinaryRefs.push(destination);
     proposals.push(`${forced ? 'force ' : ''}${source} (${sha}) → ${destination}`);
   };
   if (flags.includes('--all')) for (const [ref] of refs) if (ref.startsWith('refs/heads/')) await add(ref);
@@ -328,9 +334,13 @@ async function prepareGit(operation: ClassifiedOutwardCommand, reader: ProposalR
   if (!proposals.length) throw new Unresolved('Name an existing local ref to push.');
   const content = `${proposals.join('\n')}${flags.length ? `\nOptions: ${flags.join(' ')}` : ''}`;
   const effects: PreparedOutwardEffect[] = [];
+  const ordinaryCandidate = destinations.length === 1 && proposals.length === 1 && ordinaryRefs.length === 1
+    && !flags.some(flag => flag === '-f' || flag.startsWith('--force') || ['--all', '--tags', '--delete', '-d'].includes(flag));
+  const ordinaryPushRef = ordinaryCandidate ? ordinaryRefs[0] : undefined;
   for (const destination of destinations) {
     reader.facts.push(['push-destination', destination]);
-    effects.push(effect(operation, await gitDestination(destination, reader), content));
+    effects.push({ ...effect(operation, await gitDestination(destination, reader), content),
+      ...(ordinaryPushRef ? { ordinaryPushRef } : {}) });
   }
   return effects;
 }
@@ -362,7 +372,7 @@ async function gitDestination(destination: string, reader: ProposalReader): Prom
     || !/^(?:https?|ssh|git):\/\//i.test(destination) && !/^(?:[^@/\s]+@)?[^:/\s]+:.+/.test(destination)) {
     throw new Unresolved('Use an absolute local repository path or an explicit supported Git URL as the push destination.');
   }
-  return cleanDestination(destination);
+  return cleanDestination(destination, true);
 }
 
 function configKey(key: string): string {
@@ -479,9 +489,17 @@ function parseOptions(args: readonly string[], valued: Set<string>, boolean: Set
   return { options, flags, operands };
 }
 
-function cleanDestination(value: string): string {
-  if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(value)) return value.replace(/^(?:[^@\s]+@)(?=[^:\s]+:)/, '');
-  try { const url = new URL(value); url.username = ''; url.password = ''; url.search = ''; url.hash = ''; return url.toString(); }
+function cleanDestination(value: string, keepSshUser = false): string {
+  if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(value)) {
+    if (keepSshUser && /^[^:@/\s]+@[^:/\s]+:/.test(value)) return value;
+    return value.replace(/^(?:[^@\s]+@)(?=[^:\s]+:)/, '');
+  }
+  try {
+    const url = new URL(value);
+    if (!keepSshUser || url.protocol !== 'ssh:') url.username = '';
+    url.password = ''; url.search = ''; url.hash = '';
+    return url.toString();
+  }
   catch { throw new Unresolved('Name a valid publishing destination without embedding credentials in it.'); }
 }
 function effect(operation: ClassifiedOutwardCommand, destination: string, content: string): PreparedOutwardEffect {

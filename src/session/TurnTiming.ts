@@ -79,6 +79,8 @@ export function describeNativeSubagent(snapshot: NativeSubagentSnapshot, now: nu
 export interface TurnPhaseSnapshot {
   nativeSubagent?: NativeSubagentSnapshot;
   accessPending?: true;
+  reconnecting?: true;
+  providerStopping?: true;
   /** Non-terminal progress shown during silence. Never sent to the model or used to finish a turn. */
   progressSummary?: string;
   /** Last actual output, tool or phase event; display only, never a deadline. */
@@ -130,6 +132,8 @@ interface SessionPauses {
 
 interface ActiveTurnTiming {
   lastActivityAtMs: number;
+  reconnecting?: boolean;
+  providerStopping?: true;
   preparingTool: boolean;
   toolInput?: ToolInputProgress;
   startedAtMs: number;
@@ -225,6 +229,21 @@ export class TurnTimingTracker {
 
   responding(sessionId: string): boolean {
     return this.providerSpoke(sessionId, 'responding');
+  }
+
+  /** A reconnect status does not change phase clocks or count as provider activity. */
+  providerReconnecting(sessionId: string, active: boolean): boolean {
+    const turn = this.active.get(sessionId);
+    if (!turn || Boolean(turn.reconnecting) === active) return false;
+    turn.reconnecting = active;
+    return true;
+  }
+
+  providerStopping(sessionId: string): boolean {
+    const turn = this.active.get(sessionId);
+    if (!turn || turn.providerStopping) return false;
+    turn.providerStopping = true;
+    return true;
   }
 
   /** Output was observed, not necessarily visible. It is neither a tool nor an accepted first action. */
@@ -400,6 +419,8 @@ export class TurnTimingTracker {
     const approvalStartedAtMs = turn.pauses.open.size > 0 ? turn.pauses.startedAtMs : undefined;
     return {
       ...nativeSnapshot(turn),
+      ...(turn.reconnecting ? { reconnecting: true } : {}),
+      ...(turn.providerStopping ? { providerStopping: true } : {}),
       lastActivityAt: new Date(turn.lastActivityAtMs).toISOString(),
       preparingTool: turn.preparingTool,
       ...(turn.preparingTool && turn.toolInput ? { toolInput: { ...turn.toolInput } } : {}),

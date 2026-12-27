@@ -10,7 +10,7 @@ import { MessageBus } from '../bus/MessageBus';
 import { SessionInfo } from '../types';
 import { csp, esc, escAttr, nonce } from './webviewSecurity';
 import { toConsoleRows } from './parallelConsoleModel';
-import { DELEGATION_STALLED_AFTER_MS, DelegationAgentState } from './orchestrationProgress';
+import { coordinatorDispositionLabel, DELEGATION_STALLED_AFTER_MS, DelegationAgentState } from './orchestrationProgress';
 import type { EvidenceLine } from '../observability/DelegationEvidencePresentation';
 
 function teamEvidenceLine(line: EvidenceLine): string {
@@ -970,6 +970,14 @@ export class TeamViewProvider implements vscode.WebviewViewProvider {
         detail: 'accepting new instructions while teammates work',
       };
     }
+    if ((delegated?.status === 'needs-rework' || delegated?.status === 'deferred')
+      && isRecent(delegated.updatedAt, RECENT_DELEGATION_STATUS_MS) && session.status !== 'running') {
+      return {
+        key: 'coordinator-neutral',
+        label: coordinatorDispositionLabel(delegated.status),
+        detail: delegated.task,
+      };
+    }
     if (delegated?.completionState === 'partial' && isRecent(delegated.updatedAt, RECENT_DELEGATION_STATUS_MS)) {
       return {
         key: 'partial',
@@ -1237,7 +1245,8 @@ export class TeamViewProvider implements vscode.WebviewViewProvider {
             </span>
             <span class="session-main">
               <span class="session-name">${esc(config.name)}</span>
-              <span class="session-task">${esc(mainContact && !activity ? 'Your main contact' : responsibility)}</span>
+              <span class="session-task">${esc(status.key === 'coordinator-neutral' ? status.label
+                : mainContact && !activity ? 'Your main contact' : responsibility)}</span>
               ${status.evidence ? teamEvidenceLine(status.evidence) : ''}
               ${status.inputs ? teamEvidenceLine(status.inputs) : ''}
             </span>

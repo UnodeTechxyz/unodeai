@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { join } from 'node:path';
-import { readFile, writeFile } from 'node:fs/promises';
+import { readFile, writeFile } from 'fs/promises';
 import { temporaryFolder, removeTemporaryFolders } from '../../backend/__tests__/pathSafetyFixtures';
 import { bootWebviewScript, type WebviewElement } from './support/webviewBoot';
 
@@ -13,6 +13,12 @@ vi.mock('vscode', () => ({
   ViewColumn: { Active: 1 },
   window: { createWebviewPanel: () => panel, showInformationMessage: vi.fn(), showErrorMessage: vi.fn() },
 }));
+vi.mock('fs/promises', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('fs/promises')>();
+  return { ...actual, writeFile: vi.fn(actual.writeFile) };
+});
+
+import { window } from 'vscode';
 
 import {
   defaultTeamRules,
@@ -33,6 +39,55 @@ afterEach(async () => {
   closeTeamRulesPanel();
   panel.webview.onDidReceiveMessage.mockClear();
   await removeTemporaryFolders();
+});
+
+it('does not render or attach message handlers if the panel closes while reading the rules file', async () => {
+  const rulesFilePath = join(await temporaryFolder('unode-rule-dispose-'), 'rules.md');
+  await writeFile(rulesFilePath, 'Saved team rules', 'utf8');
+  const pending = openTeamRulesPanel({ rulesFilePath });
+  panel.onDidDispose.mock.lastCall![0]();
+  const writeClosed = vi.fn(() => { throw new Error('Webview is disposed'); });
+  const html = Object.getOwnPropertyDescriptor(panel.webview, 'html')!;
+  Object.defineProperty(panel.webview, 'html', { set: writeClosed });
+  try {
+    await expect(pending).resolves.toBeUndefined();
+    expect(writeClosed).not.toHaveBeenCalled();
+    expect(panel.webview.onDidReceiveMessage).not.toHaveBeenCalled();
+  } finally {
+    Object.defineProperty(panel.webview, 'html', html);
+  }
+});
+
+it.each([
+  { result: 'successful', error: undefined, message: 'Team policy and advisory guidance saved.' },
+  { result: 'failed', error: new Error('Write failed.'), message: 'Could not save team rules: Write failed.' },
+])('reports a $result Team Rules write after closing', async ({ error, message }) => {
+  vi.clearAllMocks();
+  const rulesFilePath = join(await temporaryFolder('unode-rule-save-close-'), 'rules.md');
+  const onSaved = vi.fn();
+  await openTeamRulesPanel({ rulesFilePath, onSaved });
+  let resolveWrite!: () => void;
+  let rejectWrite!: (error: Error) => void;
+  const write = new Promise<void>((resolve, reject) => { resolveWrite = resolve; rejectWrite = reject; });
+  vi.mocked(writeFile).mockReturnValueOnce(write);
+  const pending = panel.webview.onDidReceiveMessage.mock.lastCall![0]({ command: 'save', text: '# New rules' });
+  await vi.waitFor(() => expect(writeFile).toHaveBeenCalledExactlyOnceWith(rulesFilePath, '# New rules', 'utf8'));
+  panel.onDidDispose.mock.lastCall![0]();
+  const accessClosedWebview = vi.fn(() => { throw new Error('Webview is disposed'); });
+  const webview = Object.getOwnPropertyDescriptor(panel, 'webview')!;
+  Object.defineProperty(panel, 'webview', { get: accessClosedWebview });
+  try {
+    if (error) rejectWrite(error);
+    else resolveWrite();
+    await expect(pending).resolves.toBeUndefined();
+    expect(error ? window.showErrorMessage : window.showInformationMessage).toHaveBeenCalledExactlyOnceWith(message);
+    expect(error ? window.showInformationMessage : window.showErrorMessage).not.toHaveBeenCalled();
+    expect(onSaved).toHaveBeenCalledTimes(error ? 0 : 1);
+    expect(accessClosedWebview).not.toHaveBeenCalled();
+    expect(panel.dispose).not.toHaveBeenCalled();
+  } finally {
+    Object.defineProperty(panel, 'webview', webview);
+  }
 });
 
 describe('teamKindFromSkills — classify a team by its agents skills (roles are all "custom")', () => {

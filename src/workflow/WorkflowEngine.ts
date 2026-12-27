@@ -15,6 +15,7 @@ import { validateWorkflowGotos } from './workflowSerialize';
 import type { VerificationCheckOutcome } from '../backend/CompletionVerificationCheck';
 import { verificationUnrunOrUnknown } from '../backend/CompletionVerificationPolicy';
 import { defaultBackendKind } from '../backend/backendKind';
+import { captureApprovalWording } from '../host/ApprovalTaskContext';
 
 export interface WorkflowTemplate {
   id: string;
@@ -183,9 +184,9 @@ export class WorkflowEngine {
     return current;
   }
 
-  async runSelection(selection: WorkflowTemplate, seedContext: Record<string, unknown>): Promise<WorkflowInstance> {
+  async runSelection(selection: WorkflowTemplate, seedContext: Record<string, unknown>, approvalUserWords?: string): Promise<WorkflowInstance> {
     const current = await this.resolveSelection(selection);
-    return this.start(current, seedContext, selection);
+    return this.start(current, seedContext, selection, approvalUserWords);
   }
 
   async saveWorkflow(raw: WorkflowConfig): Promise<{ ok: true } | { ok: false; error: string }> {
@@ -404,7 +405,8 @@ export class WorkflowEngine {
     return this.start(template, seedContext);
   }
 
-  private async start(template: WorkflowTemplate, seedContext: Record<string, unknown>, selection?: WorkflowTemplate): Promise<WorkflowInstance> {
+  private async start(template: WorkflowTemplate, seedContext: Record<string, unknown>, selection?: WorkflowTemplate,
+    approvalUserWords?: string): Promise<WorkflowInstance> {
     if (!template.builtin) {
       const config = template.savedDefinition ?? template;
       const invalid = validateWorkflowGotos(config);
@@ -417,6 +419,7 @@ export class WorkflowEngine {
     }
     this.ensureRecipients(template);
     const instance = this.begin(template, seedContext);
+    if (approvalUserWords?.trim()) instance.approvalUserWords = approvalUserWords;
     if (selection) this.launchSelections.set(instance.id, selection);
     this.runs.set(instance.id, instance);
     if (this.gateDeps.workspaceRoot) this.runWorkspaces.set(instance.id, this.gateDeps.workspaceRoot());
@@ -620,6 +623,9 @@ export class WorkflowEngine {
     if (!instance || instance.status !== 'running') {
       return;
     }
+    // An enforcement-stopped PM turn can have a successor within the same admitted assignment.
+    if (failed && message.payload.metadata?.continuesInTurn === true
+      && message.payload.metadata.workflowDispatchId === instance.workflowDispatchId) return;
     if (!this.consumeOutcome(instance, message)) return;
     if (failed) {
       this.finish(instance, 'failed');
@@ -784,7 +790,9 @@ export class WorkflowEngine {
         context: workflowPromptContext(instance.context),
         metadata: { workflowId: instance.id, step: current.id, workflowDispatchId: instance.workflowDispatchId },
       };
-      this.messageBus.send(sender, recipient.id, 'task.assign', payload, 'high', instance.id);
+      const words = instance.approvalUserWords;
+      this.messageBus.send(sender, recipient.id, 'task.assign', payload, 'high', instance.id, undefined, undefined,
+        typeof words === 'string' ? message => captureApprovalWording(message, words, Date.parse(instance.startedAt)) : undefined);
     };
     const onSaveFailure = () => {
       if (!ownsAssignment()) return;

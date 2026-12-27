@@ -10,7 +10,7 @@ import type { ManagedCodexHost } from './cliRuntimeHost';
 import type { ControlSnapshot, InstanceRef } from './managedCli/contracts';
 import { managedCodexCard, type CardTask } from './managedCli/qualify/cardState';
 import { checkAgain, checkAgainWarning } from './managedCli/qualify/checkAgain';
-import { instanceContent, keyVersion, type ManagedHost } from './managedCli/qualify/keyFacts';
+import { keyVersion, type ManagedHost } from './managedCli/qualify/keyFacts';
 import { launchableKey } from './managedCli/qualify/policyReconcile';
 import { type QualificationOutcome } from './managedCli/qualify/qualification';
 import { tryAgain } from './managedCli/qualify/tryAgain';
@@ -111,17 +111,10 @@ export class ManagedCodexActions {
     else this.port.refresh();
   }
 
-  async allowMetadataHosts(): Promise<void> {
-    const view = this.managed.control.read();
-    if (view.kind !== 'readable' || view.authority !== 'ok' || !view.snapshot.record.enrollment) return;
-    const hosts = missingCandidateHosts(view.snapshot.record.enrollment.consentedHosts);
-    if (hosts.length && 'snapshot' in await this.askForMetadataHosts(view.snapshot, hosts)) this.managed.updater.refresh();
-  }
-
-  private async askForMetadataHosts(snapshot: ControlSnapshot, hosts: string[], current?: () => boolean): Promise<MetadataConsentOutcome> {
+  private async askForMetadataHosts(snapshot: ControlSnapshot, hosts: string[], current: () => boolean): Promise<MetadataConsentOutcome> {
     if (this.askingHosts) return { reason: 'busy' };
     const allowed = () => !this.abort.signal.aborted && this.port.windowAllowed?.() !== false &&
-      !this.managed.control.readSuspension().present && (!current || current());
+      !this.managed.control.readSuspension().present && current();
     if (!allowed()) return { reason: 'stale' };
     if (!hosts.length || hosts.some(host => host !== 'registry.npmjs.org' && host !== 'api.github.com'))
       return { reason: 'consent-not-saved' };
@@ -129,11 +122,6 @@ export class ManagedCodexActions {
     if (!ref || ref.storeId !== snapshot.record.enrolledStoreId) return { reason: 'stale' };
     this.askingHosts = true;
     try {
-      if (!current) {
-        const marked = await this.managed.instances.publish(ref, { label: 'metadata host question', apply: record =>
-          record.metadataPrompted ? { moot: true } : { ...instanceContent(record), metadataPrompted: true } });
-        if (marked.outcome !== 'published') return { reason: 'consent-not-saved' };
-      }
       const live = this.managed.control.read();
       if (!allowed() || live.kind !== 'readable' || live.authority !== 'ok' || live.snapshot.digest !== snapshot.digest ||
           live.snapshot.generation !== snapshot.generation) return { reason: 'stale' };
@@ -195,7 +183,6 @@ export class ManagedCodexActions {
     }
     if (selectable) {
       if (!actions.some(item => item.action === 'update-now')) actions.push({ action: 'update-now', label: 'Update now' });
-      actions.push({ action: record.scheduler.autoMode ? 'auto-off' : 'auto-on', label: 'Update automatically' });
       const earlier = record.lastKnownGood;
       if (record.selection === 'managed' && earlier && record.active && record.active.key !== earlier.key) {
         actions.push({ action: 'roll-back', key: earlier.key, label: `Go back to ${keyVersion(earlier.key) ?? 'the earlier version'}…` });
@@ -258,12 +245,10 @@ export class ManagedCodexActions {
       }
       case 'use-managed': {
         const result = await store.useManaged();
-        if (result.ok) this.managed.updater.refresh();
         return this.report(result, 'Managed copy selected for new sessions.', "Couldn't switch to the managed copy.");
       }
       case 'use-managed-again': {
         const result = await store.clearSuspension();
-        if (result.ok) this.managed.updater.refresh();
         return this.report(result, 'Managed Codex resumed.', "Couldn't resume managed Codex.");
       }
       case 'reset': {
@@ -283,12 +268,6 @@ export class ManagedCodexActions {
           return consent;
         });
         return this.updateResult(outcome);
-      }
-      case 'auto-on':
-      case 'auto-off': {
-        const result = await store.setAutoMode(action === 'auto-on');
-        if (result.ok) { this.managed.updater.start(); this.managed.updater.refresh(); }
-        return this.report(result, action === 'auto-on' ? 'Automatic updates on.' : 'Automatic updates off.', "Couldn't save automatic updates.");
       }
       case 'roll-back': return this.rollBack(key, current);
       case 'check-again': return this.checkAgain(key, current);
@@ -335,7 +314,6 @@ export class ManagedCodexActions {
       case 'collision': return denied('The current release conflicts with a copy in the store.');
       case 'disabled': return denied('The current Codex release is blocked.');
       case 'stale': return STALE_PROVIDER_ACTION;
-      case 'auto-off': case 'later': case 'not-retried': return denied('No update is scheduled.');
     }
   }
 
@@ -370,7 +348,7 @@ export class ManagedCodexActions {
     if (!ref || !key) return STALE_PROVIDER_ACTION;
     const answer = await this.port.ask(`Try Codex ${keyVersion(key) ?? 'this version'} again?`, [
       'UnodeAi marked this version bad on this computer. Trying again removes its local copy, downloads it again, checks every file and its publisher signatures, and starts it once in UnodeAi\'s folder to check it, with no model request.',
-      'It is used again only if all of that passes. A different eligible release can still be checked automatically.',
+      'It is used again only if all of that passes.',
     ], ['Try again']);
     if (!current()) return STALE_PROVIDER_ACTION;
     if (answer !== 'Try again') return CANCELLED_PROVIDER_ACTION;
@@ -412,7 +390,7 @@ export class ManagedCodexActions {
     const hosts = record.enrollment?.consentedHosts ?? [];
     const answer = await this.port.ask('Confirm your managed Codex settings', [
       'UnodeAi could not confirm your last change to managed Codex after an unexpected shutdown. These are the settings it could read; a change you made just before the shutdown may be missing.',
-      `Set up: ${record.enrolledStoreId ? 'yes' : 'no'}. New sessions use: ${record.selection === 'managed' ? 'managed Codex' : 'the external CLI'}. Automatic updates: ${record.scheduler.autoMode ? 'on' : 'off'}. Download hosts: ${hosts.join(', ') || 'none'}.`,
+      `Set up: ${record.enrolledStoreId ? 'yes' : 'no'}. New sessions use: ${record.selection === 'managed' ? 'managed Codex' : 'the external CLI'}. Download hosts: ${hosts.join(', ') || 'none'}.`,
     ], ['Confirm these settings', 'Use external CLI']);
     if (!current()) return STALE_PROVIDER_ACTION;
     if (answer === 'Confirm these settings') {

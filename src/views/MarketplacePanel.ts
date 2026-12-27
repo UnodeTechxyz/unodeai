@@ -92,7 +92,7 @@ export class MarketplacePanel {
       MarketplacePanel.current.onEditIntegration = onEditIntegration;
       MarketplacePanel.current.onTestIntegration = onTestIntegration;
       MarketplacePanel.current.panel.reveal();
-      void MarketplacePanel.current.render();
+      MarketplacePanel.current.renderInBackground();
       return;
     }
     const panel = vscode.window.createWebviewPanel(
@@ -120,15 +120,26 @@ export class MarketplacePanel {
     this.initialTab = initialTab;
     this.panel.onDidDispose(() => this.dispose(), null, this.disposables);
     this.panel.webview.onDidReceiveMessage((msg) => this.onMessage(msg), null, this.disposables);
-    void this.render();
+    this.renderInBackground();
   }
 
+  private disposed = false;
+
   private async render(): Promise<void> {
-    this.catalog = await loadBundledCatalog(this.extensionUri);
+    const catalog = await loadBundledCatalog(this.extensionUri);
+    if (MarketplacePanel.current !== this) return;
+    this.catalog = catalog;
     this.panel.webview.html = renderMarketplaceHtml(this.panel.webview, this.catalog, this.initialTab, this.getViewState());
   }
 
+  private renderInBackground(): void {
+    void this.render().catch(error => {
+      if (MarketplacePanel.current === this) console.error('[Marketplace] Could not render the panel.', error);
+    });
+  }
+
   private postViewState(): void {
+    if (this.disposed) return;
     const state = this.getViewState();
     const response: MarketplaceWebviewOutboundMessage = {
       command: 'viewState',
@@ -208,6 +219,7 @@ export class MarketplacePanel {
     }
     const action = msg.action;
     const reportToButton = (ok: boolean) => {
+      if (this.disposed) return;
       const response: MarketplaceWebviewOutboundMessage = { command: 'installResult', kind: action.kind, entryId: action.entryId, ok };
       void this.panel.webview.postMessage(response);
     };
@@ -232,7 +244,8 @@ export class MarketplacePanel {
   }
 
   private dispose(): void {
-    MarketplacePanel.current = undefined;
+    this.disposed = true;
+    if (MarketplacePanel.current === this) MarketplacePanel.current = undefined;
     this.disposables.forEach((d) => d.dispose());
     this.disposables = [];
   }

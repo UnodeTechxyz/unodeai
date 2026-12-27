@@ -296,6 +296,7 @@ export class SessionLocalReadScopeConsent implements LocalReadScopeConsentGate {
   private readonly pendingPathAccess = new Map<string, Promise<SessionPathAccessGrant | undefined>>();
   private pathAccessGeneration = 0;
   private readonly decisions = new Map<string, LocalReadScopeConsentStatus>();
+  private readonly impliedGrants = new Set<string>();
   private readonly pending = new Map<string, Promise<'granted' | 'declined' | 'failed'>>();
   /** One epoch is shared by the coordinator and every delegate spawned for that user request. */
   private userRequestEpoch = 0;
@@ -445,16 +446,17 @@ export class SessionLocalReadScopeConsent implements LocalReadScopeConsentGate {
   async ensure(
     absoluteRoot: string,
     waiting: <T>(wait: () => PromiseLike<T>) => PromiseLike<T> = (wait) => wait(),
+    allowImplied = true,
   ): Promise<boolean> {
     const root = path.resolve(absoluteRoot);
-    if (this.decisions.get(root) === 'granted') {
+    if (this.decisions.get(root) === 'granted' && (allowImplied || !this.impliedGrants.has(root))) {
       return true;
     }
     const epoch = this.userRequestEpoch;
     if (this.blockedAtEpoch.get(root) === epoch) {
       return false;
     }
-    const outcome = await waiting(() => this.ask(root, epoch, 'agent'));
+    const outcome = await waiting(() => this.ask(root, epoch, 'agent', allowImplied));
     if (outcome !== 'granted') {
       this.blockedAtEpoch.set(root, epoch);
     }
@@ -479,11 +481,11 @@ export class SessionLocalReadScopeConsent implements LocalReadScopeConsentGate {
    * v0.9.110: approved now, without asking: granted this session, or implied by the person's own localReadScope
    * choice and not yet decided. A revoke or decline is never approved here. Records nothing and shows nothing.
    */
-  isGranted(absoluteRoot: string): boolean {
+  isGranted(absoluteRoot: string, allowImplied = true): boolean {
     const root = path.resolve(absoluteRoot);
     const decision = this.decisions.get(root);
-    if (decision !== undefined) return decision === 'granted';
-    return this.implied?.autoGrant(root) === true;
+    if (decision !== undefined) return decision === 'granted' && (allowImplied || !this.impliedGrants.has(root));
+    return allowImplied && this.implied?.autoGrant(root) === true;
   }
 
   granted(absoluteRoot: string): boolean {
@@ -497,6 +499,7 @@ export class SessionLocalReadScopeConsent implements LocalReadScopeConsentGate {
       return false;
     }
     this.decisions.set(root, 'declined');
+    this.impliedGrants.delete(root);
     this.blockedAtEpoch.set(root, this.userRequestEpoch);
     return true;
   }
@@ -507,14 +510,15 @@ export class SessionLocalReadScopeConsent implements LocalReadScopeConsentGate {
       .sort((left, right) => left.absoluteRoot.localeCompare(right.absoluteRoot));
   }
 
-  private ask(root: string, epoch: number, origin: 'agent' | 'user'): Promise<'granted' | 'declined' | 'failed'> {
+  private ask(root: string, epoch: number, origin: 'agent' | 'user', allowImplied = true): Promise<'granted' | 'declined' | 'failed'> {
     const inFlight = this.pending.get(root);
     if (inFlight) {
       return inFlight;
     }
     // Only a root with no decision this session is implied; a revoke or decline keeps the question.
-    if (origin === 'agent' && !this.decisions.has(root) && this.implied?.autoGrant(root) === true) {
+    if (origin === 'agent' && allowImplied && !this.decisions.has(root) && this.implied?.autoGrant(root) === true) {
       this.decisions.set(root, 'granted');
+      this.impliedGrants.add(root);
       this.blockedAtEpoch.delete(root);
       try { this.implied.onAutoGranted?.(root); } catch { /* a notice that cannot be shown does not hold up the read */ }
       return Promise.resolve('granted');
@@ -527,6 +531,7 @@ export class SessionLocalReadScopeConsent implements LocalReadScopeConsentGate {
       .then((approved): 'granted' | 'declined' => approved === true ? 'granted' : 'declined')
       .then((outcome) => {
         this.decisions.set(root, outcome);
+        this.impliedGrants.delete(root);
         if (outcome === 'granted') {
           this.blockedAtEpoch.delete(root);
           this.recoveryNotifiedAtEpoch.delete(root);

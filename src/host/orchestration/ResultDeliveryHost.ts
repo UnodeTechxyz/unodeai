@@ -178,9 +178,9 @@ export class ResultDeliveryHost {
     try {
       const recoveredKeys = new Set<string>();
       let adopted = false;
-      for (const run of this.port.ledger.snapshot()) for (const delegation of run.delegations) {
-        adopted = this.port.ledger.adoptSettledResultOwner(run.coordinatorId, delegation.handle) || adopted;
-        const identity = this.port.ledger.resultIdentity(run.coordinatorId, delegation.handle);
+      for (const { coordinatorId, handle } of this.port.ledger.delegationRunRefs()) {
+        adopted = this.port.ledger.adoptSettledResultOwner(coordinatorId, handle) || adopted;
+        const identity = this.port.ledger.resultIdentity(coordinatorId, handle);
         if (identity) this.identities.set(resultMailboxKey(identity.coordinatorId, identity.ref), identity);
       }
       if (adopted) await this.port.saveLedger();
@@ -215,7 +215,7 @@ export class ResultDeliveryHost {
         if (!entry?.body || !this.current(entry) || entry.conflict) continue;
         found.add(key);
         const delivered = this.port.deliveryReceipt(entry, entry.body.sourceDigest);
-        const delegation = this.port.ledger.snapshot().flatMap(run => run.delegations).find(row => row.handle === entry.ref.handle);
+        const delegation = this.port.ledger.resultDeliveryFacts(entry.ref.handle, entry.ref.revision);
         let handoffStarted = false;
         try { handoffStarted = await this.store.hasHandoffStarted(entry, entry.body.sourceDigest); }
         catch {
@@ -232,8 +232,8 @@ export class ResultDeliveryHost {
           this.tellWake(entry.coordinatorId, 'handoff-unconfirmed');
           continue;
         }
-        if (delivered || entry.delivery === 'delivered' || entry.deliveryAttempted || delegation?.delivery?.state === 'delivered'
-          || delegation?.resultRecovery === 'delivery-unknown') {
+        if (delivered || entry.delivery === 'delivered' || entry.deliveryAttempted || delegation?.delivered
+          || delegation?.recovery === 'delivery-unknown') {
           if (delivered && handoffStarted) this.mailbox.restore(entry); // Keep custody until exact closure.
           if (delivered) {
             this.port.ledger.recordDeliveryDelivered(entry.ref.handle, delivered.via, delivered.observedAt, entry);
@@ -333,14 +333,12 @@ export class ResultDeliveryHost {
     })]); } finally { if (timer) clearTimeout(timer); }
   }
   private closedByLedger(identity: ResultCompletionIdentity): boolean {
-    const run = this.port.ledger.snapshot().find(row => row.coordinatorId === identity.coordinatorId
-      && row.delegations.some(item => item.handle === identity.ref.handle));
-    const task = run?.delegations.find(row => row.handle === identity.ref.handle);
-    const result = task?.resultHistory?.find(row => row.ref.revision === identity.ref.revision);
+    const task = this.port.ledger.resultDeliveryFacts(identity.ref.handle, identity.ref.revision, identity.coordinatorId);
+    const result = task?.result;
     if (!result || result.conflict || result.attemptId !== identity.attemptId || result.settledEventId !== identity.settledEventId) return false;
-    return result.decisionScopes?.at(-1)?.state === 'closed'
-      || !!task?.resultReservation && task.resultReservation.ref.revision > identity.ref.revision
-      || !!result.decision && !['needs-rework', 'needs-human'].includes(result.decision.value);
+    return result.scope === 'closed'
+      || (task?.reservedRevision ?? 0) > identity.ref.revision
+      || !!result.decision && !['needs-rework', 'needs-human'].includes(result.decision);
   }
 
   archiveDecided(coordinatorId: string, handle: string): void {
@@ -381,11 +379,10 @@ export class ResultDeliveryHost {
     const identity = this.port.ledger.resultIdentity(coordinatorId, handle);
     if (!identity || revision !== undefined && identity.ref.revision !== revision || !this.current(identity)) return false;
     const entry = this.mailbox.lookup(coordinatorId, identity.ref);
-    const row = this.port.ledger.snapshot().flatMap(run => run.delegations).find(item => item.handle === handle);
-    const result = row?.resultHistory?.find(result => result.ref.revision === identity.ref.revision);
-    const scope = result?.decisionScopes?.at(-1);
-    if (scope?.state === 'suspended' || scope?.state === 'closed' || result?.decision) return false;
-    return entry ? entry.delivery === 'pending' && !entry.conflict : row?.delivery?.state !== 'delivered';
+    const row = this.port.ledger.resultDeliveryFacts(handle, identity.ref.revision);
+    const result = row?.result;
+    if (result?.scope === 'suspended' || result?.scope === 'closed' || result?.decision) return false;
+    return entry ? entry.delivery === 'pending' && !entry.conflict : !row?.delivered;
   }
   retain(coordinatorId: string, result: AsyncDelegationResult): number | undefined {
     const identity = this.port.ledger.resultIdentity(coordinatorId, result.handle);
@@ -547,9 +544,8 @@ export class ResultDeliveryHost {
     if (this.pendingNotices.has(coordinatorId)) this.tell(coordinatorId);
     if (cause === 'explicit-resume') this.held.delete(coordinatorId); else this.held.add(coordinatorId);
     const items = this.mailbox.index().filter(row => row.coordinatorId === coordinatorId);
-    const history = this.port.ledger.snapshot().filter(run => run.coordinatorId === coordinatorId).flatMap(run => run.delegations);
-    const resuming = cause === 'explicit-resume' && items.some(item => history.find(task => task.handle === item.ref.handle)
-      ?.resultHistory?.find(result => result.ref.revision === item.ref.revision)?.decisionScopes?.at(-1)?.state === 'suspended');
+    const resuming = cause === 'explicit-resume' && items.some(item =>
+      this.port.ledger.resultDeliveryFacts(item.ref.handle, item.ref.revision, coordinatorId)?.result?.scope === 'suspended');
     const closesUnavailable = cause === 'coordinator-stopped' ? turnStopped : cause !== 'explicit-resume';
     const closed = closesUnavailable ? this.port.ledger.closeUnavailableResults(coordinatorId, cause) : 0;
     for (const handle of new Set(items.map(item => item.ref.handle))) {

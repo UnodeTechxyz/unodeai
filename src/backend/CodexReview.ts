@@ -94,12 +94,67 @@ export function commandNamesCliHome(command: string, cwd: string): boolean {
 export async function attemptCommandReview(request: Omit<CodexReviewRequest, 'signal' | 'chooseManually'>,
   review: CommandReviewer, deadline: number, signal?: AbortSignal,
 ): Promise<CommandReviewResult> {
+  return attemptReview(request, attempt => review(attempt), deadline, signal,
+    () => ({ ask: 'The reviewer could not finish checking this command.' }));
+}
+
+type ReviewLifetime = Pick<CodexReviewRequest, 'signal' | 'chooseManually'>;
+
+export type ReviewFailureReason = 'preparation-timeout' | 'timeout' | 'rate-limited' | 'invalid-reply' | 'exit-code' | 'refused-before-start' | 'transport-failed';
+
+export class ReviewAttemptError extends Error {
+  constructor(readonly reason: ReviewFailureReason, readonly exitCode?: number) {
+    super(reason === 'invalid-reply' ? 'Invalid approval reviewer reply' : reason);
+  }
+}
+
+export const COMMAND_REVIEW_PROCESS_MS = 45_000;
+const COMMAND_REVIEW_ATTEMPT_MS = 50_000;
+const rateLimitedAttempts = new WeakSet<AbortSignal>();
+
+export function markReviewRateLimit(signal: AbortSignal): void {
+  rateLimitedAttempts.add(signal);
+}
+
+export function reviewRateLimitSeen(signal: AbortSignal): boolean {
+  return rateLimitedAttempts.has(signal);
+}
+
+export function approvalReviewFailureMessage(reason: ReviewFailureReason): string {
+  switch (reason) {
+    case 'preparation-timeout': return 'The AI check timed out before it could start, so this one is yours to decide.';
+    case 'timeout': return 'The AI check timed out, so this one is yours to decide.';
+    case 'rate-limited': return 'Codex is receiving too many requests right now, so this one is yours to decide.';
+    case 'invalid-reply': return 'The AI check returned an answer UnodeAi could not read, so this one is yours to decide.';
+    case 'exit-code': return 'The AI check stopped before answering, so this one is yours to decide. If this keeps happening, check that Claude Code or Codex is signed in.';
+    case 'refused-before-start': return 'The AI check could not start, so this one is yours to decide.';
+    case 'transport-failed': return 'UnodeAi could not reach the AI that checks commands, so this one is yours to decide.';
+  }
+}
+
+export async function attemptReview<Request extends Pick<CodexReviewRequest, 'current'>, Decision>(
+  request: Request, review: (request: Request & ReviewLifetime, previousError?: ReviewAttemptError) => Promise<Decision | undefined>,
+  deadline: number, signal: AbortSignal | undefined, onFailure: (reason: ReviewFailureReason) => Decision,
+  allowBusyHost = false,
+): Promise<Decision | undefined> {
   const manual = new AbortController();
   const lifetime = signal ? AbortSignal.any([signal, manual.signal]) : manual.signal;
   const current = () => !lifetime.aborted && Date.now() < deadline && request.current();
+  let failure: ReviewFailureReason = 'timeout';
+  let previousError: ReviewAttemptError | undefined;
   for (let attempt = 0; attempt < 2 && current(); attempt++) {
-    const window = AbortSignal.timeout(Math.min(20_000, Math.max(1, Math.floor((deadline - Date.now()) / 3))));
-    const attemptSignal = AbortSignal.any([lifetime, window]);
+    const window = new AbortController();
+    const remaining = deadline - Date.now();
+    const ms = allowBusyHost ? Math.min(COMMAND_REVIEW_ATTEMPT_MS, remaining)
+      : Math.min(20_000, Math.max(1, Math.floor(remaining / 3)));
+    const attemptSignal = AbortSignal.any([lifetime, window.signal]);
+    let drain: ReturnType<typeof setImmediate> | undefined;
+    const timer = setTimeout(() => {
+      if (allowBusyHost) drain = setImmediate(() => {
+        drain = setImmediate(() => window.abort(new ReviewAttemptError('timeout')));
+      });
+      else window.abort();
+    }, ms);
     const interrupted = Symbol();
     let stop: () => void = () => undefined;
     const abort = new Promise<typeof interrupted>(resolve => {
@@ -108,17 +163,23 @@ export async function attemptCommandReview(request: Omit<CodexReviewRequest, 'si
       else attemptSignal.addEventListener('abort', stop, { once: true });
     });
     try {
-      const result = await Promise.race([abort, review({ ...request, signal: attemptSignal,
-        current: () => current() && !attemptSignal.aborted, chooseManually: () => manual.abort() })]);
+      const attemptRequest = { ...request, signal: attemptSignal,
+        current: () => current() && !attemptSignal.aborted, chooseManually: () => manual.abort() };
+      const result = await Promise.race([abort, previousError ? review(attemptRequest, previousError) : review(attemptRequest)]);
       if (!current()) return undefined;
-      if (result !== interrupted && !window.aborted) return result;
-    } catch {
+      if (result !== interrupted && !window.signal.aborted) return result;
+      failure = reviewRateLimitSeen(attemptSignal) ? 'rate-limited' : 'timeout';
+    } catch (error) {
       if (!current()) return undefined;
+      previousError = error instanceof ReviewAttemptError ? error : undefined;
+      failure = previousError?.reason ?? 'transport-failed';
     } finally {
+      clearTimeout(timer);
+      if (drain) clearImmediate(drain);
       attemptSignal.removeEventListener('abort', stop);
     }
   }
-  return current() ? { ask: 'The reviewer could not finish checking this command.' } : undefined;
+  return current() ? onFailure(failure) : undefined;
 }
 
 export interface CodexReviewActivity {

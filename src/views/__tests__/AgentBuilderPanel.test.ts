@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
+import type { MemberAddResult } from '../MemberInstructionsAction';
 
 const vscodeMock = vi.hoisted(() => {
   const panels: any[] = [];
@@ -698,7 +699,7 @@ describe('renderAgentBuilderHtml', () => {
     for (const listener of boot.listeners.click ?? []) {
       listener({ target: { closest: (selector: string) => selector === '#loadCodexModels' ? button : null } });
     }
-    expect(boot.postedMessages).toContainEqual({ command: 'loadModels', providerId: 'codex' });
+    expect(boot.postedMessages).toContainEqual({ command: 'loadModels', providerId: 'codex', roleKey: '' });
     expect(button.disabled).toBe(true);
   });
 
@@ -728,7 +729,7 @@ describe('renderAgentBuilderHtml', () => {
 
     expect(html).toContain('<option value="codex" selected disabled>Codex Headless — Coming soon</option>');
     expect(html).toContain('modelCatalog.get(provider?.id)');
-    expect(html).toContain("vscode.postMessage({ command: 'listModels', providerId, baseUrl: provider.baseUrl, allowRemote })");
+    expect(html).toContain("vscode.postMessage({ command: 'listModels', providerId, baseUrl: provider.baseUrl, allowRemote, roleKey: byId('role').value })");
     expect(html).toContain('Your OpenAI account');
     expect(html).toContain('syncModelParamControls(provider)');
     expect(html).toContain('data-model-param="temperature"');
@@ -1115,6 +1116,13 @@ describe('renderAgentBuilderHtml', () => {
   });
 });
 
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (error: unknown) => void;
+  const promise = new Promise<T>((done, fail) => { resolve = done; reject = fail; });
+  return { promise, resolve, reject };
+}
+
 describe('Codex model load outcome in the Agent Builder (v0.9.96)', () => {
   const account = (id: string) => agentBuilderModelOption({ id, name: id.toUpperCase(), source: 'account' });
   const bundled = agentBuilderModelOption({ id: 'codex-cli-default', name: 'Codex default', source: 'static' });
@@ -1124,12 +1132,6 @@ describe('Codex model load outcome in the Agent Builder (v0.9.96)', () => {
     defaultProviderId: 'codex',
     providers: [{ ...view.providers[0], id: 'codex', connectionId: 'codex-cli', name: 'Codex CLI', models, modelLoadAction: 'codex-cli' }],
   });
-  function deferred<T>() {
-    let resolve!: (value: T) => void;
-    let reject!: (error: unknown) => void;
-    const promise = new Promise<T>((done, fail) => { resolve = done; reject = fail; });
-    return { promise, resolve, reject };
-  }
   const flush = async () => {
     for (let round = 0; round < 10; round += 1) await Promise.resolve();
     await new Promise((resolve) => setTimeout(resolve, 0));
@@ -1374,7 +1376,130 @@ describe('Codex model load outcome in the Agent Builder (v0.9.96)', () => {
   });
 });
 
+describe('Agent Builder action results after closing', () => {
+  const { showErrorMessage, showInformationMessage, showWarningMessage } = vscodeMock.window;
+  const payload = { name: 'Avery', roleKey: 'senior-dev', providerId: 'roam', model: 'deepseek-v4-pro', systemPrompt: 'Write production code.' };
+
+  async function open(save: () => Promise<MemberAddResult>, promptTemplateAction?: () => Promise<{ ok: boolean; message: string }>) {
+    vi.clearAllMocks();
+    AgentBuilderPanel.current = undefined;
+    vscodeMock.panels.length = 0;
+    const getViewModel = vi.fn((): AgentBuilderViewModel | Promise<AgentBuilderViewModel> => view);
+    AgentBuilderPanel.createOrShow({} as never, {
+      getViewModel, save, promptTemplateAction, listModels: () => [],
+      pickIcon: () => undefined, pickFolderAccessFolder: () => undefined, resolveFolderAccessIssues: () => [],
+      openSkillLibrary: () => {}, addMcpServer: () => {},
+    }, promptTemplateAction ? 'existing' : undefined);
+    const [panel] = vscodeMock.panels;
+    await vi.waitFor(() => expect(panel.webview.html).toContain('id="saveButton"'));
+    const formToken = JSON.parse(panel.webview.html.match(/let formToken = ("[^"]+");/)![1]);
+    const accessClosedWebview = vi.fn(() => { throw new Error('Webview is disposed'); });
+    const close = () => {
+      panel.onDidDispose.mock.lastCall[0]();
+      Object.defineProperty(panel, 'webview', { get: accessClosedWebview });
+    };
+    return { panel, formToken, close, accessClosedWebview, getViewModel };
+  }
+
+  it.each([
+    { label: 'a refused save', result: { ok: false, message: 'Save refused.' }, notice: showWarningMessage },
+    { label: 'a rejected save', result: new Error('Write failed.'), notice: showErrorMessage },
+    { label: 'a saved edit', result: { ok: true, message: 'Member saved.' }, notice: showInformationMessage },
+    { label: 'a newly added member', result: { ok: true, message: 'Avery was added.', addedMember: { agentId: 'a', name: 'Avery' } }, notice: showInformationMessage },
+  ])('reports $label once without using the closed webview', async ({ result, notice }) => {
+    const saveResult = deferred<MemberAddResult>();
+    const save = vi.fn(() => saveResult.promise);
+    const { panel, formToken, close, accessClosedWebview, getViewModel } = await open(save);
+    const pending = panel.webview.messageHandler({ command: 'save', formToken, payload });
+    expect(save).toHaveBeenCalledOnce();
+    close();
+    if (result instanceof Error) saveResult.reject(result);
+    else saveResult.resolve(result);
+    await expect(pending).resolves.toBeUndefined();
+    expect(notice).toHaveBeenCalledExactlyOnceWith(`UnodeAi Agent Builder: ${result.message}`);
+    expect(showErrorMessage.mock.calls.length + showWarningMessage.mock.calls.length + showInformationMessage.mock.calls.length).toBe(1);
+    expect(accessClosedWebview).not.toHaveBeenCalled();
+    expect(getViewModel).toHaveBeenCalledOnce();
+    expect(panel.dispose).not.toHaveBeenCalled();
+  });
+
+  it('reports the added member if the panel closes while preparing the success view', async () => {
+    const { panel, formToken, close, accessClosedWebview, getViewModel } = await open(async () => ({
+      ok: true, message: 'Avery was added.', addedMember: { agentId: 'a', name: 'Avery' },
+    }));
+    const viewResult = deferred<AgentBuilderViewModel>();
+    getViewModel.mockReturnValueOnce(viewResult.promise);
+    const pending = panel.webview.messageHandler({ command: 'save', formToken, payload });
+    await vi.waitFor(() => expect(getViewModel).toHaveBeenLastCalledWith('a'));
+    close();
+    viewResult.reject(new Error('View could not be loaded.'));
+    await expect(pending).resolves.toBeUndefined();
+    expect(showInformationMessage).toHaveBeenCalledExactlyOnceWith('UnodeAi Agent Builder: Avery was added.');
+    expect(showWarningMessage).not.toHaveBeenCalled();
+    expect(showErrorMessage).not.toHaveBeenCalled();
+    expect(accessClosedWebview).not.toHaveBeenCalled();
+    expect(panel.dispose).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { result: { ok: true, message: 'Prompt updated.' }, notice: showInformationMessage },
+    { result: { ok: false, message: 'Prompt update refused.' }, notice: showWarningMessage },
+    { result: new Error('Prompt update failed.'), notice: showErrorMessage },
+  ])('reports "$result.message" once after closing', async ({ result, notice }) => {
+    const actionResult = deferred<{ ok: boolean; message: string }>();
+    const action = vi.fn(() => actionResult.promise);
+    const { panel, close, accessClosedWebview, getViewModel } = await open(vi.fn(), action);
+    const pending = panel.webview.messageHandler({ command: 'promptTemplateAction', action: 'adopt' });
+    expect(action).toHaveBeenCalledExactlyOnceWith('existing', 'adopt');
+    close();
+    if (result instanceof Error) actionResult.reject(result);
+    else actionResult.resolve(result);
+    await expect(pending).resolves.toBeUndefined();
+    expect(notice).toHaveBeenCalledExactlyOnceWith(`UnodeAi Agent Builder: ${result.message}`);
+    expect(showErrorMessage.mock.calls.length + showWarningMessage.mock.calls.length + showInformationMessage.mock.calls.length).toBe(1);
+    expect(accessClosedWebview).not.toHaveBeenCalled();
+    expect(getViewModel).toHaveBeenCalledOnce();
+  });
+});
+
 describe('AgentBuilderPanel registry refresh', () => {
+  it('ignores a pending render from a closed panel and logs a failed refresh of the new one', async () => {
+    AgentBuilderPanel.current = undefined;
+    vscodeMock.panels.length = 0;
+    let resolveOld!: (value: AgentBuilderViewModel) => void;
+    const pending = new Promise<AgentBuilderViewModel>(resolve => { resolveOld = resolve; });
+    const getViewModel = vi.fn(() => Promise.resolve(view)).mockReturnValueOnce(pending);
+    const deps = { getViewModel, listModels: () => [], save: async () => ({ ok: true, message: 'saved' }),
+      pickIcon: async () => undefined, pickFolderAccessFolder: async () => undefined, resolveFolderAccessIssues: () => [],
+      openSkillLibrary: () => {}, addMcpServer: () => {} };
+    const logged = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      AgentBuilderPanel.createOrShow({} as never, deps);
+      const [closed] = vscodeMock.panels;
+      closed.onDidDispose.mock.calls[0][0]();
+      const writeClosed = vi.fn(() => { throw new Error('Webview is disposed'); });
+      Object.defineProperty(closed, 'title', { set: writeClosed });
+      Object.defineProperty(closed.webview, 'html', { set: writeClosed });
+      AgentBuilderPanel.createOrShow({} as never, deps);
+      const replacement = vscodeMock.panels[1];
+      await vi.waitFor(() => expect(replacement.webview.html).toContain('id="systemPrompt"'));
+      const html = replacement.webview.html;
+      resolveOld(view);
+      await Promise.resolve();
+      expect(writeClosed).not.toHaveBeenCalled();
+      expect(replacement.webview.html).toBe(html);
+      expect(logged).not.toHaveBeenCalled();
+
+      const failure = new Error('fixture view refresh failed');
+      getViewModel.mockRejectedValueOnce(failure);
+      AgentBuilderPanel.refreshCurrent();
+      await vi.waitFor(() => expect(logged).toHaveBeenCalledExactlyOnceWith('[Agent Builder] Could not render the panel.', failure));
+    } finally {
+      AgentBuilderPanel.current = undefined;
+      logged.mockRestore();
+    }
+  });
+
   it('boot requests local models; an explicit connection change requests discovery, and stale host replies cannot replace the selection', async () => {
     AgentBuilderPanel.current = undefined; vscodeMock.panels.length = 0;
     const requests: Array<{ provider: string; allowRemote: boolean; current(): boolean; release(value: AgentBuilderModelOption[]): void }> = [];

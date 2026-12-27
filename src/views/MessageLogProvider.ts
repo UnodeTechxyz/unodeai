@@ -24,6 +24,7 @@ import {
   emptyReplyRejectionTask,
   interruptionStatusLabel,
   interruptionTask,
+  isNeutralCoordinatorDisposition,
 } from './orchestrationProgress';
 import { csp, esc, escAttr, nonce } from './webviewSecurity';
 import { SessionPresentationModel } from './sessionPresentation';
@@ -330,6 +331,8 @@ export class MessageLogProvider implements vscode.WebviewViewProvider {
   .progress-state.not-started { color: var(--vscode-charts-yellow, #d29922); }
   .progress-state.interrupted { color: var(--vscode-errorForeground, #f85149); }
   .progress-state.completion-partial { color: var(--vscode-charts-yellow, #d29922); }
+  .progress-state.coordinator-neutral { color: var(--vscode-descriptionForeground); }
+  .progress-state.coordinator-rejected { color: var(--vscode-errorForeground, #f85149); }
   .progress-state.evidence-neutral { color: var(--vscode-descriptionForeground); }
   .progress-state.evidence-positive { color: var(--vscode-charts-green, #3fb950); }
   .progress-state.evidence-negative, .progress-state.verification-failed { color: var(--vscode-errorForeground, #f85149); }
@@ -438,7 +441,7 @@ export class MessageLogProvider implements vscode.WebviewViewProvider {
     const rows = summary.items.map((item) => /* html */`
       <div class="progress-row">
         <span class="progress-agent">${esc(item.agentName)}</span>
-        <span class="progress-state ${esc(item.status)}${item.completionState === 'partial' ? ' completion-partial' : ''}${item.evidenceHeadline ? ` evidence-${item.evidenceHeadline.tone}` : ''}"${item.evidenceHeadline ? ` title="${escAttr(item.evidenceHeadline.hover)}"` : ''}>${esc(item.evidenceHeadline?.text ?? progressStateLabel(item))}${item.historical === 'retried' ? ' · retried by the host' : ''}</span>
+        <span class="progress-state ${item.status !== 'working' && isNeutralCoordinatorDisposition(item.coordinatorDisposition) ? 'coordinator-neutral' : esc(item.status)}${item.completionState === 'partial' ? ' completion-partial' : ''}${item.evidenceHeadline ? ` evidence-${item.evidenceHeadline.tone}` : ''}"${item.evidenceHeadline ? ` title="${escAttr(item.evidenceHeadline.hover)}"` : ''}>${esc(item.evidenceHeadline?.text ?? progressStateLabel(item))}${item.historical === 'retried' ? ' · retried by the host' : ''}</span>
         <span class="progress-task" title="${escAttr(progressTask(item))}">${esc(progressTask(item))}</span>
         ${item.inputHeadline ? `<span class="progress-scope evidence-${item.inputHeadline.tone}" title="${escAttr(item.inputHeadline.hover)}">${esc(item.inputHeadline.text)}</span>` : ''}
         ${item.requestedScopeNotEnforced ? `<span class="progress-scope">${esc(REQUESTED_SCOPE_NOT_ENFORCED)}</span>` : item.scope ? `<span class="progress-scope">${esc(item.status === 'working' ? 'Temporary scope: ' : 'Temporary scope ended: ')}${esc(item.scope)}</span>` : ''}

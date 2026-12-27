@@ -89,6 +89,12 @@ export class WorktreeCoordinator {
 
   constructor(private readonly deps: WorktreeCoordinatorDeps) {}
 
+  /** The live host assignment, not a branch inferred from the agent's checkout or command. */
+  approvalWorkBranch(agentId: string): { path: string; ref: string } | undefined {
+    const lane = this.worktrees.get(agentId);
+    return lane && this.deps.isEnabled() ? { path: lane.path, ref: `refs/heads/${lane.branch}` } : undefined;
+  }
+
   private emit(): void {
     try { this.onChange?.(); } catch { /* never let a subscriber crash the coordinator */ }
   }

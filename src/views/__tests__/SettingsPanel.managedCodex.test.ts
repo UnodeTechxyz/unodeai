@@ -110,7 +110,7 @@ function scriptPage(html: string) {
 
 const OLD = codexEntry({ version: '0.163.0' });
 const NEW = codexEntry({ version: '0.164.0' });
-const MANAGED = ['use-external', 'update-now', 'auto-on', 'reset'];
+const MANAGED = ['use-external', 'update-now', 'reset'];
 
 function project(stateName: string) {
   const enrolled = enrolledWorld({ selection: stateName === 'external-selected' ? 'external' : 'managed', autoMode: stateName === 'external-selected' });
@@ -210,9 +210,9 @@ describe('SettingsPanel managed Codex (v0.9.97)', () => {
     { stateName: 'store-unavailable', offered: ['repair-store', 'use-external', 'reset'], phrase: 'invalid manifest' },
     { stateName: 'unopened', offered: ['use-external'], phrase: 'folder missing' },
     { stateName: 'gate-missing', offered: ['use-external'], phrase: 'closed to new work' },
-    { stateName: 'external-selected', offered: ['use-managed', 'update-now', 'auto-off', 'reset'], phrase: 'set up but not used' },
+    { stateName: 'external-selected', offered: ['use-managed', 'update-now', 'reset'], phrase: 'set up but not used' },
     { stateName: 'active', offered: MANAGED, phrase: 'New sessions use 0.163.0' },
-    { stateName: 'verified', offered: MANAGED, phrase: 'is verified and will be checked' },
+    { stateName: 'verified', offered: MANAGED, phrase: 'Choose Update now to check and activate it.' },
     { stateName: 'ready-blocked', offered: MANAGED, phrase: 'No managed Codex version can start' },
     { stateName: 'no-version', offered: MANAGED, phrase: 'No managed Codex version is downloaded yet' },
     { stateName: 'checking', offered: MANAGED, phrase: 'Checking the current Codex release' },
@@ -236,9 +236,9 @@ describe('SettingsPanel managed Codex (v0.9.97)', () => {
     else expect(html).not.toContain('Managed Codex:');
     for (const control of page.controls) {
       const name = control.dataset.managedAction;
-      const field = ['auto-on', 'auto-off'].includes(name) || (name === 'use-external' && offered.includes('auto-on')) || name === 'use-managed';
+      const field = (name === 'use-external' && offered.includes('update-now')) || name === 'use-managed';
       expect(control.tagName).toBe(field ? 'INPUT' : 'BUTTON');
-      expect(control.inDetails).toBe(name === 'reset' || stateName === 'external-selected' && ['update-now', 'auto-off'].includes(name));
+      expect(control.inDetails).toBe(name === 'reset' || stateName === 'external-selected' && name === 'update-now');
       for (const kind of ['ok', 'no-change', 'cancelled', 'stale', 'denied', 'error'] as const) {
         let finish!: (value: ProviderActionOutcome) => void;
         action.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
@@ -290,6 +290,7 @@ describe('SettingsPanel managed Codex (v0.9.97)', () => {
 it('S2 renders both bound CLI update rows and keeps managed update actions source-specific', async () => {
   const check = vi.fn(async () => ({ kind: 'ok' as const, text: 'Latest published Codex CLI version is 3.0.0.' }));
   const update = vi.fn(async () => {});
+  const saveNotices = vi.fn(async (_enabled: boolean) => ({ kind: 'ok' as const, text: 'Saved.' }));
   SettingsPanel.createOrShow({} as any, {
     bridge: { getSnapshot: async () => ({ providers: [cli('anthropic', 'claude-cli'), cli('codex', 'codex-cli')], mcpServers: [] }) } as any,
     promptAndStoreSecret: async () => false, openTeamFile: () => {},
@@ -300,7 +301,7 @@ it('S2 renders both bound CLI update rows and keeps managed update actions sourc
       running: [{ name: 'Agent', version: '1.0.0', at: 'start time', source: 'pin' }],
       latestOfficial: { version: '3.0.0', source: 'npm', at: 'lookup time' }, latestSupported: { version: '2.0.0', source: 'policy', at: 'qualification time' },
       canUpdate: id !== 'codex', managedCard: id === 'codex' ? { title: 'Managed copy', state: 'verified', selection: 'managed', lines: ['Verified candidate'], actions: [{ action: 'check-again', label: 'Check again' }, { action: 'roll-back', label: 'Go back' }] } : undefined,
-    }), cliCheck: check, externalCliAction: update,
+    }), cliCheck: check, externalCliAction: update, saveCliUpdateNotices: saveNotices, cliUpdateNoticesEnabled: () => false,
   });
   await vi.waitFor(() => expect(state.panel.webview.html).toContain('codex-fixture'));
   const html: string = state.panel.webview.html;
@@ -318,13 +319,18 @@ it('S2 renders both bound CLI update rows and keeps managed update actions sourc
   expect(html.match(/data-command="cliCheck"/g)).toHaveLength(1);
   expect(html).toContain('data-cli-generation="12">Check latest version');
   expect(html).toContain('data-managed-action="roll-back"');
+  expect(html.match(/> Tell me about updates<\/label>/g)).toHaveLength(2);
+  expect(html.match(/data-command="saveCliUpdateNotices" data-provider-action data-provider-revision="1" >/g)).toHaveLength(2);
+  await state.onMessage?.({ command: 'providerAction', action: 'saveCliUpdateNotices', cardId: 'provider:anthropic',
+    clickId: 'enable-update-notice', revision: 1, value: true });
+  expect(saveNotices).toHaveBeenCalledExactlyOnceWith(true);
   const page = scriptPage(html);
   const checkControl = page.controls.find(control => control.dataset.command === 'cliCheck')!;
   const click = page.click(checkControl);
   expect(checkControl).toMatchObject({ disabled: true, textContent: 'Checking…', inDetails: true });
   await state.onMessage?.(click);
   expect(check).toHaveBeenCalledWith('codex', 12);
-  const replies = reply('providerActionResult');
+  const replies = reply('providerActionResult').filter(result => result.clickId !== 'enable-update-notice');
   expect(replies).toEqual([expect.objectContaining({ kind: 'ok' })]);
   page.deliver(replies[0]);
   expect(page.line.textContent).toBe('Latest published Codex CLI version is 3.0.0.');

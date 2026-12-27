@@ -21,6 +21,7 @@ export interface CodexAccountModel {
   name: string;
   vision: boolean;
   isDefault: boolean;
+  reasoningEfforts?: readonly string[];
 }
 
 export interface CodexModelLoaderDeps {
@@ -62,11 +63,16 @@ export function parseCodexAccountModels(value: unknown): CodexAccountModel[] {
     if (!id || item.hidden === true || seen.has(id)) return [];
     seen.add(id);
     const modalities = stringArray(item.inputModalities);
+    const reasoningEfforts = Array.isArray(item.supportedReasoningEfforts)
+      ? item.supportedReasoningEfforts.map(value => asObject(value).reasoningEffort)
+        .filter((effort): effort is string => typeof effort === 'string'
+          && ['none', 'minimal', 'low', 'medium', 'high', 'xhigh'].includes(effort)) : undefined;
     return [{
       id,
       name: stringValue(item.displayName) || id,
       vision: modalities.includes('image'),
       isDefault: item.isDefault === true,
+      ...(reasoningEfforts?.length ? { reasoningEfforts } : {}),
     }];
   }).slice(0, 200);
 }

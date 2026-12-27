@@ -70,6 +70,19 @@ function wireFirstAction(provider: ChatViewProvider) {
 }
 
 describe('terminal outcomes are transcript records, not pending decisions', () => {
+  it('shows one plain PM recovery notice, keeping earlier output without adding a blank error reply', () => {
+    const { provider, create } = chat();
+    provider.appendDelta('pm', 'Earlier PM output.');
+    (provider as unknown as { onReply(reply: import('../ChatViewProvider').ChatReply): void }).onReply({
+      from: 'pm', fromName: 'PM', text: '', isError: true, continuingAfterError: true, turnId: 'unjoined',
+    });
+    const notice = 'UnodeAi could not confirm the last command. The PM is checking it and continuing.';
+    provider.postRuntimeNotice('pm', notice);
+    for (const current of [provider, create()]) {
+      expect(projectedRows(current).map((row: { text: string }) => row.text)).toEqual(['Earlier PM output.', notice]);
+    }
+  });
+
   it.each([['worker', 'pm'], ['pm', 'worker']])('projects one shared offer to %s and %s', (...viewers) => {
     const { provider } = chat();
     const offer = { id: 'path-access-shared', title: 'Waiting for your access', detail: 'File', actionable: true, grant: vi.fn() };

@@ -94,8 +94,8 @@ export interface AgentBuilderProviderOption {
   mcpAvailable?: boolean;
   coordinatorAvailable?: boolean;
   capabilitySummary?: string;
-  /** Explicit model discovery is offered only for the consent-gated Codex CLI route. */
-  modelLoadAction?: 'codex-cli';
+  /** CLI discovery runs only on the host. */
+  modelLoadAction?: 'codex-cli' | 'claude-cli';
 }
 
 export interface AgentBuilderModelOption {
@@ -117,12 +117,12 @@ const MODEL_SOURCE_LABELS: Readonly<Record<ModelInfo['source'], string>> = {
 };
 
 /** One model as the Agent Builder lists it: its display copy and, separately, its source. */
-export function agentBuilderModelOption(model: Pick<ModelInfo, 'id' | 'name' | 'source'>, price?: string): AgentBuilderModelOption {
+export function agentBuilderModelOption(model: Pick<ModelInfo, 'id' | 'name' | 'source'>, price?: string, sourceLabel?: string): AgentBuilderModelOption {
   return {
     id: model.id,
     name: model.name ?? model.id,
     ...(price !== undefined ? { price } : {}),
-    source: MODEL_SOURCE_LABELS[model.source],
+    source: sourceLabel ?? MODEL_SOURCE_LABELS[model.source],
     sourceKind: model.source,
   };
 }
@@ -245,6 +245,7 @@ import { managedPolicyLines, type ManagedPolicyPresentation } from '../settings/
 
 export interface AgentBuilderViewModel {
   managedPolicy?: ManagedPolicyPresentation;
+  askApproval?: string;
   mediaModelsAvailable?: boolean;
   publicSearchAvailable?: boolean;
   unavailableMediaModels?: readonly (keyof AgentMediaModels)[];
@@ -311,6 +312,7 @@ export interface AgentBuilderSavePayload {
   color?: string;
   providerId: string;
   model: string;
+  modelEdited?: true;
   fallbackModel?: string;
   toolProtocol?: 'auto' | 'native' | 'xml';
   systemPrompt: string;
@@ -351,6 +353,7 @@ export interface AgentBuilderPanelDeps {
   getViewModel: (agentId?: string) => Promise<AgentBuilderViewModel> | AgentBuilderViewModel;
   listModels: (providerId: string, baseUrl?: string, discovery?: { allowRemote: boolean; isCurrent(): boolean; onRedirect?: MetadataRedirectReporter }) => Promise<AgentBuilderModelOption[]> | AgentBuilderModelOption[];
   loadModels?: (providerId: string) => Promise<{ models: AgentBuilderModelOption[]; message: string }>;
+  defaultModelForRole?: (providerId: string, roleKey: string) => Promise<string | undefined>;
   save: (payload: AgentBuilderSavePayload) => Promise<MemberAddResult>;
   pickIcon: () => Promise<string | undefined> | string | undefined;
   pickFolderAccessFolder: () => Promise<string | undefined> | string | undefined;
@@ -410,7 +413,7 @@ export class AgentBuilderPanel {
       AgentBuilderPanel.current.addedMemberResult = undefined;
       AgentBuilderPanel.current.focus = focus;
       AgentBuilderPanel.current.panel.reveal();
-      void AgentBuilderPanel.current.render();
+      AgentBuilderPanel.current.renderInBackground();
       return;
     }
     const panel = vscode.window.createWebviewPanel(
@@ -430,9 +433,8 @@ export class AgentBuilderPanel {
   }
 
   static refreshCurrent(): void {
-    if (AgentBuilderPanel.current) {
-      void AgentBuilderPanel.current.refreshForRegistryChange();
-    }
+    const current = AgentBuilderPanel.current;
+    if (current) void current.refreshForRegistryChange().catch(error => current.logRenderError(error));
   }
 
   private constructor(
@@ -448,7 +450,7 @@ export class AgentBuilderPanel {
     // When the builder regains focus (e.g. after installing a server in the MCP Marketplace), refresh just
     // the MCP grant list so the new server appears — WITHOUT re-rendering the form (preserves unsaved edits).
     this.panel.onDidChangeViewState(() => { if (this.panel.visible) { void this.refreshMcpServers(); } }, null, this.disposables);
-    void this.render();
+    this.renderInBackground();
   }
 
   /** Re-fetch the registered MCP servers and push them to the webview, preserving current selections. */
@@ -464,8 +466,8 @@ export class AgentBuilderPanel {
       this.viewModel = vm; // keep validation sets (mcpIds) in sync so a newly-installed server saves
       void this.panel.webview.postMessage({ command: 'mcpServers', servers: vm.mcpServers });
       void this.panel.webview.postMessage({ command: 'managedPolicyStatus', lines: managedPolicyLines(vm.managedPolicy), commands: vm.managedPolicy?.commands });
-    } catch {
-      /* best-effort refresh */
+    } catch (error) {
+      this.logRenderError(error);
     }
   }
 
@@ -504,7 +506,9 @@ export class AgentBuilderPanel {
         return;
       }
       void this.panel.webview.postMessage({ command: 'focusInstructions' });
-    } catch { /* A transient read failure leaves the existing form in place. */ }
+    } catch (error) {
+      this.logRenderError(error);
+    }
   }
 
   private async onMessage(msg: { command?: unknown; payload?: unknown; rowId?: unknown; action?: unknown; formToken?: unknown }): Promise<void> {
@@ -554,7 +558,7 @@ export class AgentBuilderPanel {
       }
       if (msg.command === 'agentBuilderPickIcon') {
         const icon = await this.deps.pickIcon();
-        if (icon) {
+        if (icon && AgentBuilderPanel.current === this) {
           void this.panel.webview.postMessage({ command: 'iconPicked', icon });
         }
         return;
@@ -562,7 +566,7 @@ export class AgentBuilderPanel {
       if (msg.command === 'pickFolderAccessFolder') {
         const rowId = typeof msg.rowId === 'string' ? msg.rowId : '';
         const folderPath = await this.deps.pickFolderAccessFolder();
-        if (folderPath && rowId) {
+        if (folderPath && rowId && AgentBuilderPanel.current === this) {
           void this.panel.webview.postMessage({ command: 'folderAccessFolderPicked', rowId, path: folderPath });
         }
         return;
@@ -571,6 +575,7 @@ export class AgentBuilderPanel {
         const grants = parseFolderAccess(msg.payload);
         const seq = typeof (msg as { seq?: unknown }).seq === 'number' ? (msg as { seq: number }).seq : 0;
         const issues = grants ? await this.deps.resolveFolderAccessIssues(grants) : [];
+        if (AgentBuilderPanel.current !== this) return;
         void this.panel.webview.postMessage({ command: 'folderAccessIssues', seq, issues });
         return;
       }
@@ -586,6 +591,8 @@ export class AgentBuilderPanel {
         }
         const request = {}; this.modelRequest = request;
         const agentId = this.agentId;
+        const { roleKey: role } = msg as { roleKey?: unknown };
+        const roleKey = typeof role === 'string' ? role : '';
         const isCurrent = () => this.modelRequest === request && AgentBuilderPanel.current === this && this.agentId === agentId;
         const models = await this.deps.listModels(providerId, baseUrl, {
           allowRemote: (msg as { allowRemote?: unknown }).allowRemote === true, isCurrent,
@@ -594,10 +601,11 @@ export class AgentBuilderPanel {
             void this.panel.webview.postMessage({ command: 'metadataRedirect', providerId: id, text: this.metadataRedirects.get(id) });
           },
         });
+        const recommended = !agentId && isCurrent() ? await this.deps.defaultModelForRole?.(providerId, roleKey) : undefined;
         if (!isCurrent()) return;
         // Read as the answer is sent: a page rebuilt while a load ran learns from it how the load stands.
         const loadState = this.modelLoadStates.get(providerId);
-        void this.panel.webview.postMessage({ command: 'models', providerId, models, ...(loadState ? { loadState } : {}) });
+        void this.panel.webview.postMessage({ command: 'models', providerId, models, roleKey, recommended, ...(loadState ? { loadState } : {}) });
         return;
       }
       if (msg.command === 'loadModels' && this.viewModel && this.deps.loadModels) {
@@ -605,17 +613,23 @@ export class AgentBuilderPanel {
           ? (msg as { providerId: string }).providerId
           : '';
         const provider = this.viewModel.providers.find((candidate) => candidate.id === providerId);
-        if (!provider || provider.modelLoadAction !== 'codex-cli') return;
+        if (!provider || provider.availability === 'coming-soon' || !provider.modelLoadAction) return;
         const earlier = this.modelLoadStates.get(providerId)?.outcome;
         this.modelLoadStates.set(providerId, { loading: true, ...(earlier !== undefined ? { outcome: earlier } : {}) });
         try {
           const result = await this.deps.loadModels(providerId);
+          if (AgentBuilderPanel.current !== this) return;
+          const { roleKey: role } = msg as { roleKey?: unknown };
+          const roleKey = typeof role === 'string' ? role : '';
+          const recommended = !this.agentId ? await this.deps.defaultModelForRole?.(providerId, roleKey) : undefined;
+          if (AgentBuilderPanel.current !== this) return;
           const loadState: AgentBuilderModelLoadState = { loading: false, outcome: result.message };
           this.modelLoadStates.set(providerId, loadState);
           void this.panel.webview.postMessage({
-            command: 'modelsLoaded', providerId, models: result.models, message: result.message, loadState,
+            command: 'modelsLoaded', providerId, models: result.models, message: result.message, loadState, roleKey, recommended,
           });
         } catch (error) {
+          if (AgentBuilderPanel.current !== this) return;
           const message = error instanceof Error ? error.message : String(error);
           const loadState: AgentBuilderModelLoadState = { loading: false, outcome: message };
           this.modelLoadStates.set(providerId, loadState);
@@ -636,8 +650,8 @@ export class AgentBuilderPanel {
         } else {
           void showResultNotice('warning', `UnodeAi Agent Builder: ${result.message}`);
         }
-        if (result.ok) {
-          await this.render();
+        if (result.ok && AgentBuilderPanel.current === this) {
+          await this.render().catch(error => { this.logRenderError(error); throw error; });
         }
         return;
       }
@@ -646,6 +660,7 @@ export class AgentBuilderPanel {
         const form = parseSmartCompactionForm((msg as { form?: unknown }).form, this.viewModel);
         if (!form) return;
         const preview = await this.deps.previewSmartCompaction(form, this.agentId);
+        if (AgentBuilderPanel.current !== this) return;
         void this.panel.webview.postMessage({ command: 'smartCompactionPreview', seq, preview });
         return;
       }
@@ -666,25 +681,37 @@ export class AgentBuilderPanel {
           return;
         }
         const result = await this.deps.save({ ...payload, mcpGrantBaseline: this.renderedMcpServers });
-        if (result.ok && result.addedMember) {
+        if (result.ok && result.addedMember && AgentBuilderPanel.current === this) {
           this.agentId = result.addedMember.agentId;
           this.addedMemberResult = { message: result.message, member: result.addedMember };
-          await this.render(); return;
+          await this.render().catch(error => {
+            if (AgentBuilderPanel.current === this) {
+              this.logRenderError(error);
+              throw error;
+            }
+          });
+          if (AgentBuilderPanel.current === this) return;
         }
         if (!result.ok) {
-          void this.panel.webview.postMessage({ command: 'saveProblem', text: result.message });
+          if (AgentBuilderPanel.current === this) {
+            void this.panel.webview.postMessage({ command: 'saveProblem', text: result.message });
+          } else {
+            void showResultNotice('warning', `UnodeAi Agent Builder: ${result.message}`);
+          }
           return;
         }
         void showResultNotice('information', `UnodeAi Agent Builder: ${result.message}`);
-        this.panel.dispose();
+        if (AgentBuilderPanel.current === this) this.panel.dispose();
       }
     } catch (err) {
       const text = `UnodeAi Agent Builder: ${err instanceof Error ? err.message : String(err)}`;
-      if (msg.command === 'save') {
+      if (msg.command === 'save' && AgentBuilderPanel.current === this) {
         void this.panel.webview.postMessage({ command: 'saveProblem', text });
         return;
       }
-      void showResultNotice('error', text);
+      if (AgentBuilderPanel.current === this || msg.command === 'save' || msg.command === 'promptTemplateAction') {
+        void showResultNotice('error', text);
+      }
     }
   }
 
@@ -710,11 +737,20 @@ export class AgentBuilderPanel {
   private async render(preserveUnsaved = false): Promise<void> {
     const revision = this.formRefreshGate.currentRevision;
     const viewModel = await this.deps.getViewModel(this.agentId);
+    if (AgentBuilderPanel.current !== this) return;
     if (preserveUnsaved && !this.formRefreshGate.canReplaceHtml(revision)) {
       this.viewModel = viewModel;
       return;
     }
     this.renderView(viewModel);
+  }
+
+  private renderInBackground(): void {
+    void this.render().catch(error => this.logRenderError(error));
+  }
+
+  private logRenderError(error: unknown): void {
+    if (AgentBuilderPanel.current === this) console.error('[Agent Builder] Could not render the panel.', error);
   }
 
   private renderView(viewModel: AgentBuilderViewModel): void {
@@ -736,7 +772,7 @@ export class AgentBuilderPanel {
   }
 
   private dispose(): void {
-    AgentBuilderPanel.current = undefined;
+    if (AgentBuilderPanel.current === this) AgentBuilderPanel.current = undefined;
     this.disposables.forEach((d) => d.dispose());
     this.disposables = [];
   }
@@ -1080,6 +1116,7 @@ export function renderAgentBuilderHtml(
         ${mediaModelControl('transcription', 'Audio transcription', 'audio-transcription', initial.mediaModels.transcription, view.unavailableMediaModels?.includes('transcription'))}
       </details>` : ''}
       <p class="help" id="managedPolicyStatus" role="status"${managedPolicyLines(view.managedPolicy).length ? '' : ' hidden'}>${esc(managedPolicyLines(view.managedPolicy).join(' '))}</p>
+      ${view.askApproval ? `<p class="help">Ask for approval. ${esc(view.askApproval)}</p>` : ''}
       ${view.publicSearchAvailable ? `<div class="field">
         <label for="publicSearch">Public search</label>
         <select id="publicSearch">
@@ -1286,6 +1323,8 @@ ${smartCompactionGroup(view.smartCompaction, view.focus === 'smart-compaction')}
     // Mutable so a provider switch can drop a stale cross-provider selection (otherwise an OpenAI agent
     // could keep a Roam/DeepSeek model as a "custom" option). Updated on manual change; reset on switch.
     let selectedModel = initialModel;
+    let modelEdited = false;
+    const editingMember = ${jsonForScript(view.mode === 'edit')};
     let selectedFallback = initialFallbackModel;
     let roleTemplateAdopted = false;
     let executePreferenceTouched = false;
@@ -1487,7 +1526,7 @@ ${smartCompactionGroup(view.smartCompaction, view.focus === 'smart-compaction')}
         } else {
           roleTemplateAdopted = false;
         }
-        if (role.providerId) {
+        if (role.providerId && !editingMember && !modelEdited) {
           selectedModel = role.model || (byId('provider').value === role.providerId ? selectedModel : '');
           byId('provider').value = role.providerId;
           byId('model').value = selectedModel;
@@ -1539,6 +1578,7 @@ ${smartCompactionGroup(view.smartCompaction, view.focus === 'smart-compaction')}
       const input = byId(inputId);
       input.value = id;
       if (inputId === 'model') {
+        modelEdited = true;
         selectedModel = id;
         syncToolProtocolAutoLabel();
         const provider = providers.find((candidate) => candidate.id === byId('provider').value);
@@ -1629,13 +1669,14 @@ ${smartCompactionGroup(view.smartCompaction, view.focus === 'smart-compaction')}
       // By the host's source kind, never by the display copy.
       const hasCodexAccountModels = models.some((model) => model.sourceKind === 'account');
       const canLoadCodexModels = provider?.modelLoadAction === 'codex-cli';
+      const canLoadClaudeModels = provider?.modelLoadAction === 'claude-cli';
       const needsCodexLoad = canLoadCodexModels && !hasCodexAccountModels;
-      const loadState = canLoadCodexModels ? modelLoadStates.get(providerId) : undefined;
-      loadButton.hidden = !canLoadCodexModels;
-      loadButton.textContent = hasCodexAccountModels ? 'Refresh models from Codex' : 'Load models from Codex';
+      const loadState = canLoadCodexModels || canLoadClaudeModels ? modelLoadStates.get(providerId) : undefined;
+      loadButton.hidden = !canLoadCodexModels && !canLoadClaudeModels;
+      loadButton.textContent = canLoadClaudeModels ? 'Refresh models from Claude' : hasCodexAccountModels ? 'Refresh models from Codex' : 'Load models from Codex';
       loadButton.disabled = loadState?.loading === true || loadingProviders.has(providerId);
       if (loadState?.loading) {
-        byId('modelStatus').textContent = 'Checking Codex and loading account models...';
+        byId('modelStatus').textContent = canLoadClaudeModels ? 'Checking Claude and loading models...' : 'Checking Codex and loading account models...';
       } else if (loadState?.outcome) {
         // The last load's outcome stays until the next load; an ordinary list request or response does not replace it.
         byId('modelStatus').textContent = loadState.outcome;
@@ -1895,7 +1936,7 @@ ${smartCompactionGroup(view.smartCompaction, view.focus === 'smart-compaction')}
       }
       loadingProviders.add(providerId);
       syncModels();
-      vscode.postMessage({ command: 'listModels', providerId, baseUrl: provider.baseUrl, allowRemote });
+      vscode.postMessage({ command: 'listModels', providerId, baseUrl: provider.baseUrl, allowRemote, roleKey: byId('role').value });
     }
 
     function syncFolderGrantStateFromDom() {
@@ -2292,12 +2333,13 @@ ${smartCompactionGroup(view.smartCompaction, view.focus === 'smart-compaction')}
       if (event.target.closest('#loadCodexModels')) {
         const providerId = byId('provider').value;
         const provider = providers.find((candidate) => candidate.id === providerId);
-        if (provider?.modelLoadAction !== 'codex-cli') return;
+        if (!provider?.modelLoadAction) return;
         requestedModelLoads.add(providerId);
         applyModelLoadState(providerId, { loading: true, outcome: modelLoadStates.get(providerId)?.outcome });
-        byId('modelStatus').textContent = 'Checking Codex and loading account models...';
+        byId('modelStatus').textContent = provider.modelLoadAction === 'claude-cli'
+          ? 'Checking Claude and loading models...' : 'Checking Codex and loading account models...';
         byId('loadCodexModels').disabled = true;
-        vscode.postMessage({ command: 'loadModels', providerId });
+        vscode.postMessage({ command: 'loadModels', providerId, roleKey: byId('role').value });
         return;
       }
       if (event.target.closest('#roleSwitchRestore')) {
@@ -2403,6 +2445,7 @@ ${smartCompactionGroup(view.smartCompaction, view.focus === 'smart-compaction')}
           color: byId('color').value,
           providerId: byId('provider').value,
           model: byId('model').value,
+          modelEdited,
           ...(Object.keys(media).length ? { mediaModels: media } : {}),
           ...(publicSearch ? { publicSearch } : {}),
           ...(disableNativeSubagents !== undefined ? { disableNativeSubagents } : {}),
@@ -2494,6 +2537,7 @@ ${smartCompactionGroup(view.smartCompaction, view.focus === 'smart-compaction')}
       if (event.target.id === 'provider') {
         // New provider → drop the previous provider's model so it can't be saved against this one.
         selectedModel = '';
+        modelEdited = false;
         byId('model').value = '';
         requestModels(true);
         syncToolProtocolAutoLabel();
@@ -2565,6 +2609,7 @@ ${smartCompactionGroup(view.smartCompaction, view.focus === 'smart-compaction')}
     });
     // Track the chosen ids as the user types/picks in the model comboboxes (so re-renders keep them).
     byId('model').addEventListener('input', () => {
+      modelEdited = true;
       selectedModel = byId('model').value;
       if (openModelPickerId === 'model') renderModelPicker('model', false);
       syncToolProtocolAutoLabel();
@@ -2751,6 +2796,7 @@ ${smartCompactionGroup(view.smartCompaction, view.focus === 'smart-compaction')}
         }
         applyModelLoadState(msg.providerId, msg.loadState);
         if (msg.providerId === byId('provider').value) {
+          acceptRecommendedModel(msg);
           syncModels();
           if (msg.command === 'modelsLoaded') renderModelPicker('model', true);
         }
@@ -2765,9 +2811,16 @@ ${smartCompactionGroup(view.smartCompaction, view.focus === 'smart-compaction')}
       modelCatalog.set(msg.providerId, msg.models.filter((model) => model && typeof model.id === 'string'));
       if (!requestedModelLoads.has(msg.providerId)) applyModelLoadState(msg.providerId, msg.loadState);
       if (msg.providerId === activeProvider) {
+        acceptRecommendedModel(msg);
         syncModels();
       }
     });
+
+    function acceptRecommendedModel(msg) {
+      if (!editingMember && !modelEdited && msg.roleKey === byId('role').value && typeof msg.recommended === 'string') {
+        selectedModel = msg.recommended;
+      }
+    }
 
     function syncAgentTitle() {
       const name = byId('name').value.trim();
@@ -2949,6 +3002,7 @@ export function parseAgentBuilderSavePayload(raw: unknown, view: AgentBuilderVie
     color: /^#[0-9a-fA-F]{6}$/.test(String(r.color ?? '')) ? String(r.color) : undefined,
     providerId,
     model,
+    ...(r.modelEdited === true ? { modelEdited: true } : {}),
     fallbackModel: fallbackModel || undefined,
     toolProtocol,
     systemPrompt,

@@ -92,7 +92,7 @@ async function host(agents: string[], handleTrustedInteraction = async () => {})
   const callback = (head: string, next: string) => slice(head, next).slice(head.indexOf(': ') + 2).trim().replace(/,$/, '');
   const send = new Function('prepareAndSubmit', 'userRequestPreparations', 'workspaceRoot', 'expandContextMentions',
     'fs', 'diagnosticsSnapshot', 'fetchMentionUrl', 'userTurnSources', 'delegationContentAssets', 'parseMentions', 'handleTrustedInteraction',
-    'userRequests', js(`return (${callback('send: async (agentId, text, mode, userAttachments, turnEpoch, history, origin) => {','\n    interject:')});`))(
+    'userRequests', js(`return (${callback('send: async (agentId, ', '\n    interject:')});`))(
     prepareAndSubmit, preparations, () => process.cwd(), expandContextMentions, {}, () => ({ items: [] }),
     fetchMentionUrl, async () => ({ contextManifestSources: [], delegationContentSources: [] }),
     { holdForUserRequest() {} }, parseMentions, handleTrustedInteraction, entrance,

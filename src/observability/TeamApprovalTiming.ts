@@ -10,6 +10,7 @@ export class TeamApprovalTiming {
   private withoutItem = 0;
   private reviews = 0;
   private reviewMs = 0;
+  private readonly reviewOutcomes = new Map<string, number>();
 
   working(agent: string, running: boolean, at: number): void {
     if (running) this.active.add(agent);
@@ -47,6 +48,10 @@ export class TeamApprovalTiming {
     this.reviewMs += Math.max(0, elapsedMs);
   }
 
+  reviewOutcome(outcome: string): void {
+    this.reviewOutcomes.set(outcome, (this.reviewOutcomes.get(outcome) ?? 0) + 1);
+  }
+
   read(at: number) {
     const teamWorkMs = this.workMs + (this.workStarted === undefined ? 0 : Math.max(0, at - this.workStarted));
     return {
@@ -58,6 +63,7 @@ export class TeamApprovalTiming {
       openItemWaits: this.waits.size,
       reviews: this.reviews,
       reviewMs: this.reviewMs,
+      ...(this.reviewOutcomes.size ? { reviewOutcomes: Object.fromEntries(this.reviewOutcomes) } : {}),
     };
   }
 }

@@ -195,7 +195,8 @@ const MUTATIONS = [
     boundary: 'a Windows Claude shim path with spaces remains one quoted shell token',
     file: 'src/backend/ClaudeHeadlessBackend.ts',
     suite: 'src/backend/__tests__/ClaudeHeadlessBackend.test.ts',
-    test: 'spawns the host-resolved absolute Claude executable, never the bare workspace-searchable name',
+    // This test sets the shell route itself, so Linux, where CI runs the canaries, proves the boundary too.
+    test: 'starts a host-selected npm launcher only through its quoted shell route, and refuses an unsafe one',
     from: '    const spawnExecutable = useShell ? `"${executable}"` : executable;',
     to: '    const spawnExecutable = executable;',
   },
@@ -290,8 +291,8 @@ const MUTATIONS = [
     file: 'src/session/SessionManager.ts',
     suite: 'src/session/__tests__/consentLifecycle.test.ts',
     test: 'terminates the queued chat turn with the refusal reason and starts the next message as a fresh turn',
-    from: '    this.rejectQueuedTurns(info.id, message, err instanceof CodexForegroundFailure ? err.observation : undefined);',
-    to: '    // queued turn left pending',
+    from: '      this.rejectQueuedTurns(info.id, message, err instanceof CodexForegroundFailure ? err.observation : undefined,\n        this.pmAwaitingPerson.has(info.id) ? this.isWaitingPmMessage : undefined);',
+    to: '      // queued turn left pending',
   },
   {
     id: 'C28',

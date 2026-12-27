@@ -98,6 +98,7 @@ describe('gateShellCommand under the prepared shell (v0.9.96)', () => {
       reviewScope: { writeRoots: [ROOT], sandbox: 'No filesystem sandbox' },
       warning: 'The selected terminal profile could not prove shell integration and cwd. This invocation will use the declared direct fallback: cmd.exe.',
       signal,
+      stageApproval: expect.any(Function),
     }]);
   });
 

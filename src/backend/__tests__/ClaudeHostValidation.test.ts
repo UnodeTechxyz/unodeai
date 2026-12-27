@@ -173,7 +173,7 @@ describe('ordinary host handlers and unjoined diagnostics (no process or socket)
     await h.flush();
     expect(h.stop).toHaveBeenCalledTimes(1);
     const lines = h.events.filter(event => event.kind === 'log');
-    expect(lines).toEqual([{ kind: 'log', stream: 'stderr', line: '[claude-unjoined] tool=read_fixture host-owned=yes is_error=true errorClass=InputValidationError metadataKeys=id,input_invalid,remedy gateCallback=no serverAdmission=yes cliVersion=2.1.335' }]);
+    expect(lines).toEqual([{ kind: 'log', stream: 'stderr', line: '[claude-unjoined] tool=read_fixture host-owned=yes is_error=true errorClass=InputValidationError metadataKeys=id,input_invalid,remedy gateCallback=no serverAdmission=yes cliVersion=2.1.335 reason=contradictory-evidence hostDecision=absent gateStage=unobserved cliPermission=absent' }]);
     expect(JSON.stringify(lines)).not.toContain(secret);
     expect(JSON.stringify(lines)).not.toContain(privatePath);
     expect(h.events).toContainEqual(expect.objectContaining({ kind: 'runtime_notice', text: expect.stringContaining('could not confirm whether read_fixture ran') }));
@@ -181,6 +181,35 @@ describe('ordinary host handlers and unjoined diagnostics (no process or socket)
     expect(JSON.stringify(h.events)).not.toContain('Safety limit');
     expect(h.events).toContainEqual({ kind: 'tool_coverage_gap', reason: 'host-decision-unjoined' });
     expect(h.events).toContainEqual(expect.objectContaining({ kind: 'tool_result', outcome: { status: 'failed', observedBy: 'host', failureKind: 'outcome_unknown' } }));
+  });
+
+  it.each([
+    { state: 'absent', stage: 'closed-after-write', source: 'hook', reason: 'missing-allow', permission: 'accept' },
+    { state: 'pending', stage: 'awaiting-reply', source: 'hook', reason: 'missing-allow', permission: 'accept' },
+    { state: 'mismatch', stage: 'unobserved', source: 'hook', reason: 'decision-mismatch', permission: 'accept' },
+    { state: 'deny', stage: 'reply-written', source: 'hook', reason: 'contradictory-evidence', permission: 'accept' },
+    { state: 'allow', stage: 'reply-written', source: '/private/unrecognized-source', reason: 'permission-metadata', permission: 'invalid' },
+  ])('records $state host decision, $stage gate stage and $permission CLI permission at a stop', async ({ state, stage, source, reason, permission }) => {
+    const h = harness();
+    const id = 'toolu_fixture';
+    const name = 'PowerShell';
+    h.use(name, id);
+    h.launch.callbacks.add(id);
+    if (state === 'pending') h.launch.pendingChecks.set(id, new AbortController());
+    if (state === 'allow' || state === 'deny' || state === 'mismatch') {
+      h.launch.decisions.set(id, { name, allow: state !== 'deny', session: state === 'mismatch' ? 'private-stale-session' : undefined });
+    }
+    h.launch.checkTimings.set(id, {
+      name, session: stage === 'unobserved' ? 'private-stale-session' : undefined,
+      check: { correlation: '0123456789ab', toolClass: 'native', terminal: stage === 'unobserved' ? 'reply-written' : stage },
+    });
+    h.result('private command output', { tool_result_meta: [{ id, permission_decision: {
+      decision: 'accept', source, reason_type: 'hook',
+    } }] }, id, false);
+    await h.flush();
+    expect(h.stop).toHaveBeenCalledTimes(1);
+    const logs = h.events.filter(event => event.kind === 'log' && event.line.startsWith('[claude-unjoined]'));
+    expect(logs).toEqual([{ kind: 'log', stream: 'stderr', line: `[claude-unjoined] tool=PowerShell host-owned=no is_error=false errorClass=other metadataKeys=id,permission_decision gateCallback=yes serverAdmission=no cliVersion=2.1.335 reason=${reason} hostDecision=${state} gateStage=${stage} cliPermission=${permission}` }]);
   });
 
   it.each(['mcp__fixture__read_fixture', 'mcp__fixture__not_exported', 'mcp__other__read_fixture'])('continues an unknown rejection for %s without admission or callback', async name => {

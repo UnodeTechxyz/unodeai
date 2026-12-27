@@ -23,7 +23,7 @@ import {
 import { CliRuntimeResolver, type CliSpawn } from '../../cliRuntimeResolver';
 import { runTransientCliUse } from '../../transientCliStart';
 import { ManagedCodexActions } from '../../managedCodexActions';
-import { managedCandidateFailureNotice, managedCandidateFailureReporter, managedSelectionForSettings, type ManagedCodexHost } from '../../cliRuntimeHost';
+import { managedSelectionForSettings, type ManagedCodexHost } from '../../cliRuntimeHost';
 import { runningVersion } from '../../CliUpdateSettings';
 import type { SessionRuntimePin } from '../../cliRuntimePin';
 import { createControlStore } from '../controlStore';
@@ -169,9 +169,7 @@ const spawn = (world: World): CliSpawn => (program) => {
 
 const content = (record: ControlContent): ControlContent => record;
 
-/** A version the pipeline promoted, which the person allowed and whose check passed, active for new sessions. */
-async function readyVersion(world: World, theEntry: PolicyEntry = world.entry, promotedAt = '2026-10-21T00:00:00.000Z'): Promise<InstanceRef> {
-  const key = cliStoreVersionKey(theEntry);
+async function promoteVersion(world: World, theEntry: PolicyEntry, promotedAt: string): Promise<InstanceRef> {
   const view = world.control.read();
   if (view.kind !== 'readable' || !view.snapshot.record.enrolledStoreId) throw new Error('not enrolled');
   const open = world.instances.open(view.snapshot.record.enrolledStoreId);
@@ -186,6 +184,13 @@ async function readyVersion(world: World, theEntry: PolicyEntry = world.entry, p
   const promotion = await world.instances.promote(ref, staging, { ...verifiedFacts(theEntry, ref.storeId), promotedAt });
   if (!promotion.ok) throw new Error(promotion.detail);
   expect(promotion.snapshot.record.schema).toBe('unodeai.cli-instance/2');
+  return ref;
+}
+
+/** A version the pipeline promoted and whose check passed. The first becomes active. */
+async function readyVersion(world: World, theEntry: PolicyEntry = world.entry, promotedAt = '2026-10-21T00:00:00.000Z'): Promise<InstanceRef> {
+  const key = cliStoreVersionKey(theEntry);
+  const ref = await promoteVersion(world, theEntry, promotedAt);
   const published = await world.instances.publish(ref, {
     label: 'seed',
     apply: (current) => ({
@@ -357,21 +362,33 @@ describe('managed Codex end to end on the real stores (v0.9.97)', () => {
     expect(view.kind === 'readable' && view.snapshot.record.disabled.map((item) => item.reason)).toEqual(['local-bad']);
   }, 60_000);
 
-  it('mutated active bytes automatically select verified LKG on a new start, never an exact pin', async () => {
+  it('falls back only to a previously used LKG, even when a newer download is verified', async () => {
     const notices: string[] = [];
     const world = setUp({ onFallback: text => notices.push(text) });
     const ref = await enrolled(world);
+    await world.resolver.start({ provider: 'codex-cli', sessionId: 'earlier', pin: 'take' }, spawn(world));
     await readyVersion(world, world.newer);
     const newerKey = cliStoreVersionKey(world.newer);
     await world.control.publish({ label: 'activate newer', kind: 'increase', apply: current => ({ ...current, active: { storeId: ref.storeId, key: newerKey }, lastKnownGood: current.active }) });
     await world.resolver.start({ provider: 'codex-cli', sessionId: 'pinned-new', pin: 'take' }, spawn(world));
+    const pending = entry('0.166.0');
+    const pendingKey = cliStoreVersionKey(pending);
+    await promoteVersion(world, pending, '2026-10-21T00:00:04.000Z');
     writeFileSync(path.join(world.instances.versionFolder(ref, newerKey), 'codex-path', 'rg.exe'), 'MZ changed');
     const fresh = await world.resolver.start({ provider: 'codex-cli', sessionId: 'new', pin: 'take' }, spawn(world));
     expect(fresh.version).toBe(world.entry.version);
-    expect(world.spawns).toHaveLength(2);
+    expect(world.spawns).toHaveLength(3);
     expect(notices).toEqual([expect.stringContaining('Using Codex 0.164.0 because 0.165.0 cannot start')]);
     await expect(world.resolver.start({ provider: 'codex-cli', sessionId: 'pinned-new', pin: 'reuse' }, spawn(world))).rejects.toMatchObject({ reason: 'managed-version-gone' });
-    expect(world.spawns).toHaveLength(2);
+    expect(world.spawns).toHaveLength(3);
+    expect(world.instances.read(ref)).toMatchObject({
+      snapshot: { record: { versions: { [pendingKey]: { receipt: expect.any(Object) } } } },
+    });
+    const instance = world.instances.read(ref);
+    expect(instance.kind === 'readable' && instance.snapshot.record.probes[pendingKey]).toBeUndefined();
+    writeFileSync(path.join(world.instances.versionFolder(ref, world.key), 'codex-path', 'rg.exe'), 'MZ LKG changed');
+    await expect(world.resolver.start({ provider: 'codex-cli', sessionId: 'no-usable-version', pin: 'take' }, spawn(world))).rejects.toBeDefined();
+    expect(world.spawns).toHaveLength(3);
   }, 60_000);
 
   it('does not retry a pinned start after an inconclusive closure check even with an LKG', async () => {
@@ -727,43 +744,6 @@ describe('a managed start that fails at the program\'s own level is checked once
 });
 
 
-it('CLIQ-M3 one shared metadata question, explicit Update now can reconsider', async () => {
-  const world = setUp();
-  const ref = await enrolled(world);
-  const updater: Pick<ManagedCodexHost['updater'], 'refresh' | 'updateNow'> = {
-    refresh: () => undefined,
-    updateNow: async request => {
-      const view = world.control.read();
-      if (view.kind !== 'readable' || !request) throw Error('Missing test consent input');
-      await request(view.snapshot, ['api.github.com', 'registry.npmjs.org']);
-      return { ran: false, reason: 'nothing-newer' };
-    },
-  };
-  const managed = { store: world.store, control: world.control, instances: world.instances, policy: world.policy, updater,
-    ready: Promise.resolve(), storeRefusal: () => undefined } as unknown as ManagedCodexHost;
-  let questions = 0;
-  let accept = false;
-  const make = () => new ManagedCodexActions(managed, {
-    ask: async (_title, lines) => { questions++; expect(lines.join(' ')).toContain('registry.npmjs.org'); expect(lines.join(' ')).toContain('api.github.com'); return accept ? 'Allow metadata hosts' : undefined; },
-    refresh: () => undefined, formatTime: iso => iso,
-  });
-  await make().allowMetadataHosts();
-  await make().allowMetadataHosts();
-  expect(questions).toBe(1);
-  expect(world.instances.read(ref)).toMatchObject({ snapshot: { record: { metadataPrompted: true } } });
-  accept = true;
-  const explicit = make();
-  explicit.card({ os: 'win32', arch: 'x64' });
-  expect(await explicit.act('update-now', undefined)).toMatchObject({ kind: 'no-change' });
-  expect(questions).toBe(2);
-  expect(world.control.read()).toMatchObject({ snapshot: { record: { enrollment: { consentedHosts: expect.arrayContaining(['api.github.com', 'registry.npmjs.org']) } } } });
-});
-
-it('CLIQ-M3 notices name first failures, manual recovery, and retained active', () => {
-  expect(managedCandidateFailureNotice('0.222.0', 'idle failed', undefined, true)).toBe("Managed Codex 0.222.0 isn't ready: idle failed. We'll check the next release automatically.");
-  expect(managedCandidateFailureNotice('0.222.0', 'idle failed', undefined, false)).toContain('Update now checks again.');
-  expect(managedCandidateFailureNotice('0.222.0', 'idle failed', '0.221.0', true)).toBe('Codex 0.222.0 could not be checked: idle failed. Still using 0.221.0.');
-});
 
 it('S2 manual managed update availability, stale action, and rollback retain running fixture pins', async () => {
   const world = setUp();
@@ -781,7 +761,7 @@ it('S2 manual managed update availability, stale action, and rollback retain run
   });
   const status = world.store.status();
   const selected = managedSelectionForSettings(managed, status, { os: 'win32', arch: 'x64' });
-  expect(selected).toMatchObject({ program: first.executable, installed: { version: world.entry.version }, checked: { version: world.entry.version }, policy: 'Off (manual checks and updates)' });
+  expect(selected).toMatchObject({ program: first.executable, installed: { version: world.entry.version }, checked: { version: world.entry.version }, policy: 'Manual checks and updates' });
   expect(actions.card({ os: 'win32', arch: 'x64' }, status)).toMatchObject({ state: 'active', actions: expect.arrayContaining([expect.objectContaining({ action: 'update-now' })]) });
   for (const host of [{ os: 'win32', arch: 'arm64' }, { os: 'linux', arch: 'x64' }, { os: 'darwin', arch: 'arm64' }]) {
     const card = actions.card(host, status)!;
@@ -809,18 +789,3 @@ it('S2 manual managed update availability, stale action, and rollback retain run
   expect(runningVersion(world.pins.get('s2') as SessionRuntimePin)).toBe(world.newer.version);
   expect(world.spawns).toHaveLength(2);
 }, 60_000);
-
-it('reports repeated candidate failures to the card without another window notice', () => {
-  const notice = vi.fn();
-  const card = vi.fn();
-  const report = managedCandidateFailureReporter(notice);
-  const fail = (id: string, version: string, detail: string) => report(id, version, detail, () => card(version, detail));
-  fail('candidate-A', '0.222.0', 'first download failure');
-  fail('candidate-A', '0.222.0', 'second download failure');
-  expect(notice.mock.calls).toEqual([['0.222.0', 'first download failure']]);
-  fail('candidate-B', '0.222.0', 'lease refused');
-  fail('candidate-B', '0.222.0', 'instance refused');
-  fail('candidate-A', '0.222.0', 'qualification refused after download');
-  expect(card.mock.calls).toEqual([['0.222.0', 'first download failure'], ['0.222.0', 'second download failure'], ['0.222.0', 'lease refused'], ['0.222.0', 'instance refused'], ['0.222.0', 'qualification refused after download']]);
-  expect(notice.mock.calls).toEqual([['0.222.0', 'first download failure'], ['0.222.0', 'lease refused']]);
-});

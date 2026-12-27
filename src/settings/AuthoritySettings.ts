@@ -22,6 +22,19 @@ export function codexReviewEnabled(value: unknown): boolean {
 }
 const AUTHORITY_SETTINGS = new Set<string>(AUTHORITY_SETTING_KEYS);
 
+/** Command review choices come from host-owned project or global state. */
+export function commandReviewerChoice(project: unknown, global: unknown): 'automatic' | 'off' | MediaModel {
+  for (const raw of [project, global]) {
+    if (!raw || typeof raw !== 'object') continue;
+    const { enabled, model } = raw as { enabled?: unknown; model?: unknown };
+    if (!codexReviewEnabled(enabled)) return 'off';
+    const chosen = parseMediaModel(model);
+    if (chosen) return chosen;
+    if (enabled === true) return 'automatic';
+  }
+  return 'automatic';
+}
+
 export interface InspectedSetting<T> {
   defaultValue?: T;
   globalValue?: T;

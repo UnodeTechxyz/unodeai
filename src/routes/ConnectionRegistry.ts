@@ -108,6 +108,12 @@ const ROAM_GATEWAY_MODELS: readonly ConnectionModel[] = Object.freeze([
   { id: 'claude-opus-4-5', name: 'Claude Opus 4.5 (premium)', vision: true },
   { id: 'gpt-4o', name: 'GPT-4o', vision: true },
 ]);
+const ROAM_MODELS: readonly ConnectionModel[] = Object.freeze([
+  { id: 'claude-opus-5-6', name: 'Claude Opus 5.6 (premium)' }, ...ROAM_GATEWAY_MODELS,
+]);
+const UNODE_MODELS: readonly ConnectionModel[] = Object.freeze([
+  { id: 'deepseek-v4.1-flash', name: 'DeepSeek V4.1 Flash (economy)' }, ...ROAM_GATEWAY_MODELS,
+]);
 const OPENAI_MODELS: readonly ConnectionModel[] = Object.freeze([
   { id: 'gpt-4o', name: 'GPT-4o', vision: true },
   { id: 'gpt-4.1', name: 'GPT-4.1', vision: true },
@@ -119,33 +125,25 @@ const OPENROUTER_MODELS: readonly ConnectionModel[] = Object.freeze([
   { id: 'anthropic/claude-sonnet-4', name: 'Claude Sonnet 4', vision: true },
   { id: 'openai/gpt-4o', name: 'GPT-4o', vision: true },
   { id: 'openai/gpt-5.6-terra', name: 'GPT-5.6 Terra (standard)' },
+  { id: 'openai/gpt-6.1-terra', name: 'GPT-6.1 Terra (standard)' },
   { id: 'google/gemini-2.5-flash', name: 'Gemini 2.5 Flash', vision: true },
   { id: 'meta-llama/llama-3.1-70b-instruct', name: 'Llama 3.1 70B Instruct' },
   { id: 'anthropic/claude-opus-5.5', name: 'Claude Opus 5.5 (premium)' },
+  { id: 'anthropic/claude-opus-5.6', name: 'Claude Opus 5.6 (premium)' },
   { id: 'anthropic/claude-opus-5', name: 'Claude Opus 5 (premium)' },
   { id: 'google/gemini-3.5-flash', name: 'Gemini 3.5 Flash (economy)' },
 ]);
 /**
- * Claude Headless runs the user's CLI, and the CLI has no model-list command to ask: as of 2.1.209
- * there is no `claude models`, and an unknown `--model` prints "it may not exist" and still exits 0,
- * so an id can be neither discovered nor validated from here.  A pinned list therefore cannot be kept
- * current by probing, and every release it is not edited it is wrong — which is how `claude-opus-5`
- * came to be missing from the picker while typing it by hand worked fine.
- *
- * So this list is no longer the authority, and mostly not even a list of ids.  Three things stand
- * between it and the user, in priority order (see ModelCatalog): the `unode.extraModels` setting, a
- * hosted catalog at `unode.modelCatalogUrl`, then this.  And the entries below lead with the CLI's own
- * always-latest ALIASES, which are documented in `claude --help` (fable/opus/sonnet; haiku is accepted
- * too — probed against 2.1.209).  An alias is resolved by the CLI at spawn time, so it needs no
- * release, no network, and no host anyone has to trust in order to name the newest model.
- *
- * The pinned ids stay for the case the aliases cannot serve: a run someone needs to reproduce later.
+ * Bundled choices for the Claude CLI. Stream-json initialization can annotate the CLI's aliases
+ * with their resolved versions. Keep the pinned choices alongside that list for reproducible runs.
  */
 const CLAUDE_MODELS: readonly ConnectionModel[] = Object.freeze([
   { id: 'opus', name: 'Opus — always the latest', vision: true },
   { id: 'sonnet', name: 'Sonnet — always the latest', vision: true },
   { id: 'haiku', name: 'Haiku — always the latest', vision: true },
   { id: 'fable', name: 'Fable — always the latest', vision: true },
+  { id: 'claude-opus-5-6', name: 'Claude Opus 5.6 (pinned)', vision: true },
+  { id: 'claude-sonnet-5-6', name: 'Claude Sonnet 5.6 (pinned)', vision: true },
   { id: 'claude-opus-5-5', name: 'Claude Opus 5.5 (pinned)', vision: true },
   { id: 'claude-sonnet-5-5', name: 'Claude Sonnet 5.5 (pinned)', vision: true },
   { id: 'claude-haiku-5-5', name: 'Claude Haiku 5.5 (pinned)', vision: true },
@@ -170,8 +168,8 @@ const CODEX_MODELS: readonly ConnectionModel[] = Object.freeze([
 // Label that environment at the existing connection picker and Settings card; never imply an upstream provider.
 const unodeTestServer = BUILTIN_UNODE_ENDPOINT.kind === 'live-smoke-test';
 export const CONNECTION_PROFILES: readonly ConnectionProfile[] = Object.freeze([
-  profile({ id: 'unode', revision: UNODE_PROFILE_REVISION, kind: 'openai-compatible', availability: 'available', backendKind: 'openai-compat', billingKind: 'gateway-balance', authKind: 'api-key', catalogKind: 'openai-models', catalogModels: ROAM_GATEWAY_MODELS, capabilities: OPENAI_COMPAT_CAPABILITIES, apiKeySecretName: 'UNODE_API_KEY', presentation: gatewayPresentation(unodeTestServer ? 'Unode (test server)' : 'Unode', unodeTestServer ? 'Your Unode test-server connection' : 'Your Unode connection', BUILTIN_UNODE_ENDPOINT.base, { signupUrl: UNODE_BUILD_ORIGIN + "/login", pricingUrl: UNODE_BUILD_ORIGIN + "/pricing", balanceAvailable: true }) }),
-  profile({ id: 'roam', revision: 1, kind: 'openai-compatible', availability: 'available', backendKind: 'openai-compat', billingKind: 'gateway-balance', authKind: 'api-key', catalogKind: 'openai-models', catalogModels: ROAM_GATEWAY_MODELS, capabilities: OPENAI_COMPAT_CAPABILITIES, apiKeySecretName: 'ROAM_API_KEY', presentation: gatewayPresentation(ROAM_DISPLAY_NAME, `Your ${ROAM_DISPLAY_NAME} connection`, 'https://ai.weroam.xyz/v1', { signupUrl: 'https://ai.weroam.xyz/login?lang=en', pricingUrl: 'https://ai.weroam.xyz/pricing', balanceAvailable: true }) }),
+  profile({ id: 'unode', revision: UNODE_PROFILE_REVISION, kind: 'openai-compatible', availability: 'available', backendKind: 'openai-compat', billingKind: 'gateway-balance', authKind: 'api-key', catalogKind: 'openai-models', catalogModels: UNODE_MODELS, capabilities: OPENAI_COMPAT_CAPABILITIES, apiKeySecretName: 'UNODE_API_KEY', presentation: gatewayPresentation(unodeTestServer ? 'Unode (test server)' : 'Unode', unodeTestServer ? 'Your Unode test-server connection' : 'Your Unode connection', BUILTIN_UNODE_ENDPOINT.base, { signupUrl: UNODE_BUILD_ORIGIN + "/login", pricingUrl: UNODE_BUILD_ORIGIN + "/pricing", balanceAvailable: true }) }),
+  profile({ id: 'roam', revision: 1, kind: 'openai-compatible', availability: 'available', backendKind: 'openai-compat', billingKind: 'gateway-balance', authKind: 'api-key', catalogKind: 'openai-models', catalogModels: ROAM_MODELS, capabilities: OPENAI_COMPAT_CAPABILITIES, apiKeySecretName: 'ROAM_API_KEY', presentation: gatewayPresentation(ROAM_DISPLAY_NAME, `Your ${ROAM_DISPLAY_NAME} connection`, 'https://ai.weroam.xyz/v1', { signupUrl: 'https://ai.weroam.xyz/login?lang=en', pricingUrl: 'https://ai.weroam.xyz/pricing', balanceAvailable: true }) }),
   profile({ id: 'openrouter', revision: 1, kind: 'openai-compatible', availability: 'available', backendKind: 'openai-compat', billingKind: 'gateway-balance', authKind: 'api-key', catalogKind: 'openai-models', catalogModels: OPENROUTER_MODELS, capabilities: OPENAI_COMPAT_CAPABILITIES, apiKeySecretName: 'OPENROUTER_API_KEY', presentation: gatewayPresentation('OpenRouter', 'Your OpenRouter connection', 'https://openrouter.ai/api/v1', { signupUrl: 'https://openrouter.ai/keys', pricingUrl: 'https://openrouter.ai/models' }) }),
   profile({ id: 'openai', revision: 1, kind: 'openai-compatible', availability: 'available', backendKind: 'openai-compat', billingKind: 'api-account', authKind: 'api-key', catalogKind: 'openai-models', catalogModels: OPENAI_MODELS, capabilities: OPENAI_COMPAT_CAPABILITIES, apiKeySecretName: 'OPENAI_API_KEY', presentation: gatewayPresentation('OpenAI', 'Your OpenAI API account', 'https://api.openai.com/v1', { signupUrl: 'https://platform.openai.com/api-keys', pricingUrl: 'https://openai.com/api/pricing/' }) }),
   profile({ id: 'claude-cli', revision: 1, kind: 'claude-headless', availability: 'available', backendKind: 'claude', billingKind: 'cli-account', authKind: 'claude-cli', catalogKind: 'claude-cli', catalogModels: CLAUDE_MODELS, capabilities: CLAUDE_CAPABILITIES, presentation: cliPresentation({ displayName: 'Claude CLI', runtimeLabel: 'Claude CLI', billingLabel: 'Your Claude account (as configured in the CLI)', installCommand: 'npm install -g @anthropic-ai/claude-code', loginCommand: 'claude auth login', terminalName: 'UnodeAi — Claude CLI', privacySummary: 'Prompts and any included workspace content are sent through your logged-in Claude CLI.' }) }),

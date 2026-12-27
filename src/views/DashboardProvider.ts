@@ -48,7 +48,7 @@ export class DashboardProvider {
     private readonly deps: DashboardProviderDeps = {}
   ) { }
 
-  async getDashboardHtml(webview: vscode.Webview): Promise<string> {
+  async getDashboardHtml(webview: vscode.Webview, isCurrent: () => boolean = () => true): Promise<string> {
     const sessions = this.sessionManager.getAll();
     const running = sessions.filter((s) => s.status === 'running' || s.status === 'idle').length;
     const total = sessions.length;
@@ -128,6 +128,7 @@ export class DashboardProvider {
       ? '⎇ Worktree — each agent works in its own isolated git worktree'
       : '⚙ Optimistic — agents share this workspace folder';
 
+    if (!isCurrent()) return '';
     return renderDashboardHtml(webview, {
       fontFallback: '-apple-system, sans-serif',
       styles: SPEND_DASHBOARD_STYLES + /* css */`

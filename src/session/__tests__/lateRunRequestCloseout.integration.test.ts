@@ -503,10 +503,14 @@ describe('a request closeout written before its run was recorded, session, ledge
     // The records are brought up to date before the cards are read again.
     const pass = extension.slice(extension.indexOf('function syncJobOutcomes(): void {'), extension.indexOf('function syncRequestCloseoutRuns(): void {'));
     expect(pass.indexOf('syncRequestCloseoutRuns();')).toBeGreaterThan(0);
-    expect(pass.indexOf('syncRequestCloseoutRuns();')).toBeLessThan(pass.indexOf('chatViewProvider.upsertJobOutcomeAnchors(anchors);'));
-    expect(pass.indexOf('syncRequestCloseoutRuns();')).toBeLessThan(pass.indexOf('chatViewProvider.refreshJobOutcomes();'));
+    expect(pass).toContain('chatViewProvider.refreshJobOutcomes(anchors);');
+    expect(pass.indexOf('syncRequestCloseoutRuns();')).toBeLessThan(pass.indexOf('chatViewProvider.refreshJobOutcomes(anchors);'));
+    expect(pass).not.toContain('chatViewProvider.refreshRequestSummaries();');
     // One function makes the view, with the limit facts of the run's closing turn.
-    expect(extension).toContain('return displayedJobOutcomeView(jobOutcomeView(currentJobOutcome(runId), labels), runLedger?.get(runId), storedRequestCloseout);');
+    const projection = readFileSync(join(__dirname, '..', '..', 'observability', 'ResultCardProjection.ts'), 'utf8');
+    expect(extension).toContain('return resultCards.jobView(runId, anchor);');
+    expect(extension).toContain('closeout: (agentId, turnId) => requestCloseoutStore?.viewOfTurn(agentId, turnId),');
+    expect(projection).toContain('const displayed = displayedJobOutcomeView(jobOutcomeView(outcome, labels), run, () => closing);');
     expect(extension).toContain('return requestCloseoutStore?.ofTurn(agentId, terminalTurnId);');
     // The card asks it, and so does the evidence report.
     expect(extension).toContain('return currentJobOutcomeView(runId, anchor);');

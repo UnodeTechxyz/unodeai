@@ -27,7 +27,7 @@ export const delegationRunning = (summary: Pick<DelegationProgressSummary, 'item
 export const DELEGATION_STALLED_AFTER_MS = 2 * 60_000;
 
 /** Raw completion is not a quality verdict: framework evidence replaces the transient `done` state. */
-export type DelegationStatus = 'working' | 'delegating' | 'done' | 'blocked' | 'cancelled' | 'interrupted' | 'policy-refused' | 'not-started' | 'verified' | 'verification-failed' | 'no-applicable-sensor' | 'tool-activity-recorded' | 'replied-not-verified' | 'no-evidence' | 'required-input-read-not-observed' | 'timed-out' | 'coordinator-accepted' | 'coordinator-rejected' | 'human-intervention-required';
+export type DelegationStatus = 'working' | 'delegating' | 'done' | 'blocked' | 'cancelled' | 'interrupted' | 'policy-refused' | 'not-started' | 'verified' | 'verification-failed' | 'no-applicable-sensor' | 'tool-activity-recorded' | 'replied-not-verified' | 'no-evidence' | 'required-input-read-not-observed' | 'timed-out' | 'coordinator-accepted' | 'coordinator-rejected' | 'human-intervention-required' | NeutralCoordinatorDisposition;
 export type EvidenceDelegationStatus = Extract<DelegationStatus, 'verified' | 'verification-failed' | 'no-applicable-sensor' | 'tool-activity-recorded' | 'replied-not-verified' | 'no-evidence' | 'required-input-read-not-observed' | 'timed-out'>;
 export type DelegationProgressPhase = 'request-open' | 'tool-running' | 'tool-result-observed' | 'tool-loop-ended' | 'cancellation-requested' | 'host-wait' | 'host-wait-ended';
 export type DelegationLiveState = 'assigned' | 'working' | 'waiting';
@@ -49,6 +49,12 @@ export type CoordinatorDisposition =
   | 'accepted-despite-framework-no-evidence'
   | 'superseded'
   | 'abandoned';
+
+type NeutralCoordinatorDisposition = 'needs-rework' | 'deferred' | 'superseded' | 'abandoned';
+
+export function isNeutralCoordinatorDisposition(value: string | undefined): value is NeutralCoordinatorDisposition {
+  return value === 'needs-rework' || value === 'deferred' || value === 'superseded' || value === 'abandoned';
+}
 
 export function coordinatorDispositionLabel(disposition: CoordinatorDisposition): string {
   return disposition === 'accepted' ? 'Coordinator accepted'
@@ -154,6 +160,8 @@ export interface DelegationProgressItem {
   replacementHandle?: string;
   /** A completed rework arrived after the coordinator's turn had already ended. */
   reworkReplyAt?: string;
+  /** Start of the observed rework turn, separate from the original dispatch time. */
+  reworkStartedAt?: string;
   interruption?: Pick<DelegationInterruptionEvent, 'reason' | 'lastObservedAt' | 'detectedAt'>;
   /** A rejection never silently rewrites an earlier framework verdict. */
   amendedFrom?: EvidenceDelegationStatus | DelegationStatus;
@@ -254,6 +262,7 @@ export class OrchestrationProgressTracker {
   private readonly pendingScopeApplications = new Set<string>();
   /** The admission receipt can come before the task.assign that opens the card's row. */
   private readonly pendingAdmittedScopes = new Map<string, string>();
+  private readonly activeRework = new Map<string, DelegationProgressItem>();
 
   constructor(
     private readonly resolveName: DelegationNameResolver,
@@ -313,6 +322,7 @@ export class OrchestrationProgressTracker {
     this.pendingTaskStates.clear();
     this.pendingScopeApplications.clear();
     this.pendingAdmittedScopes.clear();
+    this.activeRework.clear();
     this.sequence = 0;
     this.applyPmTaskCancellations(new Map(records.flatMap(run => run.delegations.flatMap(delegation => {
       const status = pmCancellationStatus(delegation);
@@ -468,20 +478,43 @@ export class OrchestrationProgressTracker {
     return true;
   }
 
+  /** Project a live turn on the same handle without overwriting the settled result or its evidence. */
+  recordReworkExecution(agentId: string, handle: string | undefined, at: string): boolean {
+    const previous = this.activeRework.get(agentId);
+    if (previous && previous.id === handle) return false;
+    this.activeRework.delete(agentId);
+    const item = handle ? this.itemToSummary.get(handle)?.items.find(candidate => candidate.id === handle) : undefined;
+    if (item?.agentId !== agentId || item.coordinatorDisposition !== 'needs-rework') return !!previous;
+    this.activeRework.set(agentId, {
+      ...item, status: 'working', activity: undefined, phase: undefined, waitingOn: undefined,
+      stopped: undefined, stopReason: undefined, taskState: undefined, completionState: undefined,
+      completedAt: undefined, reworkReplyAt: undefined, startedAt: at, updatedAt: at, stepCount: 0,
+    });
+    return true;
+  }
+
   /** Keep receiving execution evidence even when the user has closed the task. */
   private visibleSummaries(): DelegationProgressSummary[] {
-    if (!this.pmCancellations.size) return this.summaries;
+    if (!this.pmCancellations.size && !this.activeRework.size) return this.summaries;
     return this.summaries.map(summary => {
-      if (!summary.items.some(item => this.pmCancellations.has(item.id))) return summary;
+      if (!summary.items.some(item => this.pmCancellations.has(item.id) || this.activeRework.get(item.agentId)?.id === item.id)) return summary;
       const items = summary.items.map(item => {
         const cancellation = this.pmCancellations.get(item.id);
-        if (!cancellation) return { ...item };
+        if (!cancellation) {
+          const rework = this.activeRework.get(item.agentId);
+          if (rework?.id !== item.id || item.coordinatorDisposition !== 'needs-rework') return { ...item };
+          // Keep the dispatch timestamp for retry ordering and retain evidence that arrived during the turn.
+          return { ...rework, startedAt: item.startedAt, reworkStartedAt: rework.startedAt,
+            evidenceOutcome: item.evidenceOutcome, evidencePresentation: item.evidencePresentation,
+            documentReads: item.documentReads, effects: item.effects };
+        }
         const text = cancellation === 'unverified' ? 'Cancelled by the user. Stop is unverified.' : 'Cancelled by the user.';
         return { ...item, status: 'cancelled' as const, activity: text, result: text,
           interruption: undefined, waitingOn: undefined, taskState: undefined, coordinatorDisposition: undefined };
       });
       const visible = { ...summary, items };
       this.recount(visible);
+      if (visible.working > 0) delete visible.completedAt;
       return visible;
     });
   }
@@ -494,7 +527,7 @@ export class OrchestrationProgressTracker {
       .filter((summary) => delegationRunning(summary) || shownFinished.has(summary))
       .map((summary) => ({
         ...summary,
-        items: summary.items.map((item) => ({ ...item, ...visibleEvidence(item) })),
+        items: summary.items.map((item) => ({ ...item, startedAt: item.reworkStartedAt ?? item.startedAt, ...visibleEvidence(item) })),
       }));
   }
 
@@ -528,10 +561,11 @@ export class OrchestrationProgressTracker {
           ...(item.completionState ? { completionState: item.completionState } : {}),
           task: item.taskState?.kind === 'context-gap'
             ? `Context gap ${item.taskState.reason}: ${item.taskState.inputId} — ${item.taskState.purpose}`
-            : interruptionTask(item) ?? coordinatorDispositionTask(item) ?? (item.activity || item.instruction),
+            : ((item.status !== 'working' ? interruptionTask(item) ?? coordinatorDispositionTask(item) : undefined)
+              ?? (item.activity || item.instruction)),
           coordinatorName: item.coordinatorName,
           updatedAt,
-          startedAt: item.startedAt,
+          startedAt: item.reworkStartedAt ?? item.startedAt,
           stepCount: item.stepCount,
           ...(item.waitingOn ? { waitingOn: item.waitingOn } : {}),
           ...(item.status === 'working' ? { liveState: delegationLiveState(item) } : {}),
@@ -886,8 +920,9 @@ export class OrchestrationProgressTracker {
       return false;
     }
     const summary = this.itemToSummary.get(id);
-    const item = summary?.items.find((candidate) => candidate.id === id);
-    if (!summary || !item || item.status !== 'working') {
+    const rework = this.activeRework.get(message.from);
+    const item = rework?.id === id ? rework : summary?.items.find((candidate) => candidate.id === id);
+    if (!item || item.status !== 'working' || item.agentId !== message.from || item.coordinatorId !== message.to) {
       return false;
     }
     const activity = compactInstruction(message.payload?.instruction ?? message.payload?.message ?? '');
@@ -918,11 +953,11 @@ export class OrchestrationProgressTracker {
     item: DelegationProgressItem,
     status: EvidenceDelegationStatus
   ): void {
-    if (item.status === status) { return; }
+    if (item.evidenceOutcome === status) { return; }
     if (item.status === 'blocked' || item.status === 'cancelled' || item.status === 'interrupted' || item.status === 'not-started') {
       return; // an actual task error remains blocked, and a refused start stays one; a stale verdict changes neither.
     }
-    item.status = status;
+    if (!item.coordinatorDisposition) item.status = status;
     item.evidenceOutcome = status;
     this.recount(summary);
   }
@@ -982,10 +1017,13 @@ export class OrchestrationProgressTracker {
         item.status = 'coordinator-accepted';
       } else if (disposition === 'needs-human') {
         item.status = 'human-intervention-required';
-      } else {
+      } else if (disposition === 'rejected') {
         // Keep the observed verdict as an immutable fact and show that the later rejection amended it.
-        item.amendedFrom = item.evidenceOutcome ?? previous;
+        item.amendedFrom = item.evidenceOutcome ?? item.amendedFrom ?? previous;
         item.status = 'coordinator-rejected';
+      } else {
+        item.amendedFrom = item.evidenceOutcome ?? item.amendedFrom ?? previous;
+        item.status = disposition;
       }
     }
     const summary = this.itemToSummary.get(item.id);
@@ -998,7 +1036,8 @@ export class OrchestrationProgressTracker {
    * never a candidate, even while it has no item yet.
    */
   private trimSummaries(admitted?: DelegationProgressSummary): void {
-    const candidate = (summary: DelegationProgressSummary) => summary !== admitted && !delegationRunning(summary);
+    const candidate = (summary: DelegationProgressSummary) => summary !== admitted && !delegationRunning(summary)
+      && !summary.items.some(item => this.activeRework.get(item.agentId)?.id === item.id);
     while (this.summaries.filter(candidate).length > DELEGATION_PROGRESS_RETAINED) {
       // The oldest finished summary goes; a running one is never trimmed.
       const index = this.summaries.findIndex(candidate);

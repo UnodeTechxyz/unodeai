@@ -26,6 +26,8 @@ import { summaryCompletionUsage } from '../compaction/CompactionUsage';
 import type { AuxiliaryParentPin, AuxiliaryRefusal, AuxiliaryReservation, AuxiliaryReservationResult } from '../host/RequestCeiling';
 import type { MediaModel } from '../models/MediaModelSelection';
 import type { CliRuntimeProvider } from '../backend/cliRuntime';
+import { codexSuggestionModel } from './ReplySuggestionCli';
+import type { FamilyModel } from '../models/ModelFamily';
 import { CLI_TEXT_MODELS, TEXT_MODEL_UNAVAILABLE, cliSuggestionFailure, cliTextProvider, savedTextModelProblem, type TextModelCatalog } from './CuratedTextModels';
 import {
   normalizeSuggestionOutput,
@@ -51,6 +53,7 @@ export interface SuggestionConnection {
   /** SecretStorage name of its key; absent means no key slot is configured. */
   apiKeySecretName?: string;
   cliInstalled?: boolean;
+  cliModels?: readonly FamilyModel[];
 }
 
 /** Why there is no suggestion. Content-free: no text, path or key. */
@@ -103,7 +106,7 @@ export interface ReplySuggestionServiceDeps {
   apiKey(secretName: string): Promise<string | undefined>;
   catalog?(connection: SuggestionConnection, apiKey?: string): TextModelCatalog;
   runCli?(request: {
-    provider: CliRuntimeProvider; transcript: string; signal: AbortSignal; admit(): boolean; onSpawn(): void;
+    provider: CliRuntimeProvider; modelId: string; transcript: string; signal: AbortSignal; admit(): boolean; onSpawn(): void;
   }): Promise<string>;
   /** The existing model-egress decision for this connection; throws when it is declined. Nothing is sent before. */
   approveEgress(url: string, scope: { profileId: string; profileRevision: number }, requester: string): Promise<void>;
@@ -178,7 +181,7 @@ export class ReplySuggestionService {
     const status = this.currentStatus(model);
     const provider = cliTextProvider(model.connectionId);
     if (provider) {
-      const problem = !connection?.cliInstalled || model.modelId !== CLI_TEXT_MODELS[provider].modelId
+      const problem = !connection?.cliInstalled
         ? cliSuggestionFailure(provider) : status?.problem;
       return { configured: true, label: CLI_TEXT_MODELS[provider].label, problem };
     }
@@ -245,7 +248,7 @@ export class ReplySuggestionService {
     const epoch = this.authorityEpoch;
     const connection = this.deps.connection(model.connectionId);
     const provider = cliTextProvider(model.connectionId);
-    if (provider && (!connection?.cliInstalled || !this.deps.runCli || model.modelId !== CLI_TEXT_MODELS[provider].modelId)) {
+    if (provider && (!connection?.cliInstalled || !this.deps.runCli)) {
       return this.problem(model, settingsRevision, 'failed', cliSuggestionFailure(provider));
     }
     if (!connection) return this.problem(model, settingsRevision, 'cannot-provide', TEXT_MODEL_UNAVAILABLE);
@@ -306,14 +309,24 @@ export class ReplySuggestionService {
     connection: SuggestionConnection, provider: CliRuntimeProvider, input: ReturnType<typeof selectSuggestionInput>,
     signal: AbortSignal, current: () => boolean,
   ): Promise<SuggestionOutcome> {
-    const accounting = this.accounting(request, pin, model, connection, 'subscription');
+    const resolveModel = (live: SuggestionConnection | undefined) => provider === 'codex-cli'
+      ? codexSuggestionModel(live?.cliModels ?? [], model.modelId) : model.modelId;
+    const modelId = resolveModel(connection);
+    if (!modelId) {
+      const problem = 'No small Codex model was found. Load Codex models or choose another model for reply suggestions.';
+      if (this.currentStatus(model)?.problem !== problem) this.deps.log?.('[reply-suggestion] No small Codex model was found.');
+      return this.problem(model, revision, 'cannot-provide', problem);
+    }
+    const accounting = this.accounting(request, pin, { ...model, modelId }, connection, 'subscription');
     let refusal: SuggestionSkip | undefined;
     let text: string;
     try {
       text = await this.deps.runCli!({
-        provider, transcript: suggestionRequestMessages(input)[1].content, signal,
+        provider, modelId, transcript: suggestionRequestMessages(input)[1].content, signal,
         admit: () => {
-          refusal = signal.aborted ? 'cancelled' : !current() ? 'stale' : accounting.reserve();
+          refusal = signal.aborted ? 'cancelled'
+            : !current() || resolveModel(this.deps.connection(connection.connectionId)) !== modelId
+              ? 'stale' : accounting.reserve();
           return refusal === undefined;
         },
         onSpawn: accounting.noteSent,

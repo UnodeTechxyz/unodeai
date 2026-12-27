@@ -1,5 +1,6 @@
 import type { MessageBus } from '../bus/MessageBus';
 import type { Message, MessagePayloadFor, MessagePriority, MessageType } from '../types';
+import { captureApprovalWording, carryResubmittedApprovalWording } from './ApprovalTaskContext';
 
 export interface UserRequestEntranceDeps {
   /** What a new request of the person resets before it is routed, such as an earlier decline of a local read. */
@@ -28,11 +29,17 @@ export class UserRequestEntrance {
     payload: MessagePayloadFor<T>,
     priority: MessagePriority = 'normal',
     origin?: 'typed-send',
+    original?: { text: string; at: number } | { resubmitted: Message },
   ): Message<T> {
     this.deps.beginUserRequest();
-    return origin === 'typed-send'
-      ? this.deps.bus.send('user', agentId, type, payload, priority, undefined, undefined, origin)
-      : this.deps.bus.send('user', agentId, type, payload, priority);
+    return this.deps.bus.send('user', agentId, type, payload, priority, undefined, undefined, origin, message => {
+      if (original && 'resubmitted' in original) {
+        carryResubmittedApprovalWording(original.resubmitted, message);
+        return;
+      }
+      const text = original?.text ?? payload.instruction;
+      if (typeof text === 'string') captureApprovalWording(message, text, original?.at);
+    });
   }
 
   /**
@@ -50,7 +57,8 @@ export class UserRequestEntrance {
     }
     const { metadata: _metadata, ...payload } = request.payload;
     // A retry gets fresh ordinary request accounting, but is not a new human handoff Send.
-    this.submit(agentId, request.type, { ...payload, metadata: { handoffRetry: true } } as MessagePayloadFor<typeof request.type>, request.priority);
+    this.submit(agentId, request.type, { ...payload, metadata: { handoffRetry: true } } as MessagePayloadFor<typeof request.type>,
+      request.priority, undefined, { resubmitted: request });
     return true;
   }
 }

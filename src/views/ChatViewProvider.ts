@@ -242,11 +242,35 @@ export interface ChatAgent {
   consentMessage?: string;
 }
 
+export type ChatMemberPolicyDisplay = Pick<ChatAgent,
+  'backend' | 'routeLabel' | 'codexPermissionProfile' | 'codexPermissionCapReason' | 'autonomyMenu' | 'effectivePolicy'>;
+
+/** Permission wording for Chat. The cache holds no permission check or executable authority. */
+export class ChatMemberPolicyCache {
+  private readonly rows = new Map<string, { inputs: readonly unknown[]; display: ChatMemberPolicyDisplay }>();
+
+  read(id: string, inputs: readonly unknown[], project: () => ChatMemberPolicyDisplay): ChatMemberPolicyDisplay {
+    const row = this.rows.get(id);
+    if (row && row.inputs.length === inputs.length && inputs.every((input, i) => Object.is(input, row.inputs[i]))) {
+      return row.display;
+    }
+    const display = project();
+    this.rows.set(id, { inputs, display });
+    return display;
+  }
+
+  retain(memberIds: ReadonlySet<string>): void {
+    for (const id of this.rows.keys()) if (!memberIds.has(id)) this.rows.delete(id);
+  }
+}
+
 export interface ChatReply {
   from: string;
   fromName: string;
   text: string;
   isError: boolean;
+  /** The host is continuing the same request; an empty terminal has no reply to show. */
+  continuingAfterError?: true;
   interruption?: TurnInterruptionV1;
   /** Structured host observation; never inferred from reply prose. */
   completionState?: DelegationCompletionState;
@@ -293,6 +317,7 @@ export type ChatRepairState = 'no-team' | 'missing-connection' | 'missing-creden
 export interface ChatViewDeps {
   approvalCardsVisible?: (cards: readonly ApprovalRequest[]) => void;
   codexReviewEnabled?: () => boolean;
+  pickApprovalReviewer?: () => Promise<void>;
   turnOffCodexReview?: () => Promise<void>;
   delegationAttemptCard?: (item: DelegationProgressSummary['items'][number], viewer: string) => AttemptCard;
   recoverDelegationAttempt?: (coordinatorId: string, handle: string, action: 'continue' | 'retry') => Promise<string | undefined>;
@@ -318,7 +343,7 @@ export interface ChatViewDeps {
   listAgents: () => ChatAgent[];
   queuedStart?: (agentId: string) => QueuedStart | undefined;
   send: (agentId: string, text: string, mode: ChatMode, attachments?: UserAttachment[], turnEpoch?: number,
-    history?: { historyId: string }, origin?: 'typed-send') => void;
+    history?: { historyId: string }, origin?: 'typed-send', approvalWording?: string) => void;
   /**
    * v0.9.110 (task history): records every change of a member's conversation in the canonical history. The chat key
    * stays the 50-message window 0.9.109 also reads.
@@ -359,7 +384,7 @@ export interface ChatViewDeps {
   /** Host-owned count of settled delegation results queued behind a coordinator's active turn. */
   delegationWaitingResults?: (agentId: string) => number;
   /** Steer a running agent (G-001). Routed to the backend's interject(). */
-  interject: (agentId: string, text: string) => void;
+  interject: (agentId: string, text: string, entry?: { messageId: string; ts: string }, mode?: ChatMode) => void;
   interrupt: (agentId: string) => void;
   /** Context the selected agent is carrying, including whether its window was measured or assumed. */
   contextMeter?: (agentId: string) => ContextMeterState | undefined;
@@ -3480,6 +3505,12 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       this.dismissNotice(msg.agentId, msg.noticeKey);
       return;
     }
+    if (msg.command === 'pickApprovalReviewer') {
+      if (source && this.projectionPages.get(source)?.page === msg.page) {
+        void this.deps.pickApprovalReviewer?.().catch(() => undefined);
+      }
+      return;
+    }
     if (msg.command === 'codexReviewAction') {
       if (!source || this.projectionPages.get(source)?.page !== msg.page || !this.deps.codexReviewEnabled?.()) return;
       const choice = this.pendingCodexReviews.get(msg.id);
@@ -4001,9 +4032,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
           reject('empty', 'A steering message needs text. Your attachments were kept.');
           return;
         }
-        this.deps.interject(agentId, text);
+        const entry = { messageId: randomUUID(), ts: new Date().toISOString() };
+        // The running turn keeps its mode; this one is for a message that has to wait and run as its own turn.
+        this.deps.interject(agentId, text, entry, normalizeChatMode(msg.mode ?? this.modes.get(agentId)));
         admitted = true;
-        this.append(agentId, { role: 'user', text, ts: new Date().toISOString() });
+        this.append(agentId, { role: 'user', text, ...entry });
         // v0.9.99: a message to a working agent carries its text only. Its files are let go of, and the person is told.
         if (attachmentInputs.length > 0) {
           for (const input of attachmentInputs) {
@@ -4178,6 +4211,13 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     const live = this.liveMessages.get(reply.from);
     const hadLiveText = !!live?.text;
     this.finalizeReasoning(reply.from);
+    if (reply.continuingAfterError && !reply.text.trim()) {
+      this.flushLiveMessage(reply.from);
+      this.heldSegments.delete(reply.from);
+      this.turnReasoningIds.delete(reply.from);
+      if (reply.from === this.selectedAgentId || wasRunning) this.postState();
+      return;
+    }
     // v0.9.94: the delivery is the host's typed fact of the turn. Reply text is never read to decide this.
     const delivery = reply.turnOutcome?.delivery.kind;
     if (interruption || delivery === 'tool-only' || delivery === 'empty-reply') this.markReasoningWithoutConclusion(reply.from);
@@ -5577,7 +5617,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
    * second window all leave one card. A copy that differs from the one held becomes a conflict, and that card
    * then shows no figure.
    */
-  upsertJobOutcomeAnchors(anchors: readonly JobOutcomeAnchorV1[]): void {
+  upsertJobOutcomeAnchors(anchors: readonly JobOutcomeAnchorV1[]): boolean {
     const byCoordinator = new Map<string, JobOutcomeAnchorV1[]>();
     for (const anchor of anchors) {
       byCoordinator.set(anchor.coordinatorId, [...(byCoordinator.get(anchor.coordinatorId) ?? []), anchor]);
@@ -5594,13 +5634,15 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       // Announced once, when the card first appears for a run that has just closed. A restored card, a late
       // update and a card of another conversation are silent.
       const known = new Set(before.map(anchorEntryId));
-      const placed = new Set(this.jobOutcomeItems(coordinatorId).map((item) => item.id));
       const fresh = merged.find((entry) => entry.state === 'anchored'
-        && !known.has(entry.anchor.id) && placed.has(entry.anchor.id)
-        && Math.abs(Date.now() - Date.parse(entry.anchor.recordedAt)) <= JOB_OUTCOME_ANNOUNCE_WINDOW_MS);
+        && !known.has(entry.anchor.id)
+        && Math.abs(Date.now() - Date.parse(entry.anchor.recordedAt)) <= JOB_OUTCOME_ANNOUNCE_WINDOW_MS
+        && this.jobOutcomeReply(this.loadHistory(coordinatorId), entry.anchor.afterTurnId)
+        && this.jobOutcomeViewFor(coordinatorId, entry));
       if (fresh) this.queueAnnouncement('Job outcome is available below the reply.', 'polite');
     }
     if (selectedChanged) this.postState();
+    return selectedChanged;
   }
 
   /**
@@ -5608,7 +5650,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
    * placed card is projected again; a card whose content changed is replaced in place, and nothing is appended,
    * focused or announced.
    */
-  refreshJobOutcomes(): void {
+  refreshJobOutcomes(anchors?: readonly JobOutcomeAnchorV1[]): void {
+    if (anchors && this.upsertJobOutcomeAnchors(anchors)) return;
     this.refreshResultProjection();
   }
 
@@ -5634,6 +5677,17 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     void this.deps.state.update(`${CHAT_JOB_OUTCOMES_KEY_PREFIX}${agentId}`, undefined);
   }
 
+  private readonly resultViewDigests = new WeakMap<JobOutcomeViewV1 | RequestSummaryViewV1, string>();
+
+  private resultViewDigest(view: JobOutcomeViewV1 | RequestSummaryViewV1): string {
+    const held = this.resultViewDigests.get(view);
+    if (held) return held;
+    const digest = createHash('sha256').update(JSON.stringify(view), 'utf8').digest('hex').slice(0, 16);
+    // Other view providers may return a mutable object.
+    if (Object.isFrozen(view)) this.resultViewDigests.set(view, digest);
+    return digest;
+  }
+
   private jobOutcomeViewFor(_agentId: string, entry: JobOutcomeAnchorEntry): { view: JobOutcomeViewV1; renderKey: string } | undefined {
     if (!this.deps.jobOutcomeView) return undefined;
     const id = anchorEntryId(entry);
@@ -5647,9 +5701,15 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       view = undefined;
     }
     if (!view) return undefined;
-    const digest = createHash('sha256').update(JSON.stringify(view), 'utf8').digest('hex').slice(0, 16);
+    const digest = this.resultViewDigest(view);
     const built = { view, renderKey: `${id}:${digest}` };
     return built;
+  }
+
+  private jobOutcomeReply(history: readonly ChatHistoryMessage[], turnId: string): ChatHistoryMessage | undefined {
+    const replies = history.filter(message => message.role === 'agent' && !message.runtimeNotice
+      && !message.incompleteReply && !message.interruptedReply && message.turnId === turnId);
+    return replies.filter(message => message.turnFinal === true).at(-1) ?? replies.at(-1);
   }
 
   /**
@@ -5669,8 +5729,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     for (const entry of entries) {
       const afterTurnId = entry.state === 'anchored' ? entry.anchor.afterTurnId : entry.afterTurnId;
       if (!afterTurnId) continue;
-      const replies = history.filter((message) => message.role === 'agent' && !message.runtimeNotice && !message.incompleteReply && !message.interruptedReply && message.turnId === afterTurnId);
-      const closing = replies.filter((message) => message.turnFinal === true).at(-1) ?? replies.at(-1);
+      const closing = this.jobOutcomeReply(history, afterTurnId);
       if (!closing) {
         unplaced?.push(entry);
         continue;
@@ -5917,7 +5976,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     let view: RequestSummaryViewV1 | undefined;
     try { view = this.deps.requestSummaryView?.(record); } catch { view = undefined; }
     if (!view) return undefined;
-    const digest = createHash('sha256').update(JSON.stringify(view), 'utf8').digest('hex').slice(0, 16);
+    const digest = this.resultViewDigest(view);
     const built = { revision: record.revision, view, renderKey: `${record.recordId}:${digest}` };
     return built;
   }
@@ -5970,7 +6029,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
    * resumed attempt. Returns false, and starts nothing, when the agent is not on the team or is in a turn: a
    * request is never injected into running work.
    */
-  submitUserRequest(agentId: string, text: string): boolean {
+  submitUserRequest(agentId: string, text: string, approvalWording?: string): boolean {
     this.syncAgents();
     const request = text.trim();
     if (!request || !this.agentIds.has(agentId) || this.runningAgentIds.has(agentId) || this.deps.handoffAdmissionReason?.(agentId)) return false;
@@ -5988,7 +6047,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     if (this.markRunning(agentId)) {
       this.queueTurnStarted(agentId);
     }
-    this.deps.send(agentId, request, mode, [], turnEpoch, task);
+    if (approvalWording === undefined) this.deps.send(agentId, request, mode, [], turnEpoch, task);
+    else this.deps.send(agentId, request, mode, [], turnEpoch, task, undefined, approvalWording);
     this.postState();
     return true;
   }
@@ -6014,7 +6074,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
   private nextAttemptCardRevision = 0;
 
   private recoveryNoticeState(item: DelegationProgressSummary['items'][number], card?: AttemptCard): string {
-    return JSON.stringify([item.status, item.taskState, item.completionState, item.replacementHandle, card]);
+    return JSON.stringify([item.status, item.taskState, item.completionState, item.replacementHandle, card?.canContinue, card?.canRetry]);
   }
 
   private delegationItems(agentId: string): ChatDelegationItem[] {
@@ -6607,6 +6667,23 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       padding: 4px 1px;
     }
     body.compact #transcript { gap: 4px; }
+    .latest-position {
+      position: relative;
+      flex: 0 0 0px;
+      margin-top: -8px;
+    }
+    #backToLatest {
+      position: absolute;
+      inset-inline-end: 12px;
+      bottom: 0;
+    }
+    body.container-workbench .latest-position { margin-top: -12px; }
+    @media (max-width: 620px) {
+      body.container-workbench .latest-position { margin-top: -8px; }
+    }
+    @media (min-height: 561px) {
+      body.container-workbench:not(.approval-dock-inline) #backToLatest { bottom: var(--composer-dock-h, 0px); }
+    }
     .empty {
       margin: auto;
       max-width: 240px;
@@ -6878,6 +6955,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       gap: 4px 8px;
       margin-block: 4px;
     }
+    .delegation-copy-files { display: block; margin-block: 4px; }
     .delegation-status {
       border: 1px solid var(--vscode-panel-border);
       border-radius: 999px;
@@ -6901,6 +6979,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     .delegation-status.interrupted { color: var(--vscode-errorForeground, #f85149); }
     .delegation-status.cancelled { color: var(--vscode-descriptionForeground); }
     .delegation-status.completion-partial { color: var(--vscode-charts-yellow, #d29922); }
+    .delegation-status.coordinator-neutral { color: var(--vscode-descriptionForeground); }
+    .delegation-status.coordinator-rejected { color: var(--vscode-errorForeground, #f85149); }
     .delegation-evidence { grid-column: 2 / -1; }
     .delegation-status.evidence-neutral, .delegation-evidence.evidence-neutral { color: var(--vscode-descriptionForeground); }
     .delegation-status.evidence-caution, .delegation-evidence.evidence-caution { color: var(--vscode-charts-yellow, #d29922); }
@@ -8009,7 +8089,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
   </details>
   <div class="send-status" id="handoffStatus" hidden><span id="handoffText" role="status"></span> <button id="reviewHandoff" type="button">Review conversation context</button></div>
   <section id="firstUseReady" class="fu-ready" aria-label="First task started" hidden></section>
-  <div id="transcript"></div>
+  <div id="transcript" tabindex="-1"></div>
+  <div class="latest-position">
+    <button id="backToLatest" type="button" class="fu-button fu-secondary" aria-controls="transcript" hidden>Back to latest</button>
+  </div>
   <div id="approvals" class="approvals" hidden></div>
   <div class="composer-statuses" id="firstUseComposerStatuses"></div>
   <div class="composer-dock" id="composerDock">
@@ -8129,6 +8212,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     const requestLimitActions = JSON.parse('${jsonForScript(REQUEST_LIMIT_ACTIONS)}');
     const agentSelect = document.getElementById('agent');
     const transcript = document.getElementById('transcript');
+    const backToLatest = document.getElementById('backToLatest');
     const input = document.getElementById('input');
     const voiceDraftPreview = document.getElementById('voiceDraftPreview');
     voiceDraftPreview.hidden = true;
@@ -8305,6 +8389,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       autonomyItems[(index + autonomyItems.length) % autonomyItems.length].focus();
     }
     function chooseAutonomy(mode) {
+      if (mode === 'approval-reviewer') {
+        setAutonomyMenuOpen(false, true);
+        vscode.postMessage({ command: 'pickApprovalReviewer', page: initialProjection.page });
+        return;
+      }
       const agentId = state.selectedAgentId;
       setAutonomyMenuOpen(false, true);
       if (!agentId || !['workspace', 'review', 'full-access'].includes(mode)) return;
@@ -8370,6 +8459,15 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
         button.addEventListener('click', () => { if (!item.refused) chooseAutonomy(item.mode); });
         return button;
       });
+      const reviewer = document.createElement('button');
+      reviewer.type = 'button';
+      reviewer.tabIndex = -1;
+      reviewer.dataset.mode = 'approval-reviewer';
+      reviewer.setAttribute('role', 'menuitem');
+      reviewer.textContent = 'AI that checks commands';
+      reviewer.addEventListener('mousedown', (event) => event.preventDefault());
+      reviewer.addEventListener('click', () => chooseAutonomy('approval-reviewer'));
+      autonomyItems.push(reviewer);
       autonomyMenu.replaceChildren(...autonomyItems);
       if (!autonomyMenu.hidden && focused) focusAutonomyItem(autonomyItems.findIndex((button) => button.dataset.mode === focused));
     }
@@ -9173,6 +9271,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       renderComposerDock();
       renderDraftStatus();
       recomputeApprovalReservation();
+      updateBackToLatest();
       renderAnnouncement(state.announcement, announce === true);
       // Last, after every node of the closed state is in place.
       if (railWasOpen && state.inspectorOpen !== true) finishInspectorClose();
@@ -9352,7 +9451,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
         { action: 'deny', label: 'Deny', cls: 'danger' },
       ];
       if (req.singleUseOnly) {
-        const single = [{ action: 'once', label: 'Allow once', cls: 'primary' }];
+        const single = [{ action: 'once', label: req.packageSessionApproval ? 'Allow this session'
+          : req.conversationApproval ? 'Allow in this conversation' : 'Allow once', cls: 'primary' }];
         // v0.9.102 (R2): a Codex command card names the one lasting choice it can make, exactly.
         if (req.codexGrantFolder) {
           single.push({ action: 'grant-folder', label: 'Grant ' + req.codexGrantFolder + ' Read + Write to your team for this session, then run once', cls: '' });
@@ -9392,8 +9492,13 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
           { action: 'deny', label: 'Deny', cls: 'danger' },
         ];
       }
+      if (req.packageSessionApproval) return [
+        { action: 'once', label: 'Allow this session', cls: 'primary' },
+        { action: 'project', label: 'Allow for project', cls: '' },
+        { action: 'deny', label: 'Deny', cls: 'danger' },
+      ];
       const actions = [
-        { action: 'once', label: 'Allow once', cls: 'primary' },
+        { action: 'once', label: req.conversationApproval ? 'Allow in this conversation' : 'Allow once', cls: 'primary' },
         // "This session" alone read as ambiguous (allow or deny?). Make every allow option start with
         // "Allow" so the choice is unmistakable and parallel with the native modal's labels.
         { action: 'session', label: 'Allow this session', cls: '', help: 'Allow until this session ends.' },
@@ -9551,10 +9656,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
 
       // Why this is being asked at all when policy would have let it through — e.g. the command names a
       // path outside the agent's folder. The detector reports; the human decides.
-      if (req.warning) {
+      const warning = [req.warning, !req.nativeCommandPaused && (req.packageSessionApproval || req.conversationApproval)].filter(Boolean).join('\\n\\n');
+      if (warning) {
         const warn = document.createElement('div');
         warn.className = 'appr-warn';
-        warn.textContent = req.warning;
+        warn.textContent = warning;
         card.appendChild(warn);
       }
 
@@ -9714,7 +9820,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       for (const id of reviews) {
         let row = approvalReviews.get(id);
         if (!row) {
-          row = fuText('div', 'Checking a command. ', 'appr-warn');
+          row = fuText('div', 'Checking the command. ', 'appr-warn');
           const button = fuText('button', 'Choose now', 'fu-button fu-secondary');
           button.type = 'button';
           button.addEventListener('click', () => {
@@ -10012,24 +10118,43 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     let disableAutoScroll = false;
     let bottomSettleTimers = [];
     let bottomSettleTop = null;
+    let previousTranscriptHeight = transcript.clientHeight;
     const AUTO_SCROLL_RESUME_PX = 10;
 
-    function bottomGap() {
-      return transcript.scrollHeight - transcript.scrollTop - transcript.clientHeight;
+    function bottomGap(height = transcript.clientHeight) {
+      return transcript.scrollHeight - transcript.scrollTop - height;
     }
 
-    function isNearBottom(threshold) {
-      return bottomGap() < (threshold === undefined ? 48 : threshold);
+    function isNearBottom(threshold = 48, height) {
+      return bottomGap(height) < threshold;
+    }
+
+    function updateBackToLatest() {
+      backToLatest.hidden = !state.selectedAgentId || !!firstUseState()
+        || !!(state.repair && state.repair !== 'missing-credential')
+        || bottomSettleTop !== null
+        || isNearBottom(disableAutoScroll ? AUTO_SCROLL_RESUME_PX : undefined);
     }
 
     function shouldAutoScroll(wasNearBottom) {
       return !disableAutoScroll && wasNearBottom;
     }
 
+    function onTranscriptResize() {
+      const height = transcript.clientHeight;
+      // Shrinking the viewport can open a gap even when the reader did not scroll.
+      if (height < previousTranscriptHeight && shouldAutoScroll(isNearBottom(undefined, previousTranscriptHeight))) {
+        pinTranscriptToBottom('auto');
+      }
+      previousTranscriptHeight = height;
+      updateBackToLatest();
+    }
+
     function clearBottomSettleTimers() {
       for (const timer of bottomSettleTimers) clearTimeout(timer);
       bottomSettleTimers = [];
       bottomSettleTop = null;
+      updateBackToLatest();
     }
 
     function pinTranscriptToBottom(behavior) {
@@ -10072,6 +10197,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     // up is still respected through shouldAutoScroll.
     function onPacedPaint() {
       if (shouldAutoScroll(isNearBottom())) pinTranscriptToBottom('auto');
+      updateBackToLatest();
     }
 
     function handleToolCardToggle(open) {
@@ -10541,6 +10667,7 @@ ${WEBVIEW_TRANSCRIPT_RENDERER_SOURCE}
         ? clockStart(phase, phase.activeMs, phase.turnStartedAt)
         : (state.turnStartedAt && state.turnStartedAt[agentId]);
       const phaseStartedAt = phase ? clockStart(phase, phase.phaseActiveMs, phase.phaseStartedAt) : undefined;
+      if (phase && phase.providerStopping) return { label: 'Waiting for Codex to stop', turnStartedAt };
       if (phase && phase.approvalPending) {
         return {
           label: 'Working: waiting for your approval',
@@ -10549,6 +10676,7 @@ ${WEBVIEW_TRANSCRIPT_RENDERER_SOURCE}
         };
       }
       if (phase && phase.accessPending) return { label: 'Working: waiting for your access', turnStartedAt };
+      if (phase && phase.reconnecting) return { label: 'Reconnecting', turnStartedAt };
       const tool = pendingTool(items);
       if (phase && phase.phase === 'compacting') {
         return { label: 'Working: compacting the conversation', startedAt: phaseStartedAt, turnStartedAt };
@@ -11770,7 +11898,12 @@ ${WEBVIEW_TRANSCRIPT_RENDERER_SOURCE}
         mdField('Timing', groupTimingText(timing)), ...tools.map(toolMarkdown)]);
     }
 
-    function delegationRowMarkdown(item) {
+    function delegationContextSourceLine(source) {
+      return [source.kind.replaceAll('-', ' '), source.label, source.location,
+        source.bytes.toLocaleString() + ' bytes'].join(' · ');
+    }
+
+    function delegationRowMarkdown(item, includeContext = false) {
       const facts = delegationRowFacts(item);
       const capped = value => typeof value === 'string' && value.length >= 160;
       const projected = [item.instruction, item.activity, item.result, item.dispositionReason, item.stopReason];
@@ -11784,12 +11917,14 @@ ${WEBVIEW_TRANSCRIPT_RENDERER_SOURCE}
         mdField('Scope', facts.scopeText, capped(item.scope)),
         ...(item.attemptCard?.files || []).map(file => mdInline(file.text)),
         ...projected.map((value, index) => value && !task.includes(value) && projected.indexOf(value) === index ? mdField(fields[index], value, capped(value)) : ''),
+        includeContext && item.contextSources?.length
+          ? ['Context supplied:', ...item.contextSources.map(source => '- ' + mdInline(delegationContextSourceLine(source)))].join('\\n') : '',
       ]);
     }
 
     function delegationMarkdown(summary) {
       return mdJoin(['## ' + mdInline(delegationTitle(summary)), mdInline(delegationCount(summary)),
-        ...(summary.items || []).map(delegationRowMarkdown)]);
+        ...(summary.items || []).map(item => delegationRowMarkdown(item))]);
     }
 
     function sandboxCheckHint() {
@@ -12375,6 +12510,11 @@ ${WEBVIEW_TRANSCRIPT_RENDERER_SOURCE}
     function delegationCount(summary) {
       return (summary.done || 0) + ' complete · ' + (summary.partial || 0) + ' partial · ' + (summary.blocked || 0) + ' blocked' + ((summary.cancelled ?? 0) > 0 ? ' · ' + summary.cancelled + ' cancelled' : '') + ((summary.notStarted ?? 0) > 0 ? ' · ' + summary.notStarted + ' did not start' : '') + ((summary.historical ?? 0) > 0 ? ' · ' + summary.historical + ' in history' : '') + (summary.closeoutCompletionState === 'partial' ? ' · run partial' : '');
     }
+    function neutralDelegationDecision(item) {
+      return item.status !== 'working' && (item.coordinatorDisposition === 'needs-rework' || item.coordinatorDisposition === 'deferred'
+        || item.coordinatorDisposition === 'superseded' || item.coordinatorDisposition === 'abandoned');
+    }
+
     function renderDelegation(summary) {
       const node = document.createElement('div');
       node.className = 'delegation-card';
@@ -12383,14 +12523,14 @@ ${WEBVIEW_TRANSCRIPT_RENDERER_SOURCE}
 
       const title = document.createElement('div');
       title.className = 'delegation-title';
-      const needsEvidence = summary.closeoutCompletionState === 'partial' || (summary.items || []).some((item) =>
+      const needsEvidence = summary.closeoutCompletionState === 'partial' || (summary.items || []).some((item) => !neutralDelegationDecision(item) && (
         item.evidenceHeadline?.tone === 'negative' || item.completionState === 'partial' || item.taskState?.kind === 'context-gap'
         || item.status === 'interrupted' || item.status === 'verification-failed' || item.status === 'required-input-read-not-observed'
         || item.status === 'timed-out' || item.status === 'coordinator-rejected' || item.status === 'human-intervention-required'
-        || (!item.evidencePresentation?.review && (item.status === 'replied-not-verified' || item.status === 'no-evidence'))
+        || (!item.evidencePresentation?.review && (item.status === 'replied-not-verified' || item.status === 'no-evidence')))
       );
       const unsuccessful = needsEvidence || summary.blocked > 0 || (summary.cancelled ?? 0) > 0 || (summary.notStarted ?? 0) > 0;
-      const neutral = (summary.items || []).some((item) => item.status === 'tool-activity-recorded' || item.status === 'no-applicable-sensor'
+      const neutral = (summary.items || []).some((item) => neutralDelegationDecision(item) || item.status === 'tool-activity-recorded' || item.status === 'no-applicable-sensor'
         || item.evidenceHeadline?.tone === 'neutral' || item.evidenceHeadline?.tone === 'caution' || item.evidencePresentation?.review);
       title.appendChild(statusDot(summary.working > 0, unsuccessful ? false : neutral ? undefined : true));
       const titleText = document.createElement('span');
@@ -12412,8 +12552,11 @@ ${WEBVIEW_TRANSCRIPT_RENDERER_SOURCE}
         agent.className = 'delegation-agent';
         agent.textContent = item.agentName;
         const status = document.createElement('span');
-        status.className = 'delegation-status ' + item.status + (item.completionState === 'partial' ? ' completion-partial' : '');
-        const live = item.attemptCard ? document.createElement('span') : status;
+        const decision = neutralDelegationDecision(item);
+        status.className = 'delegation-status ' + (decision ? 'coordinator-neutral' : item.status)
+          + (item.completionState === 'partial' ? ' completion-partial' : '');
+        const showProgress = decision || item.status === 'coordinator-rejected' || (item.status === 'working' && item.coordinatorDisposition === 'needs-rework');
+        const live = item.attemptCard && !showProgress ? document.createElement('span') : status;
         if (item.status === 'working') {
           live.dataset.delegationLive = 'true';
           live.dataset.startedAt = item.startedAt || '';
@@ -12423,7 +12566,7 @@ ${WEBVIEW_TRANSCRIPT_RENDERER_SOURCE}
         }
         const { statusText, taskText, scopeText, evidenceBesideAttempt } = delegationRowFacts(item);
         const evidenceInStatus = item.evidenceHeadline && !evidenceBesideAttempt;
-        status.textContent = evidenceInStatus || !item.attemptCard ? statusText : item.attemptCard.title;
+        status.textContent = showProgress || evidenceInStatus || !item.attemptCard ? statusText : item.attemptCard.title;
         if (evidenceInStatus) {
           status.className += ' evidence-' + item.evidenceHeadline.tone;
           status.title = item.evidenceHeadline.hover;
@@ -12439,6 +12582,7 @@ ${WEBVIEW_TRANSCRIPT_RENDERER_SOURCE}
         task.className = 'delegation-task';
         task.title = [taskText, scopeText].filter(Boolean).join(' — ');
         task.textContent = taskText;
+        const copyRow = copyButton(() => delegationRowMarkdown(item, true), 'Copy task row');
         let details;
         if (item.attemptCard || item.evidenceHeadline || item.inputHeadline || retainedHeadline) {
           if (!evidenceInStatus && item.attemptCard?.hover) status.title = item.attemptCard.hover;
@@ -12457,14 +12601,17 @@ ${WEBVIEW_TRANSCRIPT_RENDERER_SOURCE}
           const toggle = document.createElement('summary');
           toggle.textContent = 'Show details';
           const facts = document.createElement('div');
-          facts.textContent = [...new Set([statusText, retainedHeadline, ...(item.evidencePresentation?.details || []),
+          facts.textContent = [...new Set([statusText, showProgress && taskText, showProgress && item.attemptCard?.title,
+            retainedHeadline, ...(item.evidencePresentation?.details || []),
             ...(item.attemptCard?.evidence || [])].filter(Boolean))].join(' \u00b7 ');
           evidence.append(toggle, facts);
+          const deliveredPaths = [];
           for (const file of item.attemptCard?.files || []) {
             const fileRow = document.createElement('div');
             fileRow.className = 'delegation-attempt-file';
             const label = document.createElement('span');
             label.textContent = file.text;
+            if (file.deliveryPath) deliveredPaths.push(file.deliveryPath);
             fileRow.appendChild(label);
             if (file.reference) {
               const open = document.createElement('button');
@@ -12478,7 +12625,13 @@ ${WEBVIEW_TRANSCRIPT_RENDERER_SOURCE}
             }
             evidence.appendChild(fileRow);
           }
-          evidence.append(task, copyButton(() => delegationRowMarkdown(item), 'Copy task row'));
+          if (deliveredPaths.length) {
+            const copyFiles = copyButton(deliveredPaths.join('\\n'), 'Copy file list');
+            copyFiles.className = 'fu-button fu-secondary delegation-copy-files';
+            copyFiles.textContent = 'Copy file list';
+            evidence.appendChild(copyFiles);
+          }
+          evidence.append(task, copyRow);
           row.appendChild(evidence);
           if (item.attemptCard?.canAskPm) {
             const ask = document.createElement('button');
@@ -12512,7 +12665,7 @@ ${WEBVIEW_TRANSCRIPT_RENDERER_SOURCE}
             row.appendChild(button);
           }
         } else {
-          row.append(agent, status, task, copyButton(() => delegationRowMarkdown(item), 'Copy task row'));
+          row.append(agent, status, task, copyRow);
         }
         if (item.contextSources || item.contextMissing) {
           if (!details) {
@@ -12535,8 +12688,7 @@ ${WEBVIEW_TRANSCRIPT_RENDERER_SOURCE}
           for (const source of item.contextSources || []) {
             const line = document.createElement('li');
             line.className = 'context-entry-meta';
-            line.textContent = [source.kind.replaceAll('-', ' '), source.label, source.location,
-              source.bytes.toLocaleString() + ' bytes'].join(' · ');
+            line.textContent = delegationContextSourceLine(source);
             sources.appendChild(line);
           }
           if (item.contextMissing) {
@@ -13991,6 +14143,8 @@ ${WEBVIEW_TRANSCRIPT_RENDERER_SOURCE}
       // enormous, and the box sticks at its maximum until the next keystroke. Skip and let the resize
       // observer below run it again when the layout is real.
       if (!input.clientWidth) return;
+      const scrollTop = transcript.scrollTop;
+      const following = shouldAutoScroll(isNearBottom());
       const column = composerColumnRoom();
       const max = column ? Math.max(COMPOSER_MIN_H, Math.min(composerMaxHeight(), column.room)) : composerMaxHeight();
       const showPreview = voiceDraftPreview && !voiceDraftPreview.hidden;
@@ -14014,6 +14168,10 @@ ${WEBVIEW_TRANSCRIPT_RENDERER_SOURCE}
         const transcriptGives = Math.min(short, column.transcriptMin - column.transcriptFloor);
         transcript.style.minHeight = (column.transcriptMin - transcriptGives) + 'px';
       }
+      // The temporary measuring styles can enlarge the viewport and clamp the reader's offset.
+      if (following) pinTranscriptToBottom('auto');
+      else if (transcript.scrollTop !== scrollTop) transcript.scrollTop = scrollTop;
+      updateBackToLatest();
     }
 
     /**
@@ -14589,6 +14747,15 @@ ${WEBVIEW_TRANSCRIPT_RENDERER_SOURCE}
     });
     window.addEventListener('wheel', onTranscriptWheel, { passive: true });
     transcript.addEventListener('scroll', onTranscriptScroll, { passive: true });
+    transcript.addEventListener('scroll', updateBackToLatest, { passive: true });
+    transcript.addEventListener('toggle', updateBackToLatest, true);
+    if (typeof ResizeObserver === 'function') new ResizeObserver(onTranscriptResize).observe(transcript);
+    backToLatest.addEventListener('click', () => {
+      disableAutoScroll = false;
+      scheduleBottomSettle(false);
+      transcript.focus({ preventScroll: true });
+      updateBackToLatest();
+    });
     attachButton.addEventListener('click', () => fileInput.click());
     fileInput.addEventListener('change', () => {
       void addFiles(fileInput.files);

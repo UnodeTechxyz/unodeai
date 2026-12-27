@@ -10,7 +10,8 @@ import { isDeepStrictEqual } from 'node:util';
 
 export function pureModelEdit(prior: AgentConfig, next: AgentConfig): boolean {
   if (prior.model === next.model) return false;
-  const withoutModel = (config: AgentConfig) => ({ ...config, model: '', route: config.route ? { ...config.route, modelId: '' } : undefined });
+  const withoutModel = (config: AgentConfig) => ({ ...config, model: '', modelOrigin: undefined,
+    route: config.route ? { ...config.route, modelId: '' } : undefined });
   return isDeepStrictEqual(JSON.parse(JSON.stringify(withoutModel(prior))), JSON.parse(JSON.stringify(withoutModel(next))));
 }
 

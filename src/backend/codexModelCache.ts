@@ -38,7 +38,11 @@ export function restoreCodexModelCacheV2(value: unknown): CodexModelCacheV2 {
     if (typeof capturedAt !== 'string' || Number.isNaN(Date.parse(capturedAt)) || !Array.isArray(models)) return [];
     const valid = models.flatMap((model): CodexAccountModel[] => {
       if (!model || typeof model.id !== 'string' || typeof model.name !== 'string') return [];
-      return [{ id: model.id, name: model.name, vision: model.vision === true, isDefault: model.isDefault === true }];
+      const reasoningEfforts: string[] = Array.isArray(model.reasoningEfforts)
+        ? model.reasoningEfforts.filter((effort: unknown): effort is string => typeof effort === 'string'
+          && ['none', 'minimal', 'low', 'medium', 'high', 'xhigh'].includes(effort)) : [];
+      return [{ id: model.id, name: model.name, vision: model.vision === true, isDefault: model.isDefault === true,
+        ...(reasoningEfforts.length ? { reasoningEfforts } : {}) }];
     }).slice(0, MAX_MODELS);
     return valid.length ? [{ program, cliVersion, capturedAt, models: valid }] : [];
   }).slice(0, MAX_ENTRIES);

@@ -52,7 +52,7 @@ import { runCurrentDownloadTask } from './managedCli/updater/downloadTask';
 import { receiptForKey, type ReceiptEntry } from './managedCli/qualify/receipt';
 import { migrateLegacyReceipt } from './managedCli/qualify/migration';
 import { qualifyVersion, activateVersion, type QualificationDeps } from './managedCli/qualify/qualification';
-import { candidateId, CODEX_PACKAGE_ASSET, type ManagedCandidate } from './managedCli/updater/currentCandidate';
+import { CODEX_PACKAGE_ASSET, type ManagedCandidate } from './managedCli/updater/currentCandidate';
 
 export interface CliRuntimeHostPort {
   env: NodeJS.ProcessEnv;
@@ -84,8 +84,7 @@ export interface CliRuntimeHostPort {
   onManagedDiscoveryFailure?(detail: string): void;
   onManagedQualificationFailure?(version: string, detail?: string): void;
   onManagedCandidate?(version: string): void;
-  onManagedMissingHosts?(hosts: string[]): void;
-  /** A step of this window's download task, automatic, Update now or Try again, for the card. */
+  /** A step of this window's download task, for the card. */
   onManagedTask?(event: CurrentTaskEvent): void;
   previousDiagnostics?(): unknown;
   onExternalDiagnostic?(record: Omit<ExternalCliDiagnostic, 'startupFailure'>): void | PromiseLike<void>;
@@ -172,29 +171,10 @@ export function managedSelectionForSettings(managed: ManagedCodexHost, status: M
       problem: choice.kind === 'refuse' ? choice.message : launch && !launch.launchable ? launch.reason : program && !stamp ? 'The selected managed program file cannot be read. See Details on the Codex card.' : undefined,
       installed: { version: stamp ? installed?.version : undefined, at: stamp ? installed?.promotedAt : undefined, source: 'Managed download record' },
       checked: { version: checked ? installed?.version : undefined, at: checked?.startedAt, source: 'Managed compatibility check' },
-      policy: record ? record.scheduler.autoMode ? 'Automatic' : 'Off (manual checks and updates)' : 'Unknown',
+      policy: 'Manual checks and updates',
     };
   }
   return undefined;
-}
-
-export function managedCandidateFailureNotice(version: string, detail: string, active: string | undefined, auto: boolean): string {
-  return active
-    ? `Codex ${version} could not be checked: ${detail}. Still using ${active}.`
-    : `Managed Codex ${version} isn't ready: ${detail}. ${auto ? "We'll check the next release automatically." : "Update now checks again."}`;
-}
-
-/** One advisory failure per exact candidate identity in this window; the card still gets every refusal. */
-export function managedCandidateFailureReporter(
-  notice: (version: string, detail: string) => void,
-) {
-  const noticed = new Set<string>();
-  return (identity: string, version: string, detail: string, reportCard: () => void): void => {
-    reportCard();
-    if (noticed.has(identity)) return;
-    noticed.add(identity);
-    notice(version, detail);
-  };
 }
 
 const CODEX_POLICY_HOST = { os: 'win32', arch: 'x64' } as const;
@@ -596,7 +576,7 @@ function createManagedCodexHost(
   };
 
   // A Reset recorded here wakes this window's updater, which then finds no enrolled instance and stops its task.
-  const store = new ManagedCodexStore({ control, instances, onInstanceRetired: () => updater.refresh() });
+  const store = new ManagedCodexStore({ control, instances });
   const launcher = new ManagedLauncher({
     control,
     instances,
@@ -670,12 +650,6 @@ function createManagedCodexHost(
     await ready();
     await migrateLegacyReceipt(qualification).catch(error => port.log('Managed Codex receipt migration refused: ' + String(error)));
   };
-  const failureNotice = managedCandidateFailureReporter((version, detail) => {
-    const status = store.status();
-    const active = status.instance?.view && launchableKey({ suspension: status.suspension, control: status.control, instance: status.instance.view, host: CODEX_POLICY_HOST, policy });
-    const auto = status.control.kind === 'readable' && status.control.snapshot.record.scheduler.autoMode;
-    port.onManagedNotice?.(managedCandidateFailureNotice(version, detail, active?.launchable ? active.versionName : undefined, auto));
-  });
   const updater = new CurrentReleaseUpdater({
     control,
     instances,
@@ -691,26 +665,17 @@ function createManagedCodexHost(
     task: taskDeps,
     beforeCheck: prepare,
     promoteCandidate: instances.promote,
-    onCurrentTask: event => {
-      const report = () => port.onManagedTask?.(event);
-      if (event.type === 'ended' && event.kind === 'automatic' && event.result.outcome === 'failed') failureNotice(candidateId(event.candidate), event.candidate.version, event.result.detail, report);
-      else report();
-    },
+    onCurrentTask: port.onManagedTask,
     onCandidate: candidate => port.onManagedCandidate?.(candidate.version),
     onDiscoveryFailure: port.onManagedDiscoveryFailure,
-    onMissingHosts: port.onManagedMissingHosts,
-    onPromoted: async (ref, key, allowed, kind) => {
+    onPromoted: async (ref, key, allowed) => {
       const view = control.read();
       if (!allowed() || view.kind !== 'readable') return;
       const facts = instances.read(ref);
       if (facts.kind !== 'readable') return;
       const receipt = receiptForKey(policy, facts.snapshot.record, key, CODEX_POLICY_HOST);
       if (receipt.kind !== 'verified') return;
-      const reportFailure = (detail: string) => {
-        const report = () => port.onManagedQualificationFailure?.(receipt.entry.version, detail);
-        if (kind === 'automatic') failureNotice(receipt.entry.id, receipt.entry.version, detail, report);
-        else report();
-      };
+      const reportFailure = (detail: string) => port.onManagedQualificationFailure?.(receipt.entry.version, detail);
       const reportSuccess = () => port.onManagedQualificationFailure?.(receipt.entry.version);
       const deps: QualificationDeps = { ...qualification, stillAllowed: () => allowed() && qualification.stillAllowed?.() !== false };
       if (facts.snapshot.record.probes[key]?.closureDigest === receipt.closureDigest &&

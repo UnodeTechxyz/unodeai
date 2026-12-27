@@ -262,24 +262,6 @@ export class ManagedCodexStore {
     return result.ok ? { ok: true } : { ok: false, reason: result.detail };
   }
 
-  /** Automatic mode. Turning it off is a reduction and moves the scheduler epoch, so automatic tasks stop. */
-  async setAutoMode(on: boolean): Promise<ManagedCodexChange> {
-    const published = await this.deps.control.publish({
-      label: on ? 'turn automatic updates on' : 'turn automatic updates off',
-      kind: on ? 'increase' : 'reduction',
-      apply: (current) => {
-        if (!current.enrolledStoreId) return { refused: 'managed Codex is not set up' };
-        if (current.scheduler.autoMode === on) return { moot: true };
-        return {
-          ...content(current),
-          scheduler: { epoch: on ? current.scheduler.epoch : current.scheduler.epoch + 1, autoMode: on },
-          decidedAt: this.now().toISOString(),
-        };
-      },
-    });
-    return outcome(published, this.deps.control);
-  }
-
   /** Removing a consented download host: a reduction that moves the enrolment epoch, so every task stops. */
   async removeHost(host: string): Promise<ManagedCodexChange> {
     const name = host.toLowerCase();

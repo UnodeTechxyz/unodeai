@@ -330,7 +330,7 @@ describe('F4: a closeout that arrives while its admission is still being written
     window.history.requestAdmitted('dev', historyId, 'fast-request');
     const record = {
       recordId: 'request-closeout:fast-request:turn-1', requestId: 'fast-request', rootAgentId: 'dev', revision: 1,
-      recordedAt: at(5), terminal: { kind: 'answered' },
+      recordedAt: new Date().toISOString(), terminal: { kind: 'answered' },
       observations: { checks: { coverage: 'complete', passed: 1, failed: 0, refused: 0 } },
     } as unknown as RequestCloseoutRecordV1;
     window.history.outcomeRecorded(record);

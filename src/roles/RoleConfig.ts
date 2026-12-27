@@ -383,9 +383,9 @@ export const DEFAULT_ROLE_MODEL_ALIAS = 'sonnet';
 export const DEFAULT_PREMIUM_ROLE_MODEL_ALIAS = 'opus';
 
 export const DEFAULT_MODEL_TIERS: Record<ModelTier, Record<string, string>> = {
-  premium: { roam: 'claude-opus-5-5', unode: 'claude-opus-5-5', openai: 'gpt-5.6-sol', anthropic: 'claude-opus-5-5', codex: CODEX_CLI_DEFAULT_MODEL, openrouter: 'anthropic/claude-opus-5.5' },
-  standard: { roam: 'deepseek-v4-pro', unode: 'deepseek-v4-pro', openai: 'gpt-5.6-terra', anthropic: 'claude-sonnet-5-5', codex: CODEX_CLI_DEFAULT_MODEL, openrouter: 'openai/gpt-5.6-terra' },
-  economy: { roam: 'claude-haiku-5-5', unode: 'deepseek-v4-flash', openai: 'gpt-5.6-luna', anthropic: 'claude-haiku-5-5', codex: CODEX_CLI_DEFAULT_MODEL, openrouter: 'google/gemini-3.5-flash' },
+  premium: { roam: 'claude-opus-5-6', unode: 'claude-opus-5-5', openai: 'gpt-5.6-sol', anthropic: 'claude-opus-5-6', codex: CODEX_CLI_DEFAULT_MODEL, openrouter: 'anthropic/claude-opus-5.6' },
+  standard: { roam: 'deepseek-v4-pro', unode: 'deepseek-v4-pro', openai: 'gpt-5.6-terra', anthropic: 'claude-sonnet-5-6', codex: CODEX_CLI_DEFAULT_MODEL, openrouter: 'openai/gpt-6.1-terra' },
+  economy: { roam: 'claude-haiku-5-5', unode: 'deepseek-v4.1-flash', openai: 'gpt-5.6-luna', anthropic: 'claude-haiku-5-5', codex: CODEX_CLI_DEFAULT_MODEL, openrouter: 'google/gemini-3.5-flash' },
 };
 
 /**
@@ -1976,6 +1976,7 @@ export function createTeam(
 
     const model = modelForRole(template, provider.providerId);
     const config = builder.setModel(model).build();
+    config.modelOrigin = 'default';
     config.backend = profile.backendKind;
     config.route = routeForConnectionId(connectionId, model, resolver);
     if (profile.kind === 'openai-compatible') {

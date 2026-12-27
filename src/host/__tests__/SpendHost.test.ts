@@ -209,9 +209,9 @@ describe('the quiet spend reminder\'s Open Spend button', () => {
 });
 
 describe('first-run reference choice', () => {
-  const TOKEN_ONLY = 'Use token reminders only';
-  const UNODE = 'Use Unode estimate for dollar reminders';
-  const ROAM = 'Use Roam estimate for dollar reminders';
+  const TOKEN_ONLY = 'Count tokens only';
+  const UNODE = 'Use Unode prices';
+  const ROAM = 'Use Roam prices';
   // v0.9.94: the name one gateway gives a model both bundled references list as `deepseek-v4.1-flash`.
   const GATEWAY_ID = 'deepseek/deepseek-v4.1-flash';
   const gateway: SpendRoute = { connectionId: 'openrouter', connectionName: 'OpenRouter', route: 'gateway' };
@@ -353,10 +353,7 @@ describe('first-run reference choice', () => {
     await offer({ connectionName: 'OpenRouter', modelId: GATEWAY_ID });
     const [dialog] = dialogs();
     expect(dialog.buttons).toEqual([TOKEN_ONLY, ROAM]);
-    expect(dialog.detail).toContain(' The Roam reference was captured 2026-12-22. The Unode reference has no price for this model, so it is not offered. ');
-    // Token reminders only shows the Unode figure, and here there is none to show.
-    expect(dialog.detail).toContain(' Token reminders only never uses an estimate for a dollar reminder. ');
-    expect(dialog.detail).not.toContain('still shows the dated Unode estimate');
+    expect(dialog.detail).toMatch(/^Roam prices are estimates, not your bill\. /);
   });
 
   it('offers a capture refreshed before the alias was declared, since it answers to the alias once loaded', async () => {
@@ -373,21 +370,14 @@ describe('first-run reference choice', () => {
     expect(spend.references.catalogs().unode).toMatchObject({ catalogId: earlier.catalogId, capturedAt: earlier.capturedAt });
     await offer({ connectionName: 'OpenRouter', modelId: GATEWAY_ID });
     expect(dialogs().map((dialog) => dialog.buttons)).toEqual([[TOKEN_ONLY, UNODE, ROAM]]);
-    expect(dialogs()[0].detail).toContain(' The Unode reference was captured 2026-12-23, the Roam reference 2026-12-22. ');
   });
 
-  it('says the turn that just ended stays unpriced and the choice is for later turns', async () => {
+  it('asks in three short sentences what spending reminders should use', async () => {
     const { offer, dialogs } = await host(undefined);
     await offer({ connectionName: 'OpenRouter', modelId: GATEWAY_ID });
     const [dialog] = dialogs();
-    expect(dialog.message).toBe('OpenRouter did not report a price for deepseek/deepseek-v4.1-flash, and no account price is set for this key. '
-      + 'May dollar reminders use a dated estimate for later turns?');
-    expect(dialog.detail).toBe('Your choice applies to turns that start after it. The turn that just ended stays unpriced for dollar reminders, '
-      + 'and so does any turn already running: a turn keeps the price it started with. '
-      + 'Tokens are always counted. The Unode reference was captured 2026-12-22, the Roam reference 2026-12-22. '
-      + 'A reference is an estimate, not your bill. Token reminders only still shows the dated Unode estimate but never uses it for a dollar reminder. '
-      + 'If this key pays a discounted rate, set its coefficient (unode.priceMultiplier) or group (unode.priceGroup) instead; an account price always wins. '
-      + 'Change this any time in Settings → Spend.');
+    expect(dialog.message).toBe('UnodeAi does not know what deepseek/deepseek-v4.1-flash costs on OpenRouter. What should spending reminders use?');
+    expect(dialog.detail).toBe('Unode and Roam prices are estimates, not your bill. Your choice applies from the next turn. You can change it in Settings > Spend.');
   });
 
   it('leaves the receipt of a turn that began before the choice as it was recorded', async () => {

@@ -5,6 +5,7 @@ import * as path from 'node:path';
 import { contributedSettingProperties } from '../contributedSettings';
 import {
   codexReviewEnabled,
+  commandReviewerChoice,
   AUTHORITY_SETTING_KEYS,
   createTranscriptionDefaultWriter,
   readAuthorityDefaultSnapshot,
@@ -25,6 +26,16 @@ it('defaults automatic review on in fresh host state and preserves a project opt
   expect(codexReviewEnabled(true)).toBe(true);
   expect(codexReviewEnabled(false)).toBe(false);
   expect(codexReviewEnabled('true')).toBe(false);
+});
+
+it('keeps legacy project choices and resolves explicit project choices before the global choice', () => {
+  const model = { connectionId: 'codex-cli', modelId: 'codex-cli-default' };
+  expect(commandReviewerChoice(undefined, undefined)).toBe('automatic');
+  expect(commandReviewerChoice({}, { model })).toEqual(model);
+  expect(commandReviewerChoice({ model }, { enabled: false })).toEqual(model);
+  expect(commandReviewerChoice({ enabled: false, model }, {})).toBe('off');
+  expect(commandReviewerChoice({ enabled: 'true' }, {})).toBe('off');
+  expect(commandReviewerChoice({ enabled: true }, { model })).toBe('automatic');
 });
 
 type SettingValues = {

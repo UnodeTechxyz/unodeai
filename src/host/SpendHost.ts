@@ -381,27 +381,15 @@ export class SpendHost implements vscode.Disposable {
     const last = Date.parse(state.get<string>(REFERENCE_CHOICE_OFFERED_KEY) ?? '');
     if (Number.isFinite(last) && Date.now() - last < REFERENCE_CHOICE_REOFFER_MS) return;
     await state.update(REFERENCE_CHOICE_OFFERED_KEY, new Date().toISOString());
-    const date = (provider: ReferenceProvider) => catalogs[provider]?.capturedAt.slice(0, 10) ?? 'unknown date';
-    const captured = priced.length === 2
-      ? `The Unode reference was captured ${date('unode')}, the ${ROAM_DISPLAY_NAME} reference ${date('roam')}.`
-      : `The ${referenceProviderDisplayName(priced[0])} reference was captured ${date(priced[0])}. `
-        + `The ${referenceProviderDisplayName(priced[0] === 'unode' ? 'roam' : 'unode')} reference has no price for this model, so it is not offered.`;
-    // Token reminders only keeps showing the Unode figure, which exists only when the Unode reference has the model.
-    const tokenOnly = priced.includes('unode')
-      ? 'Token reminders only still shows the dated Unode estimate but never uses it for a dollar reminder.'
-      : 'Token reminders only never uses an estimate for a dollar reminder.';
-    const tokenOnlyChoice = 'Use token reminders only';
-    const unodeChoice = 'Use Unode estimate for dollar reminders';
-    const roamChoice = 'Use Roam estimate for dollar reminders'; // The modal safety check resolves literal button labels.
+    const names = priced.map(referenceProviderDisplayName).join(' and ');
+    const tokenOnlyChoice = 'Count tokens only';
+    const unodeChoice = 'Use Unode prices';
+    const roamChoice = 'Use Roam prices'; // The modal safety check resolves literal button labels.
     const choice = await vscode.window.showInformationMessage(
-      `${context.connectionName} did not report a price for ${context.modelId}, and no account price is set for this key. May dollar reminders use a dated estimate for later turns?`,
+      `UnodeAi does not know what ${context.modelId} costs on ${context.connectionName}. What should spending reminders use?`,
       {
         modal: true,
-        // "ended", not "finished": the choice also follows a turn the user stopped.
-        detail: 'Your choice applies to turns that start after it. The turn that just ended stays unpriced for dollar reminders, '
-          + 'and so does any turn already running: a turn keeps the price it started with. '
-          + `Tokens are always counted. ${captured} A reference is an estimate, not your bill. ${tokenOnly} `
-          + 'If this key pays a discounted rate, set its coefficient (unode.priceMultiplier) or group (unode.priceGroup) instead; an account price always wins. Change this any time in Settings → Spend.',
+        detail: `${names} prices are estimates, not your bill. Your choice applies from the next turn. You can change it in Settings > Spend.`,
       },
       tokenOnlyChoice,
       ...(priced.includes('unode') ? [unodeChoice] : []),

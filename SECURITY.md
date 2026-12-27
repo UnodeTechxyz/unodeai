@@ -397,27 +397,32 @@ the request ended, the CLI's own turn still cannot run commands or change files;
 ordinary message through the chat's own entry, under the usual approvals, Autonomy and limits, and is checked against
 the agent's current launch when clicked. Details: the 2026-11-15 audit log entry.
 
-**Codex sandbox crossings (v0.9.102, updated in 1.0.4).** Under **Approve for me**, UnodeAi can first ask Codex
-to retry inside its sandbox. If the request still needs approval, UnodeAi may use a matching approval rule or
-automatic review for an eligible file command. Requests that still need your decision show the command on a card.
-Under **Ask for approval**, requests that pass the permission checks go straight to the card. The card may offer
-Read + Write for one folder for the team, or network access for that agent for this session. Codex's sandbox
-network is off by default. Session network access is kept in memory and can be removed in **Security**.
+**Codex sandbox crossings.** UnodeAi checks the requests Codex sends to cross its sandbox boundary. Under **Approve for me**, UnodeAi can ask Codex to try inside the sandbox first. An existing approval or the checking AI can answer an eligible request. Under the new **Ask for approval** rules, UnodeAi can also ask Codex to try an eligible project check or verified delete inside its sandbox. A card is used when the request still needs you. A command approved to run outside the sandbox can write outside the project if your operating system account has write access there. Its working folder tells you where it starts.
 
-**Codex command approvals and automatic review (1.0.4).** Under **Approve for me**, the card can offer **Allow
-for this conversation** and **Always allow commands like this** when UnodeAi verifies a supported command that
-reads file information, writes one file or deletes one file in the agent's approved folders. Other commands need
-a fresh decision if they reach an approval card. In **Security**, find **Codex command approvals** and use
-**Remove** to delete a rule. Matching commands may run outside the Codex sandbox. **Allow reading from this site
-for this conversation** declines the command and lets that Codex agent ask UnodeAi to fetch public HTTPS pages
-without a query or fragment on the approved hostname during this conversation. Web access settings, Workspace Trust
-and the agent's read permission still apply.
+Commands that Codex runs inside its own sandbox do not reach UnodeAi’s approval check. If you give a Codex agent network access for the session, a later push that runs inside its sandbox can run without an approval card. Sandbox network is off by default. You can remove a member’s session grant under **Codex network for this session** in **Security**. A running turn keeps the network settings it started with.
 
-Automatic review is on by default for eligible **Approve for me** requests. UnodeAi applies existing approvals and
-permission checks first. The reviewer can allow an eligible command outside the sandbox or leave the decision to you.
-If review cannot run, an eligible request goes to the ordinary approval card. The default uses Codex CLI if it
-already has permission to send data. In **Security**, use **Choose reviewer** to select Codex CLI or Claude CLI. The
-first notice names the CLI. Hover to see what is sent, where it goes, and the plan quota. Use **Turn off** on the notice or receipt, or **Turn off automatic review** in **Security**.
+**Codex command approvals.** Under **Approve for me**, the card can offer **Allow for this conversation** or **Always allow commands like this** for a verified command that reads file information, writes one file or deletes one file in the agent’s approved folders. In **Security**, find **Codex command approvals** and use **Remove** to remove a rule. Matching commands can run outside the sandbox. **Allow reading from this site for this conversation** declines the command and permits public HTTPS page reads on that host with no query or fragment. Web access settings, Workspace Trust and the agent’s read permission still apply.
+
+**Automatic approval review.** Under **Approve for me**, a second AI checks eligible actions that still need a decision after UnodeAi applies your permissions and existing approvals. It can allow the action once, send it back to the agent with advice, or ask you. If the agent is asked to revise three times in a row in the same task, the decision comes to you. If the check is unavailable, switched off, or cannot finish, an action that is still pending goes to the ordinary approval card.
+
+UnodeAi still asks you to confirm dangerous deletes that its rules permit, protected settings or credential changes, and requests that your settings reserve for you. It blocks actions its rules forbid. For a push to the main branch, a force push, a deployment, a publication, sending something to others or spending money, the reviewer is instructed to allow only the exact action you asked for. An AI approval does not grant network access or folder access for later actions. An eligible outside-file read can be approved for that one file and runs only if the target and permissions still match.
+
+**Automatic** tries a tested Claude Code model first, then a tested DeepSeek Flash model you have already allowed on that API connection, then a tested Codex model. If you use only an API key, UnodeAi looks for DeepSeek V4.1 Flash first. It can try another tested model that the connection offers. Before the first check with that model and connection, it asks whether to **Allow AI checks**. A saved answer applies to that model with the same connection and key. If your chosen model is unavailable, you get the ordinary approval card.
+
+The first check on a connection in a project shows its model and what it receives. The check can send your task messages to a different provider from the one running the agent. Claude Code uses your Claude plan quota, Codex uses your ChatGPT plan quota and API checks are billed to your API key. Use **Autonomy** below the message box and choose **AI that checks commands**, or use **Choose reviewer** in **Security**. Select **This project** or **All projects**, then **Automatic**, an available model or **Off**. **Use the global choice** removes a project override.
+
+UnodeAi sends the reviewer instructions and these details for the action being checked:
+
+- The proposed command and its working folder, when known. For an eligible file read outside the project, the proposal includes the read tool and the requested path.
+- The agent’s stated reason, when available, and the applicable facts UnodeAi has. For a command these can include the agent’s route, whether the command would run outside the sandbox and could write beyond the project, whether the same command already failed in the sandbox, the network hostname, writable folders, verified delete targets, named paths, a suggested folder grant, an outside path, a recognized outside-project install, an assigned work branch, whether UnodeAi could understand the command, and any prepared outward effects or uncertainty about them. For a file read, the facts include the route, project root, resolved path, whether it is inside the project and whether the file exists.
+- Earlier successful outward actions known to UnodeAi, when available. The details can include the earlier request ID, action type, program, position in the command, destination, what the action would send or change, and the branch for an ordinary push.
+- The current request ID and your retained task messages from the conversation, in time order. Each message includes its request ID, time and text. The request identifies messages marked as corrections and says when older messages were omitted to fit. The current request’s messages and marked corrections are kept or the check goes to the approval card.
+
+UnodeAi leaves a proposal with a detected secret for you to decide locally. It redacts recognized secrets in the accompanying details and messages. The request does not attach project files or send their contents or tool output as separate input. Your message text can include anything you pasted into it. On supported Codex versions, UnodeAi disables Codex’s skill, permission, environment and app instructions for the check. Older or unverified Codex versions can add their standard instructions.
+
+UnodeAi can read saved API keys locally when it looks for a reviewer, before you allow checks. A separate API model-list request uses the existing metadata permission and sends the key to its own connection. It carries no information about the action or your task. For an API-only setup, UnodeAi can load the list when a check needs it and reuse a successful list until the window reloads or the connection, endpoint or key changes. Automatic use of a previously allowed DeepSeek Flash model can use that permission without a new list request. Your answer to **Allow AI checks** is saved for the project with the model name and a one-way fingerprint of the connection and its key.
+
+When a check is in progress, choose **Choose now** to decide yourself. An error or timeout can lead to one retry. If a check cannot fit the current request and corrections, or Codex reports a rate limit and the action comes back to you, the card explains the reason. A late answer is used only while the task, permissions and review choice still permit it.
 
 **A delegated task keeps its grants until it ends (v0.9.102, the Owner's decision of 2026-11-12).** Before, a task's
 grants ended ten minutes after its coordinator's wait for it ended, although the task could still be running, and a
@@ -426,16 +431,9 @@ its result, an error, a lost worker or a reload, a cancellation, or Stop, also w
 teammate's queue (that teammate stopped, removed or unable to start, or a refusal at its final admission). Its result
 then wakes the coordinator, however late. Nothing widens: they are the grants admitted for that attempt, and every other check still applies.
 
-**Approve for me on Claude agents.** Review now comes only from what a person chose: **Ask for approval** for the
-agent, `unode.writeApproval` set to `ask`, or a command setting or narrowing that asks. Claude's legacy `autoApprove`
-value is `false` on every role Create team makes, and no screen sets it; it no longer adds review of its own. A Claude
-agent on **Approve for me**, the default, therefore runs ordinary in-scope native `Write`/`Edit` and the commands its
-command policy allows without an approval card. In v0.9.100 such an agent asked before each one. This applies on
-upgrade to every agent that inherits or chose Approve for me. To keep per-action review, choose **Ask for approval** for
-the agent, or set `unode.writeApproval` or `unode.commandApproval` to `ask`. Unchanged: the always-on PreToolUse gate;
-`CommandPolicy` and Commands Off; the outward-action, dangerous-delete and protected-control-file questions; Folder
-Access, task scopes, Plan and Workspace Trust; and the question before external-effect and unrecognized tools. Claude
-commands still have no OS sandbox.
+**Claude Code approvals.** In Act mode, ordinary in-scope native writes and permitted commands can run without a card under **Approve for me**. The new **Ask for approval** rules also let ordinary project edits, tests, builds, lint and verified deletes run without asking when your settings permit. An outside path that needs a decision can show a folder-access request or a command card. A command can ask when an argument may point outside the allowed folders and its location is unclear.
+
+Existing **Ask for approval** users keep their earlier rules until they choose. **Keep reviewing every change** applies across all projects. **Use new approval rules** applies to this and later projects where the settings allow. Explicit command and write approval settings, administrator restrictions, Workspace Trust, task and folder scopes and Plan mode still apply. The native tool check stays in effect for Claude. Claude commands have no operating-system filesystem sandbox.
 
 UnodeAi's own team tools (`dispatch_task`, `continue_task`, `cancel_task`, `collect_ready_tasks`, `run_checks` and the
 rest of the team bridge's list) run without an approval card in every Autonomy position, as `dispatch_task` already
@@ -476,13 +474,16 @@ dangerous-delete, outward-action or checkpoint checks, and its native reads are 
 The native policy of an already-running Codex turn cannot be replaced retroactively: the UI shows a pending change,
 and Stop ends the turn; the next request uses the new policy. Scope changes do not start or restart a program.
 
-**0.9.100 exact approvals.** The host command gate and Claude's native command hook use the finite outward-command
-list below. A recognized action needs one single-use decision showing its destination and proposed content when
-known. When those cannot be determined before running, the same card states that uncertainty and its reason,
-alongside the command, working folder and shell. That decision
-also carries ordinary command review or a recognized dangerous-delete warning; it grants no session/project latch.
-Stop or command revocation invalidates it before execution. A completion check re-checks Stop, request changes,
-current command permission and its first gate's decision immediately before the process starts, so turning
+**Exact approvals.** The host command gate and Claude’s native command check use the finite outward-command list below. When an action needs your decision, the card shows its destination and proposed content when known. If UnodeAi cannot determine them before running, the card explains the uncertainty and shows the command, working folder and shell. The card also carries ordinary command review or a recognized dangerous-delete warning when applicable.
+
+For an ordinary push to one known repository and branch, **Allow in this conversation** can cover later ordinary pushes by the same member to that repository and branch in the same conversation, including to `main`. The choice can appear under **Approve for me** and under the new **Ask for approval** rules when settings permit it. **Deny** applies to the current request. For Codex requests that reach UnodeAi, the push target comes from the repository’s Git settings. The settings Codex runs with can differ.
+
+Force pushes, remote deletions, tag pushes, pushes with `--all` or `--mirror`, publishing, deploying, pushes with an unclear destination and pushes combined with other commands need a fresh decision when they reach UnodeAi for approval.
+
+Under the new **Ask for approval** rules, choose **Allow this session** when an eligible ordinary package install asks for approval. This covers later eligible ordinary installs by all team members in this window until it reloads. **Deny** applies to the current request. The choice covers supported plain npm, pnpm and Yarn installs. Installs with flags, local paths, archives, URLs or chained commands have their own approval rules.
+
+Stop or command revocation invalidates an approval before execution. A completion check re-checks Stop, request changes,
+current command permission and the original decision immediately before the process starts, so turning
 Commands Off and On again voids that decision. Every command the host starts through its gate is bound to its physical
 working folder (real path plus device and file ID), captured before any approval wait: a folder deleted and recreated,
 a retargeted junction or link, or a folder that did not exist at approval refuses the start; another spelling of the
@@ -822,7 +823,7 @@ the Owner's direction ("remind, do not block"), and adds a document writer. What
   asks once, with Don't delete as the default; closing either dialog, Stop, or no approval UI means not run. Ask
   each, Allowlist and Disabled remain one menu away (the Commands menu at the bottom of the chat panel).
 - **Codex defaults to Approve for me** in Act mode. UnodeAi can ask Codex to retry inside its sandbox. Matching rules
-  and automatic review can answer eligible file commands. Requests that still need your decision show a card.
+  and automatic review can answer eligible actions. Requests that still need your decision show a card.
   Plan, Workspace Trust, writable-folder and tool limits still apply.
 - **Fewer decisions on file changes.** A file that may hold work that is not the agent's no longer asks separately;
   restore points and post-write read-back stay, and one transcript line reports an observed change. A
@@ -2895,7 +2896,8 @@ UnodeAi can make outbound requests to these categories of host:
 | **A public URL or search requested through `fetch_url`, Claude `WebFetch`, or Claude `WebSearch`** | The URL or search query and normal HTTP request metadata — not an automatic workspace upload | Only when the agent has `read` and the public-web policy allows it. Since v0.9.99 `unode.webAccess` defaults to **allow**, which permits it without a card (each search or fetch still shows as a tool card in the chat, and a URL or search term can carry text the agent has read; see §7); `ask` presents a human approval card and `off` denies it. A value you set yourself is kept. A session approval under `ask` is crew-wide but is not persisted. Private, loopback, link-local, and cloud-metadata URL targets are blocked on the gateway `fetch_url` path. |
 | **A URL you type yourself as an `@url` mention in the chat composer** | A GET request for that URL, then the fetched text is attached to your message (and so goes to your model provider under the model-egress consent) | Only when you type `@https://…` in a message you send. It uses the same SSRF-hardened fetch as `fetch_url` (private, loopback, link-local and cloud-metadata targets refused, every redirect hop re-checked, bounded size). Since v0.9.99 it has no time limit: the message waits for the page, a reminder offers **Send without it** or **Keep waiting**, and Stop of the message ends the read, including during the address lookup. **It does not consult `unode.webAccess`**, so `off` does not block a URL you typed yourself. This is a known gap in the current release. |
 | **Claude native external-effect tools** (`Artifact`, `CronCreate`/`CronDelete`, `RemoteTrigger`, `PushNotification`, `ScheduleWakeup`, `SendMessage`) | Tool-specific content/arguments to Claude/claude.ai features | Only after a UnodeAi approval card for that tool effect; the inherited fail-closed `PreToolUse` hook also applies inside native subagents |
-| **Managed Codex discovery and downloads (Windows x64)** | GET requests without credentials or project data. `registry.npmjs.org` supplies the stable version, `api.github.com` supplies release metadata, and `releases.openai.com` supplies checksums. Archives come from `releases.openai.com` or `github.com`, with an allowed redirect to `release-assets.githubusercontent.com` | For an existing managed Codex installation with the applicable host approvals. Background updates require your automatic-update choice and start only after the first trusted input. UnodeAi checks the archive size and SHA-256, file hashes, executable layout and required publisher signatures before running an idle check. See [Which CLI program runs, and managed Codex](#which-cli-program-runs-and-managed-codex). |
+| **Claude Code and Codex update notices** | An HTTPS GET to `https://registry.npmjs.org/@openai/codex/latest` or `https://registry.npmjs.org/@anthropic-ai/claude-code/latest`, with no API key, installed version, chat text or project data. Redirects are refused. | After an agent starts in a trusted project with a known version, at most once per program every 24 hours across windows. An existing grant, managed enrollment, or consent for update notices can allow it. See [Which CLI program runs, and managed Codex](#which-cli-program-runs-and-managed-codex). |
+| **Managed Codex discovery and downloads (Windows x64)** | GET requests without credentials or project data. `registry.npmjs.org` supplies the stable version, `api.github.com` supplies release metadata, and `releases.openai.com` supplies checksums. Archives come from `releases.openai.com` or `github.com`, with an allowed redirect to `release-assets.githubusercontent.com` | For an existing managed installation with the applicable host approvals, after you choose **Update now** or **Update**. **Try again** can download and check the selected version again if you start a repair. UnodeAi checks the archive size and SHA-256, file hashes, executable layout and required publisher signatures before running a local idle check. See [Which CLI program runs, and managed Codex](#which-cli-program-runs-and-managed-codex). |
 | **An MCP endpoint you configure and approve** | Tool-specific arguments defined by that MCP server | Only after that server is approved and granted to the agent; MCP is default-deny |
 
 Other gateways' displayed quota figures follow the OpenAI-compatible billing contract and are not individually verified.
@@ -2940,7 +2942,8 @@ integration starts also wait for trusted input.
 
 **Returning workspaces.** After a reload, an eligible built-in workflow resumes at the first interaction.
 It can send its saved step to the assigned agent and start that agent through its normal launch and permission
-checks. Previously enabled managed Codex updates and housekeeping also wait for the first trusted input.
+checks. Managed Codex housekeeping waits for the first trusted input. Update notices can look up a version
+after an agent starts. Managed Codex downloads and activates a new release when you choose to update.
 
 **UNVERIFIED (stated plainly, not implied):** that a clean-profile install emits *zero* network traffic. No
 packet capture with a positive control is on file, so this document does **not** offer "zero"/"nothing" as an
@@ -3032,7 +3035,8 @@ executable); the process-tree helpers that stop and observe them (`taskkill` and
 process listing on Windows, `ps` and signals on macOS and Linux); and Git/worktree helpers. Also:
 an external CLI's background idle check in UnodeAi's own folder with no model request; Windows PowerShell
 running `Get-AuthenticodeSignature` where applicable; and, for existing managed Codex installations, publisher signature checks
-and an idle check of each verified candidate before activation. Since v0.9.98 also: the
+and an idle check of a verified candidate during an update you start. A failed managed Codex start can also trigger
+a check of the version that failed. Since v0.9.98 also: the
 system's associated application for a `.docx`, `.xlsx`, `.pptx` or `.pdf` chat link the user clicks (through VS Code's
 `openExternal`; no other file type is handed over). Since v0.9.102, on Windows, that is File Explorer
 (`%SystemRoot%\explorer.exe` by its full path, no shell, the checked file path as its one quoted argument); macOS and
@@ -3239,12 +3243,8 @@ these effect approvals and remain part of the read limitation below.
 **Sandbox crossings since v0.9.102 (the Owner's decision of 2026-11-12).** No profile selects Codex's reviewer
 (`auto_review` or `guardian_subagent`); a reviewer notification that still arrives is shown and never becomes an
 "approve anyway" card.
-- **Permission checks for every command escape.** Host permission checks come first for all Codex command
-  requests. Under **Approve for me**, UnodeAi can ask Codex to retry inside its sandbox and show a line in Chat.
-  If the request still needs approval, UnodeAi may use a matching approval rule or automatic review for an
-  eligible file command. Requests that still need your decision show the command on a card. Under **Ask for
-  approval**, eligible requests go straight to the card.
-- **The card** shows the exact command and says it runs once outside the sandbox, with all its effects.
+- **Permission checks for command requests.** UnodeAi checks the approval requests Codex sends. Under **Approve for me**, it can ask Codex to retry inside its sandbox and show a line in Chat. An existing approval or the checking AI can answer an eligible request. With the new **Ask for approval** rules, an eligible project check or verified delete may be retried inside the sandbox. Requests that still need your decision show a card.
+- **The card** shows the exact command. An approved command runs once outside the sandbox and can write outside the project if the operating system account has access. See **Exact approvals** for the choices on eligible pushes and ordinary installs.
   It may offer one lasting choice it names: Read + Write to the crew for exactly one physical folder for this session (the
   same crew-wide grant Grant access makes; only when Grant access could be offered now, and only when
   the command's arguments together with what the person's request named resolve to one folder; never the program's
@@ -3260,7 +3260,7 @@ these effect approvals and remain part of the read limitation below.
   older revision cannot use it, and a reload starts with network off. It reaches the sandbox, the process argv, the
   thread and the turn at the next turn and is checked in each: a network that is expected on and is reported off or
   omitted refuses the start. Removing it (Security → Codex network for this session) is told in chat; a running turn
-  keeps the sandbox it started with. An open Security page redraws when session network or a file grant changes, and
+  keeps the sandbox it started with. When session network is allowed, a push Codex runs inside its sandbox can go ahead without a request to UnodeAi or an approval card. An open Security page redraws when session network or a file grant changes, and
   when it becomes visible again; only its newest redraw writes the page.
 - **What is kept.** The card's own record, its approval events and metrics hold only a fixed record: a program label
   from a closed list and the choice, with a time; never command text or a destination. The command's own activity card
@@ -3369,8 +3369,11 @@ Codex startup failures can show a short, screened excerpt in a live view. Saved 
 
 If the Codex App Server exits before UnodeAi can observe its process tree, a clicked check can run again even though descendants may still be running. Background idle probes stay paused after that early exit. A captured tree blocks another check while its captured processes remain. If the stop cannot be verified and no follow-up check is available, reload the window before checking again.
 
+**Update notices.** If UnodeAi needs consent for your own installation, VS Code asks **Check once a day for new Claude Code and Codex versions?** **Check for updates** allows requests to the two fixed npm addresses for version notices only. **No thanks** turns them off. A dismissed question can return after seven days. An existing metadata grant is honored. Managed Codex uses existing enrollment permissions and makes no background request if those permissions are missing. A host decline, revocation or policy block takes precedence. There is at most one notice per program every seven days. Clear **Tell me about updates** on either CLI card in **Settings > Providers** to stop lookups and notices without changing your other grants.
+
 **Managed Codex (Windows x64).** Managed controls in **Settings > Providers > Codex CLI** are for existing
-managed installations. The existing approval covers discovery, verification and activation of the current stable release. Official npm metadata
+managed installations. Choose **Update now** or **Update** in a notice to discover, verify and activate a new release
+under your existing permissions. Official npm metadata
 selects the stable version and official release metadata identifies the matching Windows x64 asset; its size and
 published SHA-256 are checked, with disagreeing digests refused. Metadata requests use allowed HTTPS hosts,
 no credentials or project data, no redirects, and bounded reads. Archive requests have bounded sizes and time,
@@ -3379,10 +3382,10 @@ hashes, executable layout and required publisher signature roles are checked, an
 after signature verification. Unsigned files are identified in the receipt; a signature check with unconfirmed
 revocation is not an online revocation proof. Promotion records those exact verified facts in the protected store.
 The receipt is checked at admission; metadata alone is not a receipt, and no receipt claims compatibility.
-Automatic discovery does not downgrade to an older release.
+The update check does not select an older release.
 
-For existing enrollments missing the added npm and GitHub metadata hosts, a single automatic question asks
-only for those hosts; an explicit Update now can ask again. Offline migration of the legacy managed 0.163.0 record
+For existing enrollments missing the npm and GitHub metadata permissions, **Update now** can ask for the missing hosts.
+Offline migration of the legacy managed 0.163.0 record
 requires the exact prior protected promotion fact and matching current closure; an active or last-known-good
 record also needs the matching earlier consent and probe. Migration does not manufacture a probe, or repair
 a disabled version.
@@ -3391,11 +3394,11 @@ A verified candidate runs once in a work folder outside its instance folder, wit
 (on Windows, Node's process library adds `LOGONSERVER`, `SYSTEMDRIVE`, `USERDOMAIN` and `USERNAME` from the host
 to the child when present)
 and an empty `CODEX_HOME` of its own, without a model request. A passing idle check with observed stop and
-current enrollment lets it activate automatically for new sessions. Every managed start checks the receipt and
+current enrollment lets the update activate that version for new sessions. Every managed start checks the receipt and
 hashes the version folder again; changed files are refused. A failed candidate leaves an earlier usable version
 available. A candidate failure notice is deduplicated by identity in the window, while the card receives the
-failure details. New-session admission selects an eligible last-known-good version when the active program is no longer
-launchable or its files changed or could not be checked, and reports that fallback. Pinned managed starts
+failure details. A new session can fall back to an eligible version that was already checked and used if
+the active version cannot start or its files fail checks. UnodeAi reports that fallback. Pinned managed starts
 do not switch versions. If no version is usable, the card reports the problem. Choose **My installed Codex** or the recovery action the card offers to switch to your own CLI.
 
 A real agent start that fails at the program's own level (no process, an exit, another version, no
@@ -3423,8 +3426,8 @@ post-download check above is that check's only; ordinary sessions use the user's
 `~/.claude.json` and saved a backup under `~/.claude/backups/`, removing the oldest one. These are the
 native CLI's own writes, not edits by UnodeAi, which does not open those files; they happen whenever the CLI runs.
 
-Every decision that can take managed authority away (choosing the external CLI, removing a host, turning automatic
-updates off, a rollback, a bad mark, a failed or unconfirmed check, Reset) is recorded in one control journal whose
+Every decision that can take managed authority away (choosing the external CLI, removing a host,
+a rollback, a bad mark, a failed or unconfirmed check, Reset) is recorded in one control journal whose
 records are published by exclusive link and protected by a separate numbered floor file; a reduction is reported
 only after its floor record is flushed in two regions. If the newest record is lost, managed Codex stays paused until
 the user confirms the settings again; if the journal or its floor cannot be read, it is paused, and the user's **Use
@@ -3747,7 +3750,7 @@ folders.
 
 - **No install hooks** — no `postinstall`/`preinstall` scripts.
 - **Installed code** runs from the package. A fresh install does not download or run managed Codex.
-  Existing managed installations can use [verified downloads and an idle launch check](#which-cli-program-runs-and-managed-codex).
+  For an existing managed installation, **Update now** starts the [verified download and local launch check](#which-cli-program-runs-and-managed-codex).
   An approved MCP server can also launch its configured package command, such as `npx`.
 - **Advanced Office generation** runs model-written JavaScript through a bundled Node runner. The runner
   checks the program's SHA-256 and compiles it with Node's `vm.compileFunction`. This uses Workspace Trust,
@@ -3788,8 +3791,8 @@ the agent has read. The request appears in Chat. Set `unode.webAccess` to `ask` 
 or block mediated agent web requests. MCP, shell commands and native CLI networking follow their own controls (§1–3).
 
 Windows policy PowerShell and the registry clock query are local reads after trusted input (§1).
-For an existing managed Codex installation, a verified download can be launched for an idle check with an empty Codex home
-and no model request. Advanced Office generation can run model-written JavaScript with ordinary command
+When you update an existing managed Codex installation, UnodeAi can launch the verified download for an idle check
+with an empty Codex home and no model request. Advanced Office generation can run model-written JavaScript with ordinary command
 authority. The host runner's output checks do not sandbox the program. Authorized dictation starts the
 packaged recorder for your platform. See the [payload inventory](#payload-inventory).
 
@@ -4150,7 +4153,13 @@ in a security advisory.
 
 ---
 
+**Paused native command cards.** **Run and continue** resumes the same task. If Codex or Claude Code asks again for a paused command that still matches, UnodeAi closes the older card. An earlier approval that still applies answers that retry once. Without an applicable approval, the new request follows the usual approval rules. Deliberately running the same command again is a new request.
+
 ## Audit log
+
+- **1.0.9 security changes.** CLI update notices use the fixed npm lookups described above. Installing an update takes a user action.
+  **Automatic** can use tested DeepSeek V4.1 Flash with permission for that model and API connection.
+  If UnodeAi stops a Claude Code Project Manager because it cannot confirm a command ran, the Project Manager can check the effect and continue the same request once, with the same permissions. If it happens again or you choose **Stop**, it waits for you. The continuation requires the original conversation and does not replay the command.
 
 - **2026-12-24. 1.0.7 release security review (offline).** Reviewed product changes since 1.0.6.
 

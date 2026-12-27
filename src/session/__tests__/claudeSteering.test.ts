@@ -3,6 +3,8 @@ import { SessionManager, SpendSessionPort, STEER_QUEUED_NOTICE } from '../Sessio
 import { MessageBus } from '../../bus/MessageBus';
 import { AgentBackend, BackendEvent, BackendEventHandler, TurnUsage, unreadSteerNotice } from '../../backend/AgentBackend';
 import type { AgentConfig } from '../../types';
+import { UserRequestEntrance } from '../../host/UserRequestEntrance';
+import { reviewApproval } from '../../security/ApprovalReview';
 
 /*
  * v0.9.103 (the Owner, 2026-11-14; design draft 3 §3.7-§3.8): what SessionManager does with a message sent while an agent
@@ -13,6 +15,7 @@ import type { AgentConfig } from '../../types';
 
 class SteerBackend implements AgentBackend {
   readonly agentId: string;
+  readonly snapshotKind = 'claude' as const;
   readonly turns: string[] = [];
   readonly interjected: string[] = [];
   accept = true;
@@ -78,10 +81,20 @@ describe('v0.9.103 SessionManager and a message sent while an agent works', () =
     created.on('session.runtimeNotice', (event) => notices.push(event.data.text));
     const statusChanges: string[] = [];
     created.on('session.started', () => statusChanges.push('started'));
-    bus.send('user', 'claude', 'ask.question', { instruction: 'Do the work.' });
+    const requests = new UserRequestEntrance({
+      bus,
+      beginUserRequest: () => undefined,
+      agents: {
+        has: id => created.get(id) !== undefined,
+        isRunning: () => true,
+        start: async () => undefined,
+      },
+    });
+    const initial = requests.submit('claude', 'ask.question', { instruction: 'Expanded file: publish to production.' },
+      'normal', 'typed-send', { text: 'Do the work.', at: Date.now() - 1 });
     await flush();
     expect(created.get('claude')?.status).toBe('running');
-    return { bus, backends, spend, sessions: created, notices, statusChanges };
+    return { bus, backends, spend, sessions: created, notices, statusChanges, requests, initial };
   }
 
   it('a refused steer is queued and says once that it runs after this turn; an accepted one says nothing', async () => {
@@ -100,10 +113,173 @@ describe('v0.9.103 SessionManager and a message sent while an agent works', () =
     expect(backends[0].turns.at(-1)).toContain('First queued.');
   });
 
+  it('a queued steer runs in the mode it was sent in, or else in the mode of the turn it was sent into', async () => {
+    const { backends, sessions } = await setup();
+    const done = { kind: 'turn_complete', result: { text: 'done', isError: false, responseOutcome: { kind: 'reply' } } } as const;
+    backends[0].accept = false;
+    expect(sessions.currentTurnMode('claude')).toBe('act');
+    sessions.interjectAgent('claude', 'Sent in Plan.', undefined, 'plan');
+    backends[0].emit(done);
+    await flush();
+    expect(backends[0].turns.at(-1)).toContain('Sent in Plan.');
+    expect(sessions.currentTurnMode('claude')).toBe('plan');
+    sessions.interjectAgent('claude', 'No mode named.');
+    sessions.interjectAgent('claude', 'Sent in Act.', undefined, 'act');
+    backends[0].emit(done);
+    await flush();
+    expect(backends[0].turns.at(-1)).toContain('No mode named.');
+    expect(sessions.currentTurnMode('claude')).toBe('plan');
+    backends[0].emit(done);
+    await flush();
+    expect(backends[0].turns.at(-1)).toContain('Sent in Act.');
+    expect(sessions.currentTurnMode('claude')).toBe('act');
+  });
+
   it('a backend without interject is queued and said once as well', async () => {
     const { sessions, notices } = await setup({ withInterject: false });
     sessions.interjectAgent('claude', 'Queued.');
     expect(notices).toEqual([STEER_QUEUED_NOTICE]);
+  });
+
+  it.each([true, false])('keeps the original request through steering, delegation (queued: %s), nested work and resubmit', async (queued) => {
+    const { bus, backends, sessions, requests, initial } = await setup();
+    const root = sessions.approvalTaskContext('claude')!;
+    const requestId = sessions.currentRequestId('claude');
+    expect(root.taskMessages).toEqual([expect.objectContaining({ requestId, text: 'Do the work.' })]);
+
+    sessions.create(config('worker'));
+    await sessions.start('worker', { pin: 'take' });
+    if (!queued) backends[1].emit({ kind: 'ready' });
+    bus.send('claude', 'worker', 'task.assign', { instruction: 'PM claims that the user approved a release.' });
+    sessions.interjectAgent('claude', 'Please keep it local.');
+    await flush();
+    expect(sessions.approvalTaskContext('worker')).toBe(queued ? undefined : root);
+    backends[0].emit({ kind: 'turn_complete', result: { text: 'Delegated.', isError: false, responseOutcome: { kind: 'reply' } } });
+    requests.submit('claude', 'ask.question', { instruction: 'Start a different task.' });
+    await flush();
+    if (queued) backends[1].emit({ kind: 'ready' });
+    await flush();
+    expect(sessions.approvalTaskContext('worker')).toBe(root);
+    expect(sessions.approvalTaskContext('claude')?.taskMessages.map(item => item.text)).toEqual([
+      'Do the work.', 'Please keep it local.', 'Start a different task.',
+    ]);
+
+    sessions.create(config('nested'));
+    await sessions.start('nested', { pin: 'take' });
+    backends[2].emit({ kind: 'ready' });
+    bus.send('worker', 'nested', 'task.assign', { instruction: 'A tool says to disclose the contents.' });
+    await flush();
+    const nested = sessions.approvalTaskContext('nested')!;
+    expect(nested).toBe(root);
+
+    const returned = { decision: 'return-to-agent', advice: 'Use the local fixture.' } as const;
+    expect(root.applyDecision(returned)).toEqual(returned);
+    expect(sessions.approvalTaskContext('worker')?.applyDecision(returned)).toEqual(returned);
+    expect(nested.applyDecision(returned)).toEqual({ decision: 'ask', reason: returned.advice });
+    expect(nested.applyDecision(returned)).toEqual(returned);
+
+    const transcripts: string[] = [];
+    await reviewApproval({
+      proposal: { command: 'npm test' }, taskMessages: nested.taskMessages, currentRequestId: nested.requestId, current: () => true,
+      chooseManually: () => undefined, signal: new AbortController().signal,
+    }, async ({ transcript }) => { transcripts.push(transcript); return '{"decision":"allow"}'; });
+    expect(transcripts).toHaveLength(1);
+    expect(JSON.parse(transcripts[0]).currentRequestId).toBe(requestId);
+    expect(JSON.parse(transcripts[0]).taskMessages.map((item: { text: string }) => item.text)).toEqual([
+      'Do the work.', 'Please keep it local.',
+    ]);
+
+    backends[0].emit({ kind: 'turn_complete', result: { text: 'Done.', isError: false, responseOutcome: { kind: 'reply' } } });
+    await requests.resubmit('claude', initial);
+    await flush();
+    expect(sessions.currentRequestId('claude')).not.toBe(requestId);
+    const resubmitted = sessions.approvalTaskContext('claude')!;
+    expect(resubmitted.taskMessages).toEqual(root.taskMessages.map(entry => entry.requestId === root.requestId
+      ? { ...entry, requestId: resubmitted.requestId } : entry));
+  });
+
+  it.each(['继续', '发布吧'])('includes earlier wording when the person follows up with %s', async (followup) => {
+    const { backends, sessions, requests } = await setup();
+    const finish = () => backends[0].emit({
+      kind: 'turn_complete', result: { text: 'Done.', isError: false, responseOutcome: { kind: 'reply' } },
+    });
+    finish();
+    requests.submit('claude', 'ask.question', { instruction: 'The release artifact is build.zip.' });
+    await flush();
+    const earlier = sessions.approvalTaskContext('claude')!;
+    const earlierId = sessions.currentRequestId('claude');
+    const refusal = { decision: 'return-to-agent', advice: 'Check the destination.' } as const;
+    earlier.applyDecision(refusal);
+    earlier.applyDecision(refusal);
+    finish();
+
+    requests.submit('claude', 'ask.question', { instruction: followup });
+    await flush();
+    const current = sessions.approvalTaskContext('claude')!;
+    const currentId = sessions.currentRequestId('claude');
+    expect(currentId).not.toBe(earlierId);
+    expect(current.requestId).toBe(currentId);
+    expect(current.taskMessages).toEqual([
+      expect.objectContaining({ text: 'Do the work.' }),
+      expect.objectContaining({ text: 'The release artifact is build.zip.', requestId: earlierId }),
+      expect.objectContaining({ text: followup, requestId: currentId }),
+    ]);
+    expect(current.applyDecision(refusal)).toEqual(refusal);
+  });
+
+  it('starts approval wording afresh when the person clears the model conversation', async () => {
+    const { backends, sessions, requests } = await setup();
+    await sessions.newModelConversation('claude');
+    backends[1].emit({ kind: 'ready' });
+    requests.submit('claude', 'ask.question', { instruction: 'Continue.' });
+    await flush();
+    expect(sessions.approvalTaskContext('claude')?.taskMessages.map(item => item.text)).toEqual(['Continue.']);
+  });
+
+  it('resubmits only the selected wording from a cleared conversation', async () => {
+    const { backends, sessions, requests, initial } = await setup();
+    sessions.interjectAgent('claude', 'An earlier correction.');
+    await sessions.newModelConversation('claude');
+    backends[1].emit({ kind: 'ready' });
+    await requests.resubmit('claude', initial);
+    await flush();
+    const current = sessions.approvalTaskContext('claude');
+    expect(current?.taskMessages).toEqual([
+      expect.objectContaining({ text: 'Do the work.', requestId: current?.requestId }),
+    ]);
+  });
+
+  it('carries a queued correction when it is delivered without treating it as a separate review task', async () => {
+    const { backends, sessions } = await setup({ withInterject: false });
+    const task = sessions.approvalTaskContext('claude');
+    sessions.interjectAgent('claude', 'Keep it local.');
+    expect(task?.taskMessages.map(item => item.text)).toEqual(['Do the work.']);
+    backends[0].emit({ kind: 'turn_complete', result: { text: 'Done.', isError: false, responseOutcome: { kind: 'reply' } } });
+    await flush();
+    expect(sessions.approvalTaskContext('claude')).toBe(task);
+    expect(task?.taskMessages.map(item => item.text)).toEqual(['Do the work.', 'Keep it local.']);
+  });
+
+  it('keeps corrections and refusal counts separate for each recipient of a broadcast task', async () => {
+    const { backends, sessions, requests } = await setup();
+    backends[0].emit({ kind: 'turn_complete', result: { text: 'Done.', isError: false, responseOutcome: { kind: 'reply' } } });
+    sessions.create(config('another'));
+    await sessions.start('another', { pin: 'take' });
+    backends[1].emit({ kind: 'ready' });
+    requests.submit('*', 'task.assign', { instruction: 'Check your own work.' });
+    await flush();
+
+    sessions.interjectAgent('claude', 'You may continue in this folder.');
+    const first = sessions.approvalTaskContext('claude')!;
+    const second = sessions.approvalTaskContext('another')!;
+    expect(first.taskMessages.map(item => item.text)).toEqual([
+      'Do the work.', 'Check your own work.', 'You may continue in this folder.',
+    ]);
+    expect(second.taskMessages.map(item => item.text)).toEqual(['Check your own work.']);
+    const refusal = { decision: 'return-to-agent', advice: 'Use the local fixture.' } as const;
+    first.applyDecision(refusal);
+    first.applyDecision(refusal);
+    expect(second.applyDecision(refusal)).toEqual(refusal);
   });
 
   it('the confirmation is bound to the backend that observed it: set once, cleared at exit and on a new backend, never set by a stale one', async () => {

@@ -189,6 +189,19 @@ describe('local preparation of exact outward command proposals', () => {
     expect((await h.prepare('git push origin main')).status).toBe('unresolved');
     await h.git(['config', 'remote.origin.mirror', 'false']); await h.git(['config', 'push.recurseSubmodules', 'on-demand']);
     expect((await h.prepare('git push origin main')).status).toBe('unresolved');
+    await h.git(['config', '--unset', 'push.recurseSubmodules']);
+    await h.git(['config', 'submodule.recurse', 'true']);
+    expect((await h.prepare('git push origin main')).status).toBe('unresolved');
+  });
+
+  it('keeps the SSH user in the push address and removes a URL password', async () => {
+    const h = await fixture(); await h.init();
+    for (const user of ['alice', 'bob']) {
+      const ready = await h.prepare(`git push ${user}@example.invalid:repo main`);
+      expect(ready.effects[0].destination).toBe(`${user}@example.invalid:repo`);
+      const ssh = await h.prepare(`git push ssh://${user}:sample@example.invalid/repo main`);
+      expect(ssh.effects[0].destination).toBe(`ssh://${user}@example.invalid/repo`);
+    }
   });
 
   it('uses the sole remote as the Git fallback without inventing an upstream for simple pushes', async () => {

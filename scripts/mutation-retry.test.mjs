@@ -84,6 +84,8 @@ it('repeats only invalid runtime proofs and uses a fresh process', async () => {
     mkdirSync(join(root, 'scripts'));
     copyFileSync(resolve('scripts/mutation-warm-worker.mjs'), join(root, 'scripts', 'mutation-warm-worker.mjs'));
     copyFileSync(resolve('scripts/mutation-focused-runtime.mjs'), join(root, 'scripts', 'mutation-focused-runtime.mjs'));
+    // When TEMP is under the checkout, Vitest would otherwise pick up the parent repo's setup files.
+    writeFileSync(join(root, 'vitest.config.mjs'), 'export default {};\n');
     writeFileSync(join(root, file), source);
     writeFileSync(join(root, testFile), `
       import { existsSync, unlinkSync, writeFileSync } from 'node:fs';
@@ -120,7 +122,7 @@ it('repeats only invalid runtime proofs and uses a fresh process', async () => {
       item('retry-start-failure'),
     ] });
     const recovered = run.results.get('recovered');
-    expect(recovered.verdict).toBe('killed');
+    expect(recovered.verdict, JSON.stringify(run.baselines)).toBe('killed');
     expect(recovered.attempts.map(({ verdict }) => verdict)).toEqual(['invalid', 'killed']);
     expect(recovered.attempts[1].epoch).toBeGreaterThan(recovered.attempts[0].epoch);
     expect(recovered.attempts[0].error).toMatch(/test collection failed.*TypeError/);

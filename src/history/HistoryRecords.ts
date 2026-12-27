@@ -55,7 +55,8 @@ export interface HistoryMessageEntry {
 export type HistoryEventBody =
   | HandoffBody
   /** A top-level request the host admitted: binds its existing request id to the task its first message began. */
-  | { kind: 'request-admitted'; historyId: string; rootRequestId: string; agentId: string }
+  | { kind: 'request-admitted'; historyId: string; rootRequestId: string; agentId: string; approvalConversationId?: string }
+  | { kind: 'approval-steering-admitted'; agentId: string; messageId: string; requestId: string; conversationId: string; textDigest: string }
   /** One message added to a member's visible conversation. `startsTask` only on the person's own request message. */
   | { kind: 'transcript-append'; agentId: string; viewGeneration: string; messageId: string; message: ChatHistoryMessage;
     startsTask?: { historyId: string } }
@@ -215,8 +216,14 @@ export function parseHistoryEventBody(value: unknown): HistoryEventBody | undefi
   switch (body.kind) {
     case 'request-admitted':
       return isHistoryId(body.historyId) && isHistoryId(body.rootRequestId) && isHistoryId(body.agentId)
-        ? { kind: body.kind, historyId: body.historyId, rootRequestId: body.rootRequestId, agentId: body.agentId }
+        ? { kind: body.kind, historyId: body.historyId, rootRequestId: body.rootRequestId, agentId: body.agentId,
+          ...(isHistoryId(body.approvalConversationId) ? { approvalConversationId: body.approvalConversationId } : {}) }
         : undefined;
+    case 'approval-steering-admitted':
+      return isHistoryId(body.agentId) && isHistoryId(body.messageId) && isHistoryId(body.requestId) && isHistoryId(body.conversationId)
+        && typeof body.textDigest === 'string' && DIGEST_PATTERN.test(body.textDigest)
+        ? { kind: body.kind, agentId: body.agentId, messageId: body.messageId,
+          requestId: body.requestId, conversationId: body.conversationId, textDigest: body.textDigest } : undefined;
     case 'transcript-append': {
       if (!isHistoryId(body.agentId) || !isHistoryId(body.viewGeneration) || !isHistoryId(body.messageId)) return undefined;
       const message = parseStoredMessage(body.message);

@@ -58,6 +58,9 @@ export type BackendEvent =
   | { kind: 'start_pending'; message: string }
   /** Received model output, including hidden reasoning/tool input. No content or action authority. */
   | { kind: 'provider_activity'; activity?: 'tool-input' | 'thinking' | 'output'; toolInput?: ToolInputProgress }
+  /** Live status only. The provider owns the reconnect; it is neither a resend nor output. */
+  | { kind: 'provider_reconnecting'; active: boolean }
+  | { kind: 'provider_stopping' }
   /** No content/usage/action authority. Parser matches the actual native operation before emitting this. */
   | { kind: 'provider_compaction'; phase: 'started' | 'finished' }
   | { kind: 'assistant_delta'; delta: string }
@@ -179,6 +182,13 @@ export type BackendEvent =
    */
   | { kind: 'turn_input_delivered'; input: TurnAttachments; userAttachments: readonly number[]; delegatedSources?: readonly string[] }
   | { kind: 'error'; message: string }
+  /** The host can take over presentation of a recoverable PM enforcement stop. */
+  | { kind: 'pm_enforcement_stop'; recovery?: {
+      notices: readonly string[];
+      repositoryMode: 'native' | 'user-only';
+      claim(): void;
+    } }
+  | { kind: 'pm_recovery_unconfirmed' }
   /**
    * The backend's process ended. v0.9.97 (D11): `treeSeenStopped` is true only when the backend saw every process it
    * had started end. Without it, an end no stop of the host caused is an unconfirmed stop: what the process started
@@ -585,6 +595,8 @@ export interface BackendStopOutcome {
 export interface BackendStartLaunch {
   pin: PinMode;
   taskAttempt?: TaskAttemptCard;
+  /** Resume this stopped PM with existing launch authority only. */
+  pmRecovery?: { repositoryMode: 'native' | 'user-only'; processCreated?(): void };
 }
 
 /**

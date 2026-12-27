@@ -65,6 +65,73 @@ function table(fields: Partial<CompactionProfileTableViewModel> = {}): Compactio
 }
 
 describe('team work-profile table editor', () => {
+  const { showInformationMessage, showWarningMessage, showErrorMessage } = vscodeMock.window;
+
+  it.each([
+    { label: 'successful', result: { ok: true, message: 'Profile table saved.' }, notice: showInformationMessage },
+    { label: 'refused', result: { ok: false, message: 'Profile save refused.' }, notice: showWarningMessage },
+    { label: 'rejected', result: new Error('Write failed.'), notice: showErrorMessage },
+  ])('reports a $label save after closing', async ({ result, notice }) => {
+    vi.clearAllMocks();
+    CompactionProfileTablePanel.current = undefined;
+    vscodeMock.panels.length = 0;
+    let resolveSave!: (value: { ok: boolean; message: string }) => void;
+    let rejectSave!: (error: Error) => void;
+    const saveResult = new Promise<{ ok: boolean; message: string }>((resolve, reject) => { resolveSave = resolve; rejectSave = reject; });
+    const save = vi.fn(() => saveResult);
+    const getViewModel = vi.fn(() => table());
+    CompactionProfileTablePanel.createOrShow({ getViewModel, save });
+    const [panel] = vscodeMock.panels;
+    await vi.waitFor(() => expect(panel.webview.html).toContain('Practical ceiling'));
+    const pending = panel.webview.messageHandler({ command: 'save', overrides: {} });
+    expect(save).toHaveBeenCalledExactlyOnceWith({});
+    panel.onDidDispose.mock.lastCall[0]();
+    const accessClosedWebview = vi.fn(() => { throw new Error('Webview is disposed'); });
+    Object.defineProperty(panel, 'webview', { get: accessClosedWebview });
+    if (result instanceof Error) rejectSave(result);
+    else resolveSave(result);
+    await expect(pending).resolves.toBeUndefined();
+    expect(notice).toHaveBeenCalledExactlyOnceWith(`UnodeAi: ${result.message}`);
+    expect(showErrorMessage.mock.calls.length + showWarningMessage.mock.calls.length + showInformationMessage.mock.calls.length).toBe(1);
+    expect(getViewModel).toHaveBeenCalledOnce();
+    expect(accessClosedWebview).not.toHaveBeenCalled();
+    expect(panel.dispose).not.toHaveBeenCalled();
+  });
+
+  it('ignores a pending model after close and logs a failed render of the replacement panel', async () => {
+    CompactionProfileTablePanel.current = undefined;
+    vscodeMock.panels.length = 0;
+    let resolveOld!: (view: CompactionProfileTableViewModel) => void;
+    const pending = new Promise<CompactionProfileTableViewModel>(resolve => { resolveOld = resolve; });
+    const getViewModel = vi.fn(() => Promise.resolve(table())).mockReturnValueOnce(pending);
+    const deps = { getViewModel, save: vi.fn() };
+    const logged = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      CompactionProfileTablePanel.createOrShow(deps);
+      const [closed] = vscodeMock.panels;
+      closed.onDidDispose.mock.calls[0][0]();
+      const writeClosed = vi.fn(() => { throw new Error('Webview is disposed'); });
+      Object.defineProperty(closed.webview, 'html', { set: writeClosed });
+      CompactionProfileTablePanel.createOrShow(deps);
+      const replacement = vscodeMock.panels[1];
+      await vi.waitFor(() => expect(replacement.webview.html).toContain('Practical ceiling'));
+      const html = replacement.webview.html;
+      resolveOld(table({ unavailableReason: 'closed snapshot', rows: undefined }));
+      await Promise.resolve();
+      expect(writeClosed).not.toHaveBeenCalled();
+      expect(replacement.webview.html).toBe(html);
+      expect(logged).not.toHaveBeenCalled();
+
+      const failure = new Error('fixture table load failed');
+      getViewModel.mockRejectedValueOnce(failure);
+      CompactionProfileTablePanel.createOrShow(deps);
+      await vi.waitFor(() => expect(logged).toHaveBeenCalledExactlyOnceWith('[Team work-profile table] Could not render the panel.', failure));
+    } finally {
+      CompactionProfileTablePanel.current = undefined;
+      logged.mockRestore();
+    }
+  });
+
   it('shows each bundled default beside its override and who uses the row', () => {
     const html = renderCompactionProfileTableHtml(webview, table());
     expect(html).toMatch(/data-row="balanced" data-field="ceilingTokens"[^>]*value="180000"/);

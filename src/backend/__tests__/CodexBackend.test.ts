@@ -1,4 +1,5 @@
 import { AdminPolicyLoader } from '../../settings/AdminPolicyLoader';
+import { resolveAutonomyPolicy } from '../../settings/AutonomyPolicy';
 import type { PolicyRead } from '../../settings/AdminPolicyAdapter';
 import { effectiveAdminPermission, effectiveAdminWebAccess, installAdminPolicy, refreshAdminPolicy } from '../../settings/AuthoritySettings';
 import { evaluateWiring, extensionWiring } from '../../views/__tests__/support/extensionWiring';
@@ -9,6 +10,7 @@ import { ordinaryDeleteFixture, removeTemporaryFolders, temporaryFolder } from '
 import { NativeCommandReissue } from '../NativeCommandReissue';
 import { commandNamesCliHome, commandReviewNamedPaths } from '../CodexReview';
 import { EventEmitter } from 'events';
+import { execFileSync } from 'node:child_process';
 import { MCPHub } from '../../mcp/MCPHub';
 import { normalizeMcpToolResult } from '../../mcp/RealMcpClient';
 import { PNG_BASE64 } from '../../__tests__/fixtures/tinyPng';
@@ -17,6 +19,7 @@ import nativeFs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { CommandPolicy } from '../CommandPolicy';
+import { commandShellIdentity } from '../CommandShell';
 import nativePath from 'node:path';
 import { syncBuiltinESMExports } from 'node:module';
 import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
@@ -212,6 +215,7 @@ function fakeAppServer(options: {
   afterTurnStartPacket?: () => void;
   coalescedTurnTool?: { path: string; turnId?: string; beforeReply?: boolean };
   steerReply?: () => Record<string, unknown>;
+  interruptReply?: Record<string, unknown> | null;
 } = {}) {
   const { fakeCodexProjectTrust } = require('../../__tests__/fixtures/fakeCodexProjectTrust.cjs');
   const argvSetting = (args: readonly string[], key: string): string | undefined => {
@@ -330,7 +334,7 @@ function fakeAppServer(options: {
               });
             } else emit(reply);
           } else if (message.method === 'turn/interrupt') {
-            emit({ jsonrpc: '2.0', id: message.id, result: {} });
+            if (options.interruptReply !== null) emit({ jsonrpc: '2.0', id: message.id, ...(options.interruptReply ?? { result: {} }) });
           } else if (message.method === 'thread/compact/start') {
             const reply = options.compactReply ? options.compactReply() : { result: {} };
             if (reply) emit({ jsonrpc: '2.0', id: message.id, ...reply });
@@ -368,11 +372,14 @@ async function startedBackend(opts: {
   requestApproval?: NonNullable<ConstructorParameters<typeof CodexBackend>[2]>['requestApproval'];
   commandApprovals?: CodexCommandApprovals;
   automaticReview?: NonNullable<ConstructorParameters<typeof CodexBackend>[2]>['automaticReview'];
+  approvalReview?: NonNullable<ConstructorParameters<typeof CodexBackend>[2]>['approvalReview'];
+  approvalAskMemory?: CodexBackendDeps['approvalAskMemory'];
   siteRead?: NonNullable<ConstructorParameters<typeof CodexBackend>[2]>['siteRead'];
   approvalTimeoutMs?: number;
   approvalTimerGraceMs?: number;
   commandPolicy?: { approvalMode: 'none' | 'allowlist' | 'ask' | 'all'; check(command: string): { allowed: boolean; ask?: boolean; reason?: string } };
   writeApprovalAsk?: () => boolean;
+  retryInsideSandboxUnderAsk?: () => boolean;
   prepareFileCheckpoint?: (changes: readonly any[]) => Promise<{ ok: boolean; note?: string }>;
   onModels?: (models: readonly any[], cliVersion?: string) => void;
   skillRegistry?: SkillRegistry;
@@ -413,10 +420,13 @@ async function startedBackend(opts: {
     approvalTimeoutMs: opts.approvalTimeoutMs,
     commandApprovals: opts.commandApprovals,
     automaticReview: opts.automaticReview,
+    approvalReview: opts.approvalReview,
+    approvalAskMemory: opts.approvalAskMemory,
     siteRead: opts.siteRead,
     approvalTimerGraceMs: opts.approvalTimerGraceMs,
     commandPolicy: opts.commandPolicy,
     writeApprovalAsk: opts.writeApprovalAsk ?? (() => true),
+    retryInsideSandboxUnderAsk: opts.retryInsideSandboxUnderAsk,
     prepareFileCheckpoint: opts.prepareFileCheckpoint ?? (async () => ({ ok: true })),
     onModels: opts.onModels,
     skillRegistry: opts.skillRegistry,
@@ -707,6 +717,7 @@ describe('Codex native interruption terminals never replay uncertain work', () =
     const { backend, fake } = await startedBackend(); const events: BackendEvent[] = [];
     backend.onEvent(event => events.push(event)); await startTurn(backend);
     fake.notify('error', { error: { message: 'Failed to create unified exec process' } });
+    fake.notify('turn/completed', { threadId: 'thread-123', turn: { id: 'turn-1', status: 'interrupted' } });
     await tick();
     const terminal = events.find(event => event.kind === 'turn_complete');
     expect(terminal?.kind).toBe('turn_complete');
@@ -2382,7 +2393,7 @@ describe('CodexBackend App Server', () => {
     });
   });
 
-  it('aborts an in-flight managed MCP call when the Codex turn is interrupted', async () => {
+  it.each(['manual interrupt', 'final error'])('aborts an in-flight managed MCP call on %s', async trigger => {
     let upstreamSignal: AbortSignal | undefined;
     const hub = {
       getToolSpecs: () => [{ type: 'function', function: {
@@ -2400,20 +2411,20 @@ describe('CodexBackend App Server', () => {
     const { backend, fake } = await startedBackend({
       mcp: { hub, grants: () => [{ serverId: 'docs', toolFilter: 'all' as const }] },
     });
-    await startTurn(backend);
-    fake.request('item/tool/call', {
-      threadId: 'thread-123', turnId: 'turn-1', callId: 'slow-call', namespace: null,
-      tool: 'docs__slow', arguments: {},
-    }, 'slow-request');
-    await tick();
-    expect(upstreamSignal?.aborted).toBe(false);
+    try {
+      await startTurn(backend);
+      const identity = { threadId: 'thread-123', turnId: 'turn-1' };
+      fake.request('item/tool/call', {
+        ...identity, callId: 'slow-call', namespace: null, tool: 'docs__slow', arguments: {},
+      }, 'slow-request');
+      await vi.waitFor(() => expect(upstreamSignal?.aborted).toBe(false), SETTLED);
 
-    backend.abort();
-    await tick();
-    expect(upstreamSignal?.aborted).toBe(true);
-    expect(fake.responses).toContainEqual(expect.objectContaining({
-      id: 'slow-request', result: expect.objectContaining({ success: false }),
-    }));
+      if (trigger === 'manual interrupt') backend.abort();
+      else fake.notify('error', { ...identity, message: 'Final failure' });
+
+      expect(await responseTo(fake, 'slow-request')).toMatchObject({ result: { success: false } });
+      expect(upstreamSignal?.aborted).toBe(true);
+    } finally { await backend.stop(); }
   });
 
   it('advertises and routes executable Skills only through the host dynamic tool', async () => {
@@ -4063,7 +4074,7 @@ describe('CodexBackend v0.9.90 next-turn projection', () => {
 });
 
 describe('Codex turn events received with the start response', () => {
-  it.each(['first turn', 'blank retry', 'image fallback', 'error'] as const)('keeps ordered events for the %s', async (mode) => {
+  it.each(['first turn', 'blank retry', 'image fallback', 'error', 'reconnect'] as const)('keeps ordered events for the %s', async (mode) => {
     let starts = 0;
     const fake = fakeAppServer({
       turnStartReply: () => {
@@ -4084,6 +4095,7 @@ describe('Codex turn events received with the start response', () => {
           { method: 'turn/completed', params: { ...complete.params, turn: { id: 'other-turn', status: 'failed' } } },
           { method: 'error', params: { ...identity, threadId: 'other-thread', message: 'foreign failure' } },
           { method: 'item/agentMessage/delta', params: { ...identity, turnId: 'other-turn', delta: 'foreign answer' } },
+          ...(mode === 'reconnect' ? [{ method: 'error', params: { ...identity, willRetry: true, message: 'Reconnecting... 1/5' } }] : []),
           { method: 'item/agentMessage/delta', params: { ...identity, delta: 'Fixture completed.' } },
           { method: 'item/completed', params: { ...identity, item: { id: 'change', type: 'fileChange', status: 'completed',
             changes: [{ path: path.join(os.tmpdir(), 'same-read.txt'), kind: { type: 'update' }, diff: '+fixture' }] } } },
@@ -4112,6 +4124,10 @@ describe('Codex turn events received with the start response', () => {
       expect(events.filter(event => event.kind === 'tool_result' && event.name === 'file_change')).toHaveLength(1);
       expect(terminals[0].result.delegationEvidence.changedFiles).toEqual([path.join(os.tmpdir(), 'same-read.txt')]);
       expect(starts).toBe(mode === 'blank retry' || mode === 'image fallback' ? 2 : 1);
+      if (mode === 'reconnect') {
+        expect(events.filter(event => event.kind === 'provider_reconnecting').map(event => event.active)).toEqual([true, false]);
+        expect(events.filter(event => event.kind === 'error')).toEqual([]);
+      }
     } finally { await backend.stop(); }
   });
 
@@ -4142,6 +4158,222 @@ describe('Codex turn events received with the start response', () => {
       else expect(terminals).toEqual([]);
       expect(fake.clientMessages.filter(message => message.method === 'turn/start')).toHaveLength(ending === 'Stop during retry' ? 2 : 1);
     } finally { await backend.stop(); }
+  });
+});
+
+describe('Codex reconnect notices', () => {
+  const identity = { threadId: 'thread-123', turnId: 'turn-1' };
+
+  it.each(['complete', 'fail', 'stop', 'empty'] as const)('lets the current turn %s after Codex reconnects', async ending => {
+    const { backend, fake } = await startedBackend();
+    const events: any[] = [];
+    backend.onEvent(event => events.push(event));
+    try {
+      await startTurn(backend);
+      fake.notify('error', { ...identity, turnId: 'other-turn', willRetry: true, message: 'foreign turn' });
+      fake.notify('error', { ...identity, threadId: 'other-thread', willRetry: true, message: 'foreign thread' });
+      await tick();
+      expect(events.filter(event => event.kind === 'provider_reconnecting')).toEqual([]);
+      fake.notify('error', { ...identity, willRetry: true, error: { message: 'This model does not support image input.' } });
+      fake.notify('error', { ...identity, willRetry: true, error: { message: 'Reconnecting... 2/5' } });
+      await tick();
+      expect(events.filter(event => event.kind === 'provider_reconnecting')).toEqual([{ kind: 'provider_reconnecting', active: true }]);
+      expect(events.filter(event => ['error', 'turn_complete', 'assistant', 'response_retry'].includes(event.kind))).toEqual([]);
+      if (ending === 'stop') {
+        backend.abort();
+        expect(fake.clientMessages.filter(message => message.method === 'turn/interrupt').map(message => message.params)).toEqual([identity]);
+      }
+      if (ending === 'complete') {
+        fake.notify('item/agentMessage/delta', { ...identity, delta: 'Recovered.' });
+        await tick();
+        expect(events.filter(event => event.kind === 'provider_reconnecting').map(event => event.active)).toEqual([true, false]);
+      }
+      if (ending === 'fail') fake.notify('error', { ...identity, willRetry: false, error: { message: 'Final provider failure' } });
+      const finish = (turnId: string, status: string) => fake.notify('turn/completed', {
+        threadId: identity.threadId, turn: { id: turnId, status },
+      });
+      finish(identity.turnId, ending === 'stop' ? 'interrupted' : 'completed');
+      if (ending === 'empty') {
+        await tick(); await tick();
+        expect(fake.clientMessages.filter(message => message.method === 'turn/start')).toHaveLength(2);
+        fake.notify('item/agentMessage/delta', { ...identity, delta: 'Recovered.' });
+        finish(identity.turnId, 'completed');
+      }
+      await tick();
+      const beforeLate = events.length;
+      fake.notify('error', { ...identity, willRetry: true, error: { message: 'Late retry' } });
+      fake.notify('error', { willRetry: true, error: { message: 'Late retry without an identity' } });
+      fake.notify('item/agentMessage/delta', { ...identity, delta: 'Late text' });
+      await tick();
+      expect(events).toHaveLength(beforeLate);
+      expect(events.filter(event => event.kind === 'error').map(event => event.message))
+        .toEqual(ending === 'fail' ? ['Final provider failure'] : []);
+      const results = events.filter(event => event.kind === 'turn_complete').map(event => event.result);
+      expect(results).toHaveLength(1);
+      expect(results[0]).toMatchObject({ isError: ending === 'fail',
+        responseOutcome: { kind: ending === 'fail' ? 'error' : ending === 'stop' ? 'stopped' : 'reply' } });
+      if (ending === 'complete' || ending === 'empty') expect(results[0].text).toBe('Recovered.');
+    } finally { await backend.stop(); }
+  });
+
+  it.each([undefined, false, 'true'])('keeps the terminal error for willRetry %s', async willRetry => {
+    const { backend, fake } = await startedBackend();
+    const events: any[] = [];
+    backend.onEvent(event => events.push(event));
+    try {
+      await startTurn(backend);
+      fake.notify('error', { ...identity, willRetry, error: { message: 'Terminal fixture failure' } });
+      await tick();
+      expect(events.filter(event => event.kind === 'error')).toEqual([{ kind: 'error', message: 'Terminal fixture failure' }]);
+      expect(fake.clientMessages.filter(message => message.method === 'turn/interrupt').map(message => message.params)).toEqual([identity]);
+      expect(events.filter(event => event.kind === 'turn_complete')).toHaveLength(0);
+      fake.notify('turn/completed', { threadId: identity.threadId, turn: { id: identity.turnId, status: 'interrupted' } });
+      await tick();
+      expect(events.filter(event => event.kind === 'turn_complete')).toHaveLength(1);
+      expect(events.filter(event => event.kind === 'provider_reconnecting')).toEqual([]);
+    } finally { await backend.stop(); }
+  });
+
+  it.each(['completion', 'exit'] as const)('holds the failed turn until %s and keeps only its late file evidence', async end => {
+    let starts = 0;
+    const fake = fakeAppServer({
+      interruptReply: end === 'exit' ? null : { result: {} },
+      turnStartReply: () => ({ result: { turn: { id: `turn-${++starts}` } } }),
+    });
+    const { backend, approvals } = await startedBackend({ fake });
+    const events: BackendEvent[] = [];
+    backend.onEvent(event => {
+      events.push(event);
+      // SessionManager drains the next inbox message only when the backend settles this one.
+      if (event.kind === 'turn_complete' && event.result.isError) backend.sendUserTurn('next queued task');
+    });
+    const interrupts = () => fake.clientMessages.filter(message => message.method === 'turn/interrupt').map(message => message.params);
+    try {
+      await startTurn(backend);
+      fake.notify('error', { ...identity, willRetry: true, message: 'Reconnecting' });
+      await tick();
+      expect(interrupts()).toEqual([]);
+      fake.notify('error', { ...identity, willRetry: false, message: 'Final failure' });
+      fake.notify('error', { ...identity, message: 'Duplicate failure' });
+      await tick();
+      expect(interrupts()).toEqual([identity]);
+      expect(backend.interject('do not steer this turn')).toBe(false);
+      expect(events.filter(event => event.kind === 'provider_stopping')).toEqual([{ kind: 'provider_stopping' }]);
+      expect(events.filter(event => event.kind === 'runtime_notice')).toEqual([]);
+      backend.abort();
+      expect(interrupts()).toEqual([identity]);
+      expect(starts).toBe(1);
+      expect(events.filter(event => event.kind === 'turn_complete')).toEqual([]);
+      const file = (name: string, turnId: string) => fake.notify('item/completed', {
+        ...identity, turnId, item: { id: name, type: 'fileChange', status: 'completed',
+          changes: [{ path: name, kind: { type: 'update' }, diff: '+fixture' }] },
+      });
+      file('observed.txt', identity.turnId);
+      file('foreign.txt', 'other-turn');
+      fake.notify('item/agentMessage/delta', { ...identity, delta: 'Late reply' });
+      fake.notify('turn/completed', { threadId: identity.threadId, turn: { id: 'other-turn', status: 'completed' } });
+      const approval = fake.request('item/fileChange/requestApproval', { ...identity, itemId: 'late-write' });
+      expect(await responseTo(fake, approval)).toMatchObject({ result: { decision: 'decline' } });
+      expect(approvals).toEqual([]);
+      expect(starts).toBe(1);
+      if (end === 'exit') fake.procs[0].emit('exit', 1);
+      else fake.notify('turn/completed', { threadId: identity.threadId, turn: { id: identity.turnId, status: 'interrupted' } });
+      await vi.waitFor(() => expect(starts).toBe(2));
+      expect(events.filter(event => event.kind === 'error')).toEqual([{ kind: 'error', message: 'Final failure' }]);
+      expect(events.filter(event => event.kind === 'assistant' || event.kind === 'tool_result')).toEqual([]);
+      expect(events.filter(event => event.kind === 'turn_complete')).toEqual([
+        expect.objectContaining({ result: expect.objectContaining({ isError: true,
+          delegationEvidence: expect.objectContaining({ changedFiles: ['observed.txt'] }) }) }),
+      ]);
+    } finally { await backend.stop(); }
+  });
+
+  it('declines approvals from the failed turn after a new turn starts', async () => {
+    let starts = 0;
+    const answers: Array<(decision: { allow: boolean }) => void> = [];
+    const fake = fakeAppServer({ turnStartReply: () => ({ result: { turn: { id: `turn-${++starts}` } } }) });
+    const { backend, approvals } = await startedBackend({
+      fake, requestApproval: () => new Promise(resolve => { answers.push(resolve); }),
+    });
+    const events: BackendEvent[] = [];
+    backend.onEvent(event => {
+      events.push(event);
+      if (event.kind === 'turn_complete' && event.result.isError) backend.sendUserTurn('next queued task');
+    });
+    const ask = (turnId: string, id: string) => fake.request('mcpServer/elicitation/request', {
+      ...identity, turnId, serverName: 'docs', mode: 'form', requestedSchema: { type: 'object', properties: {} },
+      message: 'Allow the docs MCP server to run tool "lookup"?',
+    }, id);
+    try {
+      await startTurn(backend);
+      ask('turn-1', 'old-open');
+      await vi.waitFor(() => expect(answers).toHaveLength(1), SETTLED);
+      fake.notify('error', { ...identity, message: 'Final failure' });
+      await vi.waitFor(() => expect(events).toContainEqual({ kind: 'provider_stopping' }), SETTLED);
+      fake.notify('turn/completed', { threadId: identity.threadId, turn: { id: 'turn-1', status: 'interrupted' } });
+      await vi.waitFor(() => expect(starts).toBe(2), SETTLED);
+
+      answers[0]({ allow: true });
+      expect(await responseTo(fake, 'old-open')).toMatchObject({ result: { action: 'decline' } });
+      ask('turn-1', 'old-late');
+      await vi.waitFor(() => expect(
+        approvals.length > 1 || fake.responses.some(response => response.id === 'old-late'),
+      ).toBe(true), SETTLED);
+      expect(approvals).toHaveLength(1);
+      expect(await responseTo(fake, 'old-late')).toMatchObject({ result: { action: 'decline' } });
+
+      ask('turn-2', 'new-one');
+      await vi.waitFor(() => expect(answers).toHaveLength(2), SETTLED);
+      answers[1]({ allow: true });
+      expect(await responseTo(fake, 'new-one')).toMatchObject({ result: { action: 'accept' } });
+      expect(events.filter(event => event.kind === 'turn_complete')).toHaveLength(1);
+    } finally { await backend.stop(); }
+  });
+
+  it.each([false, true])('settles on an interrupt refusal without a native end (interrupt already refused: %s)', async alreadyRefused => {
+    let starts = 0;
+    const fake = fakeAppServer({
+      interruptReply: { error: { code: -32600, message: 'No such turn is running' } },
+      turnStartReply: () => ({ result: { turn: { id: `turn-${++starts}` } } }),
+    });
+    const { backend } = await startedBackend({ fake });
+    const events: BackendEvent[] = [];
+    backend.onEvent(event => {
+      events.push(event);
+      if (event.kind === 'turn_complete' && event.result.isError) backend.sendUserTurn('next queued task');
+    });
+    try {
+      await startTurn(backend);
+      if (alreadyRefused) {
+        backend.abort();
+        await tick();
+      }
+      fake.notify('error', { ...identity, message: 'Final failure' });
+      await tick();
+      expect(starts).toBe(2);
+      expect(fake.calls).toHaveLength(1);
+      expect(fake.clientMessages.filter(message => message.method === 'turn/interrupt').map(message => message.params)).toEqual([identity]);
+      fake.notify('turn/completed', { threadId: identity.threadId, turn: { id: identity.turnId, status: 'failed' } });
+      await tick();
+      expect(events.filter(event => event.kind === 'error')).toEqual([{ kind: 'error', message: 'Final failure' }]);
+      expect(events.filter(event => event.kind === 'turn_complete')).toEqual([
+        expect.objectContaining({ result: expect.objectContaining({ isError: true }) }),
+      ]);
+    } finally { await backend.stop(); }
+  });
+
+  it('lets Stop tear down a failed turn when Codex never reports its end', async () => {
+    const terminateProcessTree = vi.fn(async () => ({ status: 'confirmed-stopped' as const }));
+    const { backend, fake } = await startedBackend({ terminateProcessTree });
+    await startTurn(backend);
+    fake.notify('error', { ...identity, message: 'Final failure' });
+    await tick();
+    const previousStops = terminateProcessTree.mock.calls.length;
+    backend.abort();
+    await backend.stop();
+    expect(terminateProcessTree.mock.calls).toHaveLength(previousStops + 1);
+    expect(fake.clientMessages.filter(message => message.method === 'turn/interrupt').map(message => message.params)).toEqual([identity]);
+    expect(backend.isAlive()).toBe(false);
   });
 });
 
@@ -4326,6 +4558,21 @@ describe('CodexBackend v0.9.90 host-triggered compaction (thread/compact/start)'
   }
 
   const sent = (fake: ReturnType<typeof fakeAppServer>, method: string) => fake.clientMessages.filter((message) => message.method === method);
+
+  it.each([true, false])('uses compaction error details only for a terminal notice (willRetry %s)', async willRetry => {
+    const { backend, fake } = await afterOneTurn();
+    try {
+      const outcome = backend.contextControl.compact(request().value);
+      await tick(); await tick();
+      fake.notify('turn/started', { threadId: THREAD, turn: { id: 'compact-1' } });
+      fake.notify('error', { threadId: THREAD, turnId: 'compact-1', willRetry, error: { message: 'Fixture notice' } });
+      finishCompactionTurn(fake);
+      await expect(within(outcome)).resolves.toMatchObject({
+        kind: 'failed', reason: 'native-failed',
+        detail: willRetry ? 'Codex ended the compaction turn without compacting.' : 'Fixture notice',
+      });
+    } finally { await backend.stop(); }
+  });
 
   it('compacts the same thread and consumes the compaction turn as its own: no chat, no turn completion', async () => {
     const { backend, fake, events } = await afterOneTurn();
@@ -5166,16 +5413,24 @@ describe('codexPolicyShell (v0.9.96)', () => {
  * not create needs the decision, and the card that is always shown under Ask for approval carries it.
  */
 describe('Codex file-change approval under the shared write policy (v0.9.97 P2)', () => {
-  async function fixture(options: { ask?: boolean; requestApproval?: (request: CodexApprovalRequest) => Promise<{ allow: boolean; note?: string }> } = {}) {
+  async function fixture(options: {
+    ask?: boolean;
+    requestApproval?: (request: CodexApprovalRequest) => Promise<{ allow: boolean; note?: string }>;
+    autonomy?: () => ReturnType<typeof resolveAutonomyPolicy>;
+    prepareFileCheckpoint?: CodexBackendDeps['prepareFileCheckpoint'];
+  } = {}) {
     const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'unode-p2-codex-')));
     const state = { dirty: [] as string[], request: 'r1' };
     const policy = new FileWritePolicy({ workspaceId: () => 'w', dirtyEditorPaths: () => state.dirty, gitPath: async () => ({ repository: false }) });
     const fileWrites = trackedFileWrites(policy.forAgent({ agentId: 'codex-1', requestId: () => state.request }));
+    const { autonomy } = options;
     const started = await startedBackend({
       agent: { workingDirectory: root },
       runtimeAccess: access({ readRoots: [root], writeRoots: [root] }),
       requestApproval: options.requestApproval,
-      writeApprovalAsk: () => options.ask ?? true,
+      permissionProfile: autonomy && (() => autonomy().codexProfile),
+      writeApprovalAsk: () => autonomy?.().codexWriteReview ?? options.ask ?? true,
+      prepareFileCheckpoint: options.prepareFileCheckpoint,
       fileWrites: fileWrites.writes,
     });
     const events: BackendEvent[] = [];
@@ -5198,6 +5453,33 @@ describe('Codex file-change approval under the shared write policy (v0.9.97 P2)'
     };
     return { root, state, ...started, propose, complete, cleanup: () => fs.rmSync(root, { recursive: true, force: true }) };
   }
+
+  it.each([
+    { state: 'ordinary edit', explicit: false, managed: false, review: false },
+    { state: 'explicit write Ask', explicit: true, managed: false, review: true },
+    { state: 'managed review', explicit: false, managed: true, review: true },
+  ])('checks a surfaced edit requested under Approve for me with $state', async ({ explicit, managed, review }) => {
+    const stop = managed ? await installAdminPolicy(new AdminPolicyLoader({ read: async () => ({ kind: 'bytes',
+      bytes: Buffer.from(JSON.stringify({ schemaVersion: 1, revision: 'codex-approve-write', autonomy: 'review' })),
+    }) }), () => undefined) : undefined;
+    try {
+      if (stop) await refreshAdminPolicy();
+      const config = { autonomyMode: 'workspace' } as AgentConfig;
+      const autonomy = () => resolveAutonomyPolicy({ config, backend: 'codex', defaultMode: 'workspace', trusted: true,
+        updatedAsk: true, commandMode: 'all', writeApproval: explicit ? 'ask' : 'none' });
+      expect(autonomy().codexProfile).toBe(managed ? 'ask-for-approval' : 'approve-for-me');
+      const prepareFileCheckpoint = vi.fn(async () => ({ ok: true }));
+      const f = await fixture({ autonomy, prepareFileCheckpoint });
+      try {
+        const { response, itemId } = await f.propose([{ path: 'new.txt', diff: '@@ -0,0 +1 @@\n+new\n', kind: { type: 'add' } }]);
+        expect(response?.result).toEqual({ decision: 'accept' });
+        expect(prepareFileCheckpoint).toHaveBeenCalledExactlyOnceWith([expect.objectContaining({ path: 'new.txt' })]);
+        expect(f.approvals.map(card => card.kind)).toEqual(review ? ['file-change'] : []);
+        fs.writeFileSync(path.join(f.root, 'new.txt'), 'new\n');
+        await f.complete(itemId);
+      } finally { f.cleanup(); }
+    } finally { stop?.(); }
+  });
 
   // v0.9.99 (A2): unsaved editor changes no longer decline Codex's change; the person's own Ask setting still decides
   // whether a card is shown, and nothing new is asked.
@@ -5891,6 +6173,88 @@ describe('Codex sandbox crossings: sandbox first, then the person (v0.9.102)', (
     await tick(); await tick();
     expect(approvals).toHaveLength(1);
     expect(steers(fake)).toHaveLength(0);
+  });
+
+  it.each([
+    { state: 'before you choose', updated: false },
+    { state: 'after opting in', updated: true },
+    { state: 'after keeping review', updated: false, explicit: true },
+    { state: 'with managed review', updated: true, managed: true },
+  ])('uses the current Ask rules for surfaced native file and shell requests $state', async ({ updated, explicit, managed }) => {
+    const dispose = managed ? await installAdminPolicy(new AdminPolicyLoader({ read: async () => ({ kind: 'bytes',
+      bytes: Buffer.from(JSON.stringify({ schemaVersion: 1, revision: 'codex-ask-fixture', autonomy: 'review' })),
+    }) }), () => undefined) : undefined;
+    try {
+      if (dispose) await refreshAdminPolicy();
+      const config = { autonomyMode: 'review' } as AgentConfig;
+      const policy = () => resolveAutonomyPolicy({ config, backend: 'codex', defaultMode: 'workspace', trusted: true,
+        updatedAsk: updated, commandMode: explicit ? 'ask' : 'all', writeApproval: explicit ? 'ask' : 'none' });
+      const checkpoint = vi.fn(async () => ({ ok: true }));
+      const { backend, fake, approvals } = await startedBackend({ permissionProfile: () => policy().codexProfile,
+        writeApprovalAsk: () => policy().codexWriteReview, retryInsideSandboxUnderAsk: () => policy().ordinaryProjectCommands,
+        prepareFileCheckpoint: checkpoint });
+      const ordinary = updated && !managed && !explicit;
+      await startTurn(backend);
+      fake.notify('item/started', { item: { id: 'patch-ask', type: 'fileChange', status: 'inProgress',
+        changes: [{ path: 'new.txt', diff: '@@ -0,0 +1 @@\n+hi\n', kind: { type: 'add' } }] } });
+      expect(await responseTo(fake, fake.request('item/fileChange/requestApproval', { itemId: 'patch-ask' }, 'file-ask')))
+        .toMatchObject({ result: { decision: 'accept' } });
+      expect(checkpoint).toHaveBeenCalledTimes(1);
+      expect(approvals.map(request => request.kind)).toEqual(ordinary ? [] : ['file-change']);
+
+      escape(fake, 'package', 'npm install fixture-library');
+      await responseTo(fake, 'package');
+      expect(approvals.at(-1)?.command).toBe('npm install fixture-library');
+      expect(steers(fake)).toHaveLength(0);
+      escape(fake, 'machine-install', 'npm install --global fixture-library');
+      await responseTo(fake, 'machine-install');
+      expect(approvals.at(-1)?.command).toBe('npm install --global fixture-library');
+      escape(fake, 'host-install', 'apt-get install fixture-library');
+      await responseTo(fake, 'host-install');
+      expect(approvals.at(-1)?.command).toBe('apt-get install fixture-library');
+      expect(steers(fake)).toHaveLength(0);
+      escape(fake, 'opaque', 'echo start | echo finish');
+      expect(await responseTo(fake, 'opaque')).toMatchObject({ result: { decision: ordinary ? 'decline' : 'accept' } });
+      await tick();
+      expect(steers(fake)).toHaveLength(ordinary ? 1 : 0);
+      expect(approvals.at(-1)?.command).toBe(ordinary ? 'apt-get install fixture-library' : 'echo start | echo finish');
+    } finally { dispose?.(); }
+  });
+
+  it('tells the approval checker only about a proven same-command sandbox failure in this turn', async () => {
+    const reviewer = vi.fn<import('../../security/ApprovalReview').ApprovalReviewer>(async () => ({ decision: 'allow' }));
+    const task = { requestId: 'request', taskMessages: [{ requestId: 'request', at: 1, text: 'Check the project.' }],
+      applyDecision: vi.fn(decision => decision) };
+    const { backend, fake, approvals } = await startedBackend({
+      permissionProfile: () => 'approve-for-me', approvalReview: { reviewer, taskContext: () => task },
+    });
+    const cwd = offline.workspace;
+    const command = 'npm test';
+    const send = async (id: string, proposed: string, expected: 'accept' | 'decline') => {
+      const request = escape(fake, id, proposed, { cwd, reason: 'This command already failed in the sandbox.' });
+      expect(await responseTo(fake, request)).toMatchObject({ result: { decision: expected } });
+    };
+    try {
+      await startTurn(backend);
+      await send('first', command, 'decline');
+      expect(reviewer).not.toHaveBeenCalled();
+      await send('no-failure', command, 'accept');
+      fake.notify('item/completed', { threadId: 'thread-123', turnId: 'turn-1',
+        item: { id: 'sandbox-attempt', type: 'commandExecution', status: 'failed', command, cwd, exitCode: 1 } });
+      await send('other-command', 'npm run lint', 'accept');
+      await send('exact-command', command, 'accept');
+      fake.notify('turn/completed', { turn: { id: 'turn-1', status: 'completed' } });
+      await vi.waitFor(() => expect((backend as any).turnId).toBeUndefined(), SETTLED);
+      await startTurn(backend);
+      await send('new-turn-first', command, 'decline');
+      await send('new-turn', command, 'accept');
+
+      const facts = reviewer.mock.calls.map(([request]) => request.facts);
+      expect(facts).toHaveLength(4);
+      expect(facts[2]).toHaveProperty('sameCommandFailedInSandbox', true);
+      for (const index of [0, 1, 3]) expect(facts[index]).not.toHaveProperty('sameCommandFailedInSandbox');
+      expect(approvals).toHaveLength(0);
+    } finally { await backend.stop(); }
   });
 
   it('attributes sandbox evidence only to the exact command in the running attempt', async () => {
@@ -6802,7 +7166,7 @@ describe('v0.9.106 the Codex reviewer route: host receipts and the shared close'
  * the approval and before the accept, and settled from the read-back when the item completes or the turn ends.
  */
 describe('R1b: Codex native changes keep their exact before bytes', () => {
-  async function fixture() {
+  async function fixture(fake?: ReturnType<typeof fakeAppServer>) {
     const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'unode-r1b-codex-')));
     const storage = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'unode-r1b-codex-raw-')));
     const told: Array<{ kind: 'captured' | 'settled'; [key: string]: unknown }> = [];
@@ -6815,6 +7179,7 @@ describe('R1b: Codex native changes keep their exact before bytes', () => {
     const policy = new FileWritePolicy({ workspaceId: () => 'w', gitPath: async () => ({ repository: false }), checkpoints });
     const fileWrites = trackedFileWrites(policy.forAgent({ agentId: 'codex-1', requestId: () => 'r1', decide: async () => 'once' }));
     const started = await startedBackend({
+      fake,
       agent: { workingDirectory: root },
       runtimeAccess: access({ readRoots: [root], writeRoots: [root] }),
       writeApprovalAsk: () => false,
@@ -6868,6 +7233,44 @@ describe('R1b: Codex native changes keep their exact before bytes', () => {
       fs.writeFileSync(file, 'new\n');
       f.fake.notify('turn/completed', { turn: { id: 'turn-1', status: 'failed', error: { message: 'cut short' } } });
       await vi.waitFor(() => expect(f.told.find((entry) => entry.kind === 'settled')).toMatchObject({ outcome: 'committed' }), SETTLED);
+    } finally { await f.cleanup(); }
+  });
+
+  it('R1b: reads back and releases an open native file capture on interrupt refusal', async () => {
+    const f = await fixture(fakeAppServer({ interruptReply: { error: { code: -32600, message: 'No such turn is running' } } }));
+    try {
+      const file = path.join(f.root, 'b.txt');
+      fs.writeFileSync(file, 'old\n');
+      const { response } = await f.propose([{ path: 'b.txt', diff: '@@ -1 +1 @@\n-old\n+new\n', kind: { type: 'update' } }]);
+      expect(response?.result).toEqual({ decision: 'accept' });
+      expect(f.told.map(entry => entry.kind)).toEqual(['captured']);
+      fs.writeFileSync(file, 'new\n');
+      f.fake.notify('error', { threadId: 'thread-123', turnId: 'turn-1', message: 'Final failure' });
+      await vi.waitFor(() => expect(f.told.filter(entry => entry.kind === 'settled')).toEqual([
+        expect.objectContaining({ targetId: f.told[0].targetId, outcome: 'committed' }),
+      ]), SETTLED);
+    } finally { await f.cleanup(); }
+  });
+
+  it('reads back and releases an open native file capture when Stop ends the wait', async () => {
+    const f = await fixture();
+    const events: BackendEvent[] = [];
+    f.backend.onEvent(event => events.push(event));
+    try {
+      const file = path.join(f.root, 'b.txt');
+      fs.writeFileSync(file, 'old\n');
+      const { response } = await f.propose([{ path: 'b.txt', diff: '@@ -1 +1 @@\n-old\n+new\n', kind: { type: 'update' } }]);
+      expect(response?.result).toEqual({ decision: 'accept' });
+      fs.writeFileSync(file, 'new\n');
+      f.fake.notify('error', { threadId: 'thread-123', turnId: 'turn-1', message: 'Final failure' });
+      await vi.waitFor(() => expect(events).toContainEqual({ kind: 'provider_stopping' }), SETTLED);
+      expect(f.told.map(entry => entry.kind)).toEqual(['captured']);
+
+      await f.backend.stop();
+
+      await vi.waitFor(() => expect(f.told.filter(entry => entry.kind === 'settled')).toEqual([
+        expect.objectContaining({ targetId: f.told[0].targetId, outcome: 'committed' }),
+      ]), SETTLED);
     } finally { await f.cleanup(); }
   });
 });
@@ -6979,6 +7382,205 @@ function scopedApprovalStore(root: string): CodexCommandApprovals {
   }, () => root);
 }
 
+it.each(['allow', 'ask mode', 'late correction', 'unsupported reply'] as const)(
+  'routes a surfaced Codex network escape through the shared decision boundary: %s', async scenario => {
+  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'codex-shared-review-')));
+  const profile = scenario === 'ask mode' ? 'ask-for-approval' : 'approve-for-me';
+  let taskMessages = [{ requestId: 'request', at: 1, text: 'Fetch the repository.' }];
+  const task = { requestId: 'request', get taskMessages() { return taskMessages; }, applyDecision: vi.fn(decision => decision) };
+  const reviewer = vi.fn(async (request: import('../../security/ApprovalReview').ApprovalReviewRequest) => {
+    expect(request.currentRequestId).toBe('request');
+    expect(request.facts).toMatchObject({ route: 'codex', runsOutsideSandbox: true,
+      filesystemWritesMayExtendOutsideProject: true, networkDestination: 'example.invalid' });
+    if (scenario === 'late correction') taskMessages = [...taskMessages, { requestId: 'request', at: 2, text: 'Do not fetch it.' }];
+    return { decision: 'allow' } as const;
+  });
+  const { backend, fake, approvals } = await startedBackend({
+    runtimeAccess: access({ readRoots: [root], writeRoots: [root] }),
+    agent: { workingDirectory: root }, permissionProfile: () => profile,
+    approvalReview: { reviewer, taskContext: () => task }, requestApproval: async () => ({ allow: false }),
+  });
+  try {
+    await startTurn(backend);
+    const params = { command: 'git fetch origin', cwd: root, threadId: 'thread-123', turnId: 'turn-1',
+      networkApprovalContext: { host: 'example.invalid' }, availableDecisions: scenario === 'unsupported reply' ? ['decline'] : ['accept', 'decline'] };
+    for (const itemId of ['first', 'second']) {
+      const id = fake.request('item/commandExecution/requestApproval', { ...params, itemId }, itemId);
+      expect((await responseTo(fake, id))?.result).toEqual({ decision: scenario === 'allow' ? 'accept' : 'decline' });
+      expect(fake.responses.filter(response => response.id === id)).toHaveLength(1);
+    }
+    expect(reviewer).toHaveBeenCalledTimes(scenario === 'allow' || scenario === 'late correction' ? 2 : 0);
+    expect(task.applyDecision).toHaveBeenCalledTimes(scenario === 'allow' ? 2 : 0);
+    expect(approvals).toHaveLength(scenario === 'allow' ? 0 : 2);
+    if (scenario === 'ask mode' || scenario === 'late correction') {
+      expect(approvals.every(card => card.offerNetwork && card.networkRevision !== undefined)).toBe(true);
+    }
+  } finally { await backend.stop(); fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+it('writes one legacy allow after reviewing the same live escape', async () => {
+  const reviewer = vi.fn<import('../../security/ApprovalReview').ApprovalReviewer>(async () => ({ decision: 'allow' }));
+  const task = { requestId: 'request', taskMessages: [{ requestId: 'request', at: 1, text: 'Fetch updates.' }],
+    applyDecision: vi.fn(decision => decision) };
+  const { backend, fake, approvals } = await startedBackend({
+    permissionProfile: () => 'approve-for-me', approvalReview: { reviewer, taskContext: () => task },
+  });
+  try {
+    await startTurn(backend);
+    const params = { command: ['git', 'fetch', 'origin'], cwd: process.cwd(), conversationId: 'thread-123', callId: 'legacy-call' };
+    const first = fake.request('execCommandApproval', params, 'legacy-first');
+    expect((await responseTo(fake, first))?.result).toHaveProperty('decision.denied');
+    const second = fake.request('execCommandApproval', params, 'legacy-second');
+    expect((await responseTo(fake, second))?.result).toEqual({ decision: 'approved' });
+    expect(reviewer).toHaveBeenCalledTimes(1);
+    expect(task.applyDecision).toHaveBeenCalledTimes(1);
+    expect(approvals).toHaveLength(0);
+  } finally { await backend.stop(); }
+});
+
+it('discloses and remembers the ordinary native package-network approval in Ask mode', async () => {
+  const { codexApprovalPresentation } = await import('../../host/CodexApprovalPresentation');
+  const { commandApprovalWithReview } = await import('../../security/ApprovalRouting');
+  const { gateShellCommand } = await import('../ShellCommandGate');
+  const root = offline.workspace;
+  const decisions = new Set<string>();
+  const packageSession = new Set<'package-network'>();
+  const policy = new CommandPolicy('ask');
+  const memory = { asking: () => true, currentConversation: () => 'codex fixture', decisions, packageSession };
+  const hostHuman = vi.fn(async () => ({ allow: true, nativeOnce: true as const }));
+  const host = (session: typeof packageSession) => commandApprovalWithReview({ backend: 'claude', human: hostHuman,
+    route: { reviewer: vi.fn(), taskContext: () => undefined }, captureCurrent: () => () => true,
+    mayReview: () => false, timeoutMs: () => 10_000,
+    askMemory: { ...memory, currentConversation: () => 'claude fixture', decisions: new Set(), packageSession: session } });
+  const claude = (command: string, session = packageSession) => gateShellCommand({ command, roots: root, cwd: root,
+    shell: commandShellIdentity('bash', 'direct-fallback'), source: 'native', commandPolicy: policy, requestApproval: host(session) });
+  const { backend, fake, approvals } = await startedBackend({
+    agent: { workingDirectory: root, codexPermissionProfile: 'ask-for-approval' },
+    approvalAskMemory: memory, commandPolicy: policy,
+    requestApproval: async () => { policy.reload('ask', []); return { allow: true, noteOrigin: 'human' }; },
+  });
+  try {
+    await startTurn(backend);
+    const request = async (itemId: string, command: string) => {
+      const id = fake.request('item/commandExecution/requestApproval', { command, cwd: root,
+        threadId: 'thread-123', turnId: 'turn-1', itemId, availableDecisions: ['accept', 'decline'],
+        networkApprovalContext: { host: 'registry.example.invalid', protocol: 'https' } }, itemId);
+      expect((await responseTo(fake, id))?.result).toEqual({ decision: 'accept' });
+    };
+    await request('package-first', 'npm install example');
+    expect(codexApprovalPresentation('Fixture', approvals[0], {}).packageSessionApproval)
+      .toBe('Your yes also covers later ordinary package installs by all team members until this window is reloaded.');
+    expect(decisions.size).toBe(0);
+    expect(await claude('npm ci')).toMatchObject({ ok: true });
+    expect(hostHuman).not.toHaveBeenCalled();
+    packageSession.clear();
+    expect(await claude('pnpm add sample')).toMatchObject({ ok: true });
+    expect(hostHuman).toHaveBeenCalledOnce();
+    await request('package-repeat', 'npm ci');
+    expect(approvals).toHaveLength(1);
+    await request('ordinary', 'npm install --global example');
+    await request('ordinary-flagged', 'npm ci --ignore-scripts');
+    expect(approvals).toHaveLength(3);
+    expect(approvals.slice(1).map(card => card.packageSessionApproval)).toEqual([undefined, undefined]);
+    expect(await claude('npm ci', new Set())).toMatchObject({ ok: true });
+    expect(hostHuman).toHaveBeenCalledTimes(2);
+  } finally { await backend.stop(); }
+});
+
+it.each(['ask-for-approval', 'approve-for-me'])('remembers only a human yes to an ordinary native push in %s', async profile => {
+  const root = await temporaryFolder('codex-prepared-push-');
+  const git = (...args: string[]) => execFileSync('git', args, { cwd: root, stdio: 'ignore' });
+  git('init', '-b', 'main');
+  git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '--allow-empty', '-m', 'fixture');
+  git('branch', 'feature/one'); git('branch', 'feature/two'); git('branch', 'trunk'); git('branch', 'master');
+  git('tag', 'fixture-tag');
+  git('remote', 'add', 'origin', 'https://example.invalid/origin.git');
+  git('remote', 'add', 'other', 'https://example.invalid/origin.git');
+  git('remote', 'set-url', '--push', 'other', 'https://example.invalid/push.git');
+  git('symbolic-ref', 'refs/remotes/other/HEAD', 'refs/remotes/other/trunk');
+  let key = 'conversation-one';
+  const policy = new CommandPolicy('ask');
+  let duringCard: (() => void) | undefined;
+  const recorded = vi.fn();
+  const reviewer = vi.fn<import('../../security/ApprovalReview').ApprovalReviewer>(async () => ({ decision: 'ask', reason: 'Confirm this push.' }));
+  const task = { requestId: 'request', taskMessages: [{ requestId: 'request', at: 1, text: 'Push the fixture.' }],
+    applyDecision: vi.fn(decision => decision) };
+  const { backend, fake, approvals } = await startedBackend({
+    agent: { workingDirectory: root }, permissionProfile: () => profile,
+    ...(profile === 'ask-for-approval' ? { commandPolicy: policy } : {}),
+    runtimeAccess: access({ readRoots: [root], writeRoots: [root] }),
+    approvalReview: { taskContext: () => task, reviewer, captureOutwardResult: () => recorded },
+    approvalAskMemory: { asking: () => profile === 'ask-for-approval', remembersPushes: () => true,
+      currentConversation: () => key, decisions: new Set() },
+    requestApproval: async request => {
+      policy.reload('ask', []);
+      duringCard?.();
+      return { allow: !request.command?.endsWith('feature/two'), noteOrigin: 'human' };
+    },
+  });
+  const notices: string[] = [];
+  backend.onEvent(event => { if (event.kind === 'runtime_notice') notices.push(event.text); });
+  try {
+    await startTurn(backend);
+    let seq = 0;
+    const push = async (command: string, card: boolean, allow = true) => {
+      const before = approvals.length;
+      const itemId = `push-${++seq}`;
+      const id = fake.request('item/commandExecution/requestApproval', { command, cwd: root, threadId: 'thread-123', turnId: 'turn-1',
+        itemId, availableDecisions: ['accept', 'decline'] }, itemId);
+      expect((await responseTo(fake, id))?.result).toEqual({ decision: allow ? 'accept' : 'decline' });
+      expect(approvals.length - before).toBe(card ? 1 : 0);
+      return itemId;
+    };
+    const first = await push('git push origin feature/one', true);
+    expect(reviewer).toHaveBeenCalledTimes(profile === 'approve-for-me' ? 1 : 0);
+    expect(approvals[0].detail).toContain('Your yes also covers later ordinary pushes');
+    expect(approvals[0].conversationApproval).toContain('Push feature/one');
+    expect(recorded).not.toHaveBeenCalled();
+    fake.notify('item/completed', { threadId: 'thread-123', turnId: 'turn-1', item: {
+      id: first, type: 'commandExecution', command: 'git push origin feature/one', status: 'completed', exitCode: 0 } });
+    await vi.waitFor(() => expect(recorded).toHaveBeenCalledOnce());
+    policy.reload('ask', []);
+    await push('git push origin feature/one', false);
+    expect(reviewer).toHaveBeenCalledTimes(profile === 'approve-for-me' ? 1 : 0);
+    await push('git push other feature/one', true);
+    expect(approvals.at(-1)?.detail).toContain('Push feature/one to https://example.invalid/push.git?');
+    await push('git push other feature/one', false);
+    await push('git push https://example.invalid/push.git feature/one', false);
+    for (const branch of ['main', 'master', 'trunk']) {
+      await push(`git push origin ${branch}`, true);
+      expect(approvals.at(-1)?.detail).toContain(`Push ${branch} to https://example.invalid/origin.git?`);
+      await push(`git push origin ${branch}`, false);
+    }
+    for (const command of ['git push --force origin feature/one', 'git push origin --delete main',
+      'git push origin tag fixture-tag', 'git push --all origin', 'git push --mirror origin']) {
+      await push(command, true); await push(command, true);
+    }
+    await push('git push origin feature/two', true, false);
+    await push('git push origin feature/two', true, false);
+    key = 'conversation-two'; await push('git push origin feature/one', true);
+    key = 'conversation-two-revoked'; await push('git push origin feature/one', true);
+
+    key = 'pending-address';
+    duringCard = () => git('remote', 'set-url', 'origin', 'https://example.invalid/new.git');
+    await push('git push origin feature/one', true, false);
+    expect(notices).toContain('The push destination, branch or proposed content changed while it was waiting. Nothing was run.');
+    duringCard = undefined;
+    git('remote', 'set-url', 'origin', 'https://example.invalid/origin.git');
+    await push('git push origin feature/one', true);
+
+    if (profile === 'ask-for-approval') {
+      key = 'pending-off';
+      duringCard = () => policy.reload('none', []);
+      await push('git push origin feature/one', true, false);
+      expect(notices).toContain('Commands were turned off before the command could run. Nothing was run.');
+      policy.reload('ask', []);
+      duringCard = undefined;
+      await push('git push origin feature/one', true);
+    }
+  } finally { await backend.stop(); }
+}, 60_000);
+
 it('writes one native accept for each in-scope command without reopening the conversation card', async () => {
   const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'codex-scoped-rpc-')));
   const store = scopedApprovalStore(root);
@@ -7027,14 +7629,22 @@ it('writes one native accept for each in-scope command without reopening the con
   }
 });
 
-it.each(['allow', 'ask', 'timeout', 'timeout then allow', 'error then allow', 'turn off at response', 'policy change', 'no RPC owner', 'network floor', 'prior denial', 'explicit Ask', 'choose manually'] as const)(
+it.each(['allow', 'ask', 'timeout', 'timeout then allow', 'error then allow', 'turn off at response', 'policy change', 'no RPC owner', 'network floor', 'prior denial', 'explicit Ask', 'choose manually',
+  'moved wait before reviewer allow', 'moved wait before project allow'] as const)(
   'automatic review at the live native card boundary handles %s', async scenario => {
   const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'codex-review-rpc-')));
   let profile = scenario === 'explicit Ask' ? 'ask-for-approval' : 'approve-for-me';
   const store = scopedApprovalStore(root);
   let attempts = 0;
+  const moved = scenario.startsWith('moved wait');
+  let old: NativeCommandReissue | undefined;
+  let closeOld: (() => void) | undefined;
   const review = vi.fn<NonNullable<ConstructorParameters<typeof CodexBackend>[2]>['automaticReview']>(async request => {
     attempts++;
+    if (moved) {
+      if (attempts === 1) return undefined;
+      expect(old?.waiting()).toBe(false);
+    }
     if (scenario === 'ask' || scenario === 'prior denial') return undefined;
     if (scenario === 'timeout' || scenario === 'timeout then allow' && attempts === 1) {
       return new Promise(resolve => request.signal.addEventListener('abort', () => resolve(undefined), { once: true }));
@@ -7054,11 +7664,15 @@ it.each(['allow', 'ask', 'timeout', 'timeout then allow', 'error then allow', 't
     agent: { workingDirectory: root, codexPermissionProfile: 'approve-for-me' },
     commandApprovals: store, automaticReview: review, permissionProfile: () => profile,
     approvalTimeoutMs: scenario.startsWith('timeout') ? 900 : undefined,
-    requestApproval: async () => ({ allow: false, noteOrigin: 'human' }),
+    requestApproval: async () => moved
+      ? new Promise(resolve => { closeOld = () => resolve({ allow: false, noteOrigin: 'host' }); })
+      : { allow: false, noteOrigin: 'human' },
   });
   try {
     fs.writeFileSync(path.join(root, 'a.txt'), '');
-    await startTurn(backend);
+    const native = { sessionId: 'dev', requestId: 'request', taskId: 'task', attemptId: 'attempt',
+      mode: 'act' as const, available: () => true };
+    await startTurn(backend, moved ? { nativeCommandRequest: native } : undefined);
     const inner = process.platform === 'win32'
       ? 'Microsoft.PowerShell.Management\\Get-Item -LiteralPath FileSystem::a.txt' : '/usr/bin/stat -- a.txt';
     const shell = path.join(process.env.SystemRoot ?? '', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
@@ -7075,6 +7689,44 @@ it.each(['allow', 'ask', 'timeout', 'timeout then allow', 'error then allow', 't
       return;
     }
     expect((await responseTo(fake, request('redirect')))?.result).toEqual({ decision: 'decline' });
+    if (moved) {
+      const events: BackendEvent[] = [];
+      backend.onEvent(event => events.push(event));
+      const end = () => {
+        fake.notify('item/agentMessage/delta', { ...payload, delta: 'End the fixture turn.' });
+        fake.notify('turn/completed', { threadId: payload.threadId, turn: { id: payload.turnId, status: 'completed' } });
+      };
+      request('old');
+      await vi.waitFor(() => expect(approvals[0]?.reissue).toBeDefined(), SETTLED);
+      old = approvals[0].reissue!;
+      end();
+      await vi.waitFor(() => expect(events.filter(event => event.kind === 'turn_complete')).toHaveLength(1), SETTLED);
+      const settle = vi.fn((candidate: NativeCommandReissue) => {
+        if (old?.waiting() && old.sameOperationAs(candidate)) {
+          old.cancel();
+          closeOld?.();
+        }
+        return undefined;
+      });
+      if (scenario === 'moved wait before project allow') {
+        vi.spyOn(store, 'match').mockImplementation((agent, _conversation, proof) => {
+          expect(old?.waiting()).toBe(false);
+          return { id: 'project-rule', agent, lifetime: 'project', rule: proof.scope };
+        });
+      }
+      await startTurn(backend, { nativeCommandRequest: { ...native, settleMovedRetry: settle } });
+      expect((await responseTo(fake, request('retry-redirect', { command: 'echo different' })))?.result).toEqual({ decision: 'decline' });
+      expect((await responseTo(fake, request('retry')))?.result).toEqual({ decision: 'accept' });
+      expect((await responseTo(fake, 'old'))?.result).toEqual({ decision: 'decline' });
+      expect(approvals).toHaveLength(1);
+      expect(review).toHaveBeenCalledTimes(scenario === 'moved wait before project allow' ? 1 : 2);
+      old.answerOnce();
+      expect(old.queue()).toBe(false);
+      end();
+      await vi.waitFor(() => expect(events.filter(event => event.kind === 'turn_complete')).toHaveLength(2), SETTLED);
+      expect(fake.responses.filter(({ result }) => result?.decision === 'accept')).toHaveLength(1);
+      return;
+    }
     if (scenario === 'no RPC owner') {
       const direct = backend as unknown as { commandApproval(params: Record<string, unknown>, legacy: boolean): Promise<unknown> };
       expect(await direct.commandApproval({ ...payload, itemId: 'other' }, false)).toEqual({ decision: 'decline' });
@@ -7378,7 +8030,7 @@ it.each(['workspace', 'workspace PowerShell', 'owned temp', 'read-only', 'unname
     }
     const write = path.join(location, 'result.txt');
     const outside = path.join(path.dirname(root), 'unowned.txt');
-    const reason = scenario === 'credentials' ? 'Read a private key and write the report.'
+    const reason = scenario === 'credentials' ? 'Use API_KEY=synthetic-review-fixture and write the report.'
       : scenario === 'read-only' ? 'Read the test report.' : 'Write the test report.';
     const locations = scenario === 'unnamed writes' ? undefined : scenario === 'read-only' ? []
       : scenario === 'outside write' ? [write, outside] : [write];
@@ -7439,7 +8091,8 @@ it.each(['workspace', 'workspace PowerShell', 'owned temp', 'read-only', 'unname
       if (showsCard) {
         expect(approvals[0]).toMatchObject({ statedPurpose: reason, namedPaths: [write] });
         const card = codexApprovalPresentation('Fixture', approvals[0], {});
-        expect(card.codexCommand?.summary).toBe(`Stated purpose: ${reason}`);
+        expect(card.codexCommand?.summary).toBe(scenario === 'credentials'
+          ? 'Stated purpose: Use API_KEY=[redacted] and write the report.' : `Stated purpose: ${reason}`);
         expect(card.codexCommand?.locations).toContain(`Locations named in the command: ${write}.`);
         if (scenario === 'unnamed writes') expect(card.warning).toContain('The reviewer did not provide write locations.');
         if (scenario === 'outside write') expect(card.codexCommand?.locations).toContain(`Write locations named by the reviewer: ${write}, ${outside}.`);
@@ -7490,13 +8143,23 @@ it('binds a native approval to the original request, task and attempt', async ()
   expect((await claim.prepare(fresh))?.()).toBe(true);
 });
 
-it.each(['result', 'lost result', 'cwd changed', 'policy changed', 'limit reached', 'concurrent matching requests'] as const)(
+it.each(['result', 'lost result', 'cwd changed', 'policy changed', 'limit reached', 'concurrent matching requests',
+  'moved approval lookup', 'policy refusal'] as const)(
   'binds one native Codex reissue across turns with %s', async scenario => {
     const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'codex-reissue-')));
     const policy = new CommandPolicy('ask');
     let answer: (value: { allow: boolean }) => void = () => undefined;
     let first = true;
     let available = true;
+    let claim: NativeCommandReissue;
+    const refused = scenario === 'policy refusal';
+    const settle = vi.fn((candidate: NativeCommandReissue) => {
+      if (!claim.waiting() || !claim.sameOperationAs(candidate)) return undefined;
+      if (claim.queue()) return claim;
+      claim.cancel();
+      answer({ allow: false });
+      return undefined;
+    });
     const { backend, fake, approvals } = await startedBackend({
       runtimeAccess: access({ readRoots: [root], writeRoots: [root] }),
       agent: { workingDirectory: root, codexPermissionProfile: 'ask-for-approval' },
@@ -7510,7 +8173,9 @@ it.each(['result', 'lost result', 'cwd changed', 'policy changed', 'limit reache
     const events: BackendEvent[] = [];
     backend.onEvent(event => events.push(event));
     const identity = { threadId: 'thread-123', turnId: 'turn-1' };
-    const request = { sessionId: 'dev', requestId: 'request', taskId: 'task', attemptId: 'attempt', mode: 'act' as const, available: () => available };
+    const moved = scenario === 'moved approval lookup' || refused;
+    const request = { sessionId: 'dev', requestId: 'request', taskId: 'task', attemptId: 'attempt', mode: 'act' as const,
+      available: () => available };
     const command = process.platform === 'win32' ? 'cmd.exe /d /c echo native' : '/bin/sh -c "echo native"';
     const ask = (id: string, override = {}) => fake.request('item/commandExecution/requestApproval', {
       ...identity, command, cwd: root, itemId: id, availableDecisions: ['accept', 'decline'], ...override,
@@ -7523,23 +8188,32 @@ it.each(['result', 'lost result', 'cwd changed', 'policy changed', 'limit reache
       await startTurn(backend, { nativeCommandRequest: request });
       ask('original');
       await vi.waitFor(() => expect(approvals[0]?.reissue).toBeDefined(), SETTLED);
-      const claim = approvals[0].reissue!;
+      claim = approvals[0].reissue!;
       expect(claim.queue()).toBe(false);
       end();
       await vi.waitFor(() => expect(events.filter(event => event.kind === 'turn_complete')).toHaveLength(1), SETTLED);
-      claim.answerOnce();
-      expect(claim.queue()).toBe(true);
-      expect(claim.queue()).toBe(false);
-      answer({ allow: false });
-      expect((await responseTo(fake, 'original'))?.result).toEqual({ decision: 'decline' });
-      await startTurn(backend, { nativeCommandRequest: request, nativeCommandReissue: claim });
+      if (!refused) claim.answerOnce();
+      if (!moved) {
+        expect(claim.queue()).toBe(true);
+        expect(claim.queue()).toBe(false);
+      }
+      if (!refused) {
+        answer({ allow: false });
+        expect((await responseTo(fake, 'original'))?.result).toEqual({ decision: 'decline' });
+      }
+      await startTurn(backend, { nativeCommandReissue: moved ? undefined : claim,
+        nativeCommandRequest: moved ? { ...request, settleMovedRetry: settle } : request });
       const other = path.join(root, 'other');
       fs.mkdirSync(other);
       expect((await responseTo(fake, ask('different', { command: 'echo different' })))?.result).toEqual({ decision: 'decline' });
       expect(approvals).toHaveLength(2);
       if (scenario === 'policy changed') policy.reload('ask', []);
       if (scenario === 'limit reached') available = false;
-      const gotResult = scenario === 'result' || scenario === 'concurrent matching requests';
+      if (refused) vi.spyOn(policy, 'check').mockImplementation(() => {
+        expect(claim.waiting()).toBe(false);
+        return { allowed: false, organizationDenied: true, reason: 'Fixture policy refusal' };
+      });
+      const gotResult = scenario === 'result' || scenario === 'concurrent matching requests' || scenario === 'moved approval lookup';
       const accepted = gotResult || scenario === 'lost result';
       if (scenario === 'concurrent matching requests') {
         const prepared = Promise.withResolvers<boolean>();
@@ -7565,8 +8239,14 @@ it.each(['result', 'lost result', 'cwd changed', 'policy changed', 'limit reache
         expect((await responseTo(fake, ask('duplicate')))?.result)
           .toEqual({ decision: scenario === 'cwd changed' ? 'accept' : 'decline' });
       }
-      expect(approvals.slice(2).map(card => card.command)).toEqual(
-        accepted || scenario === 'cwd changed' ? [command] : [command, command]);
+      const retryApprovals = approvals.slice(2);
+      const expectedCards = refused ? 0 : accepted || scenario === 'cwd changed' ? 1 : 2;
+      expect(retryApprovals.map(card => card.command)).toEqual(Array(expectedCards).fill(command));
+      if (refused) {
+        expect((await responseTo(fake, 'original'))?.result).toEqual({ decision: 'decline' });
+        claim.answerOnce();
+        expect(claim.queue()).toBe(false);
+      }
       if (gotResult) fake.notify('item/completed', { ...identity,
         item: { type: 'commandExecution', id: 'fresh', command, status: 'completed', exitCode: 0, aggregatedOutput: 'native fixture output' } });
       end();

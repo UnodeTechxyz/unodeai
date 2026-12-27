@@ -8,6 +8,7 @@ export interface PolicyDisplayFact {
 }
 export interface EffectivePolicyView {
   readonly agentId: string;
+  readonly askApproval?: string;
   readonly connection: PolicyDisplayFact;
   readonly runCommands: PolicyDisplayFact;
   readonly write: PolicyDisplayFact;
@@ -19,7 +20,9 @@ export interface EffectivePolicyView {
 /** Display inputs are observations of existing owners, never a grant, validator, resolver or execution handle. */
 export interface EffectivePolicyObservations {
   agentId: string; connection: string;
+  askApproval?: string;
   hostCommands: CommandApprovalMode; commandExplicit: boolean; commandSource: string;
+  ordinaryProjectCommands?: boolean;
   hostWrite: 'off' | 'ask' | 'automatic'; writeExplicit: boolean; writeSource: string;
   nativeExecution?: string;
   taskScoped?: boolean;
@@ -38,10 +41,11 @@ export function effectivePolicyView(input: EffectivePolicyObservations): Effecti
   const applications = snapshot?.applications.filter(app => app.candidate_operations.length > 0 && app.id !== 'windows-pdf');
   const installed = applications?.filter(app => app.installed).map(app => app.name).join(', ');
   return Object.freeze({ agentId: input.agentId,
+    ...(input.askApproval ? { askApproval: input.askApproval } : {}),
     connection: fact(input.connection, 'Saved agent connection; inherited-choice provenance not retained', 'unknown', 'Agent Builder'),
-    runCommands: fact(`UnodeAi commands: ${COMMAND[input.hostCommands]}.${input.taskScoped && input.hostCommands !== 'none' ? ' This task can limit them further.' : ''}${native}`, input.commandSource, input.commandExplicit, 'Settings > Team > Permissions > Commands'),
+    runCommands: fact(`UnodeAi commands: ${input.ordinaryProjectCommands ? 'project checks and verified deletes can run. Other commands may ask' : COMMAND[input.hostCommands]}.${input.taskScoped && input.hostCommands !== 'none' ? ' This task can limit them further.' : ''}${native}`, input.commandSource, input.commandExplicit, 'Settings > Team > Permissions > Commands'),
     write: fact((input.hostWrite === 'off' ? 'UnodeAi file editing is off.'
-      : input.hostWrite === 'ask' ? FILE_EDIT_APPROVAL : 'UnodeAi file edits run automatically.')
+      : input.hostWrite === 'ask' ? FILE_EDIT_APPROVAL : 'Routine UnodeAi file edits can run automatically.')
       + (input.taskScoped && input.hostWrite !== 'off' ? ' This task may limit where it can write.' : ''),
       input.writeSource, input.writeExplicit, 'Settings > Team > Permissions > File writes'),
     network: fact(input.network, 'Existing web/model/native network choices', input.networkExplicit, 'Settings > Team > Permissions > Network access'),
@@ -63,10 +67,11 @@ export function effectivePolicyLines(view: EffectivePolicyView, includeDetails =
     [`Review rule: ${view.reviewRule.value}.`, view.reviewRule],
     [view.imageConnection.value, view.imageConnection], [view.rendererAvailability.value, view.rendererAvailability],
   ] as const;
-  return facts.map(([line, fact]) => {
+  const lines = facts.map(([line, fact]) => {
     if (!includeDetails) return line;
     const choice = fact.explicit === 'unknown' ? 'provenance unknown' : fact.explicit ? 'explicit' : 'inherited/default';
     const source = fact.source.replace(/\.$/, '');
     return `${line} Source: ${source}. Choice: ${choice}. ${fact.navigation}.`;
   });
+  return view.askApproval ? [`Ask for approval. ${view.askApproval}`, ...lines] : lines;
 }

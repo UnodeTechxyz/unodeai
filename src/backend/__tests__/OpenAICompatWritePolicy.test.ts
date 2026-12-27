@@ -96,7 +96,7 @@ describe('every route the host builds is given the shared write policy (review r
   });
 
   it('hands that view to all three routes', () => {
-    const engine = source.slice(source.indexOf('const engine: EngineOptions = {'), source.indexOf('return new OpenAICompatBackend('));
+    const engine = source.slice(source.indexOf('const engine: EngineOptions'), source.indexOf('return new OpenAICompatBackend('));
     const codex = source.slice(source.indexOf('return new CodexBackend('), source.indexOf('// Claude receives approved integrations'));
     // v0.9.101: Claude's write policy is one of the approval entries createClaudeBackend composes, so its block runs
     // to the end of that call.

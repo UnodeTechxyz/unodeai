@@ -61,6 +61,7 @@ export interface Contribution {
   unattributed?: boolean;
   /** v0.9.110: a reply suggestion's usage, shown as its own row too. */
   purpose?: 'reply-suggestion' | 'automatic-review';
+  billingRoute?: 'subscription';
   audioSeconds?: number;
   audioSecondsBasis?: UsageReceipt['audio_seconds_basis'];
   liveUpstreamSeconds?: number;
@@ -359,6 +360,7 @@ export function aggregateSpend(events: readonly StoredSpendEvent[]): AggregateRe
       reminderNano,
       ...(receipt.coverageGap || receipt.live_seconds_discrepancy ? { unattributed: true } : {}),
       ...(receipt.purpose ? { purpose: receipt.purpose } : {}),
+      ...(receipt.billingRoute ? { billingRoute: receipt.billingRoute } : {}),
       ...(receipt.audio_seconds_basis ? { audioSeconds: receipt.audio_seconds, audioSecondsBasis: receipt.audio_seconds_basis,
         liveUpstreamSeconds: receipt.live_upstream_seconds, liveGatewaySeconds: receipt.live_gateway_seconds,
         livePriceSourceId: receipt.live_price_source_id, livePriceSourceDate: receipt.live_price_source_date,
@@ -420,6 +422,8 @@ export interface CounterTotals {
   outputTokens: number;
   /** v0.9.110: the part of the totals above that reply suggestions used. Already included in them. */
   replySuggestion: { tokens: number; nanoUsd: bigint; hasCost: boolean; count: number };
+  reviewPlan: { tokens: number; count: number };
+  reviewApi: { tokens: number; nanoUsd: bigint; hasCost: boolean; count: number };
 }
 
 export function emptyTotals(): CounterTotals {
@@ -433,6 +437,8 @@ export function emptyTotals(): CounterTotals {
     cachedInputTokens: 0,
     outputTokens: 0,
     replySuggestion: { tokens: 0, nanoUsd: 0n, hasCost: false, count: 0 },
+    reviewPlan: { tokens: 0, count: 0 },
+    reviewApi: { tokens: 0, nanoUsd: 0n, hasCost: false, count: 0 },
   };
 }
 
@@ -451,13 +457,16 @@ export function addContribution(totals: CounterTotals, contribution: Contributio
     row.hasCost = true;
   }
   if (contribution.unattributed) totals.unattributedUnits += 1;
-  if (contribution.purpose === 'reply-suggestion') {
-    const suggestion = totals.replySuggestion;
-    suggestion.tokens += contribution.displayTokens;
-    suggestion.count += 1;
+  if (contribution.purpose === 'automatic-review' && contribution.billingRoute === 'subscription') {
+    totals.reviewPlan.tokens += contribution.displayTokens;
+    totals.reviewPlan.count += 1;
+  } else if (contribution.purpose) {
+    const auxiliary = contribution.purpose === 'reply-suggestion' ? totals.replySuggestion : totals.reviewApi;
+    auxiliary.tokens += contribution.displayTokens;
+    auxiliary.count += 1;
     if (contribution.displayNano !== undefined) {
-      suggestion.nanoUsd += contribution.displayNano;
-      suggestion.hasCost = true;
+      auxiliary.nanoUsd += contribution.displayNano;
+      auxiliary.hasCost = true;
     }
   }
 }

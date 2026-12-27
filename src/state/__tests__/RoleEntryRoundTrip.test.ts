@@ -52,7 +52,7 @@ import { overlayRecoveredMemberChoices } from '../../host/rosterRecoveryChoices'
 import { migrateLegacyCommandTools, legacyCommandMigrationNotice } from '../../host/LegacyCommandTools';
 import { SessionManager } from '../../session/SessionManager';
 import { MessageBus } from '../../bus/MessageBus';
-import { AgentConfigBuilder, ROLE_TEMPLATES, SKILL_LIBRARY } from '../../roles/RoleConfig';
+import { AgentConfigBuilder, DEFAULT_MODEL_TIERS, modelForRole, ROLE_TEMPLATES, SKILL_LIBRARY } from '../../roles/RoleConfig';
 import { SkillResolver } from '../../roles/SkillResolver';
 import { agentBuilderTools } from '../../roles/AgentBuilderTools';
 import { isExecutePreference } from '../../roles/BuiltinToolDefaults';
@@ -76,6 +76,7 @@ import {
 import { defaultBackendKind } from '../../backend/backendKind';
 import { exportVersionedAgentConfig } from '../../routes/RouteMigration';
 import { decideContextWindowMeasurement } from '../../contextWindowDefaults';
+import { modelOriginAfterSave } from '../../models/MemberModelDefault';
 import { agentExecutionChanged, pureModelEdit } from '../../session/agentExecutionChange';
 import { shouldRestartAfterAgentConfigEdit } from '../../session/sessionLifecycle';
 import { applyPlaybooks, stripPlaybooks, toAgentConfig } from '../../marketplace/install';
@@ -142,6 +143,7 @@ function window(): Host {
     savedCommandPreference, restoredCommandTools, applySavedPermissionRestore, restoreSavedPermissionsIndividually,
     automaticSnapshotSlug, automaticSnapshotsToPrune, migrateLegacyCommandTools, legacyCommandMigrationNotice,
     ROLE_TEMPLATES, SKILL_LIBRARY, skillResolver: resolver, AgentConfigBuilder, agentBuilderTools, isExecutePreference,
+    DEFAULT_MODEL_TIERS, modelForRole, modelOriginAfterSave, freshDefaultModel: async (_connectionId: string, seed: string) => seed,
     connectionIdForProviderId, connectionProfile, providerRefForConnectionId, routeForConnectionId,
     capabilityViolations, dropUnsupportedGrants, supportedModelParams, unsupportedModelParamKeys,
     stripPlaybooks, applyPlaybooks, recordSystemPromptSave, migratePromptTemplateSource, recordCustomRoleSave, retainReplacedPrompt,
@@ -166,7 +168,7 @@ function window(): Host {
   host.sessionManager = sessions;
   for (const name of ['snapshotRosterBeforeReplace', 'restoreTeamDocument', 'openSavedTeam', 'restoreAllSavedPermissions',
     'applySavedAgentPermissions', 'reviewSavedPermissions', 'permissionPicks', 'permissionToolLabel', 'savedPermissionSummary',
-    'offerAgentBuilderForUnrestorablePermissions', 'handleAgentBuilderSave']) host[name] = actual(name, host);
+    'offerAgentBuilderForUnrestorablePermissions', 'agentBuilderModelSeed', 'handleAgentBuilderSave']) host[name] = actual(name, host);
   return host as unknown as Host;
 }
 

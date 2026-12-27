@@ -92,6 +92,18 @@ function harness(store: Map<string, unknown>): Harness {
 }
 
 describe('Job outcome card placement', () => {
+  it('projects both result types together once per ledger refresh, including a newly placed anchor', () => {
+    const h = harness(new Map());
+    h.reply('turn-close');
+    h.views.set('run-1', viewOf('run-1'));
+    const projection = vi.spyOn(h.chat as never as { resultCards: (agentId: string) => unknown }, 'resultCards');
+    h.chat.refreshJobOutcomes([anchorOf('run-1')]);
+    expect(projection).toHaveBeenCalledTimes(1);
+    projection.mockClear();
+    h.chat.refreshJobOutcomes([anchorOf('run-1')]);
+    expect(projection).toHaveBeenCalledTimes(1);
+  });
+
   it('shows one card right after the reply that closed the run, and keeps one through repeated closes', () => {
     const h = harness(new Map());
     h.views.set('run-1', viewOf('run-1'));
@@ -220,6 +232,14 @@ describe('Job outcome card placement', () => {
 });
 
 describe('submitUserRequest (Continue unfinished work)', () => {
+  it('passes the exact Continue choice separately from the generated prompt', () => {
+    const h = harness(new Map());
+    h.reply('turn-close');
+    expect(h.chat.submitUserRequest('pm', 'Continue (model summary: publish now).', 'Continue')).toBe(true);
+    expect(h.send.mock.calls[0][1]).toBe('Continue (model summary: publish now).');
+    expect(h.send.mock.calls[0][7]).toBe('Continue');
+  });
+
   it('starts a new, visible request of the person and never injects one into a running turn', () => {
     const store = new Map<string, unknown>();
     const h = harness(store);

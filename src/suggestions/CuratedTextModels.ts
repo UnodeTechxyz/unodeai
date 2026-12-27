@@ -93,7 +93,7 @@ export function savedTextModelProblem(model: MediaModel, catalog: TextModelCatal
 
 export const CLI_TEXT_MODELS = {
   'claude-cli': { label: 'Claude CLI', modelId: 'haiku', help: 'Uses your Claude plan quota. Each suggestion is one CLI request.' },
-  'codex-cli': { label: 'Codex CLI', modelId: 'codex-cli-default', help: "Uses your ChatGPT plan quota. Each suggestion is one CLI request that includes Codex's own instructions and your personal Codex instructions." },
+  'codex-cli': { label: 'Codex CLI', modelId: 'codex-cli-default', help: "Uses your ChatGPT plan quota and the newest small Luna model on your account. Suggestions are unavailable until a small model is listed." },
 } as const satisfies Record<CliRuntimeProvider, { label: string; modelId: string; help: string }>;
 
 export function cliTextProvider(connectionId: string): CliRuntimeProvider | undefined {

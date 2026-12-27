@@ -12,6 +12,7 @@ import { afterAll, afterEach, beforeAll, expect, it, vi } from 'vitest';
 import { createControlStore } from '../host/managedCli/controlStore';
 import { createInstanceStore } from '../host/managedCli/instanceStore';
 import { ManagedCodexStore } from '../host/managedCli/managedCodexStore';
+import { CODEX_RELEASE_HOSTS } from '../host/managedCli/updater/currentCandidate';
 import { cliStoreRoots, resolveCliStoreLocation } from '../host/managedCli/storeLayout';
 import { historyWorkspace } from '../history/HistoryWorkspaceIdentity';
 import { approvalKey } from '../mcp/McpApproval';
@@ -85,7 +86,7 @@ async function enrollWithLeasedOrphan() {
     const opened = instances.open(id);
     return opened.ok ? instances.admissionState(opened.ref) : 'missing';
   } });
-  const enrolled = await new ManagedCodexStore({ control, instances }).enrol({ consentedHosts: [], autoMode: true });
+  const enrolled = await new ManagedCodexStore({ control, instances }).enrol({ consentedHosts: CODEX_RELEASE_HOSTS, autoMode: true });
   if (!enrolled.ok || enrolled.control.kind !== 'readable') throw new Error('Synthetic managed enrollment failed');
   const opened = instances.open(enrolled.control.snapshot.record.enrolledStoreId!);
   if (!opened.ok) throw new Error('Synthetic instance did not open');

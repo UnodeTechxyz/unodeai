@@ -32,7 +32,7 @@ import {
 /** Injectable fetch (real one is global fetch) — keeps parsing/conversion unit-testable. */
 export type PriceFetch = (
   url: string,
-  init?: { headers?: Record<string, string>; signal?: AbortSignal; redirect?: 'error' | 'follow' | 'manual' }
+  init?: { headers?: Record<string, string>; signal?: AbortSignal; credentials?: 'omit'; redirect?: 'error' | 'follow' | 'manual' }
 ) => Promise<{
   ok: boolean;
   status: number;
@@ -84,7 +84,8 @@ const METADATA_REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 
 export function consentGatedFetch(
   inner: PriceFetch,
-  hasConsent: (host: string) => boolean
+  hasConsent: (host: string) => boolean,
+  allowsUrl?: (url: string) => boolean,
 ): PriceFetch {
   return async (url, init) => {
     let current: URL;
@@ -92,7 +93,7 @@ export function consentGatedFetch(
     const origin = current.origin;
     for (let hops = 0; ; hops++) {
       if (!['http:', 'https:'].includes(current.protocol) || current.username || current.password
-        || !current.host || !hasConsent(current.host)) {
+        || !current.host || (!hasConsent(current.host) && !allowsUrl?.(hops === 0 ? url : current.href))) {
         throw new EgressNotConsentedError(current.host);
       }
       // Metadata is read-only. Only the original origin is entitled to caller-supplied headers.

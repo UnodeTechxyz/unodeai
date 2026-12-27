@@ -106,8 +106,14 @@ export class RequestCloseoutStore {
 
   /** The agent's record of one exact turn, when one is kept. A copy. Nothing else is read or copied to find it. */
   ofTurn(rootAgentId: string, terminalTurnId: string): RequestCloseoutRecordV1 | undefined {
+    const record = this.viewOfTurn(rootAgentId, terminalTurnId);
+    return record ? structuredClone(record) : undefined;
+  }
+
+  /** The frozen record for one exact turn, for a presentation reader. */
+  viewOfTurn(rootAgentId: string, terminalTurnId: string): RequestCloseoutRecordV1 | undefined {
     for (const held of this.load(rootAgentId).values()) {
-      if (held.terminalTurnId === terminalTurnId) return structuredClone(held);
+      if (held.terminalTurnId === terminalTurnId) return held;
     }
     return undefined;
   }

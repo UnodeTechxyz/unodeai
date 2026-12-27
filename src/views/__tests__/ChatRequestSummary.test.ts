@@ -19,6 +19,7 @@ import { formatLocalInstant } from '../localInstant';
 import { jobOutcomeAnchor } from '../../observability/JobOutcomeAnchor';
 import type { JobOutcomeViewV1, JobUsageLookup } from '../../observability/JobOutcome';
 import { noJobUsage } from '../../observability/JobOutcomeUsage';
+import { ResultCardProjection } from '../../observability/ResultCardProjection';
 import {
   REQUEST_SUMMARY_STATES, REQUEST_TERMINAL_KINDS, displayedJobOutcomeView, projectRequestSummary, withEarlierRevisions,
   type RequestCloseoutRecordV1, type RequestLimitsObservation, type RequestRunObservation, type RequestSummaryViewV1,
@@ -1205,8 +1206,11 @@ describe('Request summary card wording on the sidebar and in the Workbench', () 
     const projection = (coordinator: string | undefined) => evaluateWiring<(record: RequestCloseoutRecordV1) => RequestSummaryViewV1>(
       extensionFunction('currentRequestSummaryView'),
       {
-        spendHost: undefined, jobUsageLookupCache: undefined, jobUsageLookup: () => noJobUsage, noJobUsage, projectRequestSummary,
-        sessionManager: { coordinatorId: () => coordinator, get: () => undefined },
+        resultCards: new ResultCardProjection({
+          coordinatorId: () => coordinator, usage: () => noJobUsage, agentName: () => undefined,
+          ledger: () => undefined, closeout: () => undefined, workspaceRoot: () => undefined,
+          participationName: id => id, physicalPath: path => path, effectPath: () => undefined,
+        }),
       },
     );
     for (const [coordinator, segment] of [

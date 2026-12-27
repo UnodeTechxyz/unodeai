@@ -60,7 +60,7 @@ export class WorktreePanel {
       WorktreePanel.current.onFinalize = onFinalize;
       WorktreePanel.current.onLaneAction = onLaneAction;
       WorktreePanel.current.panel.reveal();
-      void WorktreePanel.current.render();
+      WorktreePanel.current.renderInBackground();
       return;
     }
     const panel = vscode.window.createWebviewPanel(
@@ -70,6 +70,7 @@ export class WorktreePanel {
       { enableScripts: true, retainContextWhenHidden: true, localResourceRoots: [extensionUri] }
     );
     WorktreePanel.current = new WorktreePanel(panel, load, onFinalize, onLaneAction);
+    WorktreePanel.current.renderInBackground();
   }
 
   private constructor(
@@ -79,19 +80,28 @@ export class WorktreePanel {
     private onLaneAction?: WorktreeLaneActionHandler
   ) {
     this.panel = panel;
-    this.panel.onDidDispose(() => { WorktreePanel.current = undefined; });
+    this.panel.onDidDispose(() => { if (WorktreePanel.current === this) WorktreePanel.current = undefined; });
     this.panel.webview.onDidReceiveMessage((msg) => this.onMessage(msg));
-    void this.render();
   }
 
   private async render(): Promise<void> {
+    if (WorktreePanel.current !== this) return;
+    let review: WorktreeReview;
     try {
-      this.review = await this.load();
+      review = await this.load();
     } catch (err) {
-      this.review = EMPTY;
+      if (WorktreePanel.current !== this) return;
+      review = EMPTY;
+      console.error('[Crew Worktrees] Could not load the review.', err);
       void showResultNotice('warning', `UnodeAi: couldn't read worktree state — ${String(err)}`);
     }
-    this.panel.webview.html = renderHtml(this.panel.webview, this.review);
+    if (WorktreePanel.current === this) this.update(review);
+  }
+
+  private renderInBackground(): void {
+    void this.render().catch(error => {
+      if (WorktreePanel.current === this) console.error('[Crew Worktrees] Could not render the panel.', error);
+    });
   }
 
   public update(review: WorktreeReview): void {
@@ -119,7 +129,7 @@ export class WorktreePanel {
       } else {
         void showResultNotice('warning', `UnodeAi: ${result.message}`);
       }
-      void this.render(); // refresh after a finalize (integration drains into base)
+      this.renderInBackground(); // refresh after a finalize (integration drains into base)
     }, (err) => {
       void showResultNotice('error', `UnodeAi: finalize failed — ${String(err)}`);
     });

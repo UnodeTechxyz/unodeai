@@ -39,7 +39,7 @@ interface EmittedNode {
 }
 
 function emittedDelegationRenderer(html: string): (summary: unknown) => EmittedNode {
-  const source = `const delegationStalledAfterMs = 120000;\n${emittedFunction(html, 'statusDot')}\n${emittedFunction(html, 'coordinatorDispositionLabel')}\n${emittedFunction(html, 'coordinatorDispositionTask')}\n${emittedFunction(html, 'interruptionStatusLabel')}\n${emittedFunction(html, 'interruptionTask')}\n${emittedFunction(html, 'delegationStatusLabel')}\n${emittedFunction(html, 'delegationMinutes')}\n${emittedFunction(html, 'delegationLiveStatus')}\n${emittedFunction(html, 'delegationTitle')}\n${emittedFunction(html, 'delegationCount')}\n${emittedFunction(html, 'delegationRowFacts')}\n${emittedFunction(html, 'copyButton')}\n${emittedFunction(html, 'renderDelegation')}\nreturn renderDelegation;`;
+  const source = `const delegationStalledAfterMs = 120000;\n${emittedFunction(html, 'statusDot')}\n${emittedFunction(html, 'coordinatorDispositionLabel')}\n${emittedFunction(html, 'coordinatorDispositionTask')}\n${emittedFunction(html, 'interruptionStatusLabel')}\n${emittedFunction(html, 'interruptionTask')}\n${emittedFunction(html, 'delegationStatusLabel')}\n${emittedFunction(html, 'delegationMinutes')}\n${emittedFunction(html, 'delegationLiveStatus')}\n${emittedFunction(html, 'delegationTitle')}\n${emittedFunction(html, 'delegationCount')}\n${emittedFunction(html, 'neutralDelegationDecision')}\n${emittedFunction(html, 'delegationRowFacts')}\n${emittedFunction(html, 'copyButton')}\n${emittedFunction(html, 'delegationContextSourceLine')}\n${emittedFunction(html, 'renderDelegation')}\nreturn renderDelegation;`;
   const document = {
     createElement: (): EmittedNode => {
       const node: EmittedNode = {

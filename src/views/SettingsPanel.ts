@@ -132,7 +132,7 @@ export interface AgentTuning {
 /** v0.9.97: what the person can do about managed Codex. The host acts only on these names. */
 export const MANAGED_CODEX_ACTIONS = [
   'use-external', 'use-external-suspend', 'use-managed', 'use-managed-again', 'reset', 'update-now',
-  'auto-on', 'auto-off', 'roll-back', 'check-again', 'try-again', 'review-settings',
+  'roll-back', 'check-again', 'try-again', 'review-settings',
   'repair-store',
 ] as const;
 export type ManagedCodexAction = typeof MANAGED_CODEX_ACTIONS[number];
@@ -166,11 +166,9 @@ function managedCodexBlock(view: ManagedCodexCardView | undefined, revision: num
   const choice = view.selection
     ? `<div role="group" aria-label="Codex program">Codex program: ${radio('external', 'My installed Codex', 'Use the Codex you installed.')} ${radio('managed', 'Managed copy (UnodeAi downloads and checks it)', 'UnodeAi installs and updates Codex for you.')}</div>`
     : '';
-  const auto = actions.find(item => item.action === 'auto-on' || item.action === 'auto-off');
   const update = actions.find(item => item.action === 'update-now');
-  const upkeep = (update ? button(update) : '') + (auto
-    ? `<label><input type="checkbox" name="codex-auto-update" ${attrs(auto)}${auto.action === 'auto-off' ? ' checked' : ''}${disabled ? ' disabled' : ''}> Update automatically</label>` : '');
-  const recovery = actions.filter(item => ![auto, update].includes(item) && item.action !== 'reset' &&
+  const upkeep = update ? button(update) : '';
+  const recovery = actions.filter(item => item !== update && item.action !== 'reset' &&
     (!view.selection || (item.action !== 'use-external' && item.action !== 'use-managed'))).map(button).join('');
   const reset = actions.find(item => item.action === 'reset');
   const status = `<p class="meta"><strong>Managed Codex:</strong> ${esc(view.title)}${lines ? `<br>${lines}` : ''}</p>`;
@@ -281,6 +279,8 @@ export interface SettingsPanelDeps {
   managedCodexCard?: () => ManagedCodexCardView | undefined;
   /** v0.9.97: one of the person's managed Codex actions; the host asks before anything that changes the store. */
   managedCodexAction?: (action: ManagedCodexAction, key: string | undefined, generation: number, progress: (text: string) => void) => Promise<ProviderActionOutcome>;
+  cliUpdateNoticesEnabled?: () => boolean;
+  saveCliUpdateNotices?: (enabled: boolean) => Promise<ProviderActionOutcome>;
   /** `unode.defaultProvider` — the provider new agents are created with. */
   getDefaultProvider?: () => string | undefined;
   environmentKeyAvailable?: (providerId: string) => boolean;
@@ -532,6 +532,11 @@ export class SettingsPanel {
     const providerId = cardId.startsWith('provider:') ? cardId.slice('provider:'.length) : undefined;
     const provider = this.isKnownProviderId(providerId) ? this.providerForMessage(providerId) : undefined;
     if (!provider || revision !== (provider.revision ?? 0)) return STALE_PROVIDER_ACTION;
+
+    if (action === 'saveCliUpdateNotices' && (provider.authKind === 'claude-cli' || provider.authKind === 'codex-cli')) {
+      if (typeof value !== 'boolean') return PROVIDER_UNAVAILABLE;
+      return this.deps.saveCliUpdateNotices?.(value) ?? PROVIDER_UNAVAILABLE;
+    }
 
     if (action === 'cliCheck' && provider.authKind === 'codex-cli') {
       const generation = cliGeneration(cliToken);
@@ -1525,7 +1530,7 @@ export class SettingsPanel {
     const focusKey = el => JSON.stringify([
       el.tagName, el.id, el.getAttribute('name'), el.getAttribute('value'),
       el.tagName === 'SUMMARY' ? el.textContent : '',
-      ['codex-program', 'codex-auto-update'].includes(el.getAttribute('name')) ? [] : Object.entries(el.dataset).filter(([key]) => !['cliGeneration', 'providerRevision', 'providerIdleLabel', 'savedValue'].includes(key)),
+      el.getAttribute('name') === 'codex-program' ? [] : Object.entries(el.dataset).filter(([key]) => !['cliGeneration', 'providerRevision', 'providerIdleLabel', 'savedValue'].includes(key)),
     ]);
     const detailKey = (el, index) => el.id || el.querySelector('summary')?.textContent || String(index);
     function captureSettingsView() {
@@ -1765,6 +1770,13 @@ export class SettingsPanel {
       vscode.postMessage({ command: button.dataset.command, secretName: button.dataset.secretName, linkKey: button.dataset.linkKey, providerId: button.dataset.providerId, managedAction: button.dataset.managedAction, managedKey: button.dataset.managedKey, cliGeneration: button.dataset.cliGeneration, rendererPreference: button.dataset.rendererPreference, permissionSetting: button.dataset.permissionSetting, value: button.dataset.value, ...(section ? { section } : {}) });
     });
     document.addEventListener('change', (event) => {
+      const checkbox = event.target.closest('input[data-command="saveCliUpdateNotices"]');
+      if (checkbox) {
+        const value = checkbox.checked;
+        checkbox.checked = !value;
+        startProviderAction(checkbox, value);
+        return;
+      }
       const select = event.target.closest('select[data-provider-action]');
       if (!select) return;
       const value = select.value;
@@ -2202,10 +2214,13 @@ export class SettingsPanel {
       const managed = managedCodexBlock(p.authKind === 'codex-cli' ? row?.managedCard ?? this.deps.managedCodexCard?.() : undefined,
         p.revision ?? 0, row?.generation, row?.editing);
       const title = `<div class="row"><span class="name">${esc(p.name)}</span><span>${inUsePill}${defaultPill}<span class="pill info">CLI auth</span></span></div>`;
+      const updateNotices = this.deps.saveCliUpdateNotices
+        ? `<label title="Looks up the latest version at most once a day, when an agent starts. Nothing is installed until you choose Update."><input type="checkbox" data-command="saveCliUpdateNotices" data-provider-action data-provider-revision="${p.revision ?? 0}" ${this.deps.cliUpdateNoticesEnabled?.() !== false ? 'checked' : ''}> Tell me about updates</label>`
+        : '';
       if (row?.managed) {
         const check = this.deps.cliCheck && row.managedCard?.selection === 'managed' && !row.editing
           ? this.providerActionButton('cliCheck', 'Check latest version', p.revision ?? 0, '', 'Checking…', undefined, row.generation) : '';
-        return `<div class="${cardCls}">${title}${managed.main}
+        return `<div class="${cardCls}">${title}${managed.main}${updateNotices}
           <details><summary>Details</summary>${meta}${cliUpdateRowLines(row)}${check}${managed.details}</details></div>`;
       }
       const button = (action: ExternalCliAction, label: string, busy: string, title?: string) => row && this.deps.externalCliAction
@@ -2220,6 +2235,7 @@ export class SettingsPanel {
         <div class="${cardCls}">
           ${title}
           ${externalCliSummary(row)}
+          ${updateNotices}
           <p class="meta">${billing}</p>
           <div class="actions">${button('checkExternalCli', 'Check', 'Checking…')}${button('chooseExternalCli', 'Choose program…', 'Choosing…', 'Choose from the programs on this computer.')}${updateAvailable ? update : ''}${setup.loginCommand ? button('signInExternalCli', 'Sign in…', 'Opening…') : ''}</div>
           ${managed.main}

@@ -583,6 +583,25 @@ describe('TeamViewProvider — consent_required is distinct on the roster (UX7 r
     expect(view.html()).toMatch(/class="status-marker status-tool-activity-recorded"[^>]*>•<\/span>/);
   });
 
+  it.each([
+    ['needs-rework', 'Coordinator asked for changes'],
+    ['deferred', 'Coordinator deferred'],
+  ] as const)('shows %s as a neutral roster status until work resumes', (status, label) => {
+    const session = { ...SESSION, status: 'idle' };
+    const { provider } = makeProvider(session);
+    const view = resolve(provider);
+    const at = new Date().toISOString();
+    provider.setDelegationProgress([{
+      agentId: 'agent-1', status, updatedAt: at, startedAt: at,
+      stepCount: 0, task: label, coordinatorName: 'PM',
+    }]);
+    expect(view.html()).toContain('status-marker status-coordinator-neutral');
+    expect(view.html()).toContain(label);
+    session.status = 'running';
+    provider.refresh();
+    expect(view.html()).toContain('status-marker status-working');
+  });
+
   it('renders a coordinator-rejected delegation as a visibly amended Team-card status', () => {
     const { provider } = makeProvider();
     provider.setDelegationProgress([{

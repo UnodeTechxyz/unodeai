@@ -60,6 +60,26 @@ beforeEach(() => {
 });
 
 describe('WorktreePanel review board', () => {
+  it('drops a review that resolves after closing the panel when a new review is already open', async () => {
+    const review: WorktreeReview = { base: 'main', integrationBranch: 'unode/integration', hasIntegration: false, lanes: [], integrationFiles: [] };
+    let resolveOld!: (value: WorktreeReview) => void;
+    const pending = new Promise<WorktreeReview>(resolve => { resolveOld = resolve; });
+    WorktreePanel.createOrShow({} as never, () => pending, vi.fn());
+    const [closed] = vscodeMock.panels;
+    closed.onDidDispose.mock.calls[0][0]();
+    const writeClosed = vi.fn(() => { throw new Error('Webview is disposed'); });
+    Object.defineProperty(closed.webview, 'html', { set: writeClosed });
+    WorktreePanel.createOrShow({} as never, async () => review, vi.fn());
+    const replacement = vscodeMock.panels[1];
+    await flush();
+    const html = replacement.webview.html;
+    expect(html).toContain('main');
+    resolveOld({ ...review, base: 'old-branch' });
+    await flush();
+    expect(writeClosed).not.toHaveBeenCalled();
+    expect(replacement.webview.html).toBe(html);
+  });
+
   it('offers held unknown work an explicit manual action and labels a manual landing as unverified', async () => {
     const review: WorktreeReview = { base: 'main', integrationBranch: 'unode/integration', hasIntegration: false, integrationFiles: [],
       lanes: [{ agentId: 'dev', agent: 'Dev', branch: 'unode/dev', path: '/lane', verification: {

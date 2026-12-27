@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // Change-scoped mutation feedback for a developer about to push: the focused main and cross-layer terminal-outcome
 // invariant cases that the changes since the base (default origin/main, plus staged, unstaged and untracked work)
-// can affect, judged on the warm engine. Its report is partial feedback. CI and release scripts run the
-// complete population.
+// can affect, judged on the warm engine. Branch CI runs the same selection, including an all-selected
+// result. Only tag CI runs the complete population with auxiliary groups and complete receipts.
 //
 // This is the only entry that selects cases for the warm engine. The coordinator (mutation-warm-main.mjs) has no
 // selector and must not get one.
@@ -26,6 +26,7 @@ function parseArgs(args) {
   let base = 'origin/main';
   let workers = 2;
   let dryRun = false;
+  let ci = false;
   for (let index = 0; index < args.length; index++) {
     const arg = args[index];
     if (arg === '--base' || arg.startsWith('--base=')) {
@@ -33,6 +34,8 @@ function parseArgs(args) {
       if (!base) throw new Error('--base requires a git ref.');
     } else if (arg === '--dry-run') {
       dryRun = true;
+    } else if (arg === '--ci') {
+      ci = true;
     } else if (/^--workers=\d+$/.test(arg)) {
       workers = Number(arg.slice('--workers='.length));
     } else {
@@ -40,11 +43,11 @@ function parseArgs(args) {
     }
   }
   if (!Number.isSafeInteger(workers) || workers < 1 || workers > 8) throw new Error('--workers must be an integer from 1 to 8.');
-  return { base, workers, dryRun };
+  return { base, workers, dryRun, ci };
 }
 
 async function main() {
-  const { base, workers, dryRun } = parseArgs(process.argv.slice(2));
+  const { base, workers, dryRun, ci } = parseArgs(process.argv.slice(2));
   const started = Date.now();
   const groups = FOCUSED_GROUPS.map((group) => loadFocusedGroup(ROOT, group));
   const selected = await changedSelections(ROOT, groups, base);
@@ -94,8 +97,8 @@ async function main() {
     }
   }
 
-  if (groups.every((group, index) => selected[index].cases.length === group.mutations.length)) {
-    console.log('all cases selected: skipped locally, PR CI runs the complete population');
+  if (!ci && groups.every((group, index) => selected[index].cases.length === group.mutations.length)) {
+    console.log('all cases selected: skipped locally, PR CI runs all selected focused cases');
     return;
   }
   if (dryRun) {
@@ -154,7 +157,7 @@ async function main() {
     writeFileSync(REPORT, `${JSON.stringify(report, null, 2)}\n`, 'utf8');
   }
   if (failure) throw failure;
-  console.log(`PARTIAL mutation feedback passed for the changes since ${base}${items.length > 0 ? ` (${items.length} case(s) killed in ${((Date.now() - started) / 1000).toFixed(1)}s)` : ''}. This is not the complete gate; CI runs the complete population.`);
+  console.log(`PARTIAL mutation feedback passed for the changes since ${base}${items.length > 0 ? ` (${items.length} case(s) killed in ${((Date.now() - started) / 1000).toFixed(1)}s)` : ''}. Release tags run the complete population.`);
 }
 
 try {

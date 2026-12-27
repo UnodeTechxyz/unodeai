@@ -40,6 +40,7 @@ import {
   unreadSteerNotice,
 } from './AgentBackend';
 import { WorkspaceTools, CommandApprover, CheckpointRecorder, WriteApprover, MemoryWriter, ToolSpec } from './WorkspaceTools';
+import { commandApprovalWithReview, type HostCommandReviewPorts, type OutsideReadReviewPorts } from '../security/ApprovalRouting';
 import { imageActivityInput } from '../image/ImageTools';
 import { workspaceToolWorkCategory, type HostWorkCategory } from './HostToolNames';
 import { publicSearchActivityInput, WEB_SEARCH_TOOL } from './PublicSearchTool';
@@ -790,7 +791,7 @@ export class OpenAICompatBackend implements AgentBackend {
     writeApprovalAsk: () => boolean = () => false,
     requestWriteApproval?: WriteApprover,
     memoryWriter?: MemoryWriter,
-    engine: EngineOptions = {},
+    engine: EngineOptions & { commandReview?: HostCommandReviewPorts; outsideReadReview?: OutsideReadReviewPorts } = {},
     private skillRegistry?: SkillRegistry,
     private executableSkills?: ExecutableSkillHost,
   ) {
@@ -812,7 +813,8 @@ export class OpenAICompatBackend implements AgentBackend {
     // The host approval broker reports "Waiting on your approval" only while a prompt is really open, so the
     // approvers pass through unchanged: a silent decision (a session-approved template, a remembered web
     // choice) never flashes a wait (v0.9.88).
-    const commandApproval: CommandApprover | undefined = requestApproval;
+    const commandApproval = engine.commandReview && requestApproval
+      ? commandApprovalWithReview({ ...engine.commandReview, backend: 'api', human: requestApproval }) : requestApproval;
     const writeApproval: WriteApprover | undefined = requestWriteApproval;
     const webAccess: WebAccessPolicyGate | undefined = engine.webAccess;
     this.tools = new WorkspaceTools(
@@ -848,6 +850,8 @@ export class OpenAICompatBackend implements AgentBackend {
     this.tools.setDocumentFallbackObserver(text => this.emit({ kind: 'runtime_notice', text }));
     this.tools.setLocalReadScopeAccess(engine.localScopeReadRoots, engine.localReadScopeConsent);
     this.tools.setLivePathAccess(engine.livePathAccess);
+    if (engine.outsideReadReview) this.tools.setOutsideReadReview(engine.outsideReadReview);
+    if (engine.commandReview) this.tools.setOutwardApprovalRoute(engine.commandReview.route);
     this.tools.setWorkspaceTrustHint(engine.workspaceTrustHint);
     this.tools.setFullFileAccess(engine.fullFileAccess, engine.fullFileAccessRevision);
     this.tools.setOutsideRootObserver(engine.onFileOutsideRoot);

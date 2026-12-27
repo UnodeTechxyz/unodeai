@@ -55,6 +55,8 @@ export function codexApprovalPresentation(
         codexCommand: describeCommand(request),
         // v0.9.102: a Codex command card is always a crossing of its sandbox; it says so, and says what is kept.
         warning: [request.reviewReason && redactDiagnosticText(request.reviewReason), CODEX_COMMAND_CARD_WARNING].filter(Boolean).join('\n\n'),
+        ...(request.conversationApproval ? { conversationApproval: redactDiagnosticText(request.conversationApproval) } : {}),
+        ...(request.packageSessionApproval ? { packageSessionApproval: request.packageSessionApproval } : {}),
         // The card's events name the program from the closed list only, never the command or its targets.
         recordTarget: `Codex command (${codexProgramLabel(request.command || '')})`,
         ...(request.grantFolder ? { codexGrantFolder: request.grantFolder } : {}),

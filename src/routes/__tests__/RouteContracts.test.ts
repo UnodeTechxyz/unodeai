@@ -304,6 +304,7 @@ describe('E0 route contracts', () => {
     // The newest pinned ids follow the aliases (v0.9.89 field finding F6: the pinned list stopped at Opus 5).
     expect(ids).toEqual([
       'opus', 'sonnet', 'haiku', 'fable',
+      'claude-opus-5-6', 'claude-sonnet-5-6',
       'claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5', 'claude-fable-5-2',
       'claude-fable-5-1', 'claude-opus-5', 'claude-fable-5', 'claude-opus-4-8',
       'claude-sonnet-5', 'claude-haiku-4-5', 'claude-opus-4-7', 'claude-opus-4-6',

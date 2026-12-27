@@ -92,6 +92,150 @@ function message(from: string, to: string, type: Message['type'], instruction = 
 }
 
 describe('RunLedger', () => {
+  describe('attempt card for a coordinator decision', () => {
+    function decidedResult(
+      disposition: 'needs-rework' | 'rejected' | 'deferred' | 'needs-human' | 'accepted',
+      facts: Partial<DelegationEvidenceRecord> = {},
+      contract?: EffectiveTaskContract,
+    ) {
+      const ledger = new RunLedger();
+      const handle = 'decided-result';
+      ledger.recordDelegationDispatched({ coordinatorId: 'pm', handle, requestedAgent: 'dev', agentId: 'dev',
+        instruction: 'Return the requested result.', contract });
+      const recorded = { ...evidence, changedFiles: [], ...facts };
+      ledger.recordDelegationEvidence({ handle, agentId: 'dev', outcome: recorded.outcome, evidence: recorded });
+      ledger.recordResultSettlement(ledger.resultIdentity('pm', handle)!, 'ready');
+      ledger.recordDisposition({ handle, agentId: 'dev', outcome: recorded.outcome, disposition,
+        recordedAt: '2026-12-25T09:00:00Z' });
+      const live = ledger.delegationAttempt('pm', handle)!;
+      const restored = new RunLedger(ledger.snapshot()).delegationAttempt('pm', handle)!;
+      return [live, restored];
+    }
+
+    it.each(['needs-rework', 'rejected', 'deferred', 'needs-human'] as const)(
+      'shows a returned result with %s before and after reload', disposition => {
+        for (const attempt of decidedResult(disposition)) {
+          expect(finishedRequiredWork(attempt)).toBe(false);
+          expect(attemptCard({ attempt, role: 'Dev', status: 'done' })).toMatchObject({
+            title: 'Result returned', lines: ['Dev returned a result.'],
+          });
+        }
+      });
+
+    it('keeps a missing required output a failure after the coordinator asks for changes', () => {
+      const { contract } = compileTaskContract({
+        version: 2, objective: 'Write a summary.', effects: { read_files: [], expected_file_effect: 'create' }, inputs: [],
+        outputs: [{ output_id: 'summary', path: 'summary.txt', kind: 'file', required: true }],
+        required_capabilities: { version: 1, capabilities: ['write'] }, execution_strategy: 'delegate-required',
+      }, 'pm');
+      expect(contract).toBeDefined();
+      for (const attempt of decidedResult('needs-rework', {}, contract)) {
+        expect(attemptCard({ attempt, role: 'Dev', status: 'done' })).toMatchObject({
+          title: 'Task failed', lines: ['Dev stopped before delivering the remaining work.'],
+          files: [{ text: 'Still needed · summary.txt' }],
+        });
+      }
+    });
+
+    it.each(['failed', 'not-run'] as const)(
+      'keeps a declared check with status %s a failure after the coordinator asks for changes', verificationPlanStatus => {
+        for (const attempt of decidedResult('needs-rework', { verificationPlanStatus })) {
+          expect(attemptCard({ attempt, role: 'Dev', status: 'done' })).toMatchObject({
+            title: 'Task failed', lines: ['Dev stopped before delivering the remaining work.'],
+          });
+        }
+      });
+
+    it.each([
+      { completionState: 'partial' },
+      { completionState: 'not-observed' },
+      { refusedEffects: 1 },
+      { outcome: 'timed-out' },
+    ] as const)('keeps incomplete work with %j a failure after a decision', facts => {
+      for (const attempt of decidedResult('deferred', facts)) {
+        expect(attemptCard({ attempt, role: 'Dev', status: 'done' })).toMatchObject({
+          title: 'Task failed', lines: ['Dev stopped before delivering the remaining work.'],
+        });
+      }
+    });
+
+    it('keeps the failure and save message when recovery data could not be saved', () => {
+      for (const attempt of decidedResult('rejected')) {
+        expect(attemptCard({ attempt, role: 'Dev', status: 'done', save: 'failed' })).toMatchObject({
+          title: 'Task failed', lines: ['The result could not be saved for recovery.'],
+        });
+      }
+    });
+
+    it('keeps a returned result failed when every tool call was refused', () => {
+      const ledger = new RunLedger();
+      const handle = 'all-refused';
+      const attemptId = 'attempt-all-refused';
+      const turnId = 'refused-turn';
+      const runId = ledger.recordDelegationDispatched({ coordinatorId: 'pm', handle, requestedAgent: 'dev', agentId: 'dev',
+        attemptId, instruction: 'Return the requested result.' });
+      const tools = new TurnOutcomeAccumulator();
+      tools.use('call-1');
+      tools.result('call-1', { status: 'refused', observedBy: 'host', reason: 'consent' });
+      const turnOutcome = tools.finish({ turnId, runId, correlationId: handle, agentId: 'dev',
+        recordedAt: '2026-12-25T09:00:00Z', delivery: { kind: 'error' } });
+      ledger.observeMessage({ ...message('dev', 'pm', 'system.error', 'Tool refused', handle),
+        payload: { metadata: { delegationAttemptId: attemptId, turnId, turnOutcome } } });
+      ledger.recordDelegationEvidence({ handle, agentId: 'dev', outcome: evidence.outcome,
+        evidence: { ...evidence, changedFiles: [] } });
+      ledger.recordResultSettlement(ledger.resultIdentity('pm', handle)!, 'ready');
+      ledger.recordDisposition({ handle, agentId: 'dev', outcome: evidence.outcome,
+        disposition: 'deferred', recordedAt: '2026-12-25T09:00:00Z' });
+      const attempt = ledger.delegationAttempt('pm', handle)!;
+      expect(attempt.outcomePresentationV1).toMatchObject({ execution: 'not-executed', reasonCode: 'refused' });
+      expect(attemptCard({ attempt, role: 'Dev', status: 'done' })).toMatchObject({
+        title: 'Task failed', lines: ['Dev stopped before delivering the remaining work.'],
+      });
+    });
+
+    it('keeps an accepted result completed', () => {
+      for (const attempt of decidedResult('accepted')) {
+        expect(finishedRequiredWork(attempt)).toBe(true);
+        expect(attemptCard({ attempt, role: 'Dev', status: 'done' })).toMatchObject({
+          title: 'Task completed', lines: ['Dev delivered the requested result.'],
+        });
+      }
+    });
+  });
+
+  it('returns detached narrow delivery facts for closed, replaced and foreign handles', () => {
+    const time = '2026-12-25T09:00:00.000Z';
+    const foreign = { hostInstanceId: 'foreign', epoch: 'old', heartbeatAt: time };
+    const source = new RunLedger([], { host: foreign });
+    source.recordDelegationDispatched({ coordinatorId: 'pm', handle: 'work', requestedAgent: 'dev',
+      agentId: 'dev', instruction: 'Make the synthetic change', dispatchedAt: time });
+    const first = source.resultIdentity('pm', 'work')!;
+    source.recordResultSettlement(first, 'ready');
+    source.beginResultRework('pm', 'work');
+    const persisted = source.snapshot();
+    persisted[0].status = 'closed';
+    const ledger = new RunLedger(persisted, { host: { ...foreign, hostInstanceId: 'local' } });
+    const expected = ledger.snapshot()[0].delegations[0];
+    const ownership = ledger.delegationOwnership('pm', 'work')!;
+    expect(ownership.owner).toEqual(expected.owner);
+    expect(ownership.owner?.hostInstanceId).toBe('foreign');
+    ownership.owner!.hostInstanceId = 'changed by caller';
+    expect(ledger.delegationOwnership('pm', 'work')?.owner?.hostInstanceId).toBe('foreign');
+    expect(ledger.delegationOwnership('someone else', 'work')).toBeUndefined();
+    expect(ledger.coordinatorOfDelegation('work')).toBe('pm');
+    const refs = ledger.delegationRunRefs();
+    expect(refs).toEqual([{ coordinatorId: 'pm', handle: 'work' }]);
+    refs[0].handle = 'changed by caller';
+    expect(ledger.delegationRunRefs()[0].handle).toBe('work');
+    const replaced = ledger.resultDeliveryFacts('work', first.ref.revision, 'pm')!;
+    expect(replaced).toMatchObject({ agentId: 'dev', reservedRevision: 2,
+      result: { attemptId: first.attemptId, settledEventId: first.settledEventId } });
+    replaced.result!.attemptId = 'changed by caller';
+    expect(ledger.resultDeliveryFacts('work', first.ref.revision)?.result?.attemptId).toBe(first.attemptId);
+    expect(ledger.resultDeliveryFacts('work', first.ref.revision, 'someone else')).toBeUndefined();
+    expect(ledger.resultDeliveryFacts('missing', first.ref.revision)).toBeUndefined();
+  });
+
   it('retains a joined outcome only for the exact result settlement and ignores a later replay', () => {
     const ledger = new RunLedger();
     const runId = ledger.recordDelegationDispatched({ coordinatorId: 'pm', handle: 'd1-attempt', agentId: 'dev',
@@ -2317,9 +2461,15 @@ describe('v0.9.101: every contract the compiler accepted survives a reload', () 
     const observed = settledWith('h-observed', [{ outputId: 'done', path: place }]);
     expect(observed.evidence?.outputsObservedOnDisk).toEqual([{ outputId: 'done', path: place }]);
     expect(finishedRequiredWork(observed)).toBe(true);
+    expect(attemptCard({ attempt: observed, role: 'Dev', status: 'done' }).files).toEqual([
+      { text: 'Delivered · long-job-done.txt', deliveryPath: 'long-job-done.txt' },
+    ]);
     const missing = settledWith('h-missing', undefined);
     expect(missing.evidence?.outputsObservedOnDisk).toBeUndefined();
     expect(finishedRequiredWork(missing)).toBe(false);
+    expect(attemptCard({ attempt: missing, role: 'Dev', status: 'done' }).files).toEqual([
+      { text: 'Still needed · long-job-done.txt' },
+    ]);
     // A stored value of another shape is left out on the way in.
     const odd = settledWith('h-odd', [{ outputId: 7, path: place } as any]);
     expect(odd.evidence?.outputsObservedOnDisk).toBeUndefined();

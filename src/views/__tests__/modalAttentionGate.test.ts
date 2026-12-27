@@ -122,8 +122,8 @@ function onThreshold() { void showOverTargetModal(); }`, [], alerts);
   it('keeps a silent post-turn decision silent', () => {
     const choice = (sound: string) => `async function offerChoice() {
   ${sound}
-  const choice = await vscode.window.showInformationMessage('Choose', { modal: true }, 'Use token reminders only', 'Use Unode');
-  if (choice !== 'Use Unode') return;
+  const choice = await vscode.window.showInformationMessage('Choose', { modal: true }, 'Count tokens only', 'Use Unode prices');
+  if (choice !== 'Use Unode prices') return;
   apply();
 }`;
     const silent = { silent: [{ file: 'fixture.ts', fn: 'offerChoice', reason: 'After a finished turn.' }] };

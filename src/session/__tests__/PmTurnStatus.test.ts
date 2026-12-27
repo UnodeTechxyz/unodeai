@@ -343,7 +343,8 @@ describe('the PM reply store and the strip publisher', () => {
       fire(listeners.session.get(event));
     }
     expect(published).toHaveLength(3 + PM_LIVE_SESSION_EVENTS.length);
-    expect(PM_LIVE_SESSION_EVENTS).toEqual(['session.created', 'session.status', 'session.turnEnded', 'session.stopped', 'session.removed']);
+    expect(PM_LIVE_SESSION_EVENTS).toEqual(['session.created', 'session.status', 'session.turnEnded', 'session.stopped', 'session.removed',
+      'session.runtimeNotice']);
     live.dispose();
     expect(listeners.ledger.size + listeners.table.size + [...listeners.session.values()].reduce((n, set) => n + set.size, 0)).toBe(0);
   });
