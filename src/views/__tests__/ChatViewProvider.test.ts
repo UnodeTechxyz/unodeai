@@ -862,7 +862,9 @@ describe('ChatViewProvider interject UI', () => {
         kind: 'tool', agentId: agent.id, sessionId: agent.id, agentName: 'Dev', toolName: 'Web access',
       }, 60);
       await vi.advanceTimersByTimeAsync(60);
-      await expect(pending).resolves.toMatchObject({ action: 'deny', note: 'The approval window expired.', expired: true });
+      await expect(pending).resolves.toMatchObject({
+        action: 'deny', note: 'Nobody answered. It did not run. Go on with the work that does not need it.', expired: true,
+      });
       expect((provider as any).currentState().announcement).toMatchObject({
         politeness: 'polite', text: 'Approval for Dev timed out and was denied.',
       });
@@ -971,7 +973,9 @@ describe('ChatViewProvider interject UI', () => {
         kind: 'tool', agentId: agent.id, sessionId: agent.id, agentName: 'Dev', toolName: 'Web access',
       }, 60);
       await vi.advanceTimersByTimeAsync(60);
-      await expect(expired).resolves.toMatchObject({ action: 'deny', note: 'The approval window expired.', expired: true });
+      await expect(expired).resolves.toMatchObject({
+        action: 'deny', note: 'Nobody answered. It did not run. Go on with the work that does not need it.', expired: true,
+      });
       assertClearedEverywhere();
     } finally {
       vi.useRealTimers();
@@ -1352,7 +1356,9 @@ describe('ChatViewProvider interject UI', () => {
       const provider = providerWith();
       const pending = provider.requestApproval({ kind: 'tool', agentId: agent.id, sessionId: agent.id, agentName: 'Dev', toolName: 'Web access' }, 60);
       await vi.advanceTimersByTimeAsync(60);
-      await expect(pending).resolves.toMatchObject({ action: 'deny', note: 'The approval window expired.', expired: true });
+      await expect(pending).resolves.toMatchObject({
+        action: 'deny', note: 'Nobody answered. It did not run. Go on with the work that does not need it.', expired: true,
+      });
 
       expect(provider.projectionForTests().dock.approvalAttention).toMatchObject({ state: 'timed_out', approvalId: expect.stringMatching(/^appr-/) });
       const html = (provider as any).getHtml({ cspSource: 'test:' }, 'workbench');

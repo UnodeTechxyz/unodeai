@@ -18,7 +18,7 @@ export type ApprovalReviewRequest = Pick<CodexReviewRequest, 'signal' | 'current
 };
 
 export type ApprovalReviewDecision = (
-  | { decision: 'allow' }
+  | { decision: 'allow'; noProjectDelete?: true }
   | { decision: 'return-to-agent'; advice: string }
   | { decision: 'ask'; reason?: string }
 ) & { current?(): boolean };
@@ -35,8 +35,13 @@ export const APPROVAL_REVIEW_PROMPT = [
   'Allow an outside write or machine-wide install only when the person asked for that effect. Allow an ordinary push to the agent’s own work branch when appropriate.',
   'For a push to main, force push, deployment, publication, sending to others or spending money, allow only when the person asked for that exact action. Consider the destination and effects, including triggered deployment.',
   'Dangerous deletes and protected changes require the person. Existing host restrictions still apply. Normal use of an existing credential is not a protected change.',
+  'When facts.deleteReview is present, review the complete command and the listed Git states. An ignored or unchanged target is not by itself proof that deletion is useful or wanted. Allow a bound delete or a bound script only when clearly harmless and covered by the request. For unknown delete paths, reply {"decision":"name-delete-paths"}. A folder name does not prove what it contains.',
+  'An unbound script lacks verified write targets. Ask the person.',
+  'For a project delete check, allow only when the request covers the command and it clearly cannot delete uncommitted work.',
+  'Resolve relative paths from relativeTo: uncommittedFilesByFolder counts direct files only, and uncommittedFolders covers whole subtrees.',
+  'If project Git facts are unknown, reply {"decision":"allow-no-project-delete"} only if the request covers the command and it clearly deletes no project file, for example when the delete word is only text or part of a name. A name alone cannot establish what a script does. If delete targets are unclear, reply {"decision":"name-delete-paths"}. Ask if the person needs to decide.',
   'Return to the agent only with advice that changes a real effect the person did not ask for. Do not suggest steps the host facts show already happened. Ask when the person needs to decide.',
-  'Reply with one JSON object only: {"decision":"allow"}, {"decision":"return-to-agent","advice":"plain actionable advice"}, or {"decision":"ask","reason":"plain reason"}.',
+  'Reply with one JSON object only. Use the special delete decisions above in their stated cases. Otherwise use {"decision":"allow"}, {"decision":"return-to-agent","advice":"plain actionable advice"}, or {"decision":"ask","reason":"plain reason"}.',
 ].join('\n');
 
 const secretField = /^(?:api[_-]?key|access[_-]?token|token|password|secret|authorization)$/i;
@@ -123,7 +128,7 @@ const jsonString = '"(?:[^"\\\\]|\\\\.)*"';
 const jsonField = String.raw`\s*(${jsonString})\s*:\s*(${jsonString})\s*`;
 const jsonObject = new RegExp(`^\\s*\\{(?:${jsonField})(?:,${jsonField})?\\}\\s*$`, 'u');
 
-export function parseApprovalReviewReply(reply: string): ApprovalReviewDecision {
+export function parseApprovalReviewReply(reply: string, deleteReview: boolean | 'project-unknown' = false): ApprovalReviewDecision {
   const fields = jsonObject.exec(reply);
   if (fields) {
     const [, firstKey, firstValue, secondKey, secondValue] = fields;
@@ -133,6 +138,12 @@ export function parseApprovalReviewReply(reply: string): ApprovalReviewDecision 
     if (second && second !== first) values.set(second, JSON.parse(secondValue) as string);
     const decision = values.get('decision');
     if (!secondKey && decision === 'allow') return { decision };
+    if (deleteReview === 'project-unknown' && !secondKey && decision === 'allow-no-project-delete') {
+      return { decision: 'allow', noProjectDelete: true };
+    }
+    if (deleteReview && !secondKey && decision === 'name-delete-paths') return {
+      decision: 'return-to-agent', advice: 'Resubmit using the exact literal paths to delete.',
+    };
     if (decision === 'ask') {
       if (!secondKey) return { decision };
       const reason = values.get('reason')?.trim();
@@ -153,7 +164,10 @@ export async function reviewApproval(
   const transcript = prepareApprovalReviewPayload(request);
   if (transcript === undefined) return { decision: 'ask', reason: 'This action needs a local decision.' };
   const reply = await send({ systemPrompt: APPROVAL_REVIEW_PROMPT, transcript, signal: request.signal });
-  return current() && reply !== undefined ? parseApprovalReviewReply(reply) : undefined;
+  const facts = request.facts?.deleteReview;
+  const unknownProject = facts && typeof facts === 'object' && 'kind' in facts && facts.kind === 'project'
+    && 'git' in facts && facts.git === 'unknown';
+  return current() && reply !== undefined ? parseApprovalReviewReply(reply, unknownProject ? 'project-unknown' : facts !== undefined) : undefined;
 }
 
 export function attemptApprovalReview(

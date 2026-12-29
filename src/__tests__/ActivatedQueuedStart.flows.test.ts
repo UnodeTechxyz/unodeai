@@ -56,7 +56,12 @@ it('explains both queued agents, rechecks a stale Stop, and starts them in FIFO 
     },
   }, { readable: true });
   workbench.page().body.classList.add('container-workbench');
-  const teamView = { webview: { cspSource: 'test:', html: '', onDidReceiveMessage: () => ({ dispose() {} }) } };
+  const teamView = {
+    visible: true,
+    webview: { cspSource: 'test:', html: '', onDidReceiveMessage: () => ({ dispose() {} }) },
+    onDidChangeVisibility: () => ({ dispose() {} }),
+    onDidDispose: () => ({ dispose() {} }),
+  };
   (host.views.get(TeamViewProvider.viewType) as TeamViewProvider).resolveWebviewView(teamView as never, {} as never, {} as never);
   const release: Array<() => void> = [];
   const pump = async () => { await sidebar.pump(); await workbench.pump(); };

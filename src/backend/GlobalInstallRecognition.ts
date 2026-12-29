@@ -21,7 +21,9 @@
 import { promises as fs } from 'fs';
 import * as path from 'path';
 import { literalCommandSegments } from './CommandPolicy';
+import { powerShellSingleHereEndOffset } from './powerShellInput';
 import { isPathInsideOrEqual } from './pathContainment';
+import { maskQuotedCatWrites } from './QuotedHeredoc';
 import type { CommandShellIdentity } from './CommandShell';
 
 export type GlobalInstallFamily = 'package-manager-global' | 'playwright-browsers' | 'system-package-manager'
@@ -73,15 +75,31 @@ function executableName(token: string | undefined): string {
  * that no install hides behind one: it can only find more installs, never fewer, and decides nothing else.
  */
 export function installSegments(command: string, shell: Pick<CommandShellIdentity, 'kind' | 'grammar'>): string[][] {
-  const literal = literalCommandSegments(command, shell);
-  const segments = literal ? literal.map((segment) => [...segment]) : coarseSegments(command, shell.grammar === 'cmd');
+  const source = shell.kind === 'bash' ? maskQuotedCatWrites(command, file => /\.md$/i.test(file)) : command;
+  const literal = literalCommandSegments(source, shell);
+  const segments = (literal ?? coarseSegments(source, shell.grammar === 'cmd', shell.grammar === 'powershell')).map(unwrapOfflineNpmExec);
   // One level of a shell started with an inline command string (`bash -c "..."`, `cmd /c ...`, `pwsh -Command "..."`).
   const inner: string[][] = [];
   for (const segment of segments) {
     const body = inlineShellBody(segment);
-    if (body !== undefined) inner.push(...coarseSegments(body, false));
+    if (body !== undefined) {
+      const verb = executableName(segment[0]);
+      inner.push(...coarseSegments(body, false, verb === 'powershell' || verb === 'pwsh').map(unwrapOfflineNpmExec));
+    }
   }
   return [...segments, ...inner].filter((segment) => segment.length > 0);
+}
+
+/** The separator keeps later flags out of npm's options. Its child still gets the ordinary install scan. */
+function unwrapOfflineNpmExec(words: readonly string[]): string[] {
+  let segment = [...words];
+  for (;;) {
+    const start = commandStart(segment);
+    const [tool, sub, first, second, separator, inner] = segment.slice(start, start + 6);
+    if (executableName(tool) !== 'npm' || (sub !== 'exec' && sub !== 'x') || separator !== '--' || !inner
+      || !((first === '--offline' && second === '--no') || (first === '--no' && second === '--offline'))) return segment;
+    segment = [...segment.slice(0, start), ...segment.slice(start + 5)];
+  }
 }
 
 function inlineShellBody(segment: readonly string[]): string | undefined {
@@ -102,15 +120,24 @@ function inlineShellBody(segment: readonly string[]): string | undefined {
 }
 
 /** Split at unquoted `& | ; ( ) { }`, backticks and line ends; drop quotes. A reading, not an interpreter. */
-function coarseSegments(command: string, cmdQuotes: boolean): string[][] {
+function coarseSegments(command: string, cmdQuotes: boolean, powerShell = false): string[][] {
   const segments: string[][] = [[]];
   let word = '';
   let quote: string | undefined;
   const endWord = () => { if (word) segments[segments.length - 1].push(word); word = ''; };
-  for (const ch of command) {
+  for (let at = 0; at < command.length; at++) {
+    const ch = command[at];
     if (quote) {
       if (ch === quote) quote = undefined; else word += ch;
       continue;
+    }
+    if (powerShell && !word && ch === '@') {
+      const end = powerShellSingleHereEndOffset(command, at);
+      if (end !== undefined) {
+        word = command.slice(at, end + 1);
+        at = end;
+        continue;
+      }
     }
     if (ch === '"' || (!cmdQuotes && ch === "'")) { quote = ch; continue; }
     if (/[&|;(){}`\r\n]/.test(ch)) { endWord(); if (segments[segments.length - 1].length > 0) segments.push([]); continue; }
@@ -347,7 +374,8 @@ function readExec(argv: readonly string[], from: number): ExecTarget {
     const word = argv[index];
     if (word === '--') { index++; break; }
     if (!word.startsWith('-')) break;
-    if (word === '-y' || word === '--yes' || word === '--no' || word === '--no-install' || word === '-q' || word === '--quiet') continue;
+    if (word === '-y' || word === '--yes' || word === '--no' || word === '--no-install' || word === '--offline'
+      || word === '-q' || word === '--quiet') continue;
     if (word === '-p' || word === '--package') { const value = argv[++index]; if (value) packages.push(value); else unreadable = true; continue; }
     if (word.startsWith('--package=')) { packages.push(word.slice('--package='.length)); continue; }
     unreadable = true; // -c / --call and every option this reading does not know
@@ -542,7 +570,11 @@ export async function recognizeGlobalInstalls(
     // npx / npm exec of a package the project does not declare.
     if (verb === 'npx' || (verb === 'npm' && (argv[1] === 'exec' || argv[1] === 'x'))) {
       const target = readExec(argv, verb === 'npx' ? 1 : 2);
-      if (await execFetchesUndeclared(target, context, reader, declared)) {
+      const beforeTool = argv.slice(2, target.commandIndex);
+      const trailingNpmOptions = verb === 'npm' && target.commandIndex !== undefined && !beforeTool.includes('--')
+        && beforeTool.includes('--offline') && beforeTool.includes('--no')
+        && argv.slice(target.commandIndex + 1).some(word => word.startsWith('-'));
+      if (trailingNpmOptions || await execFetchesUndeclared(target, context, reader, declared)) {
         add('npx-undeclared', "npm's cache folder (the _npx folder under `npm config get cache`), outside the project");
       }
     }

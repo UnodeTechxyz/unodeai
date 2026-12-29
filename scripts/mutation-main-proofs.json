@@ -2021,8 +2021,8 @@
       "sourceFile": "src/session/SessionManager.ts",
       "proof": {
         "kind": "vitest",
-        "testFile": "src/__tests__/ActivatedCodex.flows.test.ts",
-        "testName": "v0.9.102 Codex sandbox crossings through activate(): sandbox first, then the person ends Workbench working time on a pre-ready exit and sends only the retry"
+        "testFile": "src/session/__tests__/stopEvidence.test.ts",
+        "testName": "a Stop ends the turn now and the process only on evidence (L0) does not restart by itself a process that reported an error and ended before it was ready"
       }
     },
     {
@@ -7372,7 +7372,7 @@
       "proof": {
         "kind": "vitest",
         "testFile": "src/session/__tests__/spendSession.test.ts",
-        "testName": "SessionManager spend identity hands a teammate its next queued task only when the running one ends, not on a mid-turn ready"
+        "testName": "SessionManager spend identity keeps a Codex teammate that reports ready mid-turn running, so Stop this request still reaches it"
       }
     },
     {
@@ -15222,7 +15222,7 @@
       "proof": {
         "kind": "vitest",
         "testFile": "src/backend/__tests__/S3NativeControls.test.ts",
-        "testName": "Codex human decline notes on the supported protocol channels Codex's actual fallback expiry declines without quoting or steering its generated explanation"
+        "testName": "Codex human decline notes on the supported protocol channels Codex's actual fallback expiry declines and steers the host explanation without quoting it as the user"
       }
     },
     {
@@ -16842,7 +16842,7 @@
     {
       "id": "main-v09100-redesign-grant-slot-kept",
       "boundary": "a dropped continuation keeps its task slot",
-      "sourceFile": "src/session/SessionManager.ts",
+      "sourceFile": "src/session/DeliveryRecords.ts",
       "proof": {
         "kind": "vitest",
         "testFile": "src/session/__tests__/grantNotices.flows.test.ts",
@@ -17431,12 +17431,12 @@
     },
     {
       "id": "main-v09100-redesign-ride-resume-idle",
-      "boundary": "a wake that lost its race with nothing owed starts something",
+      "boundary": "a stale preparation strands a runnable sibling until another turn",
       "sourceFile": "src/session/SessionManager.ts",
       "proof": {
         "kind": "vitest",
         "testFile": "src/session/__tests__/grantNotices.flows.test.ts",
-        "testName": "a wake that cannot be counted on a wake that lost its race with nothing owed waits for the next idle transition, as before"
+        "testName": "a wake that cannot be counted on a runnable sibling proceeds after a stale preparation with nothing owed"
       }
     },
     {
@@ -17832,7 +17832,7 @@
     {
       "id": "main-v09100-redesign-owed-store-overwrites",
       "boundary": "a new continuation replaces the one owed",
-      "sourceFile": "src/session/GrantNotices.ts",
+      "sourceFile": "src/session/SessionManager.ts",
       "proof": {
         "kind": "vitest",
         "testFile": "src/session/__tests__/grantNotices.flows.test.ts",
@@ -20866,7 +20866,7 @@
       "proof": {
         "kind": "vitest",
         "testFile": "src/views/__tests__/webviewBoot.test.ts",
-        "testName": "inline webview boot harness draws the PM live strip above the message box (sidebar); Continue fills the box and sends nothing"
+        "testName": "inline webview boot harness draws the PM live strip in the transcript (sidebar); Continue fills the box and sends nothing"
       }
     },
     {
@@ -20876,7 +20876,7 @@
       "proof": {
         "kind": "vitest",
         "testFile": "src/views/__tests__/webviewBoot.test.ts",
-        "testName": "inline webview boot harness draws the PM live strip above the message box (workbench); Continue fills the box and sends nothing"
+        "testName": "inline webview boot harness draws the PM live strip in the transcript (workbench); Continue fills the box and sends nothing"
       }
     },
     {
@@ -21556,7 +21556,7 @@
       "proof": {
         "kind": "vitest",
         "testFile": "src/session/__tests__/taskTruth.integration.test.ts",
-        "testName": "v0.9.102 a delegation still queued when its coordinator wait times out ends a queued task whose teammate is stopped while it waits for a free slot, and keeps the person's own message"
+        "testName": "v0.9.102 a delegation still queued when its coordinator wait times out ends a queued task and the person's queued message when the person stops a teammate waiting for a free slot"
       }
     },
     {
@@ -21781,12 +21781,12 @@
     },
     {
       "id": "main-v09102-workbench-strip-click-through",
-      "boundary": "the PM strip's buttons in the Workbench let clicks through to the transcript",
-      "sourceFile": "src/views/ChatViewProvider.ts",
+      "boundary": "the Workbench transcript reconciliation drops the PM status row and its controls",
+      "sourceFile": "src/views/transcriptRenderer.ts",
       "proof": {
         "kind": "vitest",
-        "testFile": "src/views/__tests__/webviewBoot.test.ts",
-        "testName": "inline webview boot harness in the Workbench, every part of the floating composer dock catches clicks, the PM strip included"
+        "testFile": "src/views/__tests__/ChatViewProvider.composerFit.test.ts",
+        "testName": "the PM status row in the conversation follows the bottom and respects readers in the workbench"
       }
     },
     {

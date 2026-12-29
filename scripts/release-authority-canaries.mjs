@@ -142,7 +142,7 @@ const MUTATIONS = [
     suite: 'src/backend/__tests__/TeamTools.test.ts',
     test: 'settles the first contract attempt before a firm retry receives a fresh lease \\(fixed=false\\)$'
       + '|settles the first contract attempt before a firm retry receives a fresh lease \\(fixed=true\\)$',
-    from: "      this.updateLiveDispatch(pendingId, { waitState: 'settled-on-time', resultState: 'pending', executionEnded: true });\n      if (taskAttempt) this.taskInputResolver?.endAttempt(taskAttempt.attemptId, 'settled');",
+    from: "      this.updateLiveDispatch(pendingId, { waitState: 'settled-on-time', resultState: 'pending', executionEnded: true });\n      if (taskAttempt && !backgroundReplyBound) this.taskInputResolver?.endAttempt(taskAttempt.attemptId, 'settled');",
     to: "      this.updateLiveDispatch(pendingId, { waitState: 'settled-on-time', resultState: 'pending', executionEnded: true });\n      if (false) this.taskInputResolver?.endAttempt(taskAttempt.attemptId, 'settled');",
   },
   {
@@ -291,7 +291,7 @@ const MUTATIONS = [
     file: 'src/session/SessionManager.ts',
     suite: 'src/session/__tests__/consentLifecycle.test.ts',
     test: 'terminates the queued chat turn with the refusal reason and starts the next message as a fresh turn',
-    from: '      this.rejectQueuedTurns(info.id, message, err instanceof CodexForegroundFailure ? err.observation : undefined,\n        this.pmAwaitingPerson.has(info.id) ? this.isWaitingPmMessage : undefined);',
+    from: '      this.rejectQueuedTurns(info.id, message, err instanceof CodexForegroundFailure ? err.observation : undefined,\n        this.scheduleOf(info.id).enforcement ? this.isWaitingPmMessage : undefined);',
     to: '      // queued turn left pending',
   },
   {

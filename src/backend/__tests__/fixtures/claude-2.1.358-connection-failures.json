@@ -1,0 +1,184 @@
+{
+  "dead-port": [
+    {
+      "type": "system",
+      "subtype": "api_retry",
+      "attempt": 1,
+      "max_retries": 1,
+      "retry_delay_ms": 580,
+      "error_status": null,
+      "error": "unknown",
+      "written_at": "2026-12-28T08:27:02.383Z"
+    },
+    {
+      "type": "assistant",
+      "parent_tool_use_id": null,
+      "timestamp": "2026-12-28T08:27:02.988Z",
+      "error": "server_error",
+      "is_api_error_message": true,
+      "api_error": "connection_failed",
+      "api_error_params": {
+        "connection": "network",
+        "connection_code": "ECONNREFUSED"
+      },
+      "message": {
+        "content": [
+          {
+            "type": "text",
+            "text": "API Error: Connection refused — a firewall or proxy may be blocking it (ECONNREFUSED)"
+          }
+        ]
+      }
+    },
+    {
+      "type": "result",
+      "subtype": "success",
+      "is_error": true,
+      "result": "API Error: Connection refused — a firewall or proxy may be blocking it (ECONNREFUSED)",
+      "api_error_status": null,
+      "api_error": "connection_failed",
+      "terminal_reason": "api_error",
+      "stop_reason": "stop_sequence"
+    }
+  ],
+  "reset": [
+    {
+      "type": "system",
+      "subtype": "api_retry",
+      "attempt": 1,
+      "max_retries": 1,
+      "retry_delay_ms": 571,
+      "error_status": null,
+      "error": "unknown",
+      "written_at": "2026-12-28T08:27:02.325Z"
+    },
+    {
+      "type": "assistant",
+      "parent_tool_use_id": null,
+      "timestamp": "2026-12-28T08:27:02.923Z",
+      "error": "server_error",
+      "is_api_error_message": true,
+      "api_error": "connection_failed",
+      "api_error_params": {
+        "connection": "network",
+        "connection_code": "ECONNRESET"
+      },
+      "message": {
+        "content": [
+          {
+            "type": "text",
+            "text": "API Error: Connection dropped (ECONNRESET). Check the gateway set in ANTHROPIC_BASE_URL, then try again."
+          }
+        ]
+      }
+    },
+    {
+      "type": "result",
+      "subtype": "success",
+      "is_error": true,
+      "result": "API Error: Connection dropped (ECONNRESET). Check the gateway set in ANTHROPIC_BASE_URL, then try again.",
+      "api_error_status": null,
+      "api_error": "connection_failed",
+      "terminal_reason": "api_error",
+      "stop_reason": "stop_sequence"
+    }
+  ],
+  "mid-stream": [
+    {
+      "type": "system",
+      "subtype": "api_retry",
+      "attempt": 1,
+      "max_retries": 1,
+      "retry_delay_ms": 538,
+      "error_status": null,
+      "error": "unknown",
+      "written_at": "2026-12-28T08:27:02.855Z"
+    },
+    {
+      "type": "assistant",
+      "parent_tool_use_id": null,
+      "timestamp": "2026-12-28T08:27:04.062Z",
+      "aborted": true,
+      "message": {
+        "content": [
+          {
+            "type": "text",
+            "text": "Partial answer",
+            "citations": null
+          }
+        ]
+      }
+    },
+    {
+      "type": "assistant",
+      "parent_tool_use_id": null,
+      "timestamp": "2026-12-28T08:27:04.062Z",
+      "error": "server_error",
+      "is_api_error_message": true,
+      "api_error": "connection_failed",
+      "api_error_params": {
+        "connection_code": "ECONNRESET"
+      },
+      "message": {
+        "content": [
+          {
+            "type": "text",
+            "text": "API Error: Connection to the API was lost (ECONNRESET). This is usually temporary — try again."
+          }
+        ]
+      }
+    },
+    {
+      "type": "result",
+      "subtype": "success",
+      "is_error": true,
+      "result": "API Error: Connection to the API was lost (ECONNRESET). This is usually temporary — try again.",
+      "api_error_status": null,
+      "api_error": "connection_failed",
+      "terminal_reason": "api_error",
+      "stop_reason": "stop_sequence"
+    }
+  ],
+  "overloaded": [
+    {
+      "type": "system",
+      "subtype": "api_retry",
+      "attempt": 1,
+      "max_retries": 1,
+      "retry_delay_ms": 539,
+      "error_status": 529,
+      "error": "overloaded",
+      "written_at": "2026-12-28T08:27:02.346Z"
+    },
+    {
+      "type": "assistant",
+      "parent_tool_use_id": null,
+      "timestamp": "2026-12-28T08:27:02.902Z",
+      "error": "server_error",
+      "is_api_error_message": true,
+      "api_error_status": 529,
+      "api_error_params": {
+        "server_message": "Overloaded"
+      },
+      "api_error_type": "overloaded_error",
+      "message": {
+        "content": [
+          {
+            "type": "text",
+            "text": "API Error: 529 Overloaded. This is a server-side issue, usually temporary — try again in a moment. If it persists, check your inference gateway (127.0.0.1:57918)."
+          }
+        ]
+      }
+    },
+    {
+      "type": "result",
+      "subtype": "success",
+      "is_error": true,
+      "result": "API Error: 529 Overloaded. This is a server-side issue, usually temporary — try again in a moment. If it persists, check your inference gateway (127.0.0.1:57918).",
+      "api_error_status": 529,
+      "api_error_type": "overloaded_error",
+      "terminal_reason": "api_error",
+      "stop_reason": "stop_sequence"
+    }
+  ]
+}

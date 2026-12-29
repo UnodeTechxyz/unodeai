@@ -592,7 +592,7 @@ describe('inline webview boot harness', () => {
     const row = (seq: number, text: string) => ({ kind: 'message', role: 'agent', ts: '2026-12-01T00:00:00Z', seq, text,
       blocks: [{ type: 'paragraph', spans: [{ type: 'text', text }] }] });
     const one = row(1, 'One'), two = row(2, 'Two'), three = row(3, 'Three'), four = row(4, 'Four');
-    const children = () => transcript.children as any[];
+    const children = () => (transcript.children as any[]).filter(node => node !== boot.elements.get('pmLive'));
     deliver(projectionFixture(boot, base, [one, two, three, four]));
     const [oldOne, oldTwo, oldThree, oldFour] = children();
     const scrollTo = vi.fn();
@@ -616,15 +616,17 @@ describe('inline webview boot harness', () => {
   it('retains an unchanged transcript tail across snapshots', () => {
     const { boot, transcript, base, deliver } = transcriptPage();
     deliver(projectionFixture(boot, base, []));
-    const emptyTail = transcript.lastChild;
+    const tail = () => transcript.children.at(-2);
+    const emptyTail = tail();
+    expect(transcript.lastChild).toBe(boot.elements.get('pmLive'));
     deliver(projectionFixture(boot, base, []));
-    expect(transcript.lastChild).toBe(emptyTail);
+    expect(tail()).toBe(emptyTail);
     const running = { ...base, runningAgentIds: ['dev'] };
     deliver(projectionFixture(boot, running, []));
-    const liveTail = transcript.lastChild;
+    const liveTail = tail();
     expect(liveTail).not.toBe(emptyTail);
     deliver(projectionFixture(boot, running, []));
-    expect(transcript.lastChild).toBe(liveTail);
+    expect(tail()).toBe(liveTail);
   });
 
   it('lets an upward transcript scroll cancel the pending bottom settle', () => {
@@ -840,6 +842,26 @@ describe('inline webview boot harness', () => {
     }
   });
 
+  it('updates a mounted command row when its approval opens and settles', () => {
+    const { transcript, boot, deliver, base } = transcriptPage();
+    const now = new Date().toISOString();
+    const rows = [{ kind: 'tool', id: 'command', callId: 'command-1', name: 'command_execution',
+      title: 'Run command', phase: 'use', ts: now, category: 'run' }];
+    const phase = { phase: 'tool', phaseStartedAt: now, turnStartedAt: now, openTools: 1,
+      phaseToolCalls: 2, activeMs: 0, phaseActiveMs: 0, observedAt: now, provider: 'Codex' };
+    const update = (approvalPending: boolean) => deliver(projectionFixture(boot, {
+      ...base, runningAgentIds: ['dev'], turnPhases: { dev: { ...phase, approvalPending } },
+    }, rows));
+    const status = () => renderedText(transcript.children[0]).join(' ');
+    update(false);
+    expect(status()).toContain('0s');
+    update(true);
+    expect(status()).toContain('Waiting for your approval');
+    expect(status()).not.toContain('0s');
+    update(false);
+    expect(status()).toContain('0s');
+  });
+
   it('renders one conclusion per turn with one footer, and never "not recorded"', () => {
     const provider = new ChatViewProvider({} as never, {
       listAgents: () => [{ id: 'pm', name: 'Project Manager', role: 'Project Manager', backend: 'openai' }],
@@ -975,7 +997,7 @@ describe('inline webview boot harness', () => {
   // v0.9.102 (the PM live strip, the Owner's decision): what the selected PM's team is doing now, above the message box,
   // in the sidebar and the Workbench alike. Minutes count in the page; Continue only fills the message box.
   for (const container of ['sidebar', 'workbench'] as const) {
-    it(`draws the PM live strip above the message box (${container}); Continue fills the box and sends nothing`, () => {
+    it(`draws the PM live strip in the transcript (${container}); Continue fills the box and sends nothing`, () => {
       vi.useFakeTimers();
       try {
         vi.setSystemTime(new Date('2026-11-12T10:12:30.000Z'));
@@ -993,7 +1015,7 @@ describe('inline webview boot harness', () => {
         const wrapper = () => booted.elements.get('pmLive') as any;
         const show = (pmLive: unknown) => booted.listeners.message?.[0]?.({ data: projectionFixture(booted, { ...base, pmLive }, []) });
         expect((provider as any).getHtml({ cspSource: 'test:' }, container)).toMatch(
-          /<div class="composer-dock" id="composerDock">\s*<div class="pm-live" id="pmLive" hidden><div id="pmLiveLines" role="status" aria-live="polite"><\/div><div id="pmLiveQuiet" role="status" aria-live="polite" hidden><\/div><\/div>/);
+          /<div id="transcript" tabindex="-1">\s*<div class="pm-live" id="pmLive" hidden><div id="pmLiveLines" role="status" aria-live="polite"><\/div><div id="pmLiveQuiet" role="status" aria-live="polite" hidden><\/div><\/div>/);
 
         show({ lines: [
           { kind: 'running', tasks: [{ agent: 'Dev', since: '2026-11-12T10:00:00.000Z' }, { agent: 'QA', since: '2026-11-12T10:12:10.000Z' }, { agent: 'Writer' }] },
@@ -1105,10 +1127,8 @@ describe('inline webview boot harness', () => {
     });
   }
 
-  // v0.9.102 (smoke of 8d12721b: Ask the PM did nothing in the Workbench). The Workbench dock floats over the transcript
-  // and lets clicks through; every part of it the person can press must take them back. v0.9.103 (the Owner,
-  // 2026-11-14): on the PM strip only the buttons do; its text lets clicks reach the message behind it.
-  it('in the Workbench, every part of the floating composer dock catches clicks, the PM strip included', () => {
+  // The dock lets clicks through around its controls. The status row now gets clicks in the transcript.
+  it('in the Workbench, the composer catches clicks inside the floating dock', () => {
     const provider = new ChatViewProvider({} as never, {
       listAgents: () => [{ id: 'pm', name: 'Project Manager', role: 'Project Manager', backend: 'openai' }],
       send() {}, interject() {}, interrupt() {}, onReply: () => ({ dispose() {} }),
@@ -1134,16 +1154,8 @@ describe('inline webview boot harness', () => {
       depth += 1;
       if (depth === 2) children.push(/class="([^" ]+)/.exec(tag[2])?.[1] ?? '');
     }
-    expect(children).toEqual(['pm-live', 'composer-shell']);
-    // Each part of the dock catches clicks itself (the card), or through its buttons (the strip).
-    for (const child of children) {
-      const own = pointerEvents(`body.container-workbench .${child}`);
-      const buttons = pointerEvents(`body.container-workbench .${child} button`);
-      expect(own === 'auto' || buttons === 'auto', `.${child} in the Workbench dock`).toBe(true);
-    }
+    expect(children).toEqual(['composer-shell']);
     expect(pointerEvents('body.container-workbench .composer-shell')).toBe('auto');
-    expect(pointerEvents('body.container-workbench .pm-live button')).toBe('auto');
-    expect(pointerEvents('body.container-workbench .pm-live')).toBeUndefined();
   });
 
   // v0.9.88 §5.5: host-published exact content renders in a labelled <pre>, never as Markdown.

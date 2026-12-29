@@ -124,7 +124,6 @@ describe('reply suggestion: host offer to composer and back', () => {
   it.each([
     ['an error', { isError: true }],
     ['an answer still waiting for its team', { completionState: 'partial' as const }],
-    ['a turn that handed work out', { delegationReceipt: { accepted: 1, refused: 0, pending: 0 } }],
     ['another member than the one shown', { from: 'dev', fromName: 'Dev' }],
     ['a reply without its request', { requestId: undefined }],
   ])('offers nothing for %s', (_name, overrides) => {
@@ -133,11 +132,39 @@ describe('reply suggestion: host offer to composer and back', () => {
     expect(h.asked).toEqual([]);
   });
 
+  it('offers a reply after the PM finishes its own turn while a teammate works, then clears it on the next PM turn', async () => {
+    const h = harness();
+    (h.provider as any).markRunning('dev');
+    (h.provider as any).markRunning('pm');
+    h.answer({ text: 'Which parser should I use?', delegationReceipt: { accepted: 1, refused: 0, pending: 0 } });
+    expect(h.asked).toHaveLength(1);
+    expect(h.announced()).toBe('Preparing a reply suggestion…');
+    expect(h.shown()).toBeUndefined();
+    const request = h.asked[0];
+    (h.provider as any).markRunning('pm');
+    expect(request.request.signal.aborted).toBe(true);
+    request.resolve({ kind: 'suggestion', text: 'Use the simpler parser.', usageUnitId: 'u1' });
+    await settle();
+    expect(h.shown()).toBeUndefined();
+    expect(h.announced()).toBe('');
+  });
+
+  it('clears the composer status when the model has nothing to suggest', async () => {
+    const h = harness();
+    h.answer();
+    expect(h.announced()).toBe('Preparing a reply suggestion…');
+    h.asked[0].resolve({ kind: 'none', reason: 'empty', usageUnitId: 'u1' });
+    await settle();
+    expect(h.announced()).toBe('');
+    expect(h.shown()).toBeUndefined();
+  });
+
   it('a composer with a draft is not offered one, and its draft is never overwritten', async () => {
     const h = harness();
     h.input.value = 'my own words';
     h.answer();
-    expect(h.sentToPage('replySuggestionStart')).toEqual([]);
+    expect(h.sentToPage('replySuggestionStart')).toEqual([expect.objectContaining({ composerRevision: null })]);
+    expect(h.pins[0].released).toBe(true);
     expect(h.asked).toEqual([]);
     expect(h.input.value).toBe('my own words');
   });

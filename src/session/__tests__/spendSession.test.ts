@@ -271,6 +271,34 @@ describe('SessionManager spend identity', () => {
     expect(mgr.stopRequest(request)).toBe(0);
   });
 
+  it('returns later personal messages with the request Stop reason', () => {
+    const returns: Array<[string | undefined, unknown]> = [];
+    bus.onType('system.error', message => {
+      if (message.to === 'user' && message.payload.metadata?.queuedMessageReturnText) {
+        returns.push([message.correlationId, message.payload.metadata.queuedMessageReturnText]);
+      }
+    });
+    bus.send('user', 'pm', 'task.assign', { instruction: 'lead' });
+    const [request] = spend.requestOf('pm');
+    bus.send('user', 'pm', 'task.assign', { instruction: 'first follow-up' }, 'normal', 'follow-up-1');
+    bus.send('user', 'pm', 'ask.question', { instruction: 'second follow-up' }, 'normal', 'follow-up-2');
+    bus.send('user', 'dev', 'task.assign', { instruction: 'independent work' });
+    bus.send('user', 'dev', 'task.assign', { instruction: 'independent follow-up' });
+    const pm = backends.get('pm')!;
+    const dev = backends.get('dev')!;
+    expect(pm.turns).toEqual(['lead']);
+
+    expect(mgr.stopRequest(request)).toBe(1);
+    expect(mgr.stopRequest(request)).toBe(0);
+    expect(returns).toEqual([
+      ['follow-up-1', 'Your queued message was not sent. Stopped by you from a spend reminder.\n\nfirst follow-up'],
+      ['follow-up-2', 'Your queued message was not sent. Stopped by you from a spend reminder.\n\nsecond follow-up'],
+    ]);
+    expect(pm.turns).toEqual(['lead']);
+    dev.emit({ kind: 'turn_complete', result: { text: 'done', isError: false } });
+    expect(dev.turns).toEqual(['independent work', 'independent follow-up']);
+  });
+
   // Field finding F7: Codex reports ready again at every thread/resume, inside a running turn.
   it('keeps a Codex teammate that reports ready mid-turn running, so Stop this request still reaches it', () => {
     bus.send('user', 'pm', 'task.assign', { instruction: 'lead' });
@@ -301,6 +329,7 @@ describe('SessionManager spend identity', () => {
     backends.get('pm')!.emit({ kind: 'turn_complete', result: { text: 'dispatched', isError: false } });
     expect(mgr.requestRunning(request)).toBe(true);
     expect(mgr.requestRunning('unknown-request')).toBe(false);
+    expect(Reflect.apply(mgr.requestRunning, mgr, [undefined])).toBe(false);
     mgr.interrupt('dev');
     // The stopped teammate's final usage report arrives after this point; the request is no longer running.
     expect(mgr.requestRunning(request)).toBe(false);

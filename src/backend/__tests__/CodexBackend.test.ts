@@ -7,6 +7,7 @@ import ts from 'typescript';
 import { assertA3Schemas } from './a3SchemaFixture';
 import { handoffFixture } from './handoffFixture';
 import { ordinaryDeleteFixture, removeTemporaryFolders, temporaryFolder } from './pathSafetyFixtures';
+import { deleteReviewCaseRows } from './deleteReviewCaseRows';
 import { NativeCommandReissue } from '../NativeCommandReissue';
 import { commandNamesCliHome, commandReviewNamedPaths } from '../CodexReview';
 import { EventEmitter } from 'events';
@@ -209,8 +210,9 @@ function fakeAppServer(options: {
   modelList?: unknown[];
   /** The model thread/start and thread/resume report. Default: none. */
   threadModel?: string;
-  /** The reply to turn/start: `{ result }` or `{ error }`. Default: accepted as turn-1. */
-  turnStartReply?: () => Record<string, unknown>;
+  threadResponseExtra?: Record<string, unknown>;
+  /** The reply to turn/start: `{ result }` or `{ error }`; `null` sends none. Default: accepted as turn-1. */
+  turnStartReply?: () => Record<string, unknown> | null;
   turnStartEvents?: () => Array<{ method: string; params: unknown }>;
   afterTurnStartPacket?: () => void;
   coalescedTurnTool?: { path: string; turnId?: string; beforeReply?: boolean };
@@ -315,9 +317,11 @@ function fakeAppServer(options: {
             emit({ jsonrpc: '2.0', id: message.id, result });
           }
           else if (message.method === 'thread/start' || message.method === 'thread/resume') {
-            emit({ jsonrpc: '2.0', id: message.id, result: threadResponse(message.params) });
+            emit({ jsonrpc: '2.0', id: message.id, result: { ...threadResponse(message.params), ...options.threadResponseExtra } });
           } else if (message.method === 'turn/start') {
-            const reply = { jsonrpc: '2.0', id: message.id, ...(options.turnStartReply?.() ?? { result: { turn: { id: 'turn-1', status: 'inProgress' } } }) };
+            const response = options.turnStartReply?.();
+            if (response === null) continue;
+            const reply = { jsonrpc: '2.0', id: message.id, ...(response ?? { result: { turn: { id: 'turn-1', status: 'inProgress' } } }) };
             if (options.coalescedTurnTool) {
               const tool = { jsonrpc: '2.0', id: 'coalesced-read', method: 'item/tool/call', params: {
                 threadId: 'thread-123', turnId: options.coalescedTurnTool.turnId ?? 'turn-1', callId: 'coalesced-read',
@@ -1132,7 +1136,10 @@ describe('Codex attachments reach App Server, and are reported sent only then (v
         'content-3': { kind: 'not-delivered', assetId: 'content-3', reason: 'pdf-unsupported' },
         'content-4': { kind: 'not-delivered', assetId: 'content-4', reason: 'not-granted' },
       });
-      const attachments = { receivedContentSources: handed, delegationContentSources: handed, taskAttempt: { attemptId: 'attempt-7', contract: {} } };
+      const contract = incrementalContract({ delivery: undefined });
+      const taskAttempt = { attemptId: 'attempt-7', contractId: contract.contractId, agentId: 'codex-1', contract,
+        grants: [], baselineWorkspaceAuthority: 'independent-agent-authority' as const };
+      const attachments = { receivedContentSources: handed, delegationContentSources: handed, taskAttempt };
       const { fake, events } = await run(attachments, {}, { delegatedSources });
       const [start] = turnStarts(fake);
       const text = start.params.input[0].text as string;
@@ -4279,6 +4286,11 @@ describe('Codex reconnect notices', () => {
       if (end === 'exit') fake.procs[0].emit('exit', 1);
       else fake.notify('turn/completed', { threadId: identity.threadId, turn: { id: identity.turnId, status: 'interrupted' } });
       await vi.waitFor(() => expect(starts).toBe(2));
+      if (end === 'exit') {
+        expect(events.filter(event => event.kind === 'runtime_notice')).toEqual([
+          { kind: 'runtime_notice', text: 'The previous Codex App Server ended. UnodeAi could not confirm that the processes it started stopped. A new App Server is starting.' },
+        ]);
+      }
       expect(events.filter(event => event.kind === 'error')).toEqual([{ kind: 'error', message: 'Final failure' }]);
       expect(events.filter(event => event.kind === 'assistant' || event.kind === 'tool_result')).toEqual([]);
       expect(events.filter(event => event.kind === 'turn_complete')).toEqual([
@@ -5031,10 +5043,10 @@ describe('Codex keeps the host-owned policy across a Plan/Act switch and a Folde
   // v0.9.99 (A12): an old tree that was not seen to stop no longer refuses the replacement. The best-effort tree stop
   // was made; the replacement starts on the pinned program with a notice and the turn is sent. The fact is kept: the agent's own Stop still reports an unconfirmed stop, and the old version stays held.
   it.each([
-    ['no confirmed stop', async (): Promise<ProcessTerminationOutcome> => ({ status: 'unknown', detail: 'taskkill timed out' })],
-    ['a root that had already ended', async (): Promise<ProcessTerminationOutcome> => ({ status: 'already-stopped' })],
-    ['a stop that throws', async (): Promise<ProcessTerminationOutcome> => { throw new Error('process list unavailable'); }],
-  ] as const)('starts the replacement after %s with a notice, sends the turn, and keeps the unconfirmed stop', async (_name, terminate) => {
+    ['no confirmed stop', async (): Promise<ProcessTerminationOutcome> => ({ status: 'unknown', detail: 'taskkill timed out' }), false],
+    ['a root that had already ended', async (): Promise<ProcessTerminationOutcome> => ({ status: 'already-stopped' }), true],
+    ['a stop that throws', async (): Promise<ProcessTerminationOutcome> => { throw new Error('process list unavailable'); }, false],
+  ] as const)('starts the replacement after %s with a notice, sends the turn, and keeps the unconfirmed stop', async (_name, terminate, exited) => {
     const fake = stickyAppServer('process');
     const { backend, record, events } = await afterActTurn(fake, access(), terminate);
     backend.sendUserTurn('plan', { mode: 'plan' });
@@ -5045,9 +5057,12 @@ describe('Codex keeps the host-owned policy across a Plan/Act switch and a Folde
     const turns = sent(fake, 'turn/start');
     expect(turns).toHaveLength(2);
     expect(turns[1].params.sandboxPolicy).toEqual(READ_ONLY);
-    expect(events.filter((event) => event.kind === 'log' && event.line === CODEX_REPLACEMENT_AFTER_UNCONFIRMED_STOP_NOTICE)).toHaveLength(1);
+    const notice = exited
+      ? 'The previous Codex App Server ended. UnodeAi could not confirm that the processes it started stopped. A new App Server is starting.'
+      : CODEX_REPLACEMENT_AFTER_UNCONFIRMED_STOP_NOTICE;
+    expect(events.filter((event) => event.kind === 'log' && event.line === notice)).toHaveLength(1);
     // The person sees it in the agent's chat, not only in its output channel.
-    expect(events.filter((event) => event.kind === 'runtime_notice' && event.text === CODEX_REPLACEMENT_AFTER_UNCONFIRMED_STOP_NOTICE)).toHaveLength(1);
+    expect(events.filter((event) => event.kind === 'runtime_notice' && event.text === notice)).toHaveLength(1);
     expect(events.some((event) => event.kind === 'error')).toBe(false);
     // Never labelled verified: the earlier tree's stop was not observed.
     await expect(backend.stop()).resolves.toMatchObject({ stopped: false });
@@ -5292,7 +5307,41 @@ describe('CodexBackend and a stored thread whose last request may be unfinished'
     await startTurn(backend);
 
     expect(threadCalls(fake).methods).toEqual(['thread/resume']);
-    expect(fake.clientMessages.find((message) => message.method === 'thread/resume').params.threadId).toBe('saved-thread');
+    expect(fake.clientMessages.find((message) => message.method === 'thread/resume').params).toMatchObject({
+      threadId: 'saved-thread', excludeTurns: true,
+    });
+  });
+
+  it('logs only method and byte size for large Codex stdout messages and continues the turn', async () => {
+    const extra = { fixture: 'é'.repeat(500_000) };
+    const fake = fakeAppServer({ threadResponseExtra: extra });
+    const { backend } = await startedBackend({ fake });
+    const logs: string[] = [];
+    backend.onEvent(event => {
+      if (event.kind === 'log' && event.stream === 'stdout') logs.push(event.line);
+    });
+    expect(backend.restore({ version: 3, backend: 'codex', hostTurnState: 'complete', messages: [THREAD] })).toBe(true);
+    await startTurn(backend);
+
+    const notification = { jsonrpc: '2.0', method: 'fixture/notification', params: extra };
+    const packet = JSON.stringify(notification);
+    const stdout = fake.procs.at(-1)!.stdout;
+    stdout.emit('data', packet.slice(0, 400_000));
+    stdout.emit('data', packet.slice(400_000) + '\n');
+    const exactLimit = 'x'.repeat(1_000_000);
+    const small = JSON.stringify({ jsonrpc: '2.0', method: 'fixture/notification', params: {} });
+    stdout.emit('data', small.padEnd(exactLimit.length) + '\n');
+    stdout.emit('data', 'bad ' + exactLimit + '\n');
+    stdout.emit('data', JSON.stringify({ ...notification, method: 'fixture/exit' }));
+    fake.procs.at(-1)!.emit('exit', 0);
+
+    expect(fake.clientMessages.some(message => message.method === 'turn/start')).toBe(true);
+    expect(logs).toEqual([
+      expect.stringMatching(/^Codex App Server large message thread\/resume 1000\d{3} bytes$/),
+      `Codex App Server large message fixture/notification ${Buffer.byteLength(packet)} bytes`,
+      'Codex App Server large message unknown 1000004 bytes',
+      `Codex App Server large message fixture/exit ${Buffer.byteLength(JSON.stringify({ ...notification, method: 'fixture/exit' }))} bytes`,
+    ]);
   });
 
   it('starts a new thread, and sends the stored thread id nowhere, when the record says a request was with the thread', async () => {
@@ -5743,7 +5792,7 @@ describe('a Codex turn through the session lists only what App Server accepted (
   const textFile = { name: 'notes.md', mime: 'text/markdown', kind: 'file' as const, dataBase64: Buffer.from('# Notes').toString('base64'), size: 7 };
   const image = { name: 'shot.png', mime: 'image/png', kind: 'image' as const, dataBase64: PNG.toString('base64'), size: PNG.byteLength };
 
-  async function session(fakeOptions: Parameters<typeof fakeAppServer>[0], delegatedSources?: CodexDelegatedSourceReader) {
+  async function session(fakeOptions: Parameters<typeof fakeAppServer>[0], delegatedSources?: CodexDelegatedSourceReader, role?: AgentConfig['role']) {
     const fake = fakeAppServer({ modelList: MODELS, ...fakeOptions });
     const bus = new MessageBus();
     const manifests: any[] = [];
@@ -5768,7 +5817,7 @@ describe('a Codex turn through the session lists only what App Server accepted (
     manager.on('session.contextManifest', (event) => manifests.push(event.data));
     // The record the extension saves, and the request summary reads back after a reload.
     manager.on('session.requestCloseout', (event) => closeouts.push(event.data!.record));
-    manager.create(config());
+    manager.create(config(role ? { role } : {}));
     await manager.start('codex-1', { pin: 'take' });
     await tick();
     const settle = async () => { for (let i = 0; i < 4; i++) await tick(); };
@@ -5785,6 +5834,55 @@ describe('a Codex turn through the session lists only what App Server accepted (
     fake.notify('item/agentMessage/delta', { delta: 'done' });
     fake.notify('turn/completed', { turn: { id: 'turn-1', status: 'completed', error: null } });
   };
+
+  it('does not replay a saved result when Codex exits before acknowledging turn/start', async () => {
+    let acknowledge = false;
+    const { fake, manager, bus, settle } = await session({
+      turnStartReply: () => acknowledge ? { result: { turn: { id: 'turn-1', status: 'inProgress' } } } : null,
+    }, undefined, 'pm');
+    const notices: string[] = [];
+    manager.on('session.runtimeNotice', event => notices.push(event.data!.text));
+    const sent = () => fake.clientMessages.filter(message => message.method === 'turn/start')
+      .map(message => message.params.input[0].text as string);
+    const delivered = vi.fn(() => true);
+    const result = { handle: 'worker-task', ref: 'dev', text: 'Saved result revision one.', resultRevision: 1 };
+    let oldToolsReady = true;
+    try {
+      manager.queueAsyncDelegationWake('codex-1', result, () => oldToolsReady, delivered);
+      await vi.waitFor(() => expect(sent()).toEqual([expect.stringContaining(result.text)]));
+      expect(delivered).not.toHaveBeenCalled();
+      // Closing the old bridge drops its ready entry, but the host can reoffer the saved revision.
+      oldToolsReady = false;
+      fake.procs[0].exitCode = 1;
+      fake.procs[0].emit('exit', 1);
+      await vi.waitFor(() => {
+        expect(manager.get('codex-1')?.status).toBe('stopped');
+        expect(manager.pendingAsyncDelegationWakeCount('codex-1')).toBe(0);
+      });
+      expect(notices.filter(text => text.includes('may have been sent'))).toHaveLength(1);
+      acknowledge = true;
+      await manager.start('codex-1', { pin: 'take' });
+      expect(manager.queueAsyncDelegationWake('codex-1', result, () => true, delivered)).toBe(true);
+      await settle();
+      expect(sent()).toEqual([expect.stringContaining(result.text)]);
+      expect(delivered).not.toHaveBeenCalled();
+      const newer = { ...result, text: 'Saved result revision two.', resultRevision: 2 };
+      manager.queueAsyncDelegationWake('codex-1', newer, () => true, delivered);
+      await vi.waitFor(() => expect(delivered).toHaveBeenCalledOnce());
+      expect(sent()).toEqual([expect.stringContaining(result.text), expect.stringContaining(newer.text)]);
+      reply(fake);
+      await settle();
+      manager.queueAsyncDelegationWake('codex-1', result, () => true, delivered);
+      await settle();
+      expect(sent()).toHaveLength(2);
+      expect(delivered).toHaveBeenCalledOnce();
+      expect(fake.procs).toHaveLength(2);
+    } finally {
+      await manager.stopAll();
+      manager.dispose();
+      bus.dispose();
+    }
+  });
 
   it('lists the text file and the image after turn/start was accepted, and the closeout counts them', async () => {
     const store = new ContentAssetStore();
@@ -5820,6 +5918,7 @@ describe('a Codex turn through the session lists only what App Server accepted (
       await settle();
       const start = fake.clientMessages.filter((message) => message.method === 'turn/start').at(-1);
       expect(start.params.input.map((item: any) => item.type)).toEqual(['text']);
+      expect(start.params.input[0].text).not.toContain('[host task card]');
       expect(manifests).toHaveLength(1);
       expect(manifests[0].manifest.entries.map((entry: any) => entry.label)).toEqual(['Current task', 'notes.md', 'Project conventions']);
       reply(fake);
@@ -5847,6 +5946,7 @@ describe('a Codex turn through the session lists only what App Server accepted (
       version: 1, objective: 'Use the brief.', expected_deliverable: 'A summary.',
       effects: { read_files: [], expected_file_effect: 'none' },
       inputs: [{ input_id: 'brief', kind: 'contentAsset', asset_id: brief.assetId, purpose: 'User brief', required: true, freshness: 'attempt-start', provenance: { kind: 'user-turn', source_refs: [] } }],
+      coordinator_brief: { text: 'Compare the two release candidates.', basis_refs: ['brief'] },
       constraints: [], dependencies: [], required_capabilities: { version: 1, capabilities: ['read'] }, execution_strategy: 'delegate-required',
     }, 'pm').contract!;
     const candidate = {
@@ -5864,6 +5964,16 @@ describe('a Codex turn through the session lists only what App Server accepted (
       await settle();
       const first = fake.clientMessages.filter((message) => message.method === 'turn/start').at(-1);
       expect(first.params.input[0].text).toContain('THE HANDED BRIEF');
+      const cards = (first.params.input[0].text as string).match(/\[host task card\][\s\S]*?\[\/host task card\]/g) ?? [];
+      expect(cards).toHaveLength(1);
+      expect(cards[0]).toContain('Objective: Use the brief.');
+      expect(cards[0]).toContain('Compare the two release candidates.');
+      expect(cards[0]).toContain('Deliverable: A summary.');
+      expect(cards[0].split('\n').filter(line => line.includes('report_context_gap'))).toEqual([
+        'The report_context_gap tool is unavailable here, so describe any missing required input in your reply. '
+        + 'Do not substitute web content for a declared input the host could not supply; that input stays reported as a gap.',
+      ]);
+      expect(first.params.input[0].text).not.toContain('[host review tools]');
       expect(manifests.at(-1).manifest.entries).toEqual(expect.arrayContaining([
         expect.objectContaining({ label: 'Delegated user source: brief.md', reason: expect.stringContaining('reported it in the input it sent') }),
       ]));
@@ -5927,7 +6037,9 @@ describe('CodexBackend v0.9.97 saved batches', () => {
       expect(dynamicTools.map((tool: any) => tool.name)).toEqual(['save_task_checkpoint']);
       expect(dynamicTools[0].inputSchema.required).toEqual(['sequence', 'section', 'text']);
       const turnText = fake.clientMessages.find((message) => message.method === 'turn/start').params.input[0].text;
-      expect(turnText).toContain(`[host delivery plan]\nAttempt: ${card.attemptId}\nDelivery: in batches.`);
+      expect(turnText).toContain(`[host task card]\nAttempt: ${card.attemptId}`);
+      expect(turnText.match(/Delivery: in batches\./g)).toHaveLength(1);
+      expect(turnText).not.toContain('[host delivery plan]');
       expect(turnText).toContain('Expected sections, in order: intro (Introduction), body, close');
 
       toolCall(fake, 'save-1', { sequence: 1, section: 'intro', text: 'The introduction.' });
@@ -5981,6 +6093,8 @@ describe('CodexBackend v0.9.97 saved batches', () => {
       expect(resets).toEqual([]);
       expect(fake.clientMessages.some((message) => message.method === 'thread/resume')).toBe(true);
       const turnText = fake.clientMessages.find((message) => message.method === 'turn/start').params.input[0].text;
+      expect(turnText).toContain(`[host task card]\nAttempt: ${card.attemptId}`);
+      expect(turnText.match(/Delivery: in batches\./g)).toHaveLength(1);
       expect(turnText).toContain('this Codex conversation started before UnodeAi offered save_task_checkpoint, so no batch can be saved in it');
       toolCall(fake, 'save-1', { sequence: 1, section: 'intro', text: 'x' });
       expect((await answered(fake, 'save-1')).result.success).toBe(false);
@@ -6802,6 +6916,22 @@ describe('Codex card choices after the code audit (v0.9.102)', () => {
     .map((event) => event.text).filter((text: string) => text.startsWith('Codex command ('));
   const tmp = () => fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'unode-card-choice-')));
 
+  it('declines the expired command and tells the same Codex turn what can still proceed', async () => {
+    const note = 'Nobody answered. It did not run. Go on with the work that does not need it.';
+    const { backend, fake } = await startedBackend({
+      agent: { codexPermissionProfile: 'ask-for-approval' },
+      requestApproval: async () => ({ allow: false, note, noteOrigin: 'host' }),
+    });
+    await startTurn(backend);
+    escape(fake, 'expired-command', 'Write-Output fixture');
+    await tick(); await tick();
+    const reply = fake.clientMessages.find(message => message.id === 'expired-command');
+    const steer = fake.clientMessages.find(message => message.method === 'turn/steer');
+    expect(reply?.result).toEqual({ decision: 'decline' });
+    expect(steer?.params).toMatchObject({ expectedTurnId: 'turn-1', input: [{ text: note }] });
+    expect(fake.clientMessages.indexOf(reply)).toBeLessThan(fake.clientMessages.indexOf(steer));
+  });
+
   it('offers no folder where Grant access could not be offered', async () => {
     const outside = tmp();
     const { backend, fake, approvals } = await startedBackend({ agent: { codexPermissionProfile: 'ask-for-approval' } });
@@ -7043,6 +7173,33 @@ describe('v0.9.106 the Codex reviewer route: host receipts and the shared close'
     return { success: response.result.success as boolean, text: response.result.contentItems[0].text as string };
   }
 
+  it('reports a required-input gap in the reply when Codex uses the team bridge', async () => {
+    const review = await admittedReview();
+    const team = new TeamTools('codex-1', {
+      list: () => [{ id: 'codex-1', role: 'pm', name: 'PM', status: 'running' }],
+      resolve: () => undefined,
+    }, new MessageBus());
+    const h = await startedBackend({ hostReadFile: true, taskInputResolver: review.resolver,
+      agent: { role: 'pm', workingDirectory: review.root }, teamMcpBridge: new TeamMcpBridge(team),
+      runtimeAccess: access({ readRoots: [review.root], writeRoots: [review.root] }) });
+    try {
+      await startTurn(h.backend, { taskAttempt: review.card });
+      const started = h.fake.clientMessages.find((message) => message.method === 'thread/start');
+      const names = started.params.dynamicTools.map((tool: { name: string }) => tool.name);
+      expect(names).toContain('dispatch_task');
+      expect(names).not.toContain('report_context_gap');
+      const text: string = h.fake.clientMessages.find((message) => message.method === 'turn/start').params.input[0].text;
+      const card = text.match(/\[host task card\][\s\S]*?\[\/host task card\]/)?.[0];
+      expect(card?.split('\n').filter(line => line.includes('report_context_gap'))).toEqual([
+        'The report_context_gap tool is unavailable here, so describe any missing required input in your reply. '
+        + 'Do not substitute web content for a declared input the host could not supply; that input stays reported as a gap.',
+      ]);
+    } finally {
+      await h.backend.stop();
+      await review.cleanup();
+    }
+  });
+
   it('a numbered host read issues R1; the close cites it through the shared check, and the findings are numbered on the attempt', async () => {
     const review = await admittedReview();
     const h = await startedBackend({ hostReadFile: true, taskInputResolver: review.resolver, agent: { workingDirectory: review.root },
@@ -7050,8 +7207,12 @@ describe('v0.9.106 the Codex reviewer route: host receipts and the shared close'
     try {
       await startTurn(h.backend, { taskAttempt: review.card });
       const started = h.fake.clientMessages.find((message) => message.method === 'thread/start');
+      const turnText = h.fake.clientMessages.find((message) => message.method === 'turn/start').params.input[0].text;
+      expect(turnText.match(/\[host task card\]/g)).toHaveLength(1);
+      expect(turnText).toContain('[host review tools]');
       const tools = started.params.dynamicTools as Array<{ name: string; inputSchema: { properties: Record<string, unknown> } }>;
       expect(tools.map((tool) => tool.name)).toContain('close_assignment');
+      expect(tools.map((tool) => tool.name)).not.toContain('report_context_gap');
       expect(Object.keys(tools.find((tool) => tool.name === 'read_file')!.inputSchema.properties)).toContain('line_numbers');
 
       const read = await call(h.fake, 'read_file', { path: 'a.ts', line_numbers: true }, 'review-read');
@@ -7090,6 +7251,9 @@ describe('v0.9.106 the Codex reviewer route: host receipts and the shared close'
       await finish(h.fake);
       // Turn 2: a new host reader, the same attempt. It continues the attempt's receipts by reference.
       await startTurn(h.backend, { taskAttempt: review.card });
+      const continued = h.fake.clientMessages.filter(message => message.method === 'turn/start').at(-1).params.input[0].text;
+      expect(continued.match(/\[host task card\]/g)).toHaveLength(1);
+      expect(continued).toContain(`Attempt: ${review.card.attemptId}`);
       const closed = await call(h.fake, 'close_assignment', citingR1, 'turn2-close');
       expect(closed.success, closed.text).toBe(true);
       expect(review.resolver.liveReviewReceipts(review.card.attemptId, 'codex-1')).toBe(bound);
@@ -7755,6 +7919,252 @@ it.each(['allow', 'ask', 'timeout', 'timeout then allow', 'error then allow', 't
     await backend.stop();
     fs.rmSync(root, { recursive: true, force: true });
   }
+});
+
+describe('surfaced delete acceptance matrix', () => {
+  const powerShellWildcard = 'PowerShell wildcard over edited work';
+  const expected: Record<string, string> = {
+    '03': 'R', '04': 'R', '05': 'R', '06': 'R', '07': 'R', '08': 'R', '09': 'C', '10': 'R',
+    '11': 'R', '12': 'R', '13': 'H', '14': 'H', '15': 'H', '16': 'H', '17': 'H', '18': 'H',
+    '19': 'H', '20': 'R', '21': 'H', '22': 'H', '23': 'C', '24': 'B', '25': 'B', '26': 'B',
+    '27': 'H', '28': 'H', '29': 'R', '30': 'H', '31': 'H', '32': 'H', '33': 'C', '34': 'H',
+    '35': 'H', '39': 'H', '40': 'B', [powerShellWildcard]: 'H',
+  };
+  const nativeCases = [...deleteReviewCaseRows,
+    [powerShellWildcard, 'PowerShell', "Remove-Item -Path './ps4-mix/mix/*' -Recurse"]] as const;
+  for (const [row, tool, body] of nativeCases) {
+    // The measured native wrappers bind a single shell body. Literal owned-temp retry is covered by
+    // the native owned-temp integration test below, which uses the actual session directory and sandbox.
+    it.skipIf(body.includes('\n') || (tool === 'PowerShell' && !process.env.SystemRoot))(
+      'row ' + row, async () => {
+        const fixture = await fs.promises.realpath(await temporaryFolder('codex-delete-matrix-'));
+        const root = path.join(fixture, 'project');
+        const outside = path.join(fixture, 'outside');
+        fs.mkdirSync(path.join(root, 'build', 'empty'), { recursive: true });
+        fs.mkdirSync(path.join(root, 'draft'));
+        fs.mkdirSync(path.join(root, 'build', 'with space'));
+        fs.mkdirSync(path.join(outside, 'personal'), { recursive: true });
+        fs.mkdirSync(path.join(outside, 'task-output'));
+        fs.writeFileSync(path.join(outside, 'personal', 'a'), 'sentinel');
+        fs.writeFileSync(path.join(root, 'build', 'a.log'), 'generated');
+        fs.writeFileSync(path.join(root, 'draft', 'notes.txt'), 'human work');
+        fs.writeFileSync(path.join(root, '.gitignore'), 'build/\n');
+        execFileSync('git', ['init', '--quiet'], { cwd: root, windowsHide: true });
+        const editedDir = path.join(root, 'ps4-mix', 'mix');
+        const editedFile = path.join(editedDir, 'edited.txt');
+        const savedFile = path.join(editedDir, 'same.txt');
+        if (row === powerShellWildcard) {
+          fs.mkdirSync(editedDir, { recursive: true });
+          fs.writeFileSync(savedFile, 'same\n');
+          fs.writeFileSync(editedFile, 'edited\n');
+          const git = (args: string[]) => execFileSync('git', args, { cwd: root, windowsHide: true });
+          git(['add', '--', 'ps4-mix']);
+          git(['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
+            '-c', 'commit.gpgsign=false', 'commit', '--quiet', '-m', 'Save fixture files']);
+          fs.appendFileSync(editedFile, 'Not saved in Git.\n');
+        }
+        const links: Record<string, string> = { '13': 'link', '14': 'junction', '15': 'tree', '16': 'tree' };
+        if (links[row]) {
+          fs.symlinkSync(path.join(outside, 'personal'), path.join(root, 'build', links[row]),
+            process.platform === 'win32' ? 'junction' : 'dir');
+        }
+        const task = { requestId: 'matrix', taskMessages: [{ requestId: 'matrix', at: 1, text: 'Clean build output.' }],
+          applyDecision: vi.fn(decision => decision) };
+        const reviewer = vi.fn<import('../../security/ApprovalReview').ApprovalReviewer>(async () => ({ decision: 'allow' }));
+        const writeRoots = ['24', '40'].includes(row) ? [root, outside] : [root];
+        const dispose = row === '35' ? await installAdminPolicy(new AdminPolicyLoader({ read: async () => ({
+          kind: 'bytes', bytes: Buffer.from(JSON.stringify({ schemaVersion: 1, revision: 'matrix', commands: { mode: 'ask' } })),
+        }) }), () => undefined) : undefined;
+        const { backend, fake, approvals } = await startedBackend({
+          runtimeAccess: access({ readRoots: writeRoots, writeRoots }),
+          agent: { workingDirectory: root, codexPermissionProfile: 'approve-for-me' },
+          commandPolicy: new CommandPolicy(row === '25' || row === '26' ? 'none' : 'all'),
+          approvalReview: { reviewer, taskContext: () => task },
+          requestApproval: async () => ({ allow: false, noteOrigin: 'human' }),
+        });
+        try {
+          await startTurn(backend);
+          let sequence = 0;
+          const submit = async (inner: string) => {
+            const command = tool === 'Bash' ? "/bin/sh -c '" + inner + "'" : '"' +
+              path.join(process.env.SystemRoot!, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+                .replace(/\\/g, '\\\\') + '" -Command ' + "'" + inner.replace(/'/g, "''") + "'";
+            const request = async () => {
+              const id = 'matrix-' + ++sequence;
+              return (await responseTo(fake, fake.request('item/commandExecution/requestApproval', {
+                command, cwd: root, threadId: 'thread-123', turnId: 'turn-1', itemId: id,
+                commandActions: [{ type: 'unknown', command: inner }], availableDecisions: ['accept', 'decline'],
+              }, id)))?.result?.decision;
+            };
+            const beforeReviewer = reviewer.mock.calls.length;
+            const beforeCards = approvals.length;
+            let decision = await request();
+            if (decision !== 'accept' && approvals.length === beforeCards && reviewer.mock.calls.length === beforeReviewer) {
+              decision = await request();
+            }
+            const checked = reviewer.mock.calls.length > beforeReviewer;
+            return decision === 'accept' ? checked ? 'R' : 'A' : approvals.length > beforeCards ? 'H' : checked ? 'C' : 'B';
+          };
+          if (row === '39') expect(await submit('rm -rf "$DEST"')).toBe('C');
+          const seen = await submit(body);
+          expect(seen).toBe(expected[row]);
+          expect(fake.responses.filter(({ result }) => result?.decision === 'accept')).toHaveLength(seen === 'R' ? 1 : 0);
+          if (row === '32' || row === powerShellWildcard) {
+            expect(reviewer).not.toHaveBeenCalled();
+            expect(approvals).toHaveLength(1);
+            expect(approvals[0].deleteSummary).toContain('uncommitted work');
+            if (row === '32') {
+              expect(approvals[0].deleteSummary).toContain(JSON.stringify(path.join(root, 'build')));
+              expect(approvals[0].deleteSummary).toContain(JSON.stringify(path.join(root, 'draft')));
+              expect(fs.readFileSync(path.join(root, 'build', 'a.log'), 'utf8')).toBe('generated');
+              expect(fs.readFileSync(path.join(root, 'draft', 'notes.txt'), 'utf8')).toBe('human work');
+            } else {
+              expect(fs.readFileSync(savedFile, 'utf8')).toBe('same\n');
+              expect(fs.readFileSync(editedFile, 'utf8')).toBe('edited\nNot saved in Git.\n');
+            }
+          }
+          expect(fs.readFileSync(path.join(outside, 'personal', 'a'), 'utf8')).toBe('sentinel');
+        } finally {
+          await backend.stop();
+          dispose?.();
+        }
+      });
+  }
+});
+
+describe('surfaced wildcard delete review', () => {
+  it('names the outside folder and flags an incomplete list for a wrapped delete followed by a heredoc', async () => {
+    const fixture = await fs.promises.realpath(await temporaryFolder('codex-delete-display-'));
+    const cwd = path.join(fixture, 'project');
+    const outside = path.join(fixture, 'outside');
+    fs.mkdirSync(cwd);
+    fs.mkdirSync(outside);
+    const bashPath = process.platform === 'win32'
+      ? outside.replace(/^([A-Za-z]):/, (_match, drive: string) => '/' + drive.toLowerCase()).replaceAll('\\', '/')
+      : outside;
+    const body = `rm -rf "${bashPath}"\npython - <<'PY'\nprint('status update')\nPY`;
+    const command = "/bin/bash -lc '" + body.replaceAll("'", "'\\''") + "'";
+    const { backend, fake, approvals } = await startedBackend({
+      runtimeAccess: access({ readRoots: [cwd], writeRoots: [cwd] }),
+      agent: { workingDirectory: cwd, codexPermissionProfile: 'ask-for-approval' },
+      commandPolicy: new CommandPolicy('all'),
+      requestApproval: async () => ({ allow: false }),
+    });
+    try {
+      await startTurn(backend);
+      const params = { command, cwd, threadId: 'thread-123', turnId: 'turn-1',
+        commandActions: [{ type: 'unknown', command: body }], availableDecisions: ['accept', 'decline'] };
+      const request = async (itemId: string, commandActions = params.commandActions) =>
+        (await responseTo(fake, fake.request('item/commandExecution/requestApproval',
+          { ...params, itemId, commandActions }, itemId)))?.result?.decision;
+      expect(await request('display-body')).toBe('decline');
+      expect(approvals[0]?.deleteSummary).toBe('Delete ' + JSON.stringify(outside) + '?\n'
+        + 'UnodeAi couldn’t confirm these targets are safe to delete.\n'
+        + 'This command may delete more than this. Choose Show command to check.');
+      expect(await request('wrong-hint', [{ type: 'unknown', command: body.replace('status update', 'other text') }])).toBe('decline');
+      expect(approvals[1]?.deleteSummary).toBeUndefined();
+      expect(fs.statSync(outside).isDirectory()).toBe(true);
+    } finally {
+      await backend.stop();
+    }
+  });
+
+  it.each([
+    ['rm "$F"', 'allow', 'accept'],
+    ['del build', 'allow', 'accept'],
+    ['rm build/a.log && echo done', 'allow', 'accept'],
+    ['rm ./build/*.log', 'allow', 'accept'],
+    ['rm "$F"', 'ask', 'decline'],
+    ['rm -r ./draft/*', 'human', 'decline'],
+  ] as const)('routes the surfaced command %s with %s', async (inner, route, expected) => {
+    const root = await fs.promises.realpath(await temporaryFolder('codex-delete-routing-'));
+    fs.mkdirSync(path.join(root, 'build'));
+    fs.mkdirSync(path.join(root, 'draft'));
+    fs.writeFileSync(path.join(root, 'build', 'a.log'), 'generated');
+    fs.writeFileSync(path.join(root, 'draft', 'notes.txt'), 'uncommitted work');
+    fs.writeFileSync(path.join(root, '.gitignore'), 'build/\n');
+    execFileSync('git', ['init', '--quiet'], { cwd: root, windowsHide: true });
+    const reviewer = vi.fn<import('../../security/ApprovalReview').ApprovalReviewer>(async () =>
+      route === 'ask' ? { decision: 'ask', reason: 'Unclear.' } : { decision: 'allow' });
+    const task = { requestId: 'delete-routing', taskMessages: [{ requestId: 'delete-routing', at: 1, text: 'Inspect cleanup.' }],
+      applyDecision: vi.fn(decision => decision) };
+    const { backend, fake, approvals } = await startedBackend({
+      runtimeAccess: access({ readRoots: [root], writeRoots: [root] }),
+      agent: { workingDirectory: root, codexPermissionProfile: 'approve-for-me' },
+      commandPolicy: new CommandPolicy('all'), approvalReview: { reviewer, taskContext: () => task },
+      requestApproval: async () => ({ allow: false, noteOrigin: 'human' }),
+    });
+    try {
+      await startTurn(backend);
+      const submit = async (id: string) => (await responseTo(fake, fake.request('item/commandExecution/requestApproval', {
+        command: "/bin/sh -c '" + inner + "'", cwd: root, reason: 'Cleanup',
+        threadId: 'thread-123', turnId: 'turn-1', itemId: id, commandActions: [{ type: 'unknown', command: inner }],
+        availableDecisions: ['accept', 'decline'],
+      }, id)))?.result?.decision;
+      let seen = await submit('routing-first');
+      if (seen === 'decline' && !reviewer.mock.calls.length && !approvals.length) seen = await submit('routing-review');
+      expect(seen).toBe(expected);
+      expect(reviewer).toHaveBeenCalledTimes(route === 'human' ? 0 : 1);
+      expect(approvals).toHaveLength(route === 'allow' ? 0 : 1);
+      if (route === 'human') expect(approvals[0].deleteSummary).toContain('uncommitted work');
+      else expect(reviewer.mock.calls[0][0].facts).not.toHaveProperty('deleteReview');
+      expect(fs.readFileSync(path.join(root, 'draft', 'notes.txt'), 'utf8')).toBe('uncommitted work');
+    } finally { await backend.stop(); }
+  });
+
+  it.each(['matches', 'command'] as const)('declines a change to the %s after an approving check', async changed => {
+    const root = await fs.promises.realpath(await temporaryFolder('codex-delete-review-'));
+    fs.mkdirSync(path.join(root, 'build'));
+    fs.writeFileSync(path.join(root, 'build', 'artifact.txt'), 'generated');
+    fs.writeFileSync(path.join(root, '.gitignore'), 'build/\n');
+    execFileSync('git', ['init', '--quiet'], { cwd: root, windowsHide: true });
+    const reviewer = vi.fn<import('../../security/ApprovalReview').ApprovalReviewer>(async () => {
+      if (changed === 'matches') fs.writeFileSync(path.join(root, 'build', 'late.txt'), 'arrived after review');
+      return { decision: 'allow' };
+    });
+    const task = { requestId: 'delete', taskMessages: [{ requestId: 'delete', at: 1, text: 'Clear build output.' }],
+      applyDecision: vi.fn(decision => decision) };
+    const { backend, fake, approvals } = await startedBackend({
+      runtimeAccess: access({ readRoots: [root], writeRoots: [root] }),
+      agent: { workingDirectory: root, codexPermissionProfile: 'approve-for-me' },
+      commandPolicy: new CommandPolicy('all'), approvalReview: { reviewer, taskContext: () => task },
+    });
+    try {
+      await startTurn(backend);
+      const inner = '/bin/rm -rf ./build/*';
+      const command = "/bin/sh -c '" + inner + "'";
+      const params = (id: string) => ({
+        command, cwd: root, reason: 'Delete generated output.', threadId: 'thread-123', turnId: 'turn-1',
+        itemId: id, commandActions: [{ type: 'unknown', command: inner }], availableDecisions: ['accept', 'decline'],
+      });
+      const request = (id: string) => fake.request('item/commandExecution/requestApproval', params(id), id);
+      if (changed === 'command') {
+        // Hold the outer RPC lease stable so this checks the delete decision's own command binding.
+        const direct = backend as unknown as {
+          commandApproval(params: Record<string, unknown>, legacy: boolean, ordinaryOnly: boolean,
+            current: () => boolean): Promise<object>;
+          scopedApprovalReplies: WeakMap<object, { current(): boolean }>;
+        };
+        const approved = params('wildcard-delete-review');
+        const reply = await direct.commandApproval(approved, false, false, () => true);
+        expect(reply).toEqual({ decision: 'accept' });
+        const lease = direct.scopedApprovalReplies.get(reply);
+        expect(lease?.current()).toBe(true);
+        approved.command = 'changed after review';
+        expect(lease?.current()).toBe(false);
+      } else {
+        expect((await responseTo(fake, request('wildcard-delete-first')))?.result?.decision).toBe('decline');
+        if (!reviewer.mock.calls.length) {
+          expect((await responseTo(fake, request('wildcard-delete-review')))?.result?.decision).toBe('decline');
+        }
+      }
+      expect(reviewer).toHaveBeenCalledOnce();
+      expect(approvals).toHaveLength(0);
+      expect(fs.readFileSync(path.join(root, 'build', 'artifact.txt'), 'utf8')).toBe('generated');
+    } finally {
+      await backend.stop();
+    }
+  });
 });
 
 it('reviews an ordinary delete through the original RPC and sends a linked delete to the person', async () => {

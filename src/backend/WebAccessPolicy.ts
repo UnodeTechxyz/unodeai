@@ -58,6 +58,7 @@ export const WEB_ACCESS_HUMAN_WINDOW_MS = 15 * 60 * 1000;
  * and the decision together, always settles first (v0.9.88).
  */
 export const APPROVAL_TIMER_GRACE_MS = 5_000;
+export const APPROVAL_EXPIRED_NOTE = 'Nobody answered. It did not run. Go on with the work that does not need it.';
 
 /**
  * v0.9.99: an absent `unode.webAccess` means Allow, the shipped default. A value the person set (Ask or Off) is

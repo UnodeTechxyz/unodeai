@@ -66,12 +66,14 @@ export function isSuggestionSource(message: SuggestionSourceMessage): boolean {
  * not end with an answer that follows a user message.
  */
 export function selectSuggestionInput(messages: readonly SuggestionSourceMessage[]): SuggestionPromptMessage[] {
-  const visible = messages.filter(isSuggestionSource).map((message) => ({
-    role: message.role,
-    text: redactSecretText(message.text),
-  }));
-  const recent = visible.slice(-SUGGESTION_MAX_MESSAGES);
-  if (recent.length === 0 || recent[recent.length - 1].role !== 'agent') return [];
+  const newest: SuggestionSourceMessage[] = [];
+  for (let index = messages.length - 1; index >= 0 && newest.length < SUGGESTION_MAX_MESSAGES; index -= 1) {
+    const message = messages[index];
+    if (isSuggestionSource(message)) newest.push(message);
+  }
+  if (newest[0]?.role !== 'agent') return [];
+  // Older messages cannot reach the prompt. Only redact the retained messages, before applying character budgets.
+  const recent = newest.reverse().map(({ role, text }) => ({ role, text: redactSecretText(text) }));
   const lastAnswerIndex = recent.length - 1;
   let lastUserIndex = -1;
   for (let index = recent.length - 1; index >= 0; index -= 1) {
@@ -104,8 +106,10 @@ export const SUGGESTION_SYSTEM_PROMPT = [
   'You suggest the next message the user might send in this conversation with their AI assistant.',
   'Reply with exactly one short sentence the user could send, in the language of the user\'s last message,',
   'at most 300 characters, plain text, no quotes, no markdown, no explanation.',
+  'Speak as the user, never as the assistant reporting its work or deciding on the user\'s behalf.',
+  'Answer the assistant\'s latest question when there is one. Acknowledge ordinary work, pick a relevant offered option, or ask to continue.',
   'Do not promise or approve payments, publishing, deployment, or changes to security or permission settings.',
-  'If no useful next message exists, reply with an empty message.',
+  'Do not imply that approval with a generic yes or go ahead. If no useful and safe next message exists, reply with an empty message.',
 ].join(' ');
 
 /** The chat-completions messages for the chosen input. Truncated messages carry the marker before their tail. */

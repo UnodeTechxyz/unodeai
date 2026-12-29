@@ -54,6 +54,13 @@ describe('parseSseEvents', () => {
 
     expect(events).toEqual([{ ok: true }]);
   });
+
+  it('preserves event boundaries at every byte split, including UTF-8 and CRLF', async () => {
+    const bytes = new TextEncoder().encode(': comment\r\ndata: {"text":"é漢😀"\r\ndata: ,"ok":true}\r\n\r\ndata: 2');
+    for (let split = 0; split <= bytes.length; split++) {
+      expect(await collect([bytes.subarray(0, split), bytes.subarray(split)])).toEqual([{ text: 'é漢😀', ok: true }, 2]);
+    }
+  });
 });
 
 describe('OpenAIStreamReconstructor', () => {

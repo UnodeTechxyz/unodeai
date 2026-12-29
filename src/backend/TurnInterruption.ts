@@ -48,6 +48,10 @@ export function bodyReadInterruption(cause: unknown): Error {
 export function providerResponseInterruption(cause: unknown, phase: HostTag['phase']): Error {
   return tagged(cause, 'provider-error', phase);
 }
+/** The native protocol adapter recognized a provider connection failure in a terminal error event. */
+export function nativeProviderConnectionInterruption(cause: unknown): Error {
+  return tagged(cause, 'connection-lost', 'native-turn');
+}
 /** The request ID has passed the gateway's diagnostic ID validation. */
 export function providerContentFilterInterruption(requestId?: string): Error {
   const message = requestId ? `Gateway request ID: ${requestId}` : GATEWAY_CONTENT_FILTER_GUIDANCE;

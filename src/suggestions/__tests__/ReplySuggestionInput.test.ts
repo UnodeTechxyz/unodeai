@@ -21,6 +21,14 @@ describe('selectSuggestionInput', () => {
     expect(input.map((message) => message.text)).toEqual(['u4', 'a5', 'u6', 'a7', 'u8', 'a9', 'u10', 'a11']);
   });
 
+  it('does not scan text outside the last eight eligible messages', () => {
+    let reads = 0;
+    const older: SuggestionSourceMessage = { role: 'agent', get text() { reads += 1; return 'Old reply'; } };
+    const recent = Array.from({ length: 8 }, (_, i) => (i % 2 ? agent(`a${i}`) : user(`u${i}`)));
+    expect(selectSuggestionInput([older, ...recent, agent('notice', { runtimeNotice: true })])).toHaveLength(8);
+    expect(reads).toBe(0);
+  });
+
   it('excludes errors, host notices, unfinished replies and compaction summaries', () => {
     const input = selectSuggestionInput([
       user('question'),

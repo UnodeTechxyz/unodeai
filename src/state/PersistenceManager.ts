@@ -206,10 +206,11 @@ export class PersistenceManager {
     if (ordinaryLogMessage(message)) this.messageLane.ordinary(capture);
     else void this.saveMessages(capture())?.then(undefined, () => undefined);
   }
+  /** Capture the current ledger when its cumulative write can start. */
   recordRunChange(progressOnly: boolean | undefined, capture: () => RunRecord[]): Promise<void> | undefined {
     if (!this.hasWorkspace() || this.persistenceRetired) return;
     if (progressOnly === true) this.runLane.ordinary(capture);
-    else return this.saveRuns(capture());
+    else return this.runLane.barrierCapture(capture);
   }
   closePersistence(): Promise<void> {
     return Promise.all([this.messageLane.close(), this.runLane.close()]).then(() => undefined);
@@ -579,16 +580,20 @@ export class PersistenceManager {
     return this.loadRunHistory(observedAt);
   }
 
-  async restoreRunLedger(observedAt: string, options: RunLedgerOptions): Promise<RunLedger> {
+  async restoreRunLedger(observedAt: string, options: RunLedgerOptions, startStage?: (stage: string) => () => void): Promise<RunLedger> {
     const applied = new Map<string, AppliedRunSource>();
-    const records = await this.loadRunHistory(observedAt, applied);
+    const records = await this.loadRunHistory(observedAt, applied, startStage);
+    const finishConstruction = startStage?.('second-ledger');
     const ledger = new RunLedger(records, options);
     this.runSources = { ledger, applied };
+    finishConstruction?.();
     return ledger;
   }
 
-  private async loadRunHistory(observedAt: string, applied?: Map<string, AppliedRunSource>): Promise<RunRecord[]> {
+  private async loadRunHistory(observedAt: string, applied?: Map<string, AppliedRunSource>,
+    startStage?: (stage: string) => () => void): Promise<RunRecord[]> {
     if (!this.hasWorkspace() || this.persistenceRetired) return [];
+    const finishRead = startStage?.('ledger-read');
     const hostShards = this.readRunShards();
     const currentShardKey = this.currentRunShardKey();
     // Read this host's shard first. Together with the host-aware merge, that makes this process's
@@ -596,9 +601,14 @@ export class PersistenceManager {
     hostShards.sort((left, right) => Number(right.key === currentShardKey) - Number(left.key === currentShardKey));
     const sharedSources = this.readSharedRunSources();
     const sources = [...hostShards, ...sharedSources];
+    finishRead?.();
+    const finishMerge = startStage?.('ledger-merge');
     const merged = this.mergeDurableRuns(sources);
+    finishMerge?.();
+    const finishWrite = startStage?.('ledger-write');
     const writtenBaseline = await this.consolidateRunShards(merged, sharedSources[0].snapshot, hostShards,
       currentShardKey, Date.parse(observedAt));
+    finishWrite?.();
     if (applied && this.replacementRunStorage) {
       for (const source of sources) {
         if (source.key !== currentShardKey) applied.set(source.key, this.appliedRunSource(source));
@@ -696,7 +706,7 @@ export class PersistenceManager {
     if (!this.hasWorkspace() || this.persistenceRetired) return;
     // A host-specific key prevents concurrent editor windows from racing one whole-array value. loadRuns()
     // merges every shard by run/delegation identity, so a second window cannot erase the first window's row.
-    await this.runLane.barrier(runs);
+    return this.runLane.barrier(runs);
   }
 
   /** Separate host-private metadata; legacy run arrays and portable exports remain unchanged. */

@@ -54,6 +54,8 @@ const AMBIENT_TOASTS = [
   { file: 'src/extension.ts', api: 'showInformationMessage', scope: 'folderlessChatRoot', messageIncludes: 'FOLDERLESS_CHAT_NOTICE' },
   // A14: the rest of the team started; the named agent waits for a connection on this machine.
   { file: 'src/extension.ts', api: 'showWarningMessage', scope: 'restoreRoster', messageIncludes: 'The team loaded without' },
+  // v1.0.10: the question expired and the agent went on. As a dialog, this would hold the agent's next question behind OK.
+  { file: 'src/backend/CommandApprovalPrompter.ts', api: 'showInformationMessage', scope: 'current', messageIncludes: 'This question expired. The command did not run.' },
   // Background model discovery can update a connection default without anyone waiting for a result.
   { file: 'src/extension.ts', api: 'showInformationMessage', scope: 'notifyDefaultModelChanged', messageIncludes: 'for members following that default.' },
 ];

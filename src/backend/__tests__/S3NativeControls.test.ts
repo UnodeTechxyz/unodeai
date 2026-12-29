@@ -249,7 +249,7 @@ describe('Codex human decline notes on the supported protocol channels', () => {
       expect(messages).toEqual([{ jsonrpc: '2.0', id: 'replace-after-write', result: { decision: 'decline' } }]);
     }
   });
-  it('Codex\'s actual fallback expiry declines without quoting or steering its generated explanation', async () => {
+  it('Codex\'s actual fallback expiry declines and steers the host explanation without quoting it as the user', async () => {
     vi.useFakeTimers();
     for (let iteration = 0; iteration < 25; iteration++) {
       const h = await nativeFixture('codex'); const messages = attachFakeAppServer(h); const asked = deferred<void>();
@@ -257,7 +257,10 @@ describe('Codex human decline notes on the supported protocol channels', () => {
       h.runtime.deps.requestApproval = async () => { asked.resolve(); return new Promise(() => {}); };
       const pending = h.runtime.handleServerRequest('expiry', 'item/commandExecution/requestApproval', { command: 'echo fixture' });
       await asked.promise; await vi.advanceTimersByTimeAsync(10); await pending;
-      expect(messages).toEqual([{ jsonrpc: '2.0', id: 'expiry', result: { decision: 'decline' } }]);
+      expect(messages[0]).toEqual({ jsonrpc: '2.0', id: 'expiry', result: { decision: 'decline' } });
+      expect(messages[1]).toMatchObject({ method: 'turn/steer', params: { expectedTurnId: 'turn-note',
+        input: [{ text: 'Nobody answered. It did not run. Go on with the work that does not need it.' }] } });
+      expect(messages).toHaveLength(2);
     }
   });
   it.each(['command', 'security'] as const)('writes the modern %s decline schema first, then quotes the note on the same turn/steer channel', async kind => {

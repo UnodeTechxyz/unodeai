@@ -2,6 +2,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { ReadBuffer, STDIO_DEFAULT_MAX_BUFFER_SIZE, deserializeMessage } from '@modelcontextprotocol/sdk/shared/stdio.js';
+import { McpStdioLineBuffer } from '../McpStdioLineBuffer';
 import { OwnedStdioTransport } from '../OwnedStdioTransport';
 import { stdioChildEnvironment } from '../stdioChildEnvironment';
 import { captureChildProcessTree, HostShutdown, terminateCapturedChildTree } from '../../backend/processTree';
@@ -32,6 +34,38 @@ beforeEach(() => {
   });
 });
 afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); });
+
+describe('MCP stdio framing', () => {
+  it('matches SDK results and parse errors at every byte split', () => {
+    const packet = Buffer.from('{"jsonrpc":"2.0","id":1,"result":{"text":"é漢😀"}}\r\nbad line\n{"jsonrpc":"2.0","method":"ping"}\n');
+    const captureResult = (read: () => unknown): unknown => {
+      try { return read(); } catch (error) { return String(error); }
+    };
+    for (let split = 0; split <= packet.length; split++) {
+      const old = new ReadBuffer();
+      const current = new McpStdioLineBuffer();
+      for (const chunk of [packet.subarray(0, split), packet.subarray(split)]) {
+        old.append(chunk);
+        const expected: unknown[] = [];
+        for (let value = captureResult(() => old.readMessage()); value !== null; value = captureResult(() => old.readMessage())) {
+          expected.push(value);
+        }
+        const actual = [...current.readLines(chunk)].map(line => captureResult(() => deserializeMessage(line)));
+        expect(actual).toEqual(expected);
+      }
+    }
+  });
+
+  it('keeps the SDK cap and clears the partial line after an overrun', () => {
+    const current = new McpStdioLineBuffer();
+    const max = STDIO_DEFAULT_MAX_BUFFER_SIZE;
+    expect([...current.readLines(Buffer.alloc(max - 1, 'x'))]).toEqual([]);
+    expect([...current.readLines(Buffer.from('\n'))][0]).toHaveLength(max - 1);
+    expect([...current.readLines(Buffer.alloc(max, 'x'))]).toEqual([]);
+    expect(() => [...current.readLines(Buffer.from('\n'))]).toThrow(`ReadBuffer exceeded maximum size of ${max} bytes`);
+    expect([...current.readLines(Buffer.from('next\n'))]).toEqual(['next']);
+  });
+});
 
 describe('stdio child environment', () => {
   const inherited = { First: 'one', Path: 'inherited', MiXeD: 'unchanged' };

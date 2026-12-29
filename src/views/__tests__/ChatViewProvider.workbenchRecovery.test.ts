@@ -1097,6 +1097,7 @@ function loadRosterGate(state: Record<string, unknown>) {
   return loadRosterGatePart({ context: { extensionMode: 1 }, vscode: { ExtensionMode: { Test: 3 } },
     rosterPersistence: 'loading', sessionManager: { getAll: () => [] },
     teamViewProvider: { rosterSettled: vi.fn() },
+    finishMembers: vi.fn(),
     resultDeliveryHost: { flushWakeNotices: vi.fn() },
     // The background default-setting reconciliation is outside this roster/draft-flow harness.
     reconcileAutonomyDefaultInBackground: vi.fn(), reviewLegacyCommandTools: vi.fn(), ...state });

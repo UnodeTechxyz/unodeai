@@ -8,6 +8,9 @@ import * as path from 'node:path';
 import type { AttemptCard } from '../observability/AttemptOutcomePresentation';
 import { correctionFor, systemClockBias, systemClockZone, type ClockFacts } from './systemClock';
 import { observeSurfaceInteraction } from './surfaceInteraction';
+import { awayPmMessageTriggerId, awayShownRunId, awayShownTaskId, awayShownTurnId, type AwayPmMessage } from '../observability/AwaySummary';
+import type { AwayReceipt, AwaySnapshot, AwaySummaryHost } from './AwaySummaryHost';
+import { awayCardView, renderAwayCard } from './awaySummaryCard';
 import { observeDisplayedClock } from './displayedClock';
 import type { EffectivePolicyView } from '../settings/EffectivePolicyView';
 import { sessionCostLabel } from './costLabel';
@@ -17,7 +20,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import type { ChatHistorySink } from '../history/HistoryService';
 import { legacyMessageDigest } from '../history/LegacyChatProjectionBridge';
 import { ReplySuggestionState, type SuggestionDismissReason, type SuggestionIdentity } from '../suggestions/ReplySuggestionState';
-import type { SuggestionBudget, SuggestionOutcome } from '../suggestions/ReplySuggestionService';
+import type { SuggestionBudget, SuggestionOfferSkip, SuggestionOutcome } from '../suggestions/ReplySuggestionService';
 import type { SuggestionSourceMessage } from '../suggestions/ReplySuggestionInput';
 import { TASK_HISTORY_STYLE, taskHistoryMarkup, taskHistoryScript } from './taskHistoryView';
 import {
@@ -159,6 +162,7 @@ import { FIRST_USE_TEXT_LIMIT } from '../firstUse/firstUseRecord';
 export { ApprovalAttention, ApprovalEvent, ApprovalKind, ApprovalSettings, ApprovalRequest, ApprovalDecision, ResolvedApprovalDecision } from './approvals';
 
 const CHAT_TRANSIENT_ITEM_LIMIT = 40;
+const SIDEBAR_RESTORE_GRACE_MS = 1_000;
 export const CHAT_REASONING_LIMIT = CHAT_TRANSIENT_ITEM_LIMIT;
 const CHAT_REASONING_KEY_PREFIX = 'roam.chat.reasoning.';
 /** v0.9.103 (6.2): the context cards of one chat, kept beside it like its reasoning. */
@@ -302,6 +306,10 @@ export interface ChatReply {
 export interface ChatReplySuggestionPort {
   /** A model is configured. Cheap; sends nothing. */
   enabled(): boolean;
+  /** The agent's own turn is running, even before its first visible event. */
+  isWriting?(agentId: string): boolean;
+  /** A final reply could not make an offer. The reason goes to Settings only. */
+  noteSkipped?(reason: SuggestionOfferSkip): void;
   /** Changes whenever the setting changes. */
   settingsRevision(): number;
   /** The physical workspace this window has open, as one stable string; a change of its folders changes it. */
@@ -381,6 +389,18 @@ export interface ChatViewDeps {
   /** v0.9.104: returns Windows' bias as just read, which the page that reported corrects its own clock with. */
   onClockReport?: (view: ClockFacts) => void | Promise<number | undefined>;
   onSurfaceInteraction?: () => Promise<void>;
+  away?: {
+    host: AwaySummaryHost;
+    pmId: () => string | undefined;
+    projectId: () => string | undefined;
+    windowFocused: () => boolean;
+    read: (agentId: string) => (Omit<AwaySnapshot, 'pmMessage'> & { lastHumanReplyAt?: string }) | undefined;
+    name: (id: string) => string;
+    repeat: (agentId: string, receiptId: string) => void;
+    dismissExpired: (receiptId: string) => void;
+    inspect: (agentId: string, runId: string, continueWork: boolean) => void;
+    canContinue: (agentId: string, runId: string) => boolean;
+  };
   /** Host-owned count of settled delegation results queued behind a coordinator's active turn. */
   delegationWaitingResults?: (agentId: string) => number;
   /** Steer a running agent (G-001). Routed to the backend's interject(). */
@@ -424,6 +444,9 @@ export interface ChatViewDeps {
   /** Keeps the package-level Workbench command/menu context in sync with its editor tab. */
   onWorkbenchOpenChange?: (open: boolean) => void;
   onWorkbenchVisible?: (sidebarChatVisible: boolean) => void;
+  startFirstView?: () => (() => void) | undefined;
+  autoOpenWorkbenchFromSidebar?: () => boolean;
+  sidebarVisibilityMemory?: { previous: boolean | undefined; remember(visible: boolean): void };
   /** Identifies a local approval decision without coupling the approval event to VS Code APIs. */
   approverIdentity?: () => string;
   /** Recorded file checkpoints, for the Workbench inspector rail. Host-owned and read-only here:
@@ -999,6 +1022,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
   private stableSeqs = new Map<string, number>();
   private readonly projections = new Map<string, ChatProjectionCursor>();
   private readonly generations = new Map<string, number>();
+  private awayFocus?: { source: ChatContainer; page: string };
+  private awayReplay?: AwayReceipt;
+  private awayDetails?: { projectId: string; runs: ReadonlySet<string>; requests: ReadonlySet<string>; expired: ReadonlySet<string> };
   private readonly metadataRedirectKeys = new Map<string, { conversation?: string; keys: Set<string> }>();
   private readonly projectionPages = new Map<ChatContainer, TranscriptSubscription & { revision: number }>();
   private projectionToken = 0;
@@ -1194,10 +1220,40 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
   private set selectedAgentId(agentId: string) {
     const previous = this.presentation.selectedAgentId;
     this.presentation.selectAgent(agentId);
+    if (agentId !== previous) this.deps.away?.host.leave();
     // v0.9.110: every way the shown member changes (the page's menu, a host command, the roster, a removal, an import)
     // ends a suggestion offered or made for another member. Coming back later does not bring it back.
     if (agentId !== previous) { this.endVoiceAttempts(); this.deps.voiceInput?.cancel(); this.refreshVoiceAvailability(); }
     if (agentId !== previous) this.endReplySuggestionFor('switch', (live) => live !== agentId);
+  }
+
+  private sidebarStartupFinishedAt?: number;
+  private sidebarHiddenSinceStartup = false;
+  private readonly visibleSidebarViews = new Set<'chat' | 'team' | 'activity'>();
+
+  finishSidebarStartup(): void {
+    this.sidebarStartupFinishedAt = performance.now();
+  }
+
+  sidebarVisibilityChanged(view: 'chat' | 'team' | 'activity', visible: boolean, disposed = false): void {
+    const wasVisible = this.visibleSidebarViews.size > 0;
+    if (visible) this.visibleSidebarViews.add(view);
+    else this.visibleSidebarViews.delete(view);
+    const isVisible = this.visibleSidebarViews.size > 0;
+    if (wasVisible === isVisible) return;
+    const memory = this.deps.sidebarVisibilityMemory;
+    // Disposal can arrive during window teardown. Only remember visibility changes in the live layout.
+    if (!disposed) memory?.remember(isVisible);
+    if (!isVisible) {
+      this.sidebarHiddenSinceStartup = true;
+      return;
+    }
+    if (this.sidebarStartupFinishedAt === undefined || this.workbenchPanel) return;
+    // A saved visible sidebar may resolve in a later host message, even long after activation.
+    // With no saved state, the first second after activation covers the usual initial view delivery.
+    const restoring = !this.sidebarHiddenSinceStartup && (memory?.previous === true
+      || (memory?.previous === undefined && performance.now() - this.sidebarStartupFinishedAt < SIDEBAR_RESTORE_GRACE_MS));
+    if (!restoring && this.deps.autoOpenWorkbenchFromSidebar?.()) this.openWorkbench(false);
   }
 
   resolveWebviewView(webviewView: vscode.WebviewView): void {
@@ -1205,6 +1261,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     // shared presentation model, but event listeners belong to one concrete view and must not accumulate.
     this.disposeSidebarView();
     this.sidebarView = webviewView;
+    let wasVisible = webviewView.visible;
     webviewView.webview.options = {
       enableScripts: true,
       localResourceRoots: [this.extensionUri],
@@ -1214,6 +1271,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     // may not reach the webview, which could leave a stale agent list (e.g. showing a removed agent
     // while the Team panel shows the current roster). Re-syncing on show keeps the two in lockstep.
     webviewView.onDidChangeVisibility(() => {
+      wasVisible = webviewView.visible;
+      if (!webviewView.visible) this.clearAwayFocus('sidebar');
+      if (!webviewView.visible && !this.workbenchPanel?.visible) this.noteAwayDeparture();
+      this.sidebarVisibilityChanged('chat', webviewView.visible);
       if (!webviewView.visible) this.cancelVoiceSurface("sidebar");
       if (webviewView.visible) {
         const page = this.projectionPages.get('sidebar');
@@ -1226,10 +1287,15 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     }, null, this.sidebarDisposables);
     webviewView.onDidDispose?.(() => {
       if (this.sidebarView === webviewView) {
-        this.disposeSidebarView();
+        this.sidebarVisibilityChanged('chat', false, true);
+        this.disposeSidebarView(wasVisible);
       }
     }, null, this.sidebarDisposables);
+    const finishFirstView = this.deps.startFirstView?.();
     webviewView.webview.html = this.getHtml(webviewView.webview, 'sidebar');
+    finishFirstView?.();
+    // VS Code may resolve a sidebar for the first time on a reveal after startup.
+    this.sidebarVisibilityChanged('chat', webviewView.visible);
     void this.refreshRepairState();
   }
 
@@ -1380,6 +1446,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       this.disposeWorkbenchPanel();
     }
     this.workbenchPanel = panel;
+    let wasVisible = panel.visible;
     // Each page of this panel is one generation: a message from an earlier page can never change the saved copy.
     const surface = this.deps.draftMirror?.beginSurface();
     this.workbenchSurface = surface;
@@ -1391,6 +1458,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     };
     panel.webview.onDidReceiveMessage((msg) => this.onMessage(msg, 'workbench'), null, this.workbenchDisposables);
     panel.onDidChangeViewState(() => {
+      wasVisible = panel.visible;
+      if (!panel.visible) this.clearAwayFocus('workbench');
+      if (!panel.visible && !this.sidebarView?.visible) this.noteAwayDeparture();
       if (!panel.visible) this.cancelVoiceSurface("workbench");
       if (panel.visible) {
         this.deps.onWorkbenchVisible?.(this.sidebarView?.visible === true);
@@ -1409,10 +1479,12 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
         // Closing the Workbench discards its unsent text, as it always did. A window that closes or reloads is not
         // that: VS Code keeps the page then, and so does the saved copy.
         if (!this.deps.shuttingDown?.()) this.deps.draftMirror?.clearDrafts();
-        this.disposeWorkbenchPanel();
+        this.disposeWorkbenchPanel(wasVisible);
       }
     }, null, this.workbenchDisposables);
+    const finishFirstView = this.deps.startFirstView?.();
     panel.webview.html = this.getHtml(panel.webview, 'workbench', this.workbenchDraftInit(surface, origin));
+    finishFirstView?.();
     this.deps.onWorkbenchOpenChange?.(true);
     if (panel.visible) {
       this.deps.onWorkbenchVisible?.(this.sidebarView?.visible === true);
@@ -1437,7 +1509,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     };
   }
 
-  private disposeSidebarView(): void {
+  private disposeSidebarView(wasVisible = this.sidebarView?.visible): void {
+    this.clearAwayFocus('sidebar');
     this.projectionPages.delete('sidebar');
     this.cancelVoiceSurface("sidebar");
     this.voiceGenerations.delete("sidebar");
@@ -1451,9 +1524,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       this.focusedContainer = undefined;
     }
     this.sidebarView = undefined;
+    if (wasVisible && !this.workbenchPanel?.visible) this.noteAwayDeparture();
   }
 
-  private disposeWorkbenchPanel(): void {
+  private disposeWorkbenchPanel(wasVisible = this.workbenchPanel?.visible): void {
+    this.clearAwayFocus('workbench');
     this.projectionPages.delete('workbench');
     this.cancelVoiceSurface("workbench");
     this.voiceGenerations.delete("workbench");
@@ -1468,6 +1543,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     if (this.workbenchSurface) this.deps.draftMirror?.endSurface(this.workbenchSurface);
     this.workbenchSurface = undefined;
     this.workbenchPanel = undefined;
+    if (wasVisible && !this.sidebarView?.visible) this.noteAwayDeparture();
     this.deps.onWorkbenchOpenChange?.(false);
     this.refreshSidebarSetup();
     this.workbenchRecovery?.changed();
@@ -2043,6 +2119,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
   private markRunning(agentId: string): boolean {
     const started = !this.runningAgentIds.has(agentId);
     if (started) {
+      this.dismissReplySuggestionForNewTurn(agentId);
       this.turnStartedAt.set(agentId, new Date().toISOString());
       this.turnReasoningIds.delete(agentId);
     }
@@ -3582,6 +3659,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       void this.deps.onSurfaceInteraction?.().catch(() => undefined);
       return;
     }
+    if (msg.command === 'awayFocus' || msg.command === 'awayInteraction' || msg.command === 'awayApplied' || msg.command === 'awayAction') {
+      this.onAwayMessage(msg, source);
+      return;
+    }
     if (msg.command === 'clockReport') {
       if (!source || !(source === 'sidebar' ? this.sidebarView?.visible : this.workbenchPanel?.visible)) return;
       const read = this.deps.onClockReport?.({ zone: msg.zone, locale: msg.locale, offsetMinutes: msg.offsetMinutes, runtime: msg.runtime });
@@ -4312,24 +4393,27 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
   }
 
   /**
-   * v0.9.110: an answer of the conversation shown may get one reply suggestion. Only the host's final reply of a
-   * turn that answered, of the agent shown, with no work of the agent still running and nothing it delegated still
-   * out. The composer the person works in is asked whether it is empty; only then is a request made.
+   * A visible final answer may get a suggestion once the agent itself is idle. A report after a background result
+   * uses the same path. The composer the person works in is asked whether it is empty before a request is made.
    */
   private offerReplySuggestion(reply: ChatReply): void {
     const port = this.deps.replySuggestions;
     if (!port || !this.safeSuggestionCall(() => port.enabled(), false)) return;
-    if (reply.from !== this.selectedAgentId || this.runningAgentIds.has(reply.from)) return;
-    if (reply.isError || reply.interruption || reply.emptyReply || reply.runtimeNotice) return;
-    if (reply.completionState === 'partial' || reply.completionState === 'not-observed') return;
-    const delivery = reply.turnOutcome?.delivery.kind;
-    if (delivery !== undefined && delivery !== 'reply') return;
-    // A coordinator's turn that handed work out is a working step: its answer is still to come.
-    if (reply.delegationReceipt && reply.delegationReceipt.accepted + reply.delegationReceipt.pending > 0) return;
-    if (!reply.turnId || !reply.requestId) return;
+    if (reply.from !== this.selectedAgentId || this.runningAgentIds.has(reply.from) || port.isWriting?.(reply.from)) return;
     const view = this.announcementTarget();
     if (!view) return;
-    this.releaseOfferBudget();
+    this.endReplySuggestion('superseded');
+    const delivery = reply.turnOutcome?.delivery.kind;
+    if (reply.isError || reply.interruption || reply.emptyReply || reply.runtimeNotice || !reply.text.trim()
+      || reply.completionState === 'partial' || reply.completionState === 'not-observed'
+      || (delivery !== undefined && delivery !== 'reply')) {
+      port.noteSkipped?.('answer-ineligible');
+      return;
+    }
+    if (!reply.turnId || !reply.requestId) {
+      port.noteSkipped?.('no-request');
+      return;
+    }
     const offerId = this.suggestionState.offerFor(view, this.suggestionIdentity(reply.from, reply.turnId));
     // The parent budget is pinned now, before the composer answers, so its closeout cannot drop it meanwhile.
     let budget: SuggestionBudget;
@@ -4337,6 +4421,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       budget = port.pinBudget(reply.requestId);
     } catch {
       this.suggestionState.dismiss('stale', { agentId: reply.from });
+      port.noteSkipped?.('no-request');
       return;
     }
     this.suggestionOffer = { offerId, budget, agentId: reply.from, agentName: reply.fromName, turnId: reply.turnId };
@@ -4374,28 +4459,41 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     };
   }
 
-  private startReplySuggestion(offerId: string, composerRevision: number, view: ChatContainer): void {
+  private startReplySuggestion(offerId: string, composerRevision: number | null, view: ChatContainer): void {
     const offer = this.suggestionOffer;
     const port = this.deps.replySuggestions;
-    if (!offer || offer.offerId !== offerId || !port) return;
+    if (!offer || offer.offerId !== offerId || !port || this.suggestionState.snapshot().view !== view) return;
+    if (composerRevision === null) {
+      this.endReplySuggestion('stale', { view }, false);
+      port.noteSkipped?.('composer-busy');
+      return;
+    }
+    if (offer.agentId !== this.selectedAgentId || this.runningAgentIds.has(offer.agentId) || port.isWriting?.(offer.agentId)) {
+      this.endReplySuggestion('stale', { view });
+      return;
+    }
     // From here the operation owns the pinned budget, and releases it when it is over.
     this.suggestionOffer = undefined;
     const release = (): void => { try { offer.budget.release(); } catch { /* never fails the chat */ } };
-    if (offer.agentId !== this.selectedAgentId) { release(); return; }
     const started = this.suggestionState.start(offerId, view, composerRevision, this.suggestionIdentity(offer.agentId, offer.turnId));
-    if (!started) { release(); return; }
+    if (!started) {
+      release();
+      this.postToContainer(view, { command: 'replySuggestionClear' });
+      return;
+    }
     const messages = this.loadHistory(offer.agentId);
     let pending: Promise<SuggestionOutcome>;
     try {
       pending = port.suggest({ budget: offer.budget, agentId: offer.agentId, agentName: offer.agentName, messages, signal: started.signal });
     } catch {
       release();
-      this.suggestionState.dismiss('stale', { agentId: offer.agentId });
+      this.endReplySuggestion('stale', { view });
       return;
     }
     void pending.finally(release).then((outcome) => {
-      if (outcome.kind !== 'suggestion') {
-        this.suggestionState.end(started.opId, 'stale');
+      if (this.suggestionState.snapshot().opId !== started.opId) return;
+      if (outcome.kind !== 'suggestion' || port.isWriting?.(offer.agentId)) {
+        this.endReplySuggestion('stale', { view });
         return;
       }
       // Shown only while every part of its identity still holds, and only in the composer that asked.
@@ -4404,6 +4502,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
         : undefined;
       if (!target) {
         this.suggestionState.end(started.opId, 'stale');
+        this.postToContainer(view, { command: 'replySuggestionClear' });
         return;
       }
       this.postToContainer(target, {
@@ -4411,7 +4510,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
         composerRevision: started.identity.composerRevision,
       });
     }, () => {
-      this.suggestionState.end(started.opId, 'stale');
+      if (this.suggestionState.snapshot().opId === started.opId) this.endReplySuggestion('stale', { view });
     });
   }
 
@@ -4445,6 +4544,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
   /** v0.9.110: the reply suggestion setting changed (Off, another model): what is offered or in flight ends now. */
   dismissReplySuggestions(): void {
     this.endReplySuggestion('settings');
+  }
+
+  dismissReplySuggestionForNewTurn(agentId: string): void {
+    this.endReplySuggestion('new-turn', { agentId });
   }
 
   private safeSuggestionCall<T>(call: () => T, fallback: T): T {
@@ -5256,6 +5359,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       this.projectionPages.set(container, { ...subscription, revision: commit.snapshot.revision });
       this.postToWebview(view.webview, { ...encodeTranscript(subscription, commit.snapshot, delta),
         state: this.projectionShell(this.composerStateForContainer(state, container)), announce: announcementTarget === container }, container);
+      this.publishAway(container, subscription, commit.snapshot, state);
     }
   }
 
@@ -5279,6 +5383,182 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       if (!contiguous) this.projectionPages.set(container, subscription);
       this.postToWebview(view.webview, message, container);
     }
+  }
+
+  awayWindowBlurred(): void {
+    this.clearAwayFocus();
+    this.noteAwayDeparture();
+  }
+
+  private noteAwayDeparture(): void { this.deps.away?.host.depart(new Date().toISOString()); }
+
+  refreshAway(): void {
+    this.awayDetails = undefined;
+    if (this.awayFocus && this.selectedAgentId === this.deps.away?.pmId()) this.postState();
+  }
+
+  reopenAwaySummary(receipt: AwayReceipt): void {
+    const pm = this.deps.away?.pmId();
+    if (!pm) return;
+    this.selectAgent(pm);
+    this.awayReplay = receipt;
+    this.openWorkbench(false);
+    this.postState();
+  }
+
+  private clearAwayFocus(source?: ChatContainer): void {
+    if (source && this.awayFocus?.source !== source) return;
+    this.deps.away?.host.leave();
+    this.awayFocus = undefined;
+  }
+
+  private onAwayMessage(msg: Extract<ChatWebviewInboundMessage, { command: 'awayFocus' | 'awayInteraction' | 'awayApplied' | 'awayAction' }>,
+    source: ChatContainer | undefined): void {
+    const deps = this.deps.away;
+    if (!deps || !source || this.projectionPages.get(source)?.page !== msg.page) return;
+    if (msg.command === 'awayFocus' && !msg.focused) { this.clearAwayFocus(source); return; }
+    const view = source === 'sidebar' ? this.sidebarView : this.workbenchPanel;
+    if (!view?.visible || !deps.windowFocused()) return;
+    if (msg.command === 'awayInteraction') { deps.host.interact(new Date().toISOString()); return; }
+    if (msg.command === 'awayFocus') {
+      this.awayFocus = { source, page: msg.page };
+      this.postState();
+      return;
+    }
+    const agentId = this.selectedAgentId;
+    if (this.awayFocus?.source !== source || this.awayFocus.page !== msg.page) return;
+    if (msg.command === 'awayApplied') { deps.host.acknowledge(msg.page, agentId, msg.receipt); return; }
+    if (agentId !== deps.pmId()) return;
+    const receipt = deps.host.active(msg.page, agentId, msg.receipt);
+    if (!receipt || deps.projectId() !== receipt.summary.period.projectId) return;
+    if (msg.action === 'dismiss') {
+      deps.host.dismiss();
+      for (const decision of receipt.summary.waiting) if (decision.state === 'expired') deps.dismissExpired(decision.sourceId);
+      this.awayDetails = undefined;
+      const subscription = this.projectionPages.get(source)!;
+      this.postToContainer(source, { command: 'awaySummary', page: msg.page, agentId, receipt: msg.receipt,
+        transcriptToken: subscription.token, revision: subscription.revision });
+      return;
+    }
+    const current = deps.read(agentId);
+    if (current?.projectId !== receipt.summary.period.projectId) return;
+    if (msg.action === 'pm-message') {
+      const message = receipt.summary.pmMessage;
+      this.postToContainer(source, { command: 'awayRevealMessage', page: msg.page,
+        ...(message.state === 'unseen' ? { turnId: message.id } : {}) });
+      return;
+    }
+    if (msg.action === 'approval' || msg.action === 'repeat' || msg.action === 'waiting-detail'
+      || msg.action === 'allow' || msg.action === 'deny') {
+      const decision = receipt.summary.waiting[msg.index];
+      if (!decision) return;
+      if (msg.action === 'repeat' && decision.kind === 'approval' && decision.state === 'expired') deps.repeat(agentId, decision.sourceId);
+      if ((msg.action === 'allow' || msg.action === 'deny') && decision.kind === 'approval' && decision.state === 'open') {
+        const pending = this.approvals.list().find(item => item.id === decision.sourceId && item.kind !== 'request-limit');
+        if (pending) this.approvals.resolve(pending.id, { action: msg.action === 'allow' ? 'once' : 'deny' },
+          this.deps.approverIdentity?.() || 'local-user');
+      }
+      if (msg.action === 'approval' && decision.kind === 'approval' && decision.state === 'open') {
+        const pending = this.approvals.list().find(item => item.id === decision.sourceId);
+        if (!pending) return;
+        if (pending.agentId) this.selectAgent(pending.agentId);
+        this.approvalToReveal = pending.id;
+        this.openWorkbench(false);
+        this.postToVisible({ command: 'focusApproval', id: pending.id });
+      }
+      if (msg.action === 'waiting-detail' && decision.kind !== 'approval') deps.inspect(agentId, decision.sourceId, false);
+      return;
+    }
+    const row = receipt.summary[msg.action === 'continue' ? 'unfinished' : msg.action]?.[msg.index];
+    if (row?.runId && (msg.action !== 'continue' || deps.canContinue(agentId, row.runId))) deps.inspect(agentId, row.runId, msg.action === 'continue');
+    else if (row?.requestId && msg.action !== 'continue') {
+      const record = current.closeouts.find(item => item.recordId === row.sourceId && item.rootAgentId === agentId);
+      if (record) this.postToContainer(source, { command: 'awayRevealMessage', page: msg.page, turnId: record.terminalTurnId });
+    }
+  }
+
+  private readAwaySnapshot(agentId: string): AwaySnapshot | undefined {
+    const deps = this.deps.away;
+    const read = deps?.read(agentId);
+    if (!deps || !read) return;
+    const history = this.loadHistory(agentId);
+    const reply = [...history].reverse().find(item => item.role === 'agent' && item.turnFinal && !item.runtimeNotice && !item.isError);
+    const record = read.closeouts.find(item => item.rootAgentId === agentId && item.terminalTurnId === reply?.turnId);
+    let pmMessage: AwayPmMessage = { state: reply || read.closeouts.some(item => item.rootAgentId === agentId) ? 'unknown' : 'clear' };
+    if (reply?.turnId && record && Number.isFinite(Date.parse(reply.ts))) {
+      const id = reply.turnId;
+      const admittedAfter = !!read.lastHumanReplyAt && Date.parse(read.lastHumanReplyAt) > Date.parse(reply.ts);
+      pmMessage = admittedAfter || deps.host.sawPmTurn(id) || deps.host.hasSeen(awayPmMessageTriggerId(id)) ? { state: 'clear' }
+        : { state: 'unseen', id, at: reply.ts, requestId: record.requestId };
+    }
+    const requestTitles = new Map(read.requestTitles);
+    for (const item of history) {
+      if (item.role === 'user' && item.requestId && !requestTitles.has(item.requestId)) requestTitles.set(item.requestId, item.text);
+    }
+    const agentNames = new Map(this.deps.listAgents().map(({ id, name }) => [id, name]));
+    return { ...read, requestTitles, pmMessage, agentNames };
+  }
+
+  private publishAway(source: ChatContainer, subscription: TranscriptSubscription, projection: ChatProjection, state: ChatViewState): void {
+    const deps = this.deps.away;
+    const agentId = state.selectedAgentId;
+    const projectId = deps?.projectId();
+    if (!deps || !projectId || !agentId || !deps.windowFocused()
+      || this.awayFocus?.source !== source || this.awayFocus.page !== subscription.page) return;
+    const pm = agentId === deps.pmId();
+    const now = new Date().toISOString();
+    deps.host.begin(subscription.page, agentId, now);
+    const replay = pm && source === 'workbench' ? this.awayReplay : undefined;
+    if (replay) {
+      if (replay.summary.period.projectId === projectId) deps.host.reopen(subscription.page, agentId, replay);
+      this.awayReplay = undefined;
+    }
+    const from = deps.host.returnFrom();
+    const afterDeparture = (at: string) => !!from && Date.parse(at) > Date.parse(from);
+    const shown: string[] = [];
+    let pmTurn: string | undefined;
+    for (const { row } of projection.orderedItems) {
+      if (row.beforeOldest) continue;
+      if (row.kind === 'message' && row.turnFinal && row.turnId && !row.live && !row.notice?.hidden) {
+        if (pm) {
+          if (!row.isError && !row.runtimeNotice) pmTurn = row.turnId;
+        } else if (afterDeparture(row.ts)) shown.push(awayShownTurnId(row.turnId));
+      }
+      if (!pm && from) {
+        if (row.kind === 'jobOutcome') shown.push(awayShownRunId(row.id.slice('outcome:'.length)));
+        if (row.kind === 'delegation') {
+          for (const item of row.items) if (item.completedAt && afterDeparture(item.completedAt)) {
+            shown.push(awayShownTaskId(item.id, item.completedAt));
+          }
+        }
+      }
+    }
+    const snapshot = pm && !replay && deps.host.needsReturn() ? this.readAwaySnapshot(agentId) : undefined;
+    const build = deps.host.build(subscription.page, agentId, now, { pm, snapshot, shown, pmTurn });
+    if (!build) return;
+    if (snapshot) this.rememberAwayDetails(snapshot, agentId);
+    const receipt = build.card?.summary.period.projectId === projectId ? build.card : undefined;
+    if (receipt && this.awayDetails?.projectId !== projectId) {
+      const current = deps.read(agentId);
+      if (current) this.rememberAwayDetails(current, agentId);
+    }
+    const details = this.awayDetails;
+    const card = receipt && awayCardView(receipt, {
+      name: deps.name,
+      live: decision => state.pendingApprovals.some(item => item.id === decision.sourceId),
+      repeatable: decision => details?.expired.has(decision.sourceId) === true,
+      activeDetail: decision => decision.kind !== 'approval' && details?.runs.has(decision.sourceId) === true,
+      workDetail: row => (row.runId ? details?.runs.has(row.runId) : details?.requests.has(row.sourceId)) === true,
+      canContinue: row => !!row.runId && deps.canContinue(agentId, row.runId),
+    });
+    this.postToContainer(source, { command: 'awaySummary', page: subscription.page, agentId, receipt: build.token,
+      transcriptToken: subscription.token, revision: projection.revision, card });
+  }
+
+  private rememberAwayDetails(snapshot: Pick<AwaySnapshot, 'projectId' | 'runs' | 'closeouts' | 'decisionsAtReturn'>, agentId: string): void {
+    this.awayDetails = { projectId: snapshot.projectId, runs: new Set(snapshot.runs.map(run => run.id)),
+      requests: new Set(snapshot.closeouts.filter(record => record.rootAgentId === agentId).map(record => record.recordId)),
+      expired: new Set(snapshot.decisionsAtReturn.filter(decision => decision.state === 'expired').map(decision => decision.sourceId)) };
   }
 
   private postState(): void {
@@ -6007,6 +6287,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
    * Nothing is focused or announced: a turn's end already has its own announcement.
    */
   refreshRequestSummaries(): void {
+    this.awayDetails = undefined;
     this.refreshResultProjection();
   }
 
@@ -6029,7 +6310,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
    * resumed attempt. Returns false, and starts nothing, when the agent is not on the team or is in a turn: a
    * request is never injected into running work.
    */
-  submitUserRequest(agentId: string, text: string, approvalWording?: string): boolean {
+  submitUserRequest(agentId: string, text: string, approvalWording?: string, onCreated?: (historyId: string) => void): boolean {
     this.syncAgents();
     const request = text.trim();
     if (!request || !this.agentIds.has(agentId) || this.runningAgentIds.has(agentId) || this.deps.handoffAdmissionReason?.(agentId)) return false;
@@ -6043,6 +6324,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     const mode = normalizeChatMode(this.modes.get(agentId));
     this.modes.set(agentId, mode);
     const task = newTaskRef();
+    onCreated?.(task.historyId);
     this.append(agentId, { role: 'user', text: request, ts: new Date().toISOString(), turnEpoch }, task);
     if (this.markRunning(agentId)) {
       this.queueTurnStarted(agentId);
@@ -6379,10 +6661,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     }
     body.container-workbench > *, body.container-workbench > .chat-header > * { width: min(100%, 1040px); align-self: center; }
     body.container-workbench #transcript { flex: 1 1 auto; }
-    body.container-workbench .topbar { min-height: 34px; }
+    body.container-workbench .topbar { min-height: 34px; flex-shrink: 0; }
     /* Centred on the row. The cell on the right is as tall as its 24px menu button and centres its text; without this
        the facts on the left sat at the top of their cell, a few pixels above the meter beside them. */
-    body.container-workbench .session-summary { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 4px 12px; padding: 8px 10px; border: 1px solid var(--vscode-panel-border); border-radius: 6px; background: color-mix(in srgb, var(--vscode-editorWidget-background) 88%, transparent); }
+    body.container-workbench .session-summary { display: grid; flex-shrink: 0; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 4px 12px; padding: 8px 10px; border: 1px solid var(--vscode-panel-border); border-radius: 6px; background: color-mix(in srgb, var(--vscode-editorWidget-background) 88%, transparent); }
     body.container-workbench .session-facts { min-width: 0; color: var(--vscode-descriptionForeground); font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     /* The sidebar reaches these actions from its native title bar. The Workbench has one labelled menu
        in the same slot instead of repeating six unrelated glyphs beside the session facts. */
@@ -6462,11 +6744,6 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       backdrop-filter: blur(14px);
       box-shadow: 0 6px 20px rgba(0, 0, 0, 0.22);
     }
-    /* v0.9.102 (smoke of 8d12721b): the PM strip sits in the dock above the card and holds buttons (Ask the PM, Show
-       all, Continue, Review Delivered Work), which catch clicks as the card does. v0.9.103 (the Owner, 2026-11-14):
-       only the buttons; the strip's text stays click-through like the rest of the dock, so a message behind it can
-       still be clicked and selected. */
-    body.container-workbench .pm-live button { pointer-events: auto; }
     body.container-workbench .composer-shell:focus-within { border-color: var(--vscode-focusBorder); }
     body.container-workbench .composer-shell .approval-bar { margin: 0; padding-top: 2px; border-top: 1px solid var(--vscode-panel-border); }
     /* The transcript has no permanent composer reservation. An approval is the last in-flow block,
@@ -6591,7 +6868,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     @media (max-width: 620px) {
       body.container-workbench { padding: 8px; gap: 8px; }
       body.container-workbench .topbar { flex-wrap: wrap; }
-      body.container-workbench .topbar select { min-width: 180px; }
+      body.container-workbench .topbar select { min-width: 0; }
       body.container-workbench .approval-bar { gap: 6px; }
       /* Give the margin back (Owner, 2026-08-02): in a narrow panel the exposed line-starts are worth
          less than the width, so the composer takes the strip instead of preserving it. */
@@ -6677,6 +6954,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       inset-inline-end: 12px;
       bottom: 0;
     }
+    body.container-sidebar .latest-position { display: none; }
+    body.container-sidebar .latest-position:has(#backToLatest:not([hidden])) {
+      display: flex; justify-content: flex-end; flex: 0 0 auto; margin-top: 0;
+    }
+    body.container-sidebar #backToLatest { position: static; }
     body.container-workbench .latest-position { margin-top: -12px; }
     @media (max-width: 620px) {
       body.container-workbench .latest-position { margin-top: -8px; }
@@ -6798,6 +7080,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       font-size: 11px;
       font-weight: 400;
     }
+    .msg.agent:has(> .copy-msg) > .turn-footer { padding-inline-end: 22px; }
     /*
      * The answer, told apart from the work that produced it.
      *
@@ -7368,6 +7651,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       line-height: 1.45;
     }
     .pm-live-line { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px; }
+    .pm-live-line[data-kind="continue"] {
+      background: var(--vscode-editorWidget-background);
+      border-radius: 4px; padding: 3px 5px;
+    }
     .pm-live-details { display: grid; flex-basis: 100%; gap: 6px; padding-inline-start: 12px; }
     /* v0.9.103 (slice 3 §4.4): the silent-teammate line's words for assistive tech, without the minutes that tick. */
     .pm-live-said {
@@ -7478,6 +7765,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     .reply-suggestion-accept { position: absolute; bottom: 6px; right: 8px; max-width: calc(100% - 16px);
       color: var(--vscode-textLink-foreground); background: var(--vscode-input-background);
       border: none; padding: 0 2px; cursor: pointer; font: inherit; text-decoration: underline; }
+    .reply-suggestion-status.reply-suggestion-working { bottom: 6px; right: 8px; width: auto; height: auto;
+      max-width: calc(100% - 16px); margin: 0; clip-path: none; text-overflow: ellipsis;
+      background: var(--vscode-input-background); color: var(--vscode-descriptionForeground); pointer-events: none; }
     /* Insert / Send / Stop now sit in the auto-approve row rather than owning one of their own (Owner,
        2026-08-02) — one control row instead of three, which is what fixed the ~300px sidebar pushing
        Stop off the edge behind a horizontal scrollbar. An auto left-margin holds them right while the
@@ -8050,7 +8340,17 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     .fu-notice { margin: 0 0 6px; padding: 6px 8px; border: 1px solid var(--vscode-panel-border); border-radius: 6px; font-size: 12px; }
     .fu-notice .fu-quote { color: var(--vscode-descriptionForeground); overflow-wrap: anywhere; }
     ${container === 'workbench' ? TASK_HISTORY_STYLE : ''}
-  </style>
+#awaySummaryCard { margin: 8px 8px 0; padding: 10px 12px; flex: 0 1 auto; min-height: 0; max-height: 45vh; overflow: auto;
+  background: var(--vscode-editor-background); border: 1px solid var(--vscode-panel-border); border-radius: 6px; }
+#awaySummaryCard h2 { font-size: 1.1em; margin: 0; }
+#awaySummaryCard h3 { font-size: 1em; margin: 8px 0 3px; }
+#awaySummaryCard p, #awaySummaryCard ul { margin: 4px 0; }
+#awaySummaryCard ul { padding-inline-start: 18px; }
+#awaySummaryCard li { overflow-wrap: anywhere; margin-block: 3px; }
+#awaySummaryCard li span { color: var(--vscode-descriptionForeground); }
+#awaySummaryCard button { margin-inline-start: 8px; margin-block: 2px; }
+#awaySummaryCard summary { cursor: pointer; }
+</style>
 </head>
 <body class="container-${container}">
   <div id="announcement-polite" class="live-announcer" aria-live="polite" aria-atomic="true"></div>
@@ -8089,14 +8389,16 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
   </details>
   <div class="send-status" id="handoffStatus" hidden><span id="handoffText" role="status"></span> <button id="reviewHandoff" type="button">Review conversation context</button></div>
   <section id="firstUseReady" class="fu-ready" aria-label="First task started" hidden></section>
-  <div id="transcript" tabindex="-1"></div>
+  <section id="awaySummaryCard" aria-label="While you were away" hidden></section>
+  <div id="transcript" tabindex="-1">
+    <div class="pm-live" id="pmLive" hidden><div id="pmLiveLines" role="status" aria-live="polite"></div><div id="pmLiveQuiet" role="status" aria-live="polite" hidden></div></div>
+  </div>
   <div class="latest-position">
     <button id="backToLatest" type="button" class="fu-button fu-secondary" aria-controls="transcript" hidden>Back to latest</button>
   </div>
   <div id="approvals" class="approvals" hidden></div>
   <div class="composer-statuses" id="firstUseComposerStatuses"></div>
   <div class="composer-dock" id="composerDock">
-   <div class="pm-live" id="pmLive" hidden><div id="pmLiveLines" role="status" aria-live="polite"></div><div id="pmLiveQuiet" role="status" aria-live="polite" hidden></div></div>
    <div class="composer-shell" id="composerShell">
   <div class="attach-status" id="attachmentStatus" hidden></div>
   <div class="attach-warning" id="attachmentWarning" role="status" aria-live="polite" hidden></div>
@@ -8212,6 +8514,41 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     const requestLimitActions = JSON.parse('${jsonForScript(REQUEST_LIMIT_ACTIONS)}');
     const agentSelect = document.getElementById('agent');
     const transcript = document.getElementById('transcript');
+    const awaySummaryCard = document.getElementById('awaySummaryCard');
+    const awayEnabled = ${!!this.deps.away};
+    const paintAwayCard = (${renderAwayCard.toString()});
+    let awayReceipt = 0;
+    let awayCardKey = '';
+    function clearAwayCard() {
+      awayCardKey = '';
+      if (awaySummaryCard && !awaySummaryCard.hidden) paintAwayCard(awaySummaryCard, undefined);
+    }
+    function reportAwayFocus() {
+      if (awayEnabled) vscode.postMessage({ command: 'awayFocus', page: initialProjection.page,
+        focused: !document.hidden && document.hasFocus?.() === true });
+    }
+    function receiveAwaySummary(message) {
+      if (!awaySummaryCard || document.hidden || !document.hasFocus() || message.page !== initialProjection.page
+        || message.agentId !== state.selectedAgentId || message.transcriptToken !== acceptedProjectionToken
+        || message.revision !== projectionReducer.current().revision) return;
+      awayReceipt = message.receipt;
+      const nextKey = JSON.stringify(message.card || null);
+      if (nextKey !== awayCardKey) {
+        awayCardKey = nextKey;
+        const send = action => vscode.postMessage({ command: 'awayAction', page: initialProjection.page,
+          receipt: awayReceipt, action: action.action, index: action.index });
+        paintAwayCard(awaySummaryCard, message.card, send, at => formatLocalInstant(at, undefined, SYSTEM_CLOCK_ZONE), document, (id, index) => {
+          const req = state.pendingApprovals.find(item => item.id === id && item.kind !== 'request-limit');
+          if (!req) return;
+          const offered = approvalActions(req).filter(item => item.action === 'once' || item.action === 'deny');
+          const original = commandApprovalCard(req, offered, false, false, action => send({ action: action === 'once' ? 'allow' : 'deny', index }));
+          original.card.removeAttribute('id');
+          original.note?.remove();
+          return original.card;
+        });
+      }
+      vscode.postMessage({ command: 'awayApplied', page: initialProjection.page, receipt: awayReceipt });
+    }
     const backToLatest = document.getElementById('backToLatest');
     const input = document.getElementById('input');
     const voiceDraftPreview = document.getElementById('voiceDraftPreview');
@@ -8802,6 +9139,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     let pmReminderFocus = new Map();
     function renderPmLive() {
       if (!pmLive || !pmLiveLines) return;
+      const heightBefore = transcript.scrollHeight;
+      const follow = pmLive.parentNode === transcript && shouldAutoScroll(isNearBottom());
       const agentId = state.selectedAgentId;
       const focused = pmReminderAgent === agentId
         ? document.activeElement?.dataset?.pmReminderFocus : undefined;
@@ -8820,6 +9159,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       if (focused) (pmReminderFocus.get(focused) ?? pmReminderFocus.get('details'))?.focus({ preventScroll: true });
       const hidden = lines.length === 0 && !quiet;
       if (pmLive.hidden !== hidden) pmLive.hidden = hidden;
+      if (follow && transcript.scrollHeight !== heightBefore) pinTranscriptToBottom('auto');
+      updateBackToLatest();
     }
     // v0.9.102 (the Owner, 2026-11-13): every open item has the button that starts its action. A button fills the
     // message box or runs a host command; nothing is sent, and no turn starts, without the person.
@@ -9630,7 +9971,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       });
     }
 
-    function commandApprovalCard(req, offered, grouped, expanded) {
+    function commandApprovalCard(req, offered, grouped, expanded, onDecision) {
       const card = document.createElement('div');
       card.className = 'appr-card';
       card.id = 'approval-' + req.id;
@@ -9706,11 +10047,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
             ? '\\n\\nAllow for project will save this pattern:\\n' + req.template
             : '');
       }
-      if (grouped) {
+      if (grouped || codexCommand?.foldCommand) {
         const details = document.createElement('details');
-        details.open = expanded;
+        details.open = !codexCommand?.foldCommand && expanded;
         const label = document.createElement('summary');
-        label.textContent = 'Raw command';
+        label.textContent = codexCommand?.foldCommand ? 'Show command' : 'Raw command';
         details.append(label, body);
         card.appendChild(details);
       } else card.appendChild(body);
@@ -9729,7 +10070,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
         btn.textContent = a.label;
         if (a.help) btn.title = a.help;
         btn.setAttribute('data-approval-action', a.action);
-        btn.addEventListener('click', () => sendDockApproval(card, req, a.action, note));
+        btn.addEventListener('click', () => onDecision ? onDecision(a.action) : sendDockApproval(card, req, a.action, note));
         actions.appendChild(btn);
       }
       if (req.kind === 'command' || req.kind === 'tool') {
@@ -9873,6 +10214,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
           const count = document.createElement('span');
           const show = document.createElement('button');
           show.type = 'button';
+          show.className = 'fu-button fu-secondary';
           show.textContent = 'Show commands';
           show.addEventListener('click', () => {
             const first = state.codexApprovalGroup?.[0];
@@ -10238,6 +10580,8 @@ ${WEBVIEW_TRANSCRIPT_RENDERER_SOURCE}
     function transcriptFocusAnchor(control) {
       const active = control || document.activeElement;
       if (!active || active === document.body || active === transcript || !transcript.contains(active)) return null;
+      // The PM reminder renderer keeps its own focus across updates.
+      if (typeof pmLive !== 'undefined' && pmLive?.contains(active)) return null;
       let item = active;
       while (item && item.parentNode !== transcript) item = item.parentNode;
       let holder = active.parentNode;
@@ -10850,12 +11194,13 @@ ${WEBVIEW_TRANSCRIPT_RENDERER_SOURCE}
     function runningToolFacts(tool) {
       const phase = state.turnPhases && state.turnPhases[state.selectedAgentId];
       const running = (projectedRows()).filter((item) => item && item.kind === 'tool' && item.phase === 'use');
-      const alone = !!phase && phase.phase === 'tool' && phase.openTools === 1 && phase.phaseToolCalls === 1
+      const alone = !!phase && phase.phase === 'tool' && phase.openTools === 1
         && running.length === 1;
-      if (alone && phase.approvalPending) {
+      const measured = alone && phase.phaseToolCalls === 1;
+      if ((measured || (alone && tool.category === 'run')) && phase.approvalPending) {
         return { label: 'Waiting for your approval' };
       }
-      return { label: 'Running', start: alone ? clockStart(phase, phase.phaseActiveMs, tool.ts) : tool.ts };
+      return { label: 'Running', start: measured ? clockStart(phase, phase.phaseActiveMs, tool.ts) : tool.ts };
     }
     function fillRunningToolState(stateNode, tool) {
       const facts = runningToolFacts(tool);
@@ -14168,6 +14513,10 @@ ${WEBVIEW_TRANSCRIPT_RENDERER_SOURCE}
         const transcriptGives = Math.min(short, column.transcriptMin - column.transcriptFloor);
         transcript.style.minHeight = (column.transcriptMin - transcriptGives) + 'px';
       }
+      // Commit the floating dock's padding change before restoring the transcript offset. Waiting for its
+      // observer leaves an intermediate bottom offset that the next reply can mistake for manual scrolling.
+      if (document.body.classList.contains('container-workbench')
+        && !document.body.classList.contains('approval-dock-inline')) measureApprovalDockHeight();
       // The temporary measuring styles can enlarge the viewport and clamp the reader's offset.
       if (following) pinTranscriptToBottom('auto');
       else if (transcript.scrollTop !== scrollTop) transcript.scrollTop = scrollTop;
@@ -14240,7 +14589,7 @@ ${WEBVIEW_TRANSCRIPT_RENDERER_SOURCE}
       // v0.9.106: the rows that share the column with the box. None of them changes height with the box, so fitting
       // the box again cannot feed back into this observer.
       const columnRows = new ResizeObserver(() => autoGrow());
-      for (const id of ['sessionSummary', 'plan', 'approvals', 'pmLive', 'attachmentStatus', 'attachmentWarning',
+      for (const id of ['sessionSummary', 'plan', 'approvals', 'attachmentStatus', 'attachmentWarning',
         'sendStatus', 'draftStatus', 'firstUseNotice', 'attachmentChips']) {
         const row = document.getElementById(id);
         if (row) columnRows.observe(row);
@@ -14785,11 +15134,17 @@ ${WEBVIEW_TRANSCRIPT_RENDERER_SOURCE}
     let replySuggestionOffer = null;
     function renderReplySuggestion() {
       const text = replySuggestion?.text || '';
+      const pending = !!replySuggestionOffer;
       composer.classList.toggle('has-reply-suggestion', !!text);
       replySuggestionAccept.hidden = !text;
-      if (replySuggestionText.textContent !== text) replySuggestionText.textContent = text;
-      input.placeholder = text || input.getAttribute('aria-label') || 'Message the selected agent';
-      autoGrow();
+      replySuggestionText.classList.toggle('reply-suggestion-working', pending);
+      const status = pending ? 'Preparing a reply suggestion…' : text;
+      if (replySuggestionText.textContent !== status) replySuggestionText.textContent = status;
+      const nextPlaceholder = text || input.getAttribute('aria-label') || 'Message the selected agent';
+      if (input.placeholder !== nextPlaceholder) {
+        input.placeholder = nextPlaceholder;
+        autoGrow();
+      }
     }
     function composerEmptyForSuggestion() {
       return input.value === '' && pendingAttachments.length === 0 && !composing && !voiceAttempt && !pendingSend && !waitingSend
@@ -14818,14 +15173,21 @@ ${WEBVIEW_TRANSCRIPT_RENDERER_SOURCE}
       vscode.postMessage({ command: 'replySuggestionDismiss', reason });
     }
     function onReplySuggestionOffer(message) {
-      if (message.agentId !== state.selectedAgentId || !composerEmptyForSuggestion()) return;
+      if (message.agentId !== state.selectedAgentId || !composerEmptyForSuggestion()) {
+        vscode.postMessage({ command: 'replySuggestionStart', offerId: message.offerId, composerRevision: null });
+        return;
+      }
       replySuggestionOffer = { offerId: message.offerId, agentId: message.agentId };
+      renderReplySuggestion();
       vscode.postMessage({ command: 'replySuggestionStart', offerId: message.offerId, composerRevision });
     }
     function onReplySuggestion(message) {
       replySuggestionOffer = null;
       if (typeof message.text !== 'string' || !message.text || message.agentId !== state.selectedAgentId
-        || message.composerRevision !== composerRevision || !composerEmptyForSuggestion()) return;
+        || message.composerRevision !== composerRevision || !composerEmptyForSuggestion()) {
+        renderReplySuggestion();
+        return;
+      }
       replySuggestion = { opId: message.opId, agentId: message.agentId, text: message.text, composerRevision: message.composerRevision };
       renderReplySuggestion();
     }
@@ -15022,6 +15384,7 @@ ${WEBVIEW_STREAM_PACING_SOURCE}
       }
       acceptedProjectionToken = envelope.token;
       if (previous && JSON.stringify(previous.identity) !== JSON.stringify(next.identity)) {
+        clearAwayCard();
         nodeByKey.clear();
         flushAllPacing();
       }
@@ -15234,6 +15597,16 @@ ${WEBVIEW_STREAM_PACING_SOURCE}
     }
     window.addEventListener('message', (event) => {
       if (!event.data || !declaredHostCommands.has(event.data.command)) return;
+      if (event.data.command === 'awaySummary') { receiveAwaySummary(event.data); return; }
+      if (event.data.command === 'awayRevealMessage') {
+        if (event.data.page !== initialProjection.page) return;
+        const row = projectedRows().find(item => item.kind === 'message' && item.turnFinal && item.turnId === event.data.turnId);
+        const node = row && nodeByKey.get(itemKey(row));
+        if (node) node.scrollIntoView?.({ block: 'center' });
+        else transcript.scrollTop = transcript.scrollHeight;
+        transcript.focus();
+        return;
+      }
       if (event.data.command === 'copyChatTextResult') { receiveClipboardResult(event.data); return; }
       if (event.data.command.startsWith('voice')) { receiveVoice(event.data); return; }
       if (event.data.command === 'transcriptSnapshot' || event.data.command === 'transcriptDelta' || event.data.command === 'transcriptFrame') {
@@ -15292,6 +15665,16 @@ ${WEBVIEW_STREAM_PACING_SOURCE}
     // Positive focus identifies the active chat surface when the sidebar and Workbench are both visible.
     window.addEventListener('focus', () => vscode.postMessage({ command: 'accessibilityFocus', focused: true }));
     window.addEventListener('blur', () => vscode.postMessage({ command: 'accessibilityFocus', focused: false }));
+    if (awayEnabled) {
+      window.addEventListener('focus', reportAwayFocus);
+      window.addEventListener('blur', reportAwayFocus);
+      document.addEventListener('visibilitychange', reportAwayFocus);
+      const noteAwayInteraction = event => {
+        if (event.isTrusted && !document.hidden && document.hasFocus?.()) vscode.postMessage({ command: 'awayInteraction', page: initialProjection.page });
+      };
+      document.addEventListener('pointerdown', noteAwayInteraction, true);
+      document.addEventListener('keydown', noteAwayInteraction, true);
+    }
     ${container === 'workbench' ? taskHistoryScript() : ''}
     if (awaitingDraftState) {
       // Do not show or save a draft under the stale initial selection while waiting for the host.
@@ -15302,6 +15685,7 @@ ${WEBVIEW_STREAM_PACING_SOURCE}
       acceptProjection({ ...initialProjection, state: initialState });
     }
     vscode.postMessage({ command: 'transcriptSnapshotRequest', page: initialProjection.page, selection: projectionReducer.selection() });
+    reportAwayFocus();
     syncDraftsAtStart();
     voiceRefresh();
     if (initialApprovalFocusId) revealApproval(initialApprovalFocusId);

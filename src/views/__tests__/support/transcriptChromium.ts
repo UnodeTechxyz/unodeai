@@ -239,6 +239,28 @@ export async function checkTranscriptChromium(executable: string, fixture: (cont
         expect(Math.abs(sample.frames.at(-1).gap)).toBeLessThanOrEqual(1);
       }
       expect(await evaluate('messages.filter(m => m.command === "transcriptSnapshotRequest").length')).toBe(1);
+
+      await cdp('Emulation.setDeviceMetricsOverride', {
+        width: 325, height: container === 'sidebar' ? 210 : 500, deviceScaleFactor: 1, mobile: false,
+      });
+      const compact = projectionFixture(boot, { ...base, pendingApprovals: [{
+        id: 'layout-only', kind: 'command', agentId: 'dev', agentName: 'Developer', command: 'echo report',
+        warning: 'Details about the command to review. '.repeat(18),
+      }] }, initialRows, false, { delta: true });
+      const layout = await evaluate(`(async () => {
+        deliver(${JSON.stringify(compact)});
+        await raf(); await raf();
+        const mode = document.querySelector('.mode-toggle').getBoundingClientRect();
+        const topbar = document.querySelector('.topbar').getBoundingClientRect();
+        const facts = document.querySelector('.session-summary').getBoundingClientRect();
+        const latest = document.getElementById('backToLatest');
+        latest.hidden = false;
+        return { modeBottom: mode.bottom, modeRight: mode.right, topbarBottom: topbar.bottom, topbarRight: topbar.right,
+          factsTop: facts.top, latestTop: latest.getBoundingClientRect().top };
+      })()`);
+      expect(layout.modeRight, container).toBeLessThanOrEqual(layout.topbarRight + 1);
+      if (container === 'workbench') expect(layout.modeBottom).toBeLessThanOrEqual(layout.factsTop + 1);
+      else expect(layout.latestTop).toBeGreaterThanOrEqual(layout.topbarBottom - 1);
     }
   } catch (error) {
     throw new Error('Chromium transcript check failed. ' + diagnostics, { cause: error });

@@ -107,6 +107,15 @@ function toolsFor(root: string, h: ReturnType<typeof host>, options: {
 }
 
 describe('host write tools: Git, non-Git and unsaved editors (review resolution §3)', () => {
+  it('keeps the host approval expiry distinct from a human denial and makes no file change', async () => {
+    const root = await folder();
+    const tools = toolsFor(root, host(), { ask: true, approve: async () => 'expired' });
+    const result = await tools.run('write_file', { path: 'not-written.txt', content: 'fixture' });
+    expect(result.status).toBe('refused');
+    expect(result.output).toContain('Nobody answered. It did not run. Go on with the work that does not need it.');
+    await expect(fs.stat(path.join(root, 'not-written.txt'))).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
   it.each([
     { state: 'before choosing', updated: false },
     { state: 'after choosing the new rules', updated: true },

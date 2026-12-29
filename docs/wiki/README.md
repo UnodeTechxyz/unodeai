@@ -1,6 +1,6 @@
 # UnodeAi Wiki · AI teams for office work and coding
 
-Version covered: UnodeAi 1.0.9
+Version covered: UnodeAi 1.0.10
 
 Use UnodeAi to analyze Excel and CSV files, draft and review Word documents, prepare PDF reports, and build PowerPoint decks with editable charts. Choose one agent for a small task or have a project manager coordinate a team for finance, marketing, sales, procurement, contracts and compliance, or business operations. For coding, agents can fix bugs, build features and run your project’s tests, with a second agent reviewing the diff.
 
@@ -31,7 +31,17 @@ You can connect before opening a project folder. To start a task, open a folder.
 
 By default, the Workbench shows the UnodeAi sidebar if it’s hidden once per folder in your editor profile, whether you open the folder directly or through a saved workspace. While setup is open in the Workbench, sidebar **Chat** offers **Show Workbench**. Hide or close the Workbench to continue setup in Chat with the same draft. When you start a task from first-task setup, you can see **Your team is ready.** or **Solo is ready.**, with **Show sidebar**, **Open Settings**, and **Got it**. **Got it** dismisses the message for this editor profile.
 
-If you message a working agent, Chat shows whether it can take the message now or queue it for later. On Claude CLI and OpenAI-compatible connections, if the turn ends before the agent takes it, Chat quotes the beginning so you can send it again.
+Clicking the UnodeAi icon can open a closed Workbench. Turn off `unode.workbench.autoOpen` to keep the sidebar as your default.
+
+If you message a working agent, Chat shows whether the message can go into the current turn or will be queued. Queued messages can survive a restart and are sent in order. If delivery stops, Chat can return your wording, attachment names and the reason.
+
+## Returning to your team
+
+An eligible Claude Code background result can continue its original request with the same mode and limits, subject to current permissions. Use **Stop** to end continuation. Keep the editor open and the computer awake for local work.
+
+Open the Project Manager’s **Chat** for **While you were away**. It can show what finished, what is still open and what needs you. Ordinary approvals expire after 15 minutes. An expired approval in the summary says **Not answered in time**. If offered, **Ask the PM to ask again** requests a fresh decision. Open saved summaries from **Activity**.
+
+[How background work continues](../../USAGE.md#when-a-claude-agents-background-work-finishes-later)
 
 ## Turn Excel data into a PowerPoint chart
 
@@ -131,6 +141,11 @@ left out or shortened. **Show conversation** opens the exact text in a read-only
 picker stays open while you read. Choose **Send earlier conversation** to include the text with your next
 message or **Start fresh**. A possible prior send requires renewed review.
 Sidebar and Workbench share an ordered transcript; missed updates recover with current controls.
+
+Returning to the UnodeAi sidebar opens a closed Workbench unless `unode.workbench.autoOpen` is off. An open tab stays
+where it is, and a sidebar restored at window start does not trigger this opening.
+For a window without saved sidebar visibility, the first reveal within one second of activation can leave the Workbench
+closed. **Open Workbench** is available immediately.
 Restored API observations are historical, and current host receipts take precedence.
 
 ## Models and provider settings in 0.9.114
@@ -470,24 +485,18 @@ turn reaches the PM, but its answer does not come back into that turn. A Codex t
 before 0.9.103 cannot ask in it; the chat says so once and names **New Model Conversation (keep chat)** in the Chat
 menu.
 
-**Messages to a working Claude agent.** A message sent while a Claude CLI agent works goes into its running turn
-once UnodeAi has seen that agent's CLI take one (**⚡** on the Send button; **↓** until then). A message the agent
-never read before it stopped is named, with *Send it again if you still need it.* Validated on Claude CLI 2.1.318
-with Haiku.
+**Messages to a working Claude agent.** The Send button shows **⚡** when a message can go into the current turn.
+It shows **↓** until UnodeAi has seen the CLI take a message during a turn.
 
 **No wait timer on delegated work.** A task the PM hands out is never timed out. The PM ends its turn with a progress
-report, and the result wakes it when it comes. A task waiting for a busy teammate reads `queued`. Claude CLI and Codex
-CLI teammates run an assigned task's commands in the foreground. A required output a command made is reported as
+report, and the result wakes it when it comes. A task waiting for a busy teammate reads `queued`. A Claude Code teammate can reply while a background command runs. If the assignment is still open, an eligible late result can return to it in the same request. A required output a command made is reported as
 observed on disk, looked at only where the teammate may write it and never on another computer.
 
 **A silent teammate is named.** The PM strip says *No activity: Dev (3 min, running a tool)* for a running teammate
 that has shown nothing for two minutes, with **Ask the PM**, which fills the message box and sends nothing. In the
 Workbench only the strip's buttons catch clicks.
 
-**Stops say who stopped.** A stop UnodeAi makes (a restart, a settings change, closing the window, or a process
-ending) interrupts delegated tasks, so the PM can redo them; your own **Stop** cancels. When something a Claude CLI
-agent started in the background finishes after your request ended, a notification offers **Continue**, which sends
-the agent an ordinary message; that turn's cost is a receipt of its own.
+**Stops and failed work.** When a teammate’s task fails or ends without a reply, the Project Manager hears which task ended. If the teammate’s process exits, queued tasks come back as not started. **Stop** cancels the request. For an unmatched Claude Code background result, **Continue** may be offered to start a new request.
 
 **One card per request.** Each request shows its latest report, *Latest of N reports*, with **Earlier reports** in
 its details and at most one main button. A card whose reply left the 50 messages a chat keeps is under **Earlier
@@ -924,10 +933,12 @@ settings, Workspace Trust and the agent's read permission still apply.
 
 Under **Approve for me**, a second AI checks eligible actions that still need a decision after UnodeAi applies your
 permissions and existing approvals. It can allow the action once, send it back to the agent with advice, or ask you. If
-it cannot check, the ordinary approval card appears. **Automatic** tries a tested Claude Code model first, then DeepSeek V4.1 Flash if you have already allowed it on that API connection, then a tested Codex model. If you use only an API key, UnodeAi can use Flash when the connection offers it and you choose **Allow AI checks**.
+it cannot check, the ordinary approval card appears. **Automatic** tries a tested Claude Code model first if you have already granted Claude Code access. It then tries DeepSeek V4.1 Flash if you have already allowed it on that API connection, then a tested Codex model. If you use only an API key, UnodeAi can use Flash when the connection offers it and you choose **Allow AI checks**.
 The check uses your Claude or ChatGPT plan, or your API key if you allow it.
 To pick another model or turn the check off, use **Choose reviewer** in **Security**. See
 [Choose the AI that checks commands](../../USAGE.md#choose-the-ai-that-checks-commands) for what is sent and who is billed.
+
+The checker can review eligible deletes. UnodeAi asks you directly when a recognized folder or wildcard delete would remove known uncommitted work. Some shell deletes can still run without a prompt.
 
 Install Codex and log in yourself first. Then choose the native executable under
 **Settings > Providers > Codex CLI > Choose program…**. It lists the installed programs without starting

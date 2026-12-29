@@ -30,27 +30,45 @@ export class ProjectKnowledge {
   /** Capped previews are retained only for the explicit Harness full-disclosure control arm. */
   private previews = new Map<string, string>();
   private prompt = '';
+  private loading?: Promise<void>;
+  private reloadPending = false;
 
   constructor(private readonly workspaceRoot: string) {}
 
-  async load(): Promise<void> {
-    this.entries = [];
-    this.previews.clear();
-    this.prompt = '';
-    const docsResolution = await resolveInsideRootPhysical(this.workspaceRoot, 'docs');
-    if (docsResolution.status !== 'resolved') {
-      return;
+  /** Join active reads. A watcher event may invalidate files already read by the active pass. */
+  load(filesChanged = false): Promise<void> {
+    if (this.loading) {
+      this.reloadPending ||= filesChanged;
+      return this.loading;
     }
-    const docsRoot = docsResolution.path;
-    let root: string;
+    this.loading = this.loadPending();
+    return this.loading;
+  }
+
+  private async loadPending(): Promise<void> {
     try {
-      root = await fs.realpath(this.workspaceRoot);
-    } catch {
-      return;
+      do {
+        this.reloadPending = false;
+        await this.readSnapshot();
+      } while (this.reloadPending);
+    } finally {
+      this.loading = undefined;
     }
-    await this.collect(root, docsRoot);
-    this.entries.sort((left, right) => left.relativePath.localeCompare(right.relativePath));
-    this.prompt = formatProjectKnowledgeIndex(this.entries);
+  }
+
+  private async readSnapshot(): Promise<void> {
+    const entries: ProjectKnowledgeEntry[] = [];
+    const previews = new Map<string, string>();
+    const docsResolution = await resolveInsideRootPhysical(this.workspaceRoot, 'docs');
+    if (docsResolution.status === 'resolved') {
+      const root = await fs.realpath(this.workspaceRoot).catch(() => undefined);
+      if (root) await this.collect(root, docsResolution.path, entries, previews);
+    }
+    entries.sort((left, right) => left.relativePath.localeCompare(right.relativePath));
+    const prompt = formatProjectKnowledgeIndex(entries);
+    this.entries = entries;
+    this.previews = previews;
+    this.prompt = prompt;
   }
 
   /** Compact L1 block injected into a turn. It names the on-demand path instead of embedding documents. */
@@ -84,8 +102,13 @@ export class ProjectKnowledge {
     ].join('\n\n');
   }
 
-  private async collect(root: string, directory: string): Promise<void> {
-    if (this.entries.length >= MAX_DOCUMENTS) {
+  private async collect(
+    root: string,
+    directory: string,
+    entries: ProjectKnowledgeEntry[],
+    previews: Map<string, string>,
+  ): Promise<void> {
+    if (entries.length >= MAX_DOCUMENTS) {
       return;
     }
     let children: Dirent[];
@@ -95,12 +118,12 @@ export class ProjectKnowledge {
       return;
     }
     for (const child of children.sort((left, right) => left.name.localeCompare(right.name))) {
-      if (this.entries.length >= MAX_DOCUMENTS || child.isSymbolicLink()) {
+      if (entries.length >= MAX_DOCUMENTS || child.isSymbolicLink()) {
         continue;
       }
       const candidate = path.join(directory, child.name);
       if (child.isDirectory()) {
-        await this.collect(root, candidate);
+        await this.collect(root, candidate, entries, previews);
         continue;
       }
       if (!child.isFile() || !DOCUMENT_EXTENSIONS.has(path.extname(child.name).toLowerCase())) {
@@ -122,12 +145,12 @@ export class ProjectKnowledge {
           continue;
         }
         const preview = await readPreview(resolved);
-        this.entries.push({
+        entries.push({
           relativePath,
           bytes: stat.size,
           summary: indexSummary(preview),
         });
-        this.previews.set(relativePath, preview);
+        previews.set(relativePath, preview);
       } catch {
         // A document can vanish between listing and read; a later watcher reload will pick it up.
       }

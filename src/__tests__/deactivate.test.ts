@@ -30,6 +30,7 @@ function closingWindow(
   const warnings: string[] = [];
   const hostShutdown = new HostShutdown();
   const voiceDispose = vi.fn();
+  const gapWatchDispose = vi.fn();
   const beginShutdown = vi.fn((begin: () => void) => {
     const before = voiceDispose.mock.calls.length;
     begin();
@@ -39,6 +40,7 @@ function closingWindow(
   let closeCalls = 0;
   const state = {
     rosterPersistence,
+    hostGapWatch: { dispose: gapWatchDispose },
     agentRosterEdits: { retryUnsaved: vi.fn(async () => {}) },
     // v0.9.99: shutdown also closes the host, clearing its recovery reminders.
     resultDeliveryHost: { drain: resultDrain, close: vi.fn() },
@@ -86,7 +88,7 @@ function closingWindow(
     agentChannels: new Map(),
     chatDraftMirror,
   };
-  return { did, warnings, retryUnsaved: state.agentRosterEdits.retryUnsaved, resultHostClose: state.resultDeliveryHost.close, voiceDispose, beginShutdown, terminalDispose, deactivate: loadDeactivate(state) };
+  return { did, warnings, retryUnsaved: state.agentRosterEdits.retryUnsaved, resultHostClose: state.resultDeliveryHost.close, voiceDispose, gapWatchDispose, beginShutdown, terminalDispose, deactivate: loadDeactivate(state) };
 }
 
 const EVERY_STOP = ['host exiting', 'terminals', 'sessions', 'direct children', 'mcp'];
@@ -107,6 +109,13 @@ it('the actual shutdown skips the Off-save retry when startup left an incomplete
 const DISPOSAL = ['sessions disposed', 'native renderer disposed', 'workbook recalc disposed', 'message bus disposed', 'terminals', 'final persistence drain', 'final conversation drain'];
 
 describe('the extension\'s deactivate (v0.9.96)', () => {
+  it('disposes the host-gap watcher before shutdown starts', async () => {
+    const window = closingWindow(async () => {});
+    await window.deactivate();
+    expect(window.gapWatchDispose).toHaveBeenCalledExactlyOnceWith();
+    expect(window.gapWatchDispose.mock.invocationCallOrder[0]).toBeLessThan(window.beginShutdown.mock.invocationCallOrder[0]);
+  });
+
   it('disposes voice capture inside beginShutdown before the first agent stop', async () => {
     const window = closingWindow(async () => {});
     await window.deactivate();

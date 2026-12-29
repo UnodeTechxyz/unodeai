@@ -101,6 +101,7 @@ describe('RootScopedWorkspaceState', () => {
         'roam.agents': [{ id: 'legacy' }],
         'roam.chat.agent': [{ role: 'user', text: 'legacy' }],
         'unode.workbenchInspectorOpen': true,
+        'unode.workbench.sidebarWasVisible': true,
       });
       const state = new RootScopedWorkspaceState(backing, 'C:\\projects\\same');
       const imported = await state.importLegacyWorkspaceLocalState(classifyLegacyWorkspaceStateHost(appName));
@@ -109,6 +110,7 @@ describe('RootScopedWorkspaceState', () => {
       expect(state.get('roam.agents')).toEqual([{ id: 'legacy' }]);
       expect(backing.values.has('roam.agents')).toBe(false);
       expect(backing.values.get('unode.workbenchInspectorOpen')).toBe(true);
+      expect(backing.values.get('unode.workbench.sidebarWasVisible')).toBe(true);
       expect(GLOBAL_WORKSPACE_STATE_KEYS.has('unode.workbenchInspectorOpen')).toBe(true);
     },
   );

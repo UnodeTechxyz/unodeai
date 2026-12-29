@@ -56,6 +56,8 @@ export class RulesFile {
   private repositorySummaryContext = '';
   /** Metadata for the exact sources which produced repositoryContext; no duplicate/suppressed source is claimed. */
   private repositorySources: LoadedInstructionSource[] = [];
+  private loading?: Promise<string>;
+  private reloadPending = false;
 
   constructor(
     private filePath: string,
@@ -70,12 +72,30 @@ export class RulesFile {
     return this.filePath;
   }
 
-  /** (Re)read the file into the cache. Missing/unreadable file → empty string (not an error). */
-  async load(): Promise<string> {
-    this.content = '';
-    this.repositoryContext = '';
-    this.repositorySummaryContext = '';
-    this.repositorySources = [];
+  /** Join active reads. A watcher event may invalidate files already read by the active pass. */
+  load(filesChanged = false): Promise<string> {
+    if (this.loading) {
+      this.reloadPending ||= filesChanged;
+      return this.loading;
+    }
+    this.loading = this.loadPending();
+    return this.loading;
+  }
+
+  private async loadPending(): Promise<string> {
+    try {
+      do {
+        this.reloadPending = false;
+        await this.readSnapshot();
+      } while (this.reloadPending);
+      return this.repositoryContext;
+    } finally {
+      this.loading = undefined;
+    }
+  }
+
+  private async readSnapshot(): Promise<void> {
+    let content = '';
     const workspaceRoot = path.dirname(path.dirname(this.filePath));
     const seenContent = new Set<string>();
     const loaded: LoadedInstructionSource[] = [];
@@ -100,7 +120,7 @@ export class RulesFile {
       }
 
       if (relativePath === '.unode/rules.md') {
-        this.content = raw;
+        content = raw;
       }
       // Matching content, including two paths to one symlink target, is useful once—not twice per turn.
       if (!raw.trim() || seenContent.has(raw)) {
@@ -119,10 +139,12 @@ export class RulesFile {
       loaded.push(source);
     }
 
-    this.repositoryContext = formatRepositoryContext(loaded);
-    this.repositorySummaryContext = formatRepositorySummaryContext(loaded);
+    const repositoryContext = formatRepositoryContext(loaded);
+    const repositorySummaryContext = formatRepositorySummaryContext(loaded);
+    this.content = content;
+    this.repositoryContext = repositoryContext;
+    this.repositorySummaryContext = repositorySummaryContext;
     this.repositorySources = loaded;
-    return this.repositoryContext;
   }
 
   /**

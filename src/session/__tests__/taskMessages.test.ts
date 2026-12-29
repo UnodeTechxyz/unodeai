@@ -24,6 +24,10 @@ class FakeBackend implements AgentBackend {
   async start(): Promise<void> { this.alive = true; }
   sendUserTurn(instruction: string, attachments?: TurnAttachments): void { this.turns.push(instruction); this.attachments.push(attachments); }
   async stop(): Promise<void> { this.alive = false; this.emit({ kind: 'exit', code: 0 }); }
+  exit(confirmed: boolean): void {
+    this.alive = false;
+    this.emit({ kind: 'exit', code: 2, treeSeenStopped: confirmed || undefined });
+  }
   abort(): void {}
   setModel(): void {}
   isAlive(): boolean { return this.alive; }
@@ -45,6 +49,7 @@ describe('v0.9.103 a teammate\'s message bound to its task', () => {
   let mgr: SessionManager;
   let backends: Map<string, FakeBackend>;
   let held: boolean;
+  let refusePmStart: boolean;
   let notices: string[];
   let resolver: TaskInputResolver;
 
@@ -52,12 +57,14 @@ describe('v0.9.103 a teammate\'s message bound to its task', () => {
     bus = new MessageBus();
     backends = new Map();
     held = false;
+    refusePmStart = false;
     notices = [];
     resolver = new TaskInputResolver(new ContentAssetStore(), process.cwd());
     mgr = new SessionManager(5, bus, {
       createBackend: (agent) => { const backend = new FakeBackend(agent); backends.set(agent.id, backend); return backend; },
       resolveEnv: async () => ({}),
       coordinatorHeld: () => held,
+      workspaceAvailable: agent => agent.id !== 'pm' || !refusePmStart,
     });
     mgr.on('session.runtimeNotice', (event) => { if (event.sessionId === 'pm') notices.push(event.data.text); });
     // As activation wires it: a turn with no attempt card is on the thread the session manager says it is on.
@@ -303,8 +310,7 @@ describe('v0.9.103 a teammate\'s message bound to its task', () => {
     const cardB = await attempt('writer', 'handle-b', 'Write B.');
     assign(cardB, 'handle-b');
     // B's result was reported without a decision: its one automatic review is owed.
-    (mgr as unknown as { pendingReviewContinuations: Map<string, unknown[]> }).pendingReviewContinuations
-      .set('pm', [{ handle: 'handle-b', revision: 1, agent: 'writer' }]);
+    mgr['queueReviewContinuation']('pm', [{ handle: 'handle-b', revision: 1, agent: 'writer' }]);
     await teammateTools(cardA).runText('send_message', { target: 'pm', message: 'Is A a draft?' });
     endTurn('pm', 'Writer is on B.');
     await tick();
@@ -326,7 +332,6 @@ describe('v0.9.103 a teammate\'s message bound to its task', () => {
   // v0.9.103 (audit I2, the separate path): owed reviews of two requests take one turn each, under their own request.
   describe('owed reviews of two requests on the separate review path', () => {
     type Internals = {
-      pendingReviewContinuations: Map<string, unknown[]>;
       deps: { consumeReviewContinuationDurably?: unknown; coordinatorTaskStatus?: unknown };
     };
     /** Requests A and B, each with a result the PM reported without a decision; both reviews owed while the PM is in B. */
@@ -336,7 +341,7 @@ describe('v0.9.103 a teammate\'s message bound to its task', () => {
       endTurn('pm', 'Dev is on A.');
       const requestB = personAsks('Request B');
       assign(await attempt('writer', 'handle-b', 'Write B.'), 'handle-b');
-      (mgr as unknown as Internals).pendingReviewContinuations.set('pm', [
+      mgr['queueReviewContinuation']('pm', [
         { handle: 'handle-a', revision: 1, agent: 'dev' }, { handle: 'handle-b', revision: 1, agent: 'writer' },
       ]);
       return { requestA, requestB, pm: backends.get('pm')! };
@@ -379,6 +384,58 @@ describe('v0.9.103 a teammate\'s message bound to its task', () => {
       expect(mgr.currentRequestId('pm')).toBe(requestB);
     });
   });
+
+  it.each(['confirmed exit', 'unconfirmed exit', 'refused start', 'Restart', 'role change', 'role round trip'] as const)(
+    'delivers the waiting question and fact exactly once after %s', async boundary => {
+      personAsks('Request A');
+      const card = await attempt('dev', 'handle-a', 'Write A.');
+      assign(card, 'handle-a');
+      await teammateTools(card).runText('send_message', { target: 'coordinator', kind: 'question', message: 'Which format?' });
+      mgr.queuePmWorkFact('pm', 'handle-a', 'dev', 'Draft verification is pending.');
+      const first = backends.get('pm')!;
+      const turns = () => [...new Set([first, backends.get('pm')!])].flatMap(backend => backend.turns);
+      const ready = async () => {
+        await tick();
+        if (mgr.get('pm')?.status === 'starting') backends.get('pm')!.emit({ kind: 'ready' });
+        await tick();
+      };
+      expect(turns().join()).not.toContain('Which format?');
+      if (boundary === 'role change' || boundary === 'role round trip') {
+        mgr.publishEditedConfig('pm', config('pm', 'senior-dev'));
+        if (boundary === 'role round trip') mgr.publishEditedConfig('pm', config('pm', 'pm'));
+        endTurn('pm', 'Dev is on A.');
+        await tick();
+        expect(turns().join()).toContain('Which format?');
+        expect(turns().join()).toContain('Draft verification is pending.');
+      } else if (boundary === 'Restart') {
+        await mgr.restart('pm');
+        await ready();
+      } else {
+        refusePmStart = boundary === 'refused start';
+        first.exit(boundary !== 'unconfirmed exit');
+        await ready();
+        if (refusePmStart) {
+          expect(turns().join()).not.toContain('Which format?');
+          expect(turns().join()).not.toContain('Draft verification is pending.');
+        }
+      }
+      if (!turns().some(text => text.includes('Which format?'))) {
+        refusePmStart = false;
+        personAsks('Go on.');
+        await ready();
+        expect(turns().join()).toContain('Go on.');
+        endTurn('pm', 'Continuing.');
+        await tick();
+      }
+      const heard = turns().filter(text => text.includes('Which format?'));
+      expect(heard).toHaveLength(1);
+      expect(heard[0]).toContain('reply_to_task');
+      expect(turns().filter(text => text.includes('Draft verification is pending.'))).toHaveLength(1);
+      endTurn('pm', 'I will answer Dev.');
+      await tick();
+      expect(turns().filter(text => text.includes('Which format?'))).toHaveLength(1);
+    },
+  );
 
   it('a message queued for a held (stopped) PM is not delivered', async () => {
     personAsks('Request A');

@@ -57,6 +57,7 @@ beforeAll(async () => {
       // The simulated platform still runs on the real filesystem and PATH.
       builder.onResolve({ filter: /\/HostExecutableResolver$/ }, () => ({ path: 'fixtureHostExecutables', external: true }));
       builder.onResolve({ filter: /\/RunOwnershipMaintenance$/ }, () => ({ path: 'fixtureRunOwnership', external: true }));
+      builder.onResolve({ filter: /\/HostGapWatch$/ }, () => ({ path: 'fixtureHostGapWatch', external: true }));
     } }],
   });
   bundle = compileFunction(out.text, ['require', 'module', 'exports', '__filename', '__dirname', 'process'], {
@@ -267,6 +268,8 @@ async function verifyDeferredProcesses(platform: 'win32' | 'darwin', mode?: 'eag
       // Exercise the real ownership heartbeat throughout the test, with fewer fake-timer event-loop turns.
       // The 5 s cadence has its own ownership tests. The idle helper timers keep their actual cadences.
       : name === 'fixtureRunOwnership' ? { ...runOwnership, RUN_OWNER_HEARTBEAT_INTERVAL_MS: 30_000 }
+      // The real-clock diagnostic has its own stall test. Advancing 25 fake hours would replay 1.8 million samples.
+      : name === 'fixtureHostGapWatch' ? { startHostGapWatch: () => ({ dispose() {}, observeSynchronousStage() {} }) }
       : nativeRequire(name), extension, extension.exports, entry, dirname(entry), simulatedProcess);
     const rootState = new RootScopedWorkspaceState(local.workspaceState as never, workspace, () => true,
       extension.exports.bindWorkspaceRootIdentity(workspace));

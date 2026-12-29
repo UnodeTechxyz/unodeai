@@ -228,6 +228,7 @@ describe('HistoryStore', () => {
       ['running-task', 'running', 'unknown', 'req-running'],
     ]);
     expect(store.historyIdOfRequest('req-done')).toBe('done-task');
+    expect((await open()).goalOfRequest('req-done')).toBe('done');
     expect((await store.query({ verification: 'verified' })).tasks.map((task) => task.historyId)).toEqual(['done-task']);
   });
 

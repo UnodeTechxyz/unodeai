@@ -1,7 +1,6 @@
 /*---------------------------------------------------------------------------------------------
- *  UnodeAi - Git state of one write target (v0.9.97)
- *  Asked only when a structured change is about to act on a file or folder that exists, and only for that path.
- *  Nothing here lists the repository, and nothing here runs when a request starts.
+ *  UnodeAi - Git state for a write target or a project delete review.
+ *  Each query is scoped to its target. Nothing here runs when a request starts.
  *--------------------------------------------------------------------------------------------*/
 
 import { mergeEnvironment } from '../host/mergeEnvironment';
@@ -20,7 +19,8 @@ export interface GitPathEntry {
 
 export type GitPathReport =
   | { repository: false }
-  | { repository: true; entries: readonly GitPathEntry[] }
+  | { repository: true; entries: readonly GitPathEntry[]; checkedTracked?: readonly string[];
+      compactStatus?: { top: string; porcelain: string } }
   /** Git could not be asked or did not answer: the path is treated as one outside Git, which proves the least. */
   | { repository: 'unknown'; reason: string };
 
@@ -36,7 +36,9 @@ const GIT_PATH_MAX_OUTPUT = 1024 * 1024;
  * names itself. The file-system monitor a repository may configure is switched off, and no safe.directory is
  * added: a repository Git does not trust answers nothing, and the target is then judged as outside Git.
  */
-export async function gitPathStatus(target: string, kind: 'file' | 'directory'): Promise<GitPathReport> {
+export async function gitPathStatus(target: string, kind: 'file' | 'directory', checkTracked = false,
+  mode?: 'compact'): Promise<GitPathReport> {
+  const compact = mode === 'compact';
   const cwd = kind === 'file' ? path.dirname(target) : target;
   let git: string;
   try {
@@ -54,14 +56,23 @@ export async function gitPathStatus(target: string, kind: 'file' | 'directory'):
     top = located.stdout.trim();
   }
   const status = await runGit(git, cwd, [
-    'status', '--porcelain=v1', '-z', '--untracked-files=all', '--ignored=matching', '--',
+    'status', '--porcelain=v1', '-z',
+    ...(compact ? ['--untracked-files=normal', '--no-renames'] : ['--untracked-files=all', '--ignored=matching']), '--',
     kind === 'file' ? path.basename(target) : '.',
   ]);
   if (status.notRepository) return { repository: false };
   if (status.error !== undefined || status.code !== 0) {
     return { repository: 'unknown', reason: status.error ?? `git exited ${status.code}` };
   }
-  return { repository: true, entries: parsePorcelainZ(status.stdout, kind === 'file' ? undefined : top, target) };
+  const entries = parsePorcelainZ(status.stdout, kind === 'file' ? undefined : top, target);
+  if (compact) return { repository: true, entries, compactStatus: { top, porcelain: status.stdout } };
+  if (!checkTracked) return { repository: true, entries };
+  const tracked = await runGit(git, cwd, ['ls-files', '-v', '-z', '--', kind === 'file' ? path.basename(target) : '.']);
+  if (tracked.code !== 0 || tracked.error) return { repository: 'unknown', reason: 'Git could not verify the tracked files.' };
+  // H excludes entries marked skip-worktree or assume-unchanged, whose quiet status cannot prove cleanliness.
+  const checkedTracked = tracked.stdout.split('\0').filter(entry => entry.startsWith('H '))
+    .map(entry => path.resolve(cwd, entry.slice(2)));
+  return { repository: true, entries, checkedTracked };
 }
 
 /**

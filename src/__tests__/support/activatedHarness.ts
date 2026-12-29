@@ -104,7 +104,7 @@ export type ModelRequest = { model: string; messages: Array<{ role: string; cont
 export type ModelAnswer = ({ text: string } | { calls: Array<{ name: string; args: Record<string, unknown> }> }) & {
   /** v0.9.103 (6.2): reasoning the model streams before its answer. */
   reasoning?: string;
-  /** v0.9.103 (6.2): the text streams its first half, then waits for this before the rest: a reply seen while it is live. */
+  /** Acknowledge stream input immediately, then wait before finishing text or starting tool calls. */
   hold?: Promise<void>;
 };
 export const scripts = new Map<string, (request: ModelRequest) => ModelAnswer | Promise<ModelAnswer>>();
@@ -143,18 +143,18 @@ export async function fakeFetch(input: unknown, init?: { body?: unknown; signal?
       usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 } }), { status: 200, headers: { 'content-type': 'application/json' } });
   }
   const hold = answer.hold;
-  if (hold && 'text' in answer) {
-    // The reasoning and the first half of the text, then nothing until the hold is released, then the rest of the stream.
-    const half = Math.floor(answer.text.length / 2);
+  if (hold) {
+    const text = 'text' in answer ? answer.text : undefined;
+    const half = Math.floor((text?.length ?? 0) / 2);
     const chunk = (delta: Record<string, unknown>) => `data: ${JSON.stringify({ id: 'chatcmpl-test', object: 'chat.completion.chunk',
       created: 1, model: request.model, choices: [{ index: 0, delta, finish_reason: null }] })}\n\n`;
     const first = (answer.reasoning ? chunk({ role: 'assistant', reasoning_content: answer.reasoning }) : '')
-      + chunk({ role: 'assistant', content: answer.text.slice(0, half) });
-    const rest = sse({ text: answer.text.slice(half) }, request.model);
+      + (text === undefined ? '' : chunk({ role: 'assistant', content: text.slice(0, half) }));
+    const rest = sse(text === undefined ? answer : { text: text.slice(half) }, request.model);
     const encoder = new TextEncoder();
     const stream = new ReadableStream<Uint8Array>({
       async start(controller) {
-        controller.enqueue(encoder.encode(first));
+        if (first) controller.enqueue(encoder.encode(first));
         await hold;
         controller.enqueue(encoder.encode(rest));
         controller.close();

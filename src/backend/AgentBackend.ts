@@ -165,7 +165,9 @@ export type BackendEvent =
    * background finished after the host's turn ended. `taskId` and `summary` are the CLI's own words (data). `usage`,
    * on `ended` only, is that turn's own usage when its own result ended it; it belongs to no request that follows.
    */
-  | { kind: 'unrequested_turn'; phase: 'started' | 'ended'; taskId?: string; summary?: string; usage?: TurnUsage }
+  | { kind: 'unrequested_turn'; phase: 'started' | 'ended'; taskId?: string; summary?: string; usage?: TurnUsage; attributed?: boolean }
+  | { kind: 'claude_background_command'; phase: 'started'; taskId: string; attributeToRequest(): void; allowManualContinue(): void }
+  | { kind: 'claude_background_command'; phase: 'finished'; taskId: string }
   /**
    * v0.9.103: a CLI segment of the running turn ended and was held for a message of the person: what it put on screen
    * is final and is committed to the kept chat now, while the turn keeps running. `text` is that segment's part of the
@@ -181,13 +183,14 @@ export type BackendEvent =
    * earlier turn cannot be taken for the present one.
    */
   | { kind: 'turn_input_delivered'; input: TurnAttachments; userAttachments: readonly number[]; delegatedSources?: readonly string[] }
-  | { kind: 'error'; message: string }
+  | { kind: 'error'; message: string; inputNotSent?: TurnAttachments }
   /** The host can take over presentation of a recoverable PM enforcement stop. */
   | { kind: 'pm_enforcement_stop'; recovery?: {
       notices: readonly string[];
       repositoryMode: 'native' | 'user-only';
       claim(): void;
     } }
+  /** Enforcement settled without an observed exit, or PM recovery could not confirm cleanup. */
   | { kind: 'pm_recovery_unconfirmed' }
   /**
    * The backend's process ended. v0.9.97 (D11): `treeSeenStopped` is true only when the backend saw every process it
@@ -208,6 +211,8 @@ export interface TurnResult {
   /** Final assistant text for the turn, if the backend surfaces one. */
   text: string;
   isError: boolean;
+  /** Host or provider failure reason safe to share with the coordinator, separate from the assistant's text. */
+  failureReason?: string;
   /** Host-observed gateway redirect: a configuration failure, not a model failure. */
   gatewayRedirectRefused?: true;
   /** Source-owned, content-free interruption fact. Failure semantics are unchanged. */
@@ -608,6 +613,8 @@ export interface BackendStartLaunch {
  * `turn_complete` event, which SessionManager republishes onto the MessageBus.
  */
 export interface AgentBackend {
+  /** A native wake is still waiting for, or producing, its read-only reply. */
+  hasUnrequestedTurn?(): boolean;
   readonly agentId: string;
 
   /** Register the single event sink. Returns a disposer. */
@@ -625,11 +632,14 @@ export interface AgentBackend {
   /** Hand the agent a user turn (task instruction + optional attachments). */
   sendUserTurn(instruction: string, attachments?: TurnAttachments): void;
 
+
   /**
    * Terminate the backend. v0.9.97: a backend that runs a process says what it observed of that stop
    * (`BackendStopOutcome`); one that runs no process outside the extension host may resolve to nothing.
    */
   stop(forceTimeoutMs?: number): Promise<void | BackendStopOutcome>;
+  pmRecoveryRepositoryMode?(): 'native' | 'user-only';
+  stopForPmRecovery?(): void;
 
   /** Best-effort cancellation of the current turn. Optional per backend. */
   abort?(): void;
@@ -697,6 +707,8 @@ export interface AgentBackend {
    * kind keeps no conversation across a start, so a stored snapshot is never its own.
    */
   readonly snapshotKind?: AgentBackendKind;
+  /** This route reports when the transport accepts the exact turn input. */
+  readonly reportsTurnInputDelivery?: true;
 
   /**
    * Capture the agent's conversation so it can be restored later. Optional per backend. The backend leaves
@@ -766,6 +778,10 @@ export interface HandoffTransportInput {
 }
 
 export interface TurnAttachments {
+  /** The host owns a saved result until the backend can account for this input. */
+  wakeDeliveryReceipt?: true;
+  /** Host admitted a Claude continuation. Its tools remain closed until Claude reads the packet. */
+  claudeBackgroundContinuation?: true;
   /** Host-only identity and one-use approval carried by a continued native turn. */
   nativeCommandRequest?: import('./NativeCommandReissue').NativeCommandRequest;
   nativeCommandReissue?: import('./NativeCommandReissue').NativeCommandReissue;

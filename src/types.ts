@@ -641,7 +641,7 @@ export interface SessionInfo {
    * v0.9.97: the stop of this agent's last process, while it is under way or after it could not be confirmed.
    * Absent once the stop was seen to end the process tree. `stopped` alone never says the process is gone.
    */
-  stopEvidence?: { state: 'stopping' | 'unconfirmed'; detail?: string };
+  stopEvidence?: { state: 'stopping' | 'unconfirmed'; detail?: string; processExited?: true };
   /** The ACTUAL root the running backend/tools are sandboxed to this session (a worktree path, or the
    *  current workspace) — resolved at start, NOT persisted. The single source of truth for "where this
    *  agent operates": use it for workspace grounding, chat preflight, and diagnostics. config.workingDirectory

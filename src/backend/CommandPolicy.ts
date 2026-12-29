@@ -141,6 +141,26 @@ const CATASTROPHIC: RegExp[] = [
 ];
 
 const RECURSIVE_DELETE_COMMANDS = new Set(['rm', 'del', 'erase', 'rmdir', 'rd', 'remove-item', 'ri']);
+const GIT_OPTION_VALUE = String.raw`(?:"[^"]*"|'[^']*'|[^\s"';&|<>()])+`;
+const GIT_LONG_OPTIONS_WITH_VALUE = 'git-dir|work-tree|namespace|config-env';
+// Consume a separate value as part of its option so a value of `clean` cannot match the subcommand.
+const GIT_GLOBAL_OPTION = String.raw`(?:(?:-c|--(?:${GIT_LONG_OPTIONS_WITH_VALUE}))\s+${GIT_OPTION_VALUE}`
+  + String.raw`|-p|--(?!(?:${GIT_LONG_OPTIONS_WITH_VALUE})\s)[\w-]+(?:=${GIT_OPTION_VALUE})?)`;
+const DELETE_WORD = new RegExp(
+  String.raw`\b(?:${[...RECURSIVE_DELETE_COMMANDS, 'unlink', 'rimraf', 'delete'].join('|')})\b`
+    + String.raw`|\bgit(?:\.exe)?\s+(?:${GIT_GLOBAL_OPTION}\s+)*clean\b`,
+  'i',
+);
+
+/** A review signal anywhere in the command, including quoted text. It says nothing about targets or safety. */
+export function commandMayDelete(command: string): boolean {
+  return DELETE_WORD.test(command);
+}
+
+/** Presence of a direct delete verb even when its operands are opaque. This is not an execution verdict. */
+export function startsWithDeleteVerb(command: string): boolean {
+  return RECURSIVE_DELETE_COMMANDS.has(deleteVerb(command.trim().split(/\s+/, 1)[0]));
+}
 
 /**
  * Safe command TEMPLATES for guided enablement. Deliberately narrow: read-only / build / test only.
@@ -587,7 +607,12 @@ export function inspectCommand(command: string, shell?: Pick<CommandShellIdentit
 export function literalDeleteProofTargets(command: string, shell: CommandShellIdentity): string[] | undefined {
   const inspected = inspectCommand(command, shell, true);
   if (inspected.kind !== 'supported' || inspected.segments.length !== 1) return undefined;
-  const [verb, ...args] = inspected.segments[0];
+  return literalDeleteOperands(inspected.segments[0], shell);
+}
+
+/** Read the operands of an already-tokenized delete segment. This is not an approval verdict. */
+export function literalDeleteOperands([verb, ...args]: readonly string[], shell: CommandShellIdentity): string[] | undefined {
+  if (!verb) return undefined;
   const name = deleteVerb(verb);
   if (!RECURSIVE_DELETE_COMMANDS.has(name)) return undefined;
   if (shell.grammar === 'posix' && (name === 'rm' || name === 'rmdir')) {
@@ -626,6 +651,19 @@ export function literalCommandSegments(
   const grammar = lexGrammarOf(shell);
   if (!grammar) return undefined;
   return boundedScan(command.trim(), grammar, grammar !== 'powershell' || shell.kind === 'pwsh');
+}
+
+/** Complete literal segments before the first opaque construct, for approval wording only. */
+export function literalCommandPrefixForDisplay(
+  command: string,
+  shell: Pick<CommandShellIdentity, 'kind' | 'grammar'>,
+): { segments: readonly (readonly string[])[]; complete: boolean } {
+  const grammar = lexGrammarOf(shell);
+  if (!grammar) return { segments: [], complete: false };
+  const prefix: string[][] = [];
+  const segments = boundedScan(command.trim(), grammar, grammar !== 'powershell' || shell.kind === 'pwsh',
+    words => prefix.push(words));
+  return { segments: segments ?? prefix, complete: segments !== undefined };
 }
 
 /** True when `blocked`: the dangerous-delete floor that applies in every mode, read under the running shell. */
@@ -683,7 +721,8 @@ export function noPolicyVerdict(command: string, shell?: Pick<CommandShellIdenti
  * appears: an unadmitted separator, a pipe/redirect/group, an expansion or escape character outside a quote, a
  * quote that is not a whole word, an unpaired quote, a newline, or a budget overrun. One linear pass, no decoding.
  */
-function boundedScan(command: string, grammar: LexGrammar, allowDoubleAmp: boolean): string[][] | undefined {
+function boundedScan(command: string, grammar: LexGrammar, allowDoubleAmp: boolean,
+  displaySegment?: (words: string[]) => void): string[][] | undefined {
   if (command.length > ENVELOPE_LIMITS.length) {
     return undefined;
   }
@@ -707,6 +746,7 @@ function boundedScan(command: string, grammar: LexGrammar, allowDoubleAmp: boole
     if (!endWord()) return false;
     if (segments[segments.length - 1].length === 0) return false; // an empty segment (e.g. a leading/doubled separator)
     if (segments.length >= ENVELOPE_LIMITS.segments) return false;
+    displaySegment?.(segments[segments.length - 1]);
     segments.push([]);
     return true;
   };
@@ -716,8 +756,18 @@ function boundedScan(command: string, grammar: LexGrammar, allowDoubleAmp: boole
       if (!endWord()) return undefined;
       continue;
     }
+    if (displaySegment && (ch === '\n' || (ch === '\r' && grammar === 'powershell'))) {
+      if ((inWord || segments[segments.length - 1].length) && !newSegment()) return undefined;
+      continue;
+    }
     if (ch === '\n' || ch === '\r') {
       return undefined; // a newline or a line continuation is outside the envelope
+    }
+    // A comment can contain apparent separators and commands. Stop at it instead of interpreting its text.
+    if (displaySegment && ch === '#' && !inWord && grammar !== 'cmd') {
+      const words = segments[segments.length - 1];
+      if (words.length) displaySegment(words);
+      return undefined;
     }
     if (command.startsWith('&&', i)) {
       if (!allowDoubleAmp || !newSegment()) return undefined;

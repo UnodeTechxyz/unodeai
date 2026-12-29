@@ -4,7 +4,7 @@
 
 # UnodeAi User Manual
 
-Version covered: UnodeAi 1.0.9
+Version covered: UnodeAi 1.0.10
 
 **Accountable AI Teams**
 
@@ -867,9 +867,12 @@ Chat keeps following new messages while you type, even if your draft grows or an
 The **Chat** sidebar is still available as a compact alternative entry point, and you can use it alongside the
 Workbench. It is not a second transcript. Both containers use the same renderer and selection, and only visible
 containers receive live stream updates. `unode.workbench.autoOpen` defaults to `true`. With that value,
-**Open Chat** and the chat actions on agent cards open the Workbench. Turn the setting off if you prefer those
-actions to focus the sidebar instead. Turning it off also skips the fresh-install Workbench reveal and the
-one-time sidebar opening. You can still open the Workbench yourself.
+**Open Chat** and the chat actions on agent cards open the Workbench. Returning to the UnodeAi sidebar opens a
+closed Workbench. If the tab is already open, the current editor stays in front. A sidebar restored from the previous
+window waits until you leave it and return. When this window has no saved sidebar visibility, its first sidebar
+reveal within one second of activation can also leave the Workbench closed. **Open Workbench** is available immediately.
+Turn the setting off to use sidebar Chat for these actions and skip the
+fresh-install Workbench reveal and one-time sidebar opening. You can still open the Workbench yourself.
 
 Sidebar Chat and Workbench share the same transcript (0.9.114). If a view misses an update, it can recover the
 latest transcript and controls; permission and input decisions still use their existing approval controls. A
@@ -1493,6 +1496,9 @@ guaranteed to ask: package-manager upgrades, other package managers (`pnpm dlx`,
 `pipx`, `cargo install`), scripts, aliases and renamed executables. The person's own configured verify command is not checked, and
 Codex's native commands keep Codex's own sandbox, which already asks before writing outside the workspace.
 
+A verified command that only writes quoted Markdown can mention installs without triggering the install check.
+Checks still cover the surrounding command, documents it runs and installs requested by tools started through offline npm execution.
+
 ### File access grants
 
 Since 0.9.100, an existing narrower grant takes precedence over a broader discovery root. When a host file tool
@@ -1778,7 +1784,7 @@ chat text described below. You can edit the suggested reply and press **Send** w
 - **Off by default.** Open **Settings > Providers > Defaults > Reply suggestions**. Choose a listed model or
   **Enter a model ID on &lt;service&gt;…** and enter the exact ID. If the row reports a key problem, use the service card
   above it. Select **Off** to stop suggestions. This changes the User setting `unode.replySuggestions.model`.
-- **What it sends, and what it costs.** After each answer, the visible text of the chat is sent to the chosen model.
+- **What it sends, and what it costs.** To make a suggestion, UnodeAi sends recent visible chat text to the chosen model.
   That text can include code and file content you or a member quoted. It is one request, with no tools and no retry.
   - A model on the requires-Responses list uses Responses. If that endpoint refuses the request, the next
     suggestion uses Chat Completions on the selected connection for the rest of the session.
@@ -1787,17 +1793,20 @@ chat text described below. You can edit the suggested reply and press **Send** w
     allow** it does not ask again in that window until you change the reply suggestion model, and no suggestion is
     sent. This is counted in each window, so a reload can ask once more. Allowing the
     connection when one of your agents next uses it ends the decline too.
-  - It is billed to that connection, and Spend shows it as **Reply suggestion**, under the request it follows.
+  - A suggestion uses your selected connection or CLI plan. **Reply suggestion (included above)** in Spend shows
+    its reported usage as part of the totals for the request it follows.
   - It uses what is left of that request's limit, and never asks you to raise it. When nothing is left, or the
     request is waiting for a decision or was stopped, there is no suggestion and nothing is sent.
-- **When it is offered.** Only once the answer is final and the message box is empty, at most one suggestion at a
-  time, in the view that asked for it. A suggestion is one line of at most 300 characters.
+- **When it is offered.** Once the answer is final and the message box is empty, Chat can make one suggestion in the
+  view you’re using. The Project Manager can get one while teammates are working and after it reports on a background
+  result. Chat shows **Preparing a reply suggestion…** while it’s being made. A suggestion is one line of at most 300
+  characters.
 - **When it goes away.** Typing, pasting, an attachment, **Escape**, **Send**, **Stop**, switching member or
   conversation, a new turn, or a change of the setting, the connection, its key or its consent ends the suggestion.
   A request still running is cancelled; what it already used stays in Spend. A reload brings no suggestion back.
-- **When none comes.** The Providers row says why the last attempt for the current setting gave nothing, for example
-  no key, a declined destination, a provider failure, or a connection without a text API. It never adds a chat
-  message.
+- **When none comes.** The **Reply suggestions** row in Settings explains why the latest attempt for your selected
+  model gave nothing. It can report a timeout, an answer that could not be used, an empty or invalid suggestion, or a
+  connection problem.
 
 **Models for suggestions (1.0.4).** Reply suggestions recommend up to three value models per connection, with the
 first marked **Recommended**. A valid saved model can also appear. To enter another ID, use a choice such as
@@ -1833,6 +1842,8 @@ restart, it shows **↓**.
 
 - **When a message cannot go into the turn,** the chat says *Your message will run after this turn.* It is queued,
   and runs as your next request when the turn ends.
+- Queued messages can survive a restart or settings change and are sent in order. If delivery stops, Chat can
+  return your wording, attachment names and the reason.
 - The agent can take your message into the same turn and reply again. Both replies and their combined cost belong to that turn.
 - On Claude CLI and OpenAI-compatible connections, if the turn ends before the agent takes your message, Chat says **Your message was not delivered** and quotes its beginning.
   The original stays in Chat. Send it again if you still need it.
@@ -1841,21 +1852,52 @@ Mid-turn messages on Claude CLI were validated on Claude CLI 2.1.318 with Haiku.
 
 ### When a Claude agent's background work finishes later
 
-A Claude CLI agent can start something in the background, such as a long command. When it finishes after your
-request ended, the CLI starts a turn of its own. In that turn the agent can read files, but it cannot run commands
-or change files, because your request has ended. UnodeAi shows one notification for it: *Dev: something it started
-in the background finished after your request ended. It can read files in that turn but cannot run commands or
-change files. To let it act on the result, press Continue.*
+When a Claude CLI agent's background command finishes after its reply, UnodeAi can continue the request that
+started it. Chat says that the background command finished and explains why the agent is continuing. Your queued
+messages go first. The first reply and its usage are available while the command runs. A teammate's first reply
+wakes the Project Manager with a note that the command is still running. The Project Manager can accept the reply,
+wait, ask for rework or cancel the follow-up. A rework reply can arrive while the command is still running. If the
+task stays open, the command's result comes back under the same assignment.
 
-- **Continue** sends the agent an ordinary message, as if you had typed it: *Continue: something you started in the
-  background finished after my last request ended. Check its result and finish what that request needs.* It is a new
-  request under your usual approvals, Autonomy and limits. Nothing from the background turn carries over.
-- If the agent has since been restarted, removed or stopped, **Continue** sends nothing and says *That agent session
-  has ended; nothing was sent.* If the agent is working on another request, it sends nothing and says so.
-- Dismissing the notification does nothing. A second background result while the notification is open adds no
-  second one.
-- **Cost.** The background turn's cost is a receipt of its own, tied to the request before it. It is not added to
-  your next request. If the CLI process exits before that turn's result, no cost receipt is recorded for it.
+- The continuation keeps the request's Plan or Act mode and counts toward its existing limit. File access granted
+  for that request stays active while the command runs, even for a server that keeps running indefinitely, and
+  through the continuation. Current restrictions and revocations still apply.
+- A change to that agent’s own model or a provider error can end automatic continuation. If the CLI wakes when the command finishes,
+  its notification can offer **Continue** to start a new request.
+- **Stop** ends the continuation. If the request was cancelled, the conversation was cleared, the agent was removed
+  or restarted, or the window was reloaded, UnodeAi starts no automatic continuation from its previous launch.
+  A result the CLI reports can still be shown in Chat.
+- When UnodeAi cannot match the result to a request, the CLI's own turn can read files but cannot run commands or
+  change them. The notification's **Continue** button sends a new message under the normal approvals and limits.
+  Dismiss the notification to leave the result as it stands.
+
+### When a teammate’s process ends or goes quiet
+
+When a teammate’s task fails or ends without a reply, the Project Manager hears which task ended and why, if known.
+The task may already have made changes. The Project Manager checks what ran before trying the work again.
+If the teammate’s process ends unexpectedly, queued tasks come back as not started. The notice also names any task
+with a background command still running at the time and says if UnodeAi could not confirm that the commands stopped.
+
+Waiting results can start a fresh Project Manager turn after its process exits. After a Claude CLI connection
+error, UnodeAi can continue the same request once when it confirms that the previous process and its commands
+stopped. Chat explains when an unconfirmed stop ends recovery. Your queued message goes first. The Project Manager
+checks the effect of the last command before continuing.
+
+A result saved for a stopped request stays on its original task. The Project Manager can get a reference to it on
+the next eligible turn. If you decline a result turn at its request limit, the Project Manager can still take other work.
+
+The Project Manager can receive a notice after 15 minutes without observed progress or after a tool
+has been running for 60 minutes. Neither notice stops the work. **Stop** prevents automatic continuation.
+Local overnight work needs VS Code open and the computer awake.
+
+Ordinary approvals expire after 15 minutes. The action stays unapproved. The agent is told to continue work that
+can proceed, and the project records the expiry.
+
+#### When you come back
+
+Open the Project Manager’s **Chat**. **While you were away** can show finished and open work, replies and decisions.
+Use **Open approval** for a current decision. An expired approval says **Not answered in time**. If offered,
+**Ask the PM to ask again** requests a fresh approval. Open a saved summary from **Activity**.
 
 ### A sound when something waits for you
 
@@ -2158,7 +2200,7 @@ While a turn runs, the line at the end of the transcript names what the extensio
 | `Working: preparing the request` | The turn has begun and no request has been sent yet |
 | `Working: waiting for Claude`, `Working: waiting for Codex`, `Working: waiting for <route>` | A request or a tool result has been sent and nothing has come back yet |
 | `Reconnecting` | Codex is retrying the connection and the task continues |
-| `Waiting for Codex to stop` | UnodeAi asked Codex to stop a failed task. Your next message waits. The failed task’s record can include file changes Codex reports completing during the wait. If the wait continues, choose **Stop**, then send a message to start the member again |
+| `Waiting for Codex to stop` | UnodeAi asked Codex to stop a failed task. Your next message waits. The failed task’s record can include file changes Codex reports completing during the wait. If the wait continues, choose **Stop**. Chat keeps the Codex error with the stopped turn. Send a message to start the member again |
 | `Working: thinking` | The provider sent reasoning. This line appears only then. Silence is never shown as thinking |
 | `Working: writing a reply` | The provider is sending reply text |
 | `Working: writing contract_v2.docx · 12 KB so far`, `Working: preparing write_document · 900 B so far`, `Working: preparing a tool call` | The model is writing a tool call's arguments; no tool execution is inferred. For a file write those arguments are the file itself. The line names the target file once its name has arrived, and the amount received so far, refreshed once a second |
@@ -2706,7 +2748,8 @@ if you accept it, and your project's own checks and review rules come first.
 
 The Activity panel shows cross-agent events such as assignments, completions, broadcasts, and workflow events.
 
-In the Project Manager's Chat status strip, choose **Dismiss** beside any line to hide it until the facts it shows
+The Project Manager’s status lines scroll as the last row in Chat. Choose **Back to latest** to return to them.
+Choose **Dismiss** beside a line to hide it until the facts it shows
 change. Dismissing a line sends no message and cancels no work.
 
 For independent or longer work, the PM dispatches the task asynchronously and then returns to an
@@ -4555,11 +4598,9 @@ resolves to Approve for me. **A Plan/Act switch or a Folder Access change restar
 agent. Measured with 0.163.0, Codex applies a changed sandbox to a conversation only when a new App Server process
 resumes it, so UnodeAi restarts App Server once, resumes the same conversation there and checks the sandbox again.
 The message then runs with the new access, or is refused if the check still fails; UnodeAi never gives a removed
-folder back by itself. The new App Server starts only after UnodeAi saw every process of the old one stop, which also
-ends any command Codex still had running. If that stop cannot be confirmed, UnodeAi requests a process-tree stop
-of the old one and starts the new one anyway, with this notice: `The previous Codex App Server did not confirm it
-stopped. UnodeAi requested a process-tree stop and is starting a new one. If an old codex process is still running,
-end it in your system's task manager.` The agent's own Stop still reports the unconfirmed stop.
+folder back by itself. When the old App Server is still running, UnodeAi asks its process tree to stop before starting
+a replacement. If the stop is unconfirmed, Chat says so. When the App Server has already exited, Chat says that it ended and that UnodeAi
+could not confirm that its child processes stopped. The agent's own **Stop** still reports an unconfirmed tree stop.
 
 **A file access grant reaches a Codex agent at its next turn (0.9.102).** A folder you grant **Read + Write**
 with **Grant access** becomes writable in Codex's own sandbox from the agent's next turn. UnodeAi restarts App Server
@@ -4627,7 +4668,7 @@ Important provider settings:
 | `unode.claudeCliPath` | empty | Absolute path of the Claude CLI program UnodeAi starts. Empty keeps the PATH lookup used before 0.9.96. Set it with **Choose program…** on the Claude CLI card |
 | `unode.codexCliPath` | empty | Absolute path to the selected external Codex CLI. Blank selects no external CLI. Set it with **Choose program…** on the Codex CLI card |
 | `unode.priceGroup` | empty | Billing group for displayed prices |
-| `unode.workbench.autoOpen` | `true` | Open the Workbench for chat actions. Set it to `false` to keep the compact Chat sidebar as your default |
+| `unode.workbench.autoOpen` | `true` | Open the Workbench for chat actions and when returning to the UnodeAi sidebar with the Workbench closed. Set it to `false` to keep the Chat sidebar as your default |
 
 ### Choosing a model (and naming one the picker has not heard of)
 
@@ -4982,11 +5023,13 @@ Modes:
 | `allowlist` | Only commands matching `unode.allowedCommands` can run |
 | `all` (default) | Runs commands automatically; recognised destructive commands ask once |
 
-A bounded guard reads each command under its shell. In Automatic, Ask each and Allowlist, recognised destructive commands ask for an exact, single-use confirmation. A delete that UnodeAi verifies is within the agent’s authorized workspace or session temporary folder follows the ordinary command setting. When a destructive command needs confirmation, the prompt names the teammate and working folder. Choose **Show command** to see the exact command. These include recursive deletes of `.`, `..`, a drive or home root, `.git` or `.unode`. Don't run is the default; dismissal or no approval UI means not run. Disabled refuses every command, including dangerous deletes, and shows the command, folder and how to enable commands in the chat. For the selected agent, **Ask for approval** in the chat **Autonomy** menu uses the rules described under [Autonomy](#autonomy). To change only User command review:
+A bounded guard reads each command under its shell. In Automatic, Ask each and Allowlist, a recognised destructive command can require exact, single-use confirmation. Verified deletes in the authorized workspace or session temporary folder follow the ordinary command setting. In **Approve for me**, a folder or wildcard delete that would affect known uncommitted work goes to you. When confirmation is needed, the prompt names the teammate and describes the action. Choose **Show command** to see the exact command. The guard protects targets such as `.`, `..`, a drive or home root, `.git` and `.unode`. **Don't run** is the default. Dismissing the prompt leaves the command unrun. Disabled refuses every command and shows the command, folder and how to enable commands in the chat. For the selected agent, **Ask for approval** in the chat **Autonomy** menu uses the rules described under [Autonomy](#autonomy). To change only User command review:
 
 1. Run **UnodeAi: Open Settings** from the Command Palette.
 2. Open VS Code **Settings** and select **User**.
 3. In Settings, select **User**, search for `commandApproval`, and set `unode.commandApproval` to `ask`.
+
+If a Claude Code delete prompt expires, **While you were away** can show **Not answered in time**. The native question stays open until you close it. A late click runs nothing. A direct delete question for an API agent has no time limit.
 
 Simple literal commands follow the selected mode. Commands the scanner cannot analyse run automatically in the default `all` mode, ask once in `ask`, and remain refused in explicit `allowlist` or `none`. The check is a limited heuristic, not a sandbox; it does not predict what a program will do. Codex native commands use its own permission profile.
 
@@ -5161,13 +5204,17 @@ choose a watching script for you.
 
 Under **Approve for me**, a second AI checks eligible actions that still need a decision after UnodeAi applies your permissions and existing approvals. It can allow the action once, send it back to the agent with advice, or ask you. If the agent is asked to revise three times in a row in the same task, the decision comes to you. If the check is unavailable, switched off, or cannot finish, an action that is still pending goes to the ordinary approval card.
 
-UnodeAi still asks you to confirm dangerous deletes that its rules permit, protected settings or credential changes, and requests that your settings reserve for you. It blocks actions its rules forbid. For a push to the main branch, a force push, a deployment, a publication, sending something to others or spending money, the reviewer is instructed to allow only the exact action you asked for.
+Under **Approve for me**, verified quoted text writes and appends can run without a delete prompt. Text passed to a shell for execution is checked as code. The checker can review eligible deletes, including a named new untracked file or a recognized Claude Code or API command with unclear effects when Git shows uncommitted work or its status is unavailable. The agent gets one chance to name exact paths. If a decision is still needed, UnodeAi asks you.
+
+UnodeAi asks you directly when it identifies uncommitted work in a recognized folder or wildcard delete. The prompt names known targets and warns if the list may be incomplete. Use **Show command** for the full command. Deletes inside scripts and commands outside the checks can still run without a delete prompt.
+
+UnodeAi still asks you to confirm protected settings or credential changes and requests that your settings reserve for you. It blocks actions its rules forbid. For a push to the main branch, a force push, a deployment, a publication, sending something to others or spending money, the reviewer is instructed to allow only the exact action you asked for.
 
 1. Open **Autonomy** below the message box and choose **AI that checks commands**, or open **Security** and choose **Choose reviewer**.
 2. Choose **This project** or **All projects**.
 3. Choose **Automatic**, a model from an available connection or **Off**. For a project, **Use the global choice** follows your all-projects setting.
 
-**Automatic** tries a tested Claude Code model first, then a tested DeepSeek Flash model you have already allowed on that API connection, then a tested Codex model. If you use only an API key, UnodeAi looks for DeepSeek V4.1 Flash first. It can try another tested model that the connection offers. Before the first check with that model and connection, it asks whether to **Allow AI checks**. A saved answer applies to that model with the same connection and key. If your chosen model is unavailable, you get the ordinary approval card.
+**Automatic** tries a tested Claude Code model first if you have already granted Claude Code access. It then tries a tested DeepSeek Flash model you have already allowed on that API connection, then a tested Codex model. If you use only an API key, UnodeAi looks for DeepSeek V4.1 Flash first. It can try another tested model that the connection offers. Before the first check with that model and connection, it asks whether to **Allow AI checks**. A saved answer applies to that model with the same connection and key. If your chosen model is unavailable, you get the ordinary approval card.
 
 The picker can label a newer model **Not tested for Automatic**. You can still choose an available model yourself.
 
@@ -5253,7 +5300,7 @@ request limit. Chat says **UnodeAi could not confirm the last command. The PM is
 This can happen once per request. After a second stop of this kind, after **Stop**, or if the same
 conversation cannot resume, the Project Manager waits for you. It also waits if a command UnodeAi refused
 may have run, or if UnodeAi could not confirm a background command started.
-Look for `[claude-unjoined]` in the member’s **Output** channel. The line includes the tool label, why the turn stopped (`reason`), what UnodeAi observed about its own decision (`hostDecision`), how far its reply got (`gateStage`) and the permission kind Claude Code reported (`cliPermission`) when available. It omits command text, argument values, output and paths. A missing observation by itself leaves the result uncertain.
+Look for `[claude-unjoined]` in the member’s **Output** channel. The line includes the tool label, why the turn stopped (`reason`), what UnodeAi observed about its own decision (`hostDecision`), how far its reply got (`gateStage`) and the permission kind Claude Code reported (`cliPermission`), with the names it gave (`cliDecision`, `cliSource`, `cliReason`; an unknown name shows as `other`), when available. It omits command text, argument values, output and paths. A missing observation by itself leaves the result uncertain.
 
 Delegation through the PM (`dispatch_task`) is not affected. It runs over UnodeAi's own authenticated bridge and keeps every approval, folder-scope, and verification gate.
 
@@ -5707,7 +5754,7 @@ above zero.
 **The first-run choice.** The first time a gateway turn ends with no billed or account price, UnodeAi asks
 once what spending reminders should use: **Count tokens only**, **Use Unode prices** or **Use Roam prices**. Those
 prices are dated estimates, not your bill. The turn has already ended. Nothing waits on the answer, and the question makes no sound. Closing it records nothing, and it is offered again at most once a
-week. You can change your choice at any time in **Settings → Spend**. Until you choose, the Unode estimate is
+week. You can change your choice at any time under **Settings > Spend > Reference price for dollar reminders**. Until you choose, the Unode estimate is
 shown for comparison only.
 
 - **Your choice is for later turns (0.9.94).** A turn keeps the price it started with. The turn that just

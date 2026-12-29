@@ -145,6 +145,8 @@ export interface CoordinatorRuntimePort {
   taskClaims(): TaskClaimRegistry;
   escalateToFallback(agentId: string): ReturnType<NonNullable<TeamToolsOptions['escalate']>>;
   cancelDelegatedWorker(event: DelegationCancellationEvent): boolean;
+  bindBackgroundReply?(coordinatorId: string, agentId: string, handle: string, open: () => void): boolean;
+  retireBackgroundReply?(coordinatorId: string, agentId: string, handle: string): boolean;
   pmTaskClosure?: PmTaskClosureOwner;
   stopTeammate(coordinatorId: string, agentId: string, reason: string, provenance?: CoordinatorCancellationProvenance): boolean;
   /** v0.9.97: the host's view of the one execution that carries a delegation handle on a teammate. */
@@ -159,9 +161,10 @@ export interface CoordinatorRuntimePort {
     coordinatorId: string,
     result: AsyncDelegationResult,
     isReady: () => boolean,
-    consume: () => boolean,
+    consume: (claimed?: boolean) => boolean,
   ): boolean;
   recoveredAsyncResults(coordinatorId: string): readonly AsyncDelegationResult[];
+  queuePmWorkFact?(coordinatorId: string, handle: string, agentId: string, text: string): void;
   retainAsyncResult(coordinatorId: string, result: AsyncDelegationResult): void;
   resultRevisionFor?(coordinatorId: string, handle: string): number | undefined;
   /** v0.9.106: the ledger's answer to a coordinator's finding references, made in a decision about `handle`. */
@@ -170,6 +173,8 @@ export interface CoordinatorRuntimePort {
   undecidedReviewFindings?(handle: string, coordinatorId: string): readonly UndecidedReviewFinding[];
   consumeAsyncResult(coordinatorId: string, handle: string): void;
   prepareAsyncResultDelivery?(coordinatorId: string, handle: string, revision?: number): Promise<void>;
+  claimAsyncResult?(coordinatorId: string, handle: string, via: 'collect-ready' | 'blocking-tool', revision?: number): boolean;
+  isAsyncWakeQueued?(coordinatorId: string, handle: string, revision?: number): boolean;
   resultDelivered?(coordinatorId: string, handle: string, via: 'auto-wake' | 'collect-ready' | 'blocking-tool', revision?: number): void;
   resultReworkStarted?(coordinatorId: string, handle: string): void;
   resultEligible?(coordinatorId: string, handle: string, revision?: number): boolean;
@@ -410,11 +415,11 @@ export class OrchestrationHostAdapter {
     for (const result of recovered ?? this.runtime.recoveredAsyncResults(coordinatorId)) {
       this.runtime.queueAsyncDelegationWake(coordinatorId, result,
         () => this.runtime.resultEligible?.(coordinatorId, result.handle, result.resultRevision) ?? false,
-        () => {
-          if (!this.runtime.resultEligible?.(coordinatorId, result.handle, result.resultRevision)) return false;
+        claimed => {
+          if (!claimed && !this.runtime.resultEligible?.(coordinatorId, result.handle, result.resultRevision)) return false;
           const tools = this.claudeCoordinators.get(coordinatorId)?.tools;
-          if (tools?.isAsyncResultReady(result.handle, result.resultRevision)) return tools.consumeAsyncResult(result.handle);
-          this.runtime.resultDelivered?.(coordinatorId, result.handle, 'auto-wake', result.resultRevision);
+          if (tools?.consumeAsyncResult(result.handle, result.resultRevision, claimed)) return true;
+          if (!claimed) this.runtime.resultDelivered?.(coordinatorId, result.handle, 'auto-wake', result.resultRevision);
           this.evidence.recordDeliveryDelivered(result.handle, 'auto-wake'); return true;
         });
     }
@@ -504,10 +509,13 @@ export class OrchestrationHostAdapter {
         () => toolRef.current?.continueHeldRework(event.handle, event.holdId) ?? 'decided',
       ),
       cancelDelegatedWorker: (event) => this.runtime.cancelDelegatedWorker(event),
+      bindBackgroundReply: (agentId, handle, open) => this.runtime.bindBackgroundReply?.(config.id, agentId, handle, open) ?? false,
+      retireBackgroundReply: (agentId, handle) => this.runtime.retireBackgroundReply?.(config.id, agentId, handle) ?? false,
       ...(caller !== 'host' && this.runtime.pmTaskClosure ? { pmTaskClosure: this.runtime.pmTaskClosure } : {}),
       stopTeammate: (agentId, reason, provenance) => this.runtime.stopTeammate(config.id, agentId, reason, provenance),
       onDelegationCancelled: (event) => this.evidence.recordCancelled(event),
       onDelegationInterrupted: (event) => this.evidence.recordInterrupted(event),
+      onDelegationNotStarted: (handle, agentId, reason) => this.runtime.queuePmWorkFact?.(config.id, handle, agentId, reason),
       onDelegationEmptyOutcome: (event) => this.evidence.recordEmptyOutcome(event),
       onTurnDelegationReceiptChanged: (event) => this.runtime.publishDelegationReceiptChange?.(config.id, event),
       onAssignmentCloseout: (event) => this.runtime.assignmentClosed?.(config.id, event.outcome),
@@ -516,8 +524,8 @@ export class OrchestrationHostAdapter {
         const queued = this.runtime.queueAsyncDelegationWake(
           config.id,
           result,
-          () => toolRef.current?.isAsyncResultReady(result.handle) ?? false,
-          () => toolRef.current?.consumeAsyncResult(result.handle) ?? false,
+          () => toolRef.current?.isAsyncResultReady(result.handle, result.resultRevision) ?? false,
+          claimed => toolRef.current?.consumeAsyncResult(result.handle, result.resultRevision, claimed) ?? false,
         );
         this.evidence.refreshAfterAsyncResult();
         return queued;
@@ -531,11 +539,15 @@ export class OrchestrationHostAdapter {
       ...(this.runtime.resolveFindingRefs ? { resolveFindingRefs: (handle: string, refs: readonly string[]) => this.runtime.resolveFindingRefs!(handle, refs, config.id) } : {}),
       ...(this.runtime.undecidedReviewFindings ? { undecidedReviewFindings: (handle: string) => this.runtime.undecidedReviewFindings!(handle, config.id) } : {}),
       onAsyncResultConsumed: (handle) => this.runtime.consumeAsyncResult(config.id, handle),
-      onAsyncResultDelivered: (handle, via, revision) => {
-        if (this.runtime.resultEligible && !this.runtime.resultEligible(config.id, handle, revision)) return;
-        this.runtime.resultDelivered?.(config.id, handle, via, revision);
+      onAsyncResultDelivered: (handle, via, revision, claimed) => {
+        if (!claimed && this.runtime.resultEligible && !this.runtime.resultEligible(config.id, handle, revision)) return;
+        if (!claimed) this.runtime.resultDelivered?.(config.id, handle, via, revision);
         this.evidence.recordDeliveryDelivered(handle, via);
       },
+      claimAsyncResult: this.runtime.claimAsyncResult
+        ? (handle, via, revision) => this.runtime.claimAsyncResult!(config.id, handle, via, revision) : undefined,
+      isAsyncWakeQueued: this.runtime.isAsyncWakeQueued
+        ? (handle, revision) => this.runtime.isAsyncWakeQueued!(config.id, handle, revision) : undefined,
       prepareAsyncResultDelivery: this.runtime.prepareAsyncResultDelivery
         ? (handle, revision) => this.runtime.prepareAsyncResultDelivery!(config.id, handle, revision) : undefined,
       onResultReworkStarted: handle => this.runtime.resultReworkStarted?.(config.id, handle),

@@ -707,6 +707,7 @@ export class RunLedger {
   private readonly terminalToolFacts = new WeakMap<RunDelegation, OutcomePresentationV1>();
   private readonly liveDispatchInstructions = new WeakMap<RunDelegation, string>();
   private attemptPresentationRevision = 0;
+  private changeBatch?: { progressOnly?: boolean };
 
   get delegationPresentationRevision(): number { return this.attemptPresentationRevision; }
   /**
@@ -1281,6 +1282,19 @@ export class RunLedger {
   onDidChange(listener: (progressOnly: boolean) => void): () => void {
     this.listeners.add(listener);
     return () => this.listeners.delete(listener);
+  }
+
+  /** Publish a synchronous group of updates as one change. */
+  batchChanges<T>(change: () => T): T {
+    if (this.changeBatch) return change();
+    const batch: { progressOnly?: boolean } = {};
+    this.changeBatch = batch;
+    try {
+      return change();
+    } finally {
+      this.changeBatch = undefined;
+      if (batch.progressOnly !== undefined) this.notifyChange(batch.progressOnly);
+    }
   }
 
   snapshot(): RunRecord[] {
@@ -2187,7 +2201,7 @@ export class RunLedger {
 
   resultRecovery(coordinatorId: string, handle: string, reason: ResultRecovery | undefined): void {
     const located = this.findCoordinatorDelegation(coordinatorId, handle);
-    if (!located) return;
+    if (!located || located.delegation.resultRecovery === reason) return;
     located.delegation.resultRecovery = reason; this.emit();
   }
 
@@ -3213,6 +3227,14 @@ export class RunLedger {
       if (this.maybeCloseResolvedInterruptedRun(run, at)) progressOnly = false;
     }
     if (!progressOnly) this.attemptPresentationRevision++;
+    if (this.changeBatch) {
+      this.changeBatch.progressOnly = (this.changeBatch.progressOnly ?? true) && progressOnly;
+      return;
+    }
+    this.notifyChange(progressOnly);
+  }
+
+  private notifyChange(progressOnly: boolean): void {
     for (const listener of this.listeners) {
       listener(progressOnly);
     }

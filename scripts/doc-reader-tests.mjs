@@ -7,6 +7,7 @@ export const DOC_READER_TESTS = [
   'src/dialogs.priceCoefficient.test.ts',
   'src/mcp/__tests__/DeveloperGuide.test.ts',
   'src/__tests__/routeDocumentation.smoke.test.ts',
+  'src/session/__tests__/OvernightWork.test.ts',
 ];
 
 if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url) {

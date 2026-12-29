@@ -87,7 +87,7 @@ import { randomUUID } from 'crypto';
 import * as os from 'os';
 import { HistoryService } from './history/HistoryService';
 import { TaskHistoryController } from './views/taskHistoryController';
-import { HistoryStore } from './history/HistoryStore';
+import { HISTORY_HOUSEKEEPING, HistoryStore } from './history/HistoryStore';
 import { historyWorkspace } from './history/HistoryWorkspaceIdentity';
 import { processIdentityHost, type ProcessIdentityAdapter, type ProcessIdentityRecord } from './host/processIdentity/ProcessIdentityHost';
 import { GenerationLease, cachedSelfIdentity } from './history/GenerationLease';
@@ -96,7 +96,7 @@ import { FileWriterLeases } from './history/FileWriterLeases';
 import { recoveryNoticePort } from './history/RecoveryNotice';
 import { TaskRecovery, type RecoveryReport } from './history/TaskRecovery';
 import { taskRecoveryPorts } from './backend/TaskRecoveryHost';
-import { RulesFile, rulesFilePath } from './session/RulesFile';
+import { REPOSITORY_INSTRUCTION_PATHS, RulesFile, rulesFilePath } from './session/RulesFile';
 import { ProjectKnowledge } from './session/ProjectKnowledge';
 import { SharedMemory, memoryFilePath, type MemoryNoteKind } from './session/SharedMemory';
 import { memoryWriterLabel } from './session/memoryWriterLabel';
@@ -206,10 +206,13 @@ import { TeamViewProvider } from './views/TeamViewProvider';
 import { queuedStartNotice } from './session/QueuedStart';
 import { DashboardProvider } from './views/DashboardProvider';
 import { MessageLogProvider } from './views/MessageLogProvider';
+import { AwayProjectSource } from './host/AwayProjectSource';
+import { AwaySummaryHost } from './views/AwaySummaryHost';
 import { ChatMemberPolicyCache, ChatRepairState, ChatViewProvider, type ChatAgent, type ChatContainer } from './views/ChatViewProvider';
 import { ChatDraftMirror } from './views/chatDraftMirror';
 import { parseChatTurnTrigger, parseChatVerbatim, parseDelegationCounts } from './views/chatHistory';
 import { ApprovalDecisionBroker, ApprovalRequest, ParticipantOutcome, settleOnAbort, showRequestLimitCard, toolApprovalLabel } from './views/approvals';
+import { retainExpiredApproval } from './state/ExpiredApprovalReceipts';
 import { TeamApprovalTiming } from './observability/TeamApprovalTiming';
 import {
   AttentionSignal,
@@ -280,6 +283,7 @@ import { PersistenceManager, TeamLibraryFolderUnavailableError, TeamReplacementR
 import {
   classifyLegacyWorkspaceStateHost,
   RootScopedWorkspaceState,
+  WORKBENCH_SIDEBAR_VISIBILITY_KEY,
 } from './state/RootScopedWorkspaceState';
 import { BackgroundPersistenceReporter, runBackgroundPersistence } from './state/BackgroundPersistenceReporter';
 import {
@@ -633,6 +637,7 @@ import { missingCandidateHosts } from './host/managedCli/updater/currentCandidat
 import { deactivateHost } from './host/HostDeactivation';
 import { registerCommand } from './host/CommandRegistration';
 import { registerUnodeSidebarViews } from './host/ViewRegistration';
+import { workbenchTabViewType } from './host/WorkbenchTabs';
 import { vscodeSettings } from './host/VscodeHostPorts';
 import { UserRequestEntrance } from './host/UserRequestEntrance';
 import { OrchestrationHostAdapter, userTurnSources } from './host/orchestration/OrchestrationHostAdapter';
@@ -716,7 +721,7 @@ import {
   type RequestChangesObservation,
   type RequestCloseoutRecordV1,
 } from './observability/RequestCloseout';
-import { RequestCloseoutStore } from './observability/RequestCloseoutStore';
+import { RequestCloseoutStore, REQUEST_CLOSEOUT_STORE_KEY_PREFIX } from './observability/RequestCloseoutStore';
 import {
   reviseForDelegationReceipt,
   reviseForFileEffects,
@@ -788,6 +793,7 @@ import {
   type RunHostIdentity,
   type RunOwnershipReconciliationDecision,
 } from './observability/RunLedger';
+import { startHostGapWatch } from './observability/HostGapWatch';
 import { recordCheckpointFileChange } from './observability/CheckpointFileChange';
 import {
   RUN_OWNER_HEARTBEAT_INTERVAL_MS,
@@ -943,6 +949,7 @@ function scheduleDashboardRefresh(): void {
   }, 500);
 }
 let messageLogProvider: MessageLogProvider;
+let awaySummaryHost: AwaySummaryHost | undefined;
 let chatViewProvider: ChatViewProvider;
 /** v0.9.110: this workspace's canonical task history, opened once per window. */
 let taskHistory: HistoryService | undefined;
@@ -1808,6 +1815,7 @@ declare const __BUILD_SHA__: string | undefined;
 const BUILD_SHA: string = typeof __BUILD_SHA__ === 'string' ? __BUILD_SHA__ : 'dev';
 
 let outputChannel: vscode.LogOutputChannel;
+let hostGapWatch: ReturnType<typeof startHostGapWatch> | undefined;
 let statusBarItem: vscode.StatusBarItem;
 const PROMPTED_COMMAND_LOG_KEY = 'unode.promptedCommandLog.v1';
 const promptedCommandLog = new PromptedCommandLog();
@@ -2182,7 +2190,8 @@ async function revokeRepositoryCliTrust(kind: RepositoryCliKind, cwd: string, di
     const backend = session.config.backend ?? defaultBackendKind(session.config, effectiveConnectionRegistry);
     return backend === kind;
   });
-  await Promise.all(running.map((session) => sessionManager.stop(session.config.id, 10000, 'host')));
+  await Promise.all(running.map((session) => sessionManager.stop(session.config.id, 10000, 'host', undefined,
+    { queued: { return: 'The repository-configuration grant was revoked.' } })));
   void showResultNotice('information', `${kind === 'claude' ? 'Claude' : 'Codex'} repository-configuration grant revoked; running ${kind} agents were stopped.`);
 }
 
@@ -2795,7 +2804,8 @@ async function stopRunningCodexSessions(): Promise<void> {
   const codexSessionIds = sessionManager.getAll()
     .filter((session) => sessionManager.getBackend(session.id) instanceof CodexBackend)
     .map((session) => session.id);
-  await Promise.all(codexSessionIds.map((id) => sessionManager.stop(id, 10000, 'host')));
+  await Promise.all(codexSessionIds.map((id) => sessionManager.stop(id, 10000, 'host', undefined,
+    { queued: { return: 'Consent for Codex was withdrawn.' } })));
 }
 
 // ─── Activation ───────────────────────────────────────────────────────
@@ -2901,6 +2911,7 @@ function ensureMigratedWorktreesRepaired(): Promise<void> {
 
 /** Return only policy readiness. Maintenance jobs run independently once the host is ready. */
 function handleTrustedInteraction(): Promise<void> {
+  if (awaySummaryHost && firstWorkspaceRoot()) awaySummaryHost.interact(new Date().toISOString());
   if (firstTrustedInteraction) return firstTrustedInteraction;
   const policyReady = firstTrustedInteraction = runDeferredInteractionStep('organization policy read', ensureAdminPolicyRead);
   void runDeferredInteractionStep('activation', async () => {
@@ -2984,10 +2995,20 @@ const workspaceTrustActions = {
 type InjectedApprovalReviewer = (agentId: string, request: ApprovalReviewRequest) => Promise<ApprovalReviewDecision | undefined>;
 
 export async function activate(context: vscode.ExtensionContext, injectedApprovalReviewer?: InjectedApprovalReviewer) {
+  const began = performance.now();
+  const cpuBegan = process.cpuUsage();
   rosterPersistence = 'loading';
-  const activation = activateHost(context, injectedApprovalReviewer);
+  const activation = activateHost(context, injectedApprovalReviewer).catch(error => {
+    hostGapWatch?.dispose();
+    hostGapWatch = undefined;
+    throw error;
+  });
   activationFinished = activation;
-  return activation;
+  const result = await activation;
+  const elapsedMs = performance.now() - began;
+  const cpu = process.cpuUsage(cpuBegan);
+  outputChannel.info(`[startup] activation elapsedMs=${elapsedMs.toFixed(2)} cpuMs=${((cpu.user + cpu.system) / 1000).toFixed(2)}`);
+  return result;
 }
 
 async function activateHost(context: vscode.ExtensionContext, injectedApprovalReviewer?: InjectedApprovalReviewer) {
@@ -2996,6 +3017,9 @@ async function activateHost(context: vscode.ExtensionContext, injectedApprovalRe
     isFileBackedStorageScheme(context.globalStorageUri.scheme), vscode.env.remoteName,
     context.extension.extensionKind === vscode.ExtensionKind.Workspace);
   outputChannel = vscode.window.createOutputChannel('UnodeAi', { log: true });
+  const activationLog = outputChannel;
+  hostGapWatch = startHostGapWatch(line => activationLog.info(line));
+  context.subscriptions.push(hostGapWatch);
   outputChannel.info('UnodeAi activating...');
   outputChannel.info(executionHostDiagnostic({
     platform: process.platform, arch: process.arch, remoteName: vscode.env.remoteName,
@@ -3035,6 +3059,20 @@ async function activateWithAdminPolicy(
   stopPolicyLoader: () => void,
   injectedApprovalReviewer?: InjectedApprovalReviewer,
 ) {
+  const startupLog = outputChannel;
+  const startStage = (stage: string) => {
+    const began = performance.now();
+    const cpuBegan = process.cpuUsage();
+    return () => {
+      const ended = performance.now();
+      const elapsedMs = ended - began;
+      const cpu = process.cpuUsage(cpuBegan);
+      // These two stages await work. While pending, they cannot identify what was executing.
+      if (stage !== 'ledger-write' && stage !== 'members') hostGapWatch?.observeSynchronousStage(stage, began, ended);
+      startupLog.info(`[startup] ${stage} elapsedMs=${elapsedMs.toFixed(2)} cpuMs=${((cpu.user + cpu.system) / 1000).toFixed(2)}`);
+    };
+  };
+  let firstViewMeasured = false;
   const policyStatus = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 99);
   policyStatus.command = { command: 'unode.openSettings', title: 'Review managed permissions', arguments: ['team'] };
   const updatePolicyStatus = () => {
@@ -3247,9 +3285,10 @@ async function activateWithAdminPolicy(
     host: runHostIdentity,
     // The session manager is created after the ledger; a run the host closes before that has no active turn.
     activeTurnId: (agentId) => sessionManager?.currentTurnId(agentId),
-  });
+  }, startStage);
   persistence.setPersistenceReporter(error => outputChannel.warn(`[persistence] Recovery degraded: ${String(error)}`));
   runLedger.onDidChange(scheduleRunSave);
+  const finishReconciliation = startStage('reconciliation');
   const activationReconciliationDecisions: RunOwnershipReconciliationDecision[] = [];
   const restoredInterruptions = runLedger.reconcileRestoredActiveDelegations(
     runOwnershipActivatedAt,
@@ -3259,6 +3298,7 @@ async function activateWithAdminPolicy(
   runLedger.reconcileRestoredContinuations(runOwnershipActivatedAt);
   // End orphaned access waits without restarting them. Maintenance rechecks waits with a fresh foreign lease.
   runLedger.reconcileRestoredAwaitingAccess(runOwnershipActivatedAt);
+  finishReconciliation();
   if (activationReconciliationDecisions.length === 0) {
     outputChannel.info('[run-ownership] activation reconciliation branch=no-active-rows.');
   } else {
@@ -3328,12 +3368,6 @@ async function activateWithAdminPolicy(
   documentRenderer = new DocumentRenderer(path.join(context.extensionUri.fsPath, 'out', 'content', 'document', 'DocumentRenderWorker.js'),
     undefined, { forbiddenRoots: () => vscode.workspace.workspaceFolders?.map(folder => folder.uri.fsPath) ?? [] });
   presentationRenderer = new PresentationRenderer(path.join(context.extensionUri.fsPath, 'out', 'office', 'PresentationWorker.js'));
-  // A user's directed request is an explicit continuation. An automatic backend start is not.
-  messageBus.onType('ask.question', message => {
-    if (message.from !== 'user' || message.to === '*') return;
-    orchestrationHost?.resumeHeldCoordinator(message.to);
-    resultDeliveryHost.resumeDirected(message.to);
-  });
   // One process-lifetime gate is shared by every backend and bridge. It deliberately does not use the
   // persistent egress-grant registry: approvals are session-only and declines are request-recoverable.
   let nativePathAccessRevision = 0;
@@ -3536,15 +3570,26 @@ async function activateWithAdminPolicy(
       currentRequestId: (agentId) => sessionManager.currentRequestId(agentId),
       taskResume: () => taskResumeRefs,
       queueAsyncDelegationWake: (coordinatorId, result, isReady, consume) => {
+        const revision = result.resultRevision;
+        if (revision === undefined) return false;
         return sessionManager.queueAsyncDelegationWake(
           coordinatorId,
           { ...result, runId: runLedger.runIdForDelegation(result.handle) },
           isReady,
-          consume,
+          () => consume(true),
           () => resultDeliveryHost.prepareWake(coordinatorId, result),
+          () => {
+            const claim = resultDeliveryHost.claim(coordinatorId, result.handle, 'auto-wake', revision);
+            return claim && (outcome => {
+              const settled = claim(outcome);
+              if (settled && outcome === 'sent') sessionManager.backgroundReplyDelivered(coordinatorId, result.handle);
+              return settled;
+            });
+          },
         );
       },
       recoveredAsyncResults: (coordinatorId) => resultDeliveryHost.recover(coordinatorId),
+      queuePmWorkFact: (coordinatorId, handle, agentId, text) => sessionManager.queuePmWorkFact(coordinatorId, handle, agentId, text),
       retainAsyncResult: (coordinatorId, result) => {
         resultDeliveryHost.retain(coordinatorId, result);
         if (refreshDelegationEvidence(result.handle)) publishDelegationProgress();
@@ -3554,8 +3599,22 @@ async function activateWithAdminPolicy(
       undecidedReviewFindings: (handle, coordinatorId) => runLedger.undecidedReviewFindings(handle, coordinatorId),
       consumeAsyncResult: () => {}, // Removal is acknowledged by the typed delivered callback below.
       prepareAsyncResultDelivery: (id, handle, revision) => resultDeliveryHost.prepare(id, handle, revision),
-      resultDelivered: (id, handle, via, revision) => resultDeliveryHost.delivered(id, handle, via, revision),
-      resultEligible: (id, handle, revision) => revision !== undefined && resultDeliveryHost.canDeliver(id, handle, revision),
+      claimAsyncResult: (id, handle, via, revision) => {
+        if (sessionManager.resultWakeSettled(id, handle, revision)
+          || !resultDeliveryHost.claimCollection(id, handle, via, revision)) return false;
+        if (revision !== undefined) sessionManager.resultCollected(id, handle, revision);
+        sessionManager.backgroundReplyDelivered(id, handle);
+        return true;
+      },
+      resultDelivered: (id, handle, via, revision) => {
+        resultDeliveryHost.delivered(id, handle, via, revision);
+        sessionManager.backgroundReplyDelivered(id, handle);
+      },
+      bindBackgroundReply: (id, agentId, handle, open) => sessionManager.bindBackgroundReply(id, agentId, handle, open),
+      retireBackgroundReply: (id, agentId, handle) => sessionManager.retireBackgroundDelegation(id, agentId, handle),
+      resultEligible: (id, handle, revision) => !sessionManager.resultWakeSettled(id, handle, revision)
+        && resultDeliveryHost.canCollect(id, handle, revision),
+      isAsyncWakeQueued: (id, handle, revision) => sessionManager.resultWakeQueued(id, handle, revision),
       resultCloseoutBlockers: id => runLedger.resultCloseoutBlockers(id),
       resultReworkStarted: (id, handle) => {
         runLedger.beginResultRework(id, handle); resultDeliveryHost.archiveDecided(id, handle); resultDeliveryHost.reserve(id, handle);
@@ -4084,6 +4143,7 @@ async function activateWithAdminPolicy(
   const setReviewEnabled = (enabled: boolean) => {
     const { enabled: was, automatic, ...own } = reviewPreference;
     if (!enabled) return saveReviewPreference({ ...own, enabled, ...(automatic || (was && !own.model) ? { automatic: true } : {}) });
+    if (was === true) return Promise.resolve();
     const follow = !own.model && !automatic && commandReviewerChoice({}, globalReviewPreference()) !== 'off';
     return saveReviewPreference(follow ? {} : { ...own, enabled });
   };
@@ -4377,6 +4437,10 @@ async function activateWithAdminPolicy(
           cliFacts[first] = await refreshReviewCli(first, cliFacts[first]);
           if (!current()) return undefined;
         }
+        const claudeProgram = cliFacts['claude-cli'].program;
+        if (!selectedModel && (!claudeProgram || !suggestionCliEgressGranted('claude-cli', claudeProgram.executable))) {
+          cliFacts['claude-cli'] = { ...cliFacts['claude-cli'], signedIn: false };
+        }
         let selection = select();
         if (selectedModel ? !explicitCli
           : preference === 'automatic' && !(selection.kind === 'reviewer' && selection.provider === 'claude-cli')) {
@@ -4482,6 +4546,8 @@ async function activateWithAdminPolicy(
         const program = reviewer.route === 'cli' ? retrySameCli?.program ?? cliFacts[reviewer.provider].program : undefined;
         const cliCurrent = () => {
           if (reviewer.route !== 'cli' || !program || cliReviewDeclined(reviewer.provider)) return false;
+          if (!selectedModel && reviewer.provider === 'claude-cli'
+            && !suggestionCliEgressGranted(reviewer.provider, program.executable)) return false;
           const live = suggestionCliProgram(reviewer.provider);
           return !!live && live.stamp === program.stamp && sameHostPath(live.executable, program.executable);
         };
@@ -5036,7 +5102,11 @@ async function activateWithAdminPolicy(
             if (line) chatViewProvider?.postRuntimeNotice(scopedConfig.id, line);
           });
       },
-      unavailable: () => { void showResultNotice('information', 'File access was not changed: the choice was dismissed, the agent was stopped or removed, or the target changed.'); },
+      unavailable: (reason) => {
+        void showResultNotice('information', reason === 'assignment-ended'
+          ? 'This file access offer ended with the assignment. If the file is still needed, ask the Project Manager to assign the work again.'
+          : 'File access was not changed: the choice was dismissed, the agent was stopped or removed, or the target changed.');
+      },
       requestEnded: () => {
         chatViewProvider?.postRuntimeNotice(scopedConfig.id,
           'File access was not changed: that request ended before you chose, and For this request lasts only while it runs. '
@@ -5111,6 +5181,8 @@ async function activateWithAdminPolicy(
         && turn === sessionManager.currentTurnId(scopedConfig.id) && authority === fullFileAccessRevision()
         && policy === agentCommandPolicy.approvalRevision && isTrustedForLaunch();
     };
+    const mayUseDeleteReview = () => currentAutonomy().requested === 'workspace' && agentCommandPolicy.approvalMode === 'all'
+      && activeAdminPolicy()?.commands?.mode !== 'ask' && sessionManager.currentTurnMode(scopedConfig.id) !== 'plan';
     const mayReview = () => !!approvalRoute.reviewAuthority?.() && currentAutonomy().requested === 'workspace'
       && agentCommandPolicy.approvalMode !== 'none' && agentCommandPolicy.approvalMode !== 'ask'
       && activeAdminPolicy()?.commands?.mode !== 'ask' && sessionManager.currentTurnMode(scopedConfig.id) !== 'plan';
@@ -5136,7 +5208,7 @@ async function activateWithAdminPolicy(
       packageSession: packageSessionApprovals,
     };
     const commandReview: HostCommandReviewPorts = { route: approvalRoute, captureCurrent: captureApprovalCurrent,
-      captureHumanCurrent: captureHumanApprovalCurrent, mayReview, timeoutMs: () => HUMAN_APPROVAL_WINDOW_MS, askMemory };
+      captureHumanCurrent: captureHumanApprovalCurrent, mayReview, mayUseDeleteReview, timeoutMs: () => HUMAN_APPROVAL_WINDOW_MS, askMemory };
     const approveCliHostCommand = commandApprovalWithReview({ ...commandReview, backend: routeName, human: approveForAgent });
     const outsideReadReview: OutsideReadReviewPorts = { route: approvalRoute, backend: routeName,
       captureCurrent: captureApprovalCurrent, timeoutMs: () => HUMAN_APPROVAL_WINDOW_MS,
@@ -5923,6 +5995,7 @@ async function activateWithAdminPolicy(
       // v0.9.99: every coordinator turn starts with its team state, read from the records inspect_task_status reads.
       // The work still owed is selected across every retained record first; only the rendered block is bounded.
       coordinatorTaskStatus: (coordinatorId, keep) => runLedger.inspectTaskStatusWhere(coordinatorId, keep),
+      coordinatorReviewStatus: (coordinatorId, handle) => runLedger.inspectTaskStatus(coordinatorId, [handle])[0],
       coordinatorStripFacts: (coordinatorId, handles) => runLedger.pmStripFactsOf(coordinatorId, handles),
       closeOfflinePmTask: (target, kind) => orchestrationHost.closeDetachedTask(target, kind)
         ?? runLedger.closeOfflinePmTask(target, kind, persistRunLedger),
@@ -5978,7 +6051,13 @@ async function activateWithAdminPolicy(
       },
       resumePmAfterEnforcement: (coordinatorId) => {
         orchestrationHost.resumeHeldCoordinator(coordinatorId);
-        resultDeliveryHost.resumeDirected(coordinatorId);
+        resultDeliveryHost.resumeEnforcement(coordinatorId);
+      },
+      resumePmAfterPerson: (coordinatorId, via) => {
+        if (via === 'admission') {
+          orchestrationHost.resumeHeldCoordinator(coordinatorId);
+          resultDeliveryHost.resumeDirected(coordinatorId);
+        } else resultDeliveryHost.scope(coordinatorId, 'explicit-resume');
       },
       threadRunOpen: (coordinatorId, correlationId) => runLedger.threadRunOpen(coordinatorId, correlationId),
       // v0.9.101 (H2a): work that waits for access keeps its request owned, and the person's Stop ends it.
@@ -6025,6 +6104,7 @@ async function activateWithAdminPolicy(
       admitTaskExecution: (attempt, identity) => admitArtifactReviewAttempt(attempt, identity),
       // v0.9.97: a stop ends the stopped turn's attempt before its backend is told to stop.
       endTaskAttempt: (attemptId) => taskInputResolver.endAttempt(attemptId, 'cancelled'),
+      settleBackgroundAttempt: (attemptId) => taskInputResolver.endAttempt(attemptId, 'settled'),
       onTaskAttemptTerminal: (attemptId) => {
         const observation = taskInputResolver.reviewObservationForAttempt(attemptId);
         if (observation) runLedger.recordReviewObservation(observation);
@@ -6265,25 +6345,31 @@ async function activateWithAdminPolicy(
   teamConfigurationWatcher.onDidCreate(refreshTeamConfiguration);
   teamConfigurationWatcher.onDidDelete(refreshTeamConfiguration);
   context.subscriptions.push(teamConfigurationWatcher);
-  const rulesWatcher = vscode.workspace.createFileSystemWatcher('**/{AGENTS.md,CLAUDE.md,.unode/rules.md}');
-  const reloadRules = () => {
-    void rulesFile?.load().then(() => outputChannel.info('Reloaded repository instruction context.'));
-  };
-  rulesWatcher.onDidChange(reloadRules);
-  rulesWatcher.onDidCreate(reloadRules);
-  rulesWatcher.onDidDelete(reloadRules);
-  context.subscriptions.push(rulesWatcher);
-
-  // P1: the L1 docs index is a live view just like repository instructions. The actual document bodies are
-  // not read into every turn; a change only refreshes the compact index for subsequent turns.
-  const projectKnowledgeWatcher = vscode.workspace.createFileSystemWatcher('**/docs/**/*.{md,mdx}');
-  const reloadProjectKnowledge = () => {
-    void projectKnowledge?.load().then(() => outputChannel.info('Reloaded progressive project-knowledge index.'));
-  };
-  projectKnowledgeWatcher.onDidChange(reloadProjectKnowledge);
-  projectKnowledgeWatcher.onDidCreate(reloadProjectKnowledge);
-  projectKnowledgeWatcher.onDidDelete(reloadProjectKnowledge);
-  context.subscriptions.push(projectKnowledgeWatcher);
+  if (boundRoot && rulesFile && projectKnowledge) {
+    const rules = rulesFile;
+    const knowledge = projectKnowledge;
+    const watchContext = (patterns: readonly string[], load: () => Promise<unknown>, label: string) => {
+      let pending: Promise<unknown> | undefined;
+      const reload = () => {
+        const current = load();
+        if (current === pending) return;
+        pending = current;
+        void current.then(
+          () => outputChannel.info(`Reloaded ${label}.`),
+          () => outputChannel.warn(`Could not reload ${label}.`),
+        ).finally(() => { if (pending === current) pending = undefined; });
+      };
+      for (const pattern of patterns) {
+        const watcher = vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(boundRoot, pattern));
+        watcher.onDidChange(reload);
+        watcher.onDidCreate(reload);
+        watcher.onDidDelete(reload);
+        context.subscriptions.push(watcher);
+      }
+    };
+    watchContext(REPOSITORY_INSTRUCTION_PATHS, () => rules.load(true), 'repository instruction context');
+    watchContext(['docs', 'docs/**/*.{md,mdx}'], () => knowledge.load(true), 'progressive project-knowledge index');
+  }
 
   const memoryWatcher = vscode.workspace.createFileSystemWatcher('**/.unode/memory/notes.md');
   const reloadMemory = () => {
@@ -6432,6 +6518,7 @@ async function activateWithAdminPolicy(
       return connectionId && modelId ? { connectionId, modelId } : undefined;
     },
     handleTrustedInteraction,
+    (visible, disposed) => chatViewProvider?.sidebarVisibilityChanged('team', visible, disposed),
   );
   // v0.9.97: a running task that delivers in batches says on its row what it saved; a save, or a batch falling due
   // by time, redraws the row.
@@ -6456,8 +6543,32 @@ async function activateWithAdminPolicy(
       }
     });
   }
-  messageLogProvider = new MessageLogProvider(messageBus, resolveAgentName, sessionPresentation, reportDisplayedClock, handleTrustedInteraction);
+  const awayError = () => { outputChannel.warn('[away-summary] Could not save a project receipt.'); };
+  const awaySource = new AwayProjectSource(rootWorkspaceState, awayError);
+  const awayHost = new AwaySummaryHost(rootWorkspaceState, awayError, () => {
+    if (messageLogProvider?.isVisible()) messageLogProvider.refresh();
+  }, ids => {
+    for (const id of ids) awaySource.retireExpired(id);
+    chatViewProvider?.refreshAway();
+  });
+  awaySummaryHost = activationRoot ? awayHost : undefined;
+  const awayProjectId = () => firstWorkspaceRoot() ? boundWorkspaceIdentity?.id : undefined;
+  let awayReask: { historyId: string; receiptId: string } | undefined;
+  messageLogProvider = new MessageLogProvider(messageBus, resolveAgentName, sessionPresentation, reportDisplayedClock, handleTrustedInteraction, {
+    available: () => !!awayProjectId() && awayHost.recent().length > 0,
+    open: () => { void guard(async () => {
+      const projectId = awayProjectId();
+      if (!projectId) return;
+      const receipts = awayHost.recent().filter(receipt => receipt.summary.period.projectId === projectId);
+      const selected = receipts.length === 1 ? receipts[0] : await vscode.window.showQuickPick(receipts.map(receipt => ({
+        receipt, label: onSystemClock(receipt.summary.period.to).toLocaleString(),
+        description: onSystemClock(receipt.summary.period.from).toLocaleString(),
+      })), { placeHolder: 'Choose a While you were away summary' }).then(item => item?.receipt);
+      if (selected && awayProjectId() === projectId) chatViewProvider?.reopenAwaySummary(selected);
+    }); },
+  }, (visible, disposed) => chatViewProvider?.sidebarVisibilityChanged('activity', visible, disposed));
   // Waiting on a person is reported from the broker, which knows a prompt is really open, on every route.
+  const approvalRequests = new Map<string, string>();
   context.subscriptions.push({
     dispose: approvalBroker.subscribe({
       onWaitChange: (sessionId, waiting) => {
@@ -6467,10 +6578,26 @@ async function activateWithAdminPolicy(
         sessionManager.noteApprovalWait(sessionId, waiting);
       },
       onEvent: (event) => {
+        if (awayProjectId()) {
+          awaySource.approval(event, event.type === 'pending' ? sessionManager.currentRequestId(event.approval.sessionId) : undefined);
+          queueMicrotask(() => chatViewProvider?.refreshAway());
+        }
         if (event.type === 'pending') {
           approvalTimingItems.set(event.approval.id, sessionManager.approvalTimingItem(event.approval.sessionId));
+          const requestId = sessionManager.currentRequestId(event.approval.sessionId);
+          if (requestId) approvalRequests.set(event.approval.id, requestId);
           return;
         }
+        if (event.type === 'expired') {
+          void retainExpiredApproval(rootWorkspaceState, event, approvalRequests.get(event.approvalId))
+            .then(() => {
+              const cutoff = new Date(Date.parse(event.expiredAt) - HISTORY_HOUSEKEEPING.maxAgeMs).toISOString();
+              awaySource.pruneExpired(cutoff);
+              chatViewProvider?.refreshAway();
+            })
+            .catch(() => outputChannel.warn('[approval] Could not save the expired approval receipt for this project.'));
+        }
+        approvalRequests.delete(event.approvalId);
         const now = Date.now();
         approvalTimingItems.delete(event.approvalId);
         teamApprovalTiming.answered(event.approvalId, now);
@@ -6528,13 +6655,30 @@ async function activateWithAdminPolicy(
   context.subscriptions.push(
     { dispose: () => { void taskHistory?.store().then((store) => store?.dispose()); } },
     vscode.window.onDidChangeWindowState((state) => {
-      if (!state.focused) return;
+      if (!state.focused) { chatViewProvider?.awayWindowBlurred(); return; }
       taskHistory?.reconcileAll(sessionManager.getAll().map((session) => session.config.id));
       if (resultCards.refreshPaths()) scheduleJobOutcomeSync();
     }),
   );
   sessionManager.on('session.requestAdmitted', (e) => {
+    if (awayProjectId() && e.sessionId === sessionManager.coordinatorId()) {
+      awaySource.reply(e.sessionId, e.timestamp);
+      if (awayReask && e.data?.historyId === awayReask.historyId) {
+        awaySource.retireExpired(awayReask.receiptId);
+        chatViewProvider?.refreshAway();
+        awayReask = undefined;
+      }
+    }
     if (e.data?.historyId) taskHistory?.requestAdmitted(e.sessionId, e.data.historyId, e.data.requestId, e.data.approvalConversationId);
+  });
+  sessionManager.on('session.runtimeNotice', e => {
+    if (awayProjectId() && e.data.pmStopped) awaySource.stopped(e.sessionId, e.data.pmStopped);
+  });
+  sessionManager.on('session.backgroundWork', e => {
+    if (awayProjectId()) awaySource.span('background', e.sessionId, e.data.id, e.data.running, e.timestamp);
+  });
+  sessionManager.on('session.turnPhase', e => {
+    if (awayProjectId()) awaySource.span('reconnecting', e.sessionId, 'connection', e.data.phase?.reconnecting === true, e.timestamp);
   });
   sessionManager.on('session.approvalSteeringAdmitted', (e) => {
     if (e.data) taskHistory?.approvalSteeringAdmitted(e.sessionId, e.data);
@@ -6542,6 +6686,7 @@ async function activateWithAdminPolicy(
   const reportProblem = new ReportProblemPanel(context);
   context.subscriptions.push(reportProblem);
   const sidebarOfferedKey = 'unode.workbench.sidebarOffered';
+  const previousSidebarVisibility = context.workspaceState.get<boolean>(WORKBENCH_SIDEBAR_VISIBILITY_KEY);
   const sidebarProfileKey = boundWorkspaceIdentity && `${sidebarOfferedKey}.${boundWorkspaceIdentity.id}`;
   let sidebarOfferedInWindow = false;
   const rememberSidebarOffer = () => {
@@ -6587,7 +6732,46 @@ async function activateWithAdminPolicy(
   let cardLedgerRevision = runLedger.delegationPresentationRevision;
   let cardPolicyState = adminPolicyStatus();
   const chatMemberPolicies = new ChatMemberPolicyCache();
+  const canContinueAwayRun = (agentId: string, runId: string) => awayProjectId() !== undefined
+    && agentId === sessionManager.coordinatorId() && runLedger.get(runId)?.coordinatorId === agentId
+    && currentJobOutcomeView(runId).actions.some(action => action.id === 'continueUnfinished');
   chatViewProvider = new ChatViewProvider(context.extensionUri, {
+    away: {
+      host: awayHost, pmId: () => sessionManager.coordinatorId(), projectId: awayProjectId,
+      windowFocused: () => vscode.window.state?.focused === true,
+      read: (agentId) => {
+        const projectId = awayProjectId();
+        if (!projectId) return undefined;
+        const agents = new Set([...sessionManager.getAll().map(session => session.id), ...rootWorkspaceState.keys()
+          .filter(key => key.startsWith(REQUEST_CLOSEOUT_STORE_KEY_PREFIX)).map(key => key.slice(REQUEST_CLOSEOUT_STORE_KEY_PREFIX.length))]);
+        const closeouts = [...agents].flatMap(id => requestCloseoutStore?.view(id) ?? [])
+          .filter(record => !publishingCloseoutTurns.has(closeoutReceiptKey(record.rootAgentId, record.terminalTurnId)));
+        const requestTitles = new Map<string, string>();
+        for (const requestId of new Set(closeouts.map(record => record.requestId))) {
+          const goal = taskHistory?.openedStore?.goalOfRequest(requestId);
+          if (goal) requestTitles.set(requestId, goal);
+        }
+        return awaySource.read(agentId, { projectId, runs: runLedger.snapshot(), closeouts, requestTitles,
+          spend: spendHost?.coordinator.aggregateForRead() }, new Date().toISOString());
+      },
+      name: resolveAgentName,
+      dismissExpired: id => awaySource.retireExpired(id),
+      repeat: (agentId, id) => {
+        if (!awayProjectId() || agentId !== sessionManager.coordinatorId()) return;
+        const expired = awaySource.expired(id);
+        if (!expired) return;
+        const question = `Please ask me again about the ${expired.kind} decision for ${expired.agentName} that expired at ${expired.expiredAt}. Check whether it is still needed before asking. This message gives no approval to proceed.`;
+        if (!chatViewProvider.submitUserRequest(agentId, question, undefined, historyId => { awayReask = { historyId, receiptId: id }; })) {
+          chatViewProvider.insertIntoSelectedComposer(question);
+        }
+      },
+      inspect: (agentId, runId, continueWork) => {
+        if (!awayProjectId() || agentId !== sessionManager.coordinatorId() || !runLedger.get(runId)) return;
+        if (continueWork && !canContinueAwayRun(agentId, runId)) return;
+        void guard(() => runJobOutcomeAction({ coordinatorId: agentId, runId, action: continueWork ? 'continueUnfinished' : 'openEvidence' }));
+      },
+      canContinue: canContinueAwayRun,
+    },
     approvalCardsVisible: cards => {
       const now = Date.now();
       for (const card of cards) {
@@ -6868,6 +7052,16 @@ async function activateWithAdminPolicy(
         // reply, kept as a progress note on the task; its task goes on.
         const waitingNote = msg.type === 'task.status' && !!(msg.payload.metadata as { taskWaiting?: unknown } | undefined)?.taskWaiting;
         if (msg.type === 'task.complete' || msg.type === 'task.partial' || msg.type === 'system.error' || waitingNote) {
+          const queuedReturn = msg.payload.metadata?.queuedMessageReturnText;
+          if (msg.type === 'system.error' && typeof queuedReturn === 'string') {
+            // A queued message can be returned while another turn still owns the live reply.
+            if (sessionManager.currentTurnCorrelationId(msg.from)) {
+              chatViewProvider?.postRuntimeNoticeOnce(msg.from, `queued-message-returned:${msg.id}`, queuedReturn);
+            } else chatViewProvider?.postNotice(msg.from, queuedReturn);
+            const repair = cliRuntimeFailureNotice(msg.from, msg.payload.instruction ?? '', msg.id);
+            if (repair) chatViewProvider?.postRuntimeNoticeOnce(msg.from, repair.noticeKey, repair.text);
+            return;
+          }
           const metadata = msg.payload.metadata as { turnId?: unknown; delegationReceipt?: unknown; turnTrigger?: unknown; verbatim?: unknown; responseOutcome?: unknown; turnOutcome?: unknown; interruption?: unknown; continuesInTurn?: unknown } | undefined;
           const delegationReceipt = parseDelegationCounts(metadata?.delegationReceipt);
           const verbatim = parseChatVerbatim(metadata?.verbatim);
@@ -6917,6 +7111,8 @@ async function activateWithAdminPolicy(
     // v0.9.110: one suggestion after an answer, when a reply suggestion model is set; None offers nothing.
     ...(replySuggestions ? { replySuggestions: {
       enabled: () => replySuggestions?.enabled() === true,
+      isWriting: agentId => sessionManager.get(agentId)?.status === 'running',
+      noteSkipped: reason => replySuggestions?.noteSkipped(reason),
       settingsRevision: () => replySuggestionSettingsRevision,
       workspaceId: () => (vscode.workspace.workspaceFolders ?? []).map((folder) => folder.uri.toString()).sort().join('|'),
       pinBudget: (requestId) => replySuggestions!.pinBudget(requestId),
@@ -6924,6 +7120,26 @@ async function activateWithAdminPolicy(
     } } : {}),
     shuttingDown: () => hostShutdown.started,
     onWorkbenchVisible: offerWorkbenchSidebar,
+    // First view measures building and assigning chat HTML to the first webview, up to the host handoff.
+    startFirstView: () => {
+      if (firstViewMeasured) return undefined;
+      firstViewMeasured = true;
+      return startStage('first-view');
+    },
+    sidebarVisibilityMemory: {
+      previous: previousSidebarVisibility,
+      remember: (visible) => {
+        if (hostShutdown.started || workspaceBinding.isStale()
+          || context.workspaceState.get(WORKBENCH_SIDEBAR_VISIBILITY_KEY) === visible) return;
+        void context.workspaceState.update(WORKBENCH_SIDEBAR_VISIBILITY_KEY, visible).then(undefined, (error) => {
+          outputChannel.warn(`[workbench] could not save sidebar visibility: ${String(error)}`);
+        });
+      },
+    },
+    autoOpenWorkbenchFromSidebar: () => !hostShutdown.started && !workspaceBinding.isStale()
+      && configuredSetting('workbench.autoOpen', true)
+      && !vscode.window.tabGroups.all.some(group => group.tabs.some(tab => tab.input instanceof vscode.TabInputWebview
+        && tab.input.viewType === workbenchTabViewType(ChatViewProvider.workbenchViewType))),
     // The roster is restored below, after the views are registered and VS Code may already have restored them.
     waitForRoster: true,
     state: rootWorkspaceState,
@@ -7103,11 +7319,13 @@ async function activateWithAdminPolicy(
       }
       chatViewProvider.insertIntoSelectedComposer(candidate.text);
   });
+  const finishViewRegistration = startStage('view-registration');
   registerUnodeSidebarViews(context.subscriptions, {
     team: teamViewProvider,
     activity: messageLogProvider,
     chat: chatViewProvider,
   }, () => hostShutdown.started || workspaceBinding.isStale());
+  finishViewRegistration();
   // The cards of runs that closed before this window loaded: same anchors, so the same one card each.
   scheduleJobOutcomeSync();
   context.subscriptions.push(
@@ -7245,6 +7463,7 @@ async function activateWithAdminPolicy(
   followRoster(sessionManager, hasAgents);
   // Only a roster that loaded tells a removed agent from one not loaded yet (v0.9.96). A refused or failed load
   // leaves every draft and its saved copy as they are, and recovery off, until a later start loads the roster.
+  const finishMembers = startStage('members');
   let rosterRestored = false;
   try {
     rosterRestored = await restoreRoster();
@@ -7261,6 +7480,7 @@ async function activateWithAdminPolicy(
     if (rosterRestored) chatViewProvider.rosterLoaded();
     else chatViewProvider.rosterNotLoaded();
     teamViewProvider.rosterSettled();
+    finishMembers();
   }
   resultDeliveryHost.flushWakeNotices();
   // Reconcile a manually entered User default only after its current inheriting agents can be named.
@@ -7296,6 +7516,7 @@ async function activateWithAdminPolicy(
   const registeredUnodeBase = effectiveConnectionRegistry.connectionProfile('unode')?.presentation.endpointDefault;
   if (registeredUnodeBase !== BUILTIN_UNODE_ENDPOINT.base) throw new Error('Unode build profile does not match registry');
   outputChannel.info(`UnodeAi activated (v${unodeVersion}, build ${BUILD_SHA}); Unode profile ${BUILTIN_UNODE_ENDPOINT.kind}, ${registeredUnodeBase}, ${BUILTIN_UNODE_ENDPOINT.stamp}`);
+  chatViewProvider.finishSidebarStartup();
   // Test-only exports let the packaged E2E use this activated module instance. Requiring out/extension.js
   // separately creates a second instance with no ExtensionContext, which would weaken or bypass the mode
   // boundary around host proof seams.
@@ -7507,6 +7728,8 @@ export async function __testAttentionPlayback(
 }
 
 export async function deactivate(): Promise<void> {
+  hostGapWatch?.dispose();
+  hostGapWatch = undefined;
   setCodeNavigationHost(undefined);
   // The order is deactivateHost's: the shutdown begins, the pending saves start, every stop is sent, and only then
   // is anything waited for, the saves last.
@@ -8293,8 +8516,27 @@ async function requestCommandApproval(
   }
   if (context.dangerous) {
     if (context.signal?.aborted) return { allow: false, withdrawn: true };
+    const expiry = context.approvalExpiry;
+    if (expiry) {
+      if (expiry.aborted) return { allow: false, noteOrigin: 'host' };
+      let decided = false;
+      const { startedAtMs, outcome } = await timedApproval(origin, () => {
+        // Claude owns this wait's deadline, including the time before the native modal appears.
+        const opened = approvalBroker.openModal({ kind: 'command', agentName, singleUseOnly: true, ...origin }, undefined,
+          async () => ({ action: await confirmDangerousCommand(command, agentName, context.cwd, undefined,
+            untimedPrompt('The broker times this approval.'), context.installNote, context.signal, context.deleteSummary,
+            () => { decided = true; }, expiry) ? 'once' : 'deny' }), localApproverIdentity(), context.signal);
+        const expire = () => { approvalBroker.settle(opened.approvalId, { action: 'deny' }, 'expired'); };
+        expiry.addEventListener('abort', expire, { once: true });
+        return opened.outcome.finally(() => expiry.removeEventListener('abort', expire));
+      });
+      recordBrokeredApproval(origin, startedAtMs, outcome, 'command-approval');
+      const human = outcome.settledBy === 'human' && !context.signal?.aborted;
+      if (human && decided) context.deleteDecidedByPerson?.();
+      return { allow: human && outcome.action === 'once' };
+    }
     const allow = await confirmDangerousCommand(command, agentName, context.cwd, attentionAppearance('dangerous-command'), pausingTurnClock(origin),
-      context.installNote, context.signal);
+      context.installNote, context.signal, context.deleteSummary, context.deleteDecidedByPerson);
     return { allow: allow && !context.signal?.aborted };
   }
   const template = CommandPolicy.commandTemplate(command);
@@ -8378,6 +8620,7 @@ async function requestOutwardActionApproval(command: string, effects: readonly P
   if (outcome.settledBy === 'host-disposed' && context.signal?.aborted) {
     sessionManager.recordApprovalOutcome(origin.sessionId ?? origin.agentId, Date.now() - startedAtMs, true);
   } else recordBrokeredApproval(origin, startedAtMs, { ...outcome, action: allow ? 'once' : 'deny', note: undefined }, 'outward-action');
+  if (outcome.expired && !context.signal?.aborted) return { allow: false, note: outcome.note, noteOrigin: 'host' };
   const note = !allow && outcome.settledBy === 'human' && outcome.action === 'deny' && !context.signal?.aborted ? outcome.note?.trim() : undefined;
   return { allow, ...(note ? { note, noteOrigin: 'human' as const } : {}),
     ...(context.signal?.aborted || outcome.settledBy === 'withdrawn' ? { withdrawn: true } : {}) };
@@ -8417,6 +8660,7 @@ async function requestExactSingleUseDecision(request: OverwriteDecisionRequest, 
   if (outcome.settledBy === 'host-disposed' && request.signal?.aborted) {
     sessionManager.recordApprovalOutcome(origin.sessionId ?? origin.agentId, Date.now() - startedAtMs, true);
   } else recordBrokeredApproval(origin, startedAtMs, { ...outcome, action: allow ? 'once' : 'deny', note: undefined }, card.kind, card.label);
+  if (outcome.expired && !request.signal?.aborted) return 'expired';
   const userNote = !allow && outcome.settledBy === 'human' && outcome.action === 'deny' && !request.signal?.aborted ? outcome.note?.trim() : undefined;
   return allow ? 'once' : userNote ? { action: 'deny', userNote } : 'deny';
 }
@@ -8601,6 +8845,7 @@ async function requestWriteApproval(
     req.signal,
   ));
   recordBrokeredApproval(origin, approvalStartedAt, outcome, 'write-approval');
+  if (outcome.expired && !req.signal?.aborted) return 'expired';
   // "Approve all writes" is a session grant: only a contemporaneous human decision may set it.
   if (outcome.settledBy !== 'human' || req.signal?.aborted) {
     return 'deny';
@@ -14265,6 +14510,7 @@ function wireEvents(): void {
   sessionManager.on('session.stopped', (event) => {
     SettingsPanel.refreshProvidersCurrent();
     if (event.data.resultScope === 'suspend') resultDeliveryHost.scope(event.sessionId, 'coordinator-stopped', event.data.turnStopped === true);
+    if (event.data.resultScope === 'reoffer') orchestrationHost.offerRecoveredResults(event.sessionId);
     // The normal worker-loss path publishes a correlated interruption first. This fallback covers a
     // host/backend path that vanished before it could publish that message; terminal ledger state is
     // idempotent, so an already-accounted stop produces no duplicate receipt.
@@ -14309,6 +14555,7 @@ function wireEvents(): void {
     void vscode.window.showInformationMessage(`${name}: ${headline} ${guidance}`);
   });
   sessionManager.on('session.status', (event) => {
+    if (event.data?.status === 'running') chatViewProvider?.dismissReplySuggestionForNewTurn(event.sessionId);
     teamApprovalTiming.working(event.sessionId, event.data?.status === 'running' && !approvalTimingWaits.has(event.sessionId), Date.now());
     const runningHandle = event.data?.status === 'running' ? sessionManager.currentTurnCorrelationId(event.sessionId) : undefined;
     if (orchestrationProgress.recordReworkExecution(event.sessionId, runningHandle, event.timestamp)) {
@@ -14434,6 +14681,9 @@ function wireEvents(): void {
   sessionManager.on('session.turnEnded', (e) => {
     if (e.sessionId && e.data) {
       runLedger.recordTurn(e.sessionId, e.data);
+      const agentId = e.sessionId;
+      // The assignment is released after the synchronous turn-ended event.
+      queueMicrotask(() => requestAccessItems.redrawEndedAssignments(agentId));
     }
   });
   // v0.9.94: every ended top-level turn leaves its request closeout record. The store keeps it durably, and the
@@ -15755,8 +16005,13 @@ function registerCommands(context: vscode.ExtensionContext, reportProblem: Repor
     }
   }));
 
+  const resumeSavedResultsOnStart = (session: ReturnType<SessionManager['getAll']>[number]) => {
+    const manager = sessionManager;
+    void resultDeliveryHost.resumeOnStart(session.id, () =>
+      sessionManager === manager && manager.get(session.id) === session && !manager.resultWakesStopped(session.id));
+  };
   reg('unode.startAllAgents', () => guard(async () => {
-    for (const session of sessionManager.getAll()) resultDeliveryHost.scope(session.id, 'explicit-resume');
+    for (const session of sessionManager.getAll()) resumeSavedResultsOnStart(session);
     const result = await sessionManager.startAll();
     showResultNotice('information', 'Starting all UnodeAi agents...');
     return result;
@@ -16499,7 +16754,9 @@ function registerCommands(context: vscode.ExtensionContext, reportProblem: Repor
   reg('unode.startSoloActive', soloToggleHandler); // solid-icon variant shown while a Solo agent exists
   reg('unode.editTeamRules', () => guard(() => showTeamRulesMenu()));
   reg('unode.agentStart', (id: string) => guard(() => {
-    resultDeliveryHost.scope(id, 'explicit-resume'); return sessionManager.start(id, { pin: 'take' });
+    const session = sessionManager.get(id);
+    if (session) resumeSavedResultsOnStart(session);
+    return sessionManager.start(id, { pin: 'take' });
   }));
   regImmediate('unode.agentStop', (id: string) => guard(async () => {
     stopPreparingMessages([id]);
@@ -16508,9 +16765,7 @@ function registerCommands(context: vscode.ExtensionContext, reportProblem: Repor
   }));
   // A restart is the lifecycle reset of the agent's command lane too: a quarantine and a cached profile failure end
   // with it, and a pending command approval closes at once instead of waiting for its deadline.
-  reg('unode.agentRestart', (id: string) => guard(async () => {
-    const result = await sessionManager.restart(id); resultDeliveryHost.scope(id, 'explicit-resume'); return result;
-  }));
+  reg('unode.agentRestart', (id: string) => guard(() => sessionManager.restart(id)));
   reg('unode.agentRemove', (id: string) => guard(async () => { const r = await sessionManager.remove(id); syncSoloContext(); return r; }));
   // #13 Phase 2: reveal an agent's command terminal (from the Team panel). Creates one on demand
   // so every agent — even a PM that only delegates — has its own visible terminal thread.
@@ -20251,7 +20506,7 @@ async function handleAgentBuilderSave(
       && (existing.config.disableNativeSubagents === true) !== (config.disableNativeSubagents === true);
     const publish = () => {
       const previousImage = existing.config.mediaModels?.imageGeneration;
-      existing.config = config;
+      sessionManager.publishEditedConfig(existing.id, config);
       if (JSON.stringify(previousImage) !== JSON.stringify(config.mediaModels?.imageGeneration)) imageConnections?.invalidateMember(config.id);
     };
     let commitFailure = 'The team changed while saving. This edit was not applied; reopen the agent and try again.';
@@ -20267,6 +20522,7 @@ async function handleAgentBuilderSave(
       } catch {
         teamViewProvider?.refresh(); chatViewProvider?.refresh();
         commitFailure = `Run commands is off for ${existing.config.name} in this window; it could not be saved yet. Other work can continue; UnodeAi will try saving again.`;
+        sessionManager.returnQueuedPersonMessages(existing.id, commitFailure);
         return false;
       }
     } else {
@@ -20295,9 +20551,11 @@ async function handleAgentBuilderSave(
     if (handoff === 'ordinary') {
       if (subagentsChanged && existing.status !== 'stopped') {
         stopPreparingMessages([existing.id]);
-        await sessionManager.stop(existing.id, 10000, 'host');
+        await sessionManager.stop(existing.id, 10000, 'host', undefined, { queued: 'hold' });
       }
       await sessionManager.configEdited(existing.id, { backendKindChanged, executionChanged, modelOnly });
+    } else {
+      sessionManager.returnQueuedPersonMessages(existing.id, 'The conversation destination must be ready before sending again.');
     }
     SettingsPanel.refreshProvidersCurrent();
     accessInputsChanged(existing.id);

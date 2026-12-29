@@ -74,7 +74,7 @@ export class ResultDeliveryHost {
     this.mailbox = new DelegationResultMailbox({
       ownsCoordinator: id => { try { port.assertCurrent(); return !this.held.has(id); } catch { return false; } },
       currentCompletion: identity => this.current(identity),
-      currentDelivery: (_context, identity) => !this.enforcementHeld.has(identity.coordinatorId) && this.current(identity),
+      currentDelivery: (_context, identity) => this.current(identity),
       archive: async () => undefined, // Cached Memento state is not a durable body-deletion receipt.
       reportStorageError: () => {},
     });
@@ -175,14 +175,18 @@ export class ResultDeliveryHost {
   private async recoverStorage(): Promise<void> {
     // Every result whose body this recovery found, restored or not: a delivered one is not restored, and it is not lost.
     const found = new Set<string>();
+    const { ledger } = this.port;
     try {
       const recoveredKeys = new Set<string>();
-      let adopted = false;
-      for (const { coordinatorId, handle } of this.port.ledger.delegationRunRefs()) {
-        adopted = this.port.ledger.adoptSettledResultOwner(coordinatorId, handle) || adopted;
-        const identity = this.port.ledger.resultIdentity(coordinatorId, handle);
-        if (identity) this.identities.set(resultMailboxKey(identity.coordinatorId, identity.ref), identity);
-      }
+      const adopted = ledger.batchChanges(() => {
+        let changed = false;
+        for (const { coordinatorId, handle } of ledger.delegationRunRefs()) {
+          changed = ledger.adoptSettledResultOwner(coordinatorId, handle) || changed;
+          const identity = ledger.resultIdentity(coordinatorId, handle);
+          if (identity) this.identities.set(resultMailboxKey(identity.coordinatorId, identity.ref), identity);
+        }
+        return changed;
+      });
       if (adopted) await this.port.saveLedger();
       this.store = await DelegationResultBodyStore.open({ storageUri: this.port.storageUri, workspaceId: this.port.workspaceId,
         assertCurrent: key => {
@@ -196,13 +200,15 @@ export class ResultDeliveryHost {
       }
       const legacy = this.port.persistence.loadPendingDelegationResults();
       if (legacy.length) {
-        for (const row of legacy) {
-          const identity = this.port.ledger.adoptLegacyResultIdentity(row.coordinatorId, row.handle, row.ref);
-          if (!identity || !this.current(identity)) { this.warn(row.coordinatorId, 'legacy-identity'); continue; }
-          this.reserve(row.coordinatorId, row.handle);
-          this.mailbox.settle(identity, row.outcome?.status === 'failed' ? 'failed' : 'ready', row.text, this.port.archive(identity, row.text));
-          recoveredKeys.add(resultMailboxKey(row.coordinatorId, identity.ref));
-        }
+        ledger.batchChanges(() => {
+          for (const row of legacy) {
+            const identity = ledger.adoptLegacyResultIdentity(row.coordinatorId, row.handle, row.ref);
+            if (!identity || !this.current(identity)) { this.warn(row.coordinatorId, 'legacy-identity'); continue; }
+            this.reserve(row.coordinatorId, row.handle);
+            this.mailbox.settle(identity, row.outcome?.status === 'failed' ? 'failed' : 'ready', row.text, this.port.archive(identity, row.text));
+            recoveredKeys.add(resultMailboxKey(row.coordinatorId, identity.ref));
+          }
+        });
         await this.port.saveArchive(); await this.port.saveLedger();
         await this.port.persistence.migratePendingResultMailbox(this.store, row => {
           const identity = this.port.ledger.resultIdentity(row.coordinatorId, row.handle);
@@ -228,25 +234,25 @@ export class ResultDeliveryHost {
           // Keep custody for exact closure without making the body available to any recovered claimant.
           this.mailbox.restore(entry);
           this.noteSave(entry, 'saved', file);
-          this.port.ledger.resultRecovery(entry.coordinatorId, entry.ref.handle, 'delivery-unknown');
+          ledger.resultRecovery(entry.coordinatorId, entry.ref.handle, 'delivery-unknown');
           this.tellWake(entry.coordinatorId, 'handoff-unconfirmed');
           continue;
         }
         if (delivered || entry.delivery === 'delivered' || entry.deliveryAttempted || delegation?.delivered
           || delegation?.recovery === 'delivery-unknown') {
           if (delivered && handoffStarted) this.mailbox.restore(entry); // Keep custody until exact closure.
-          if (delivered) {
-            this.port.ledger.recordDeliveryDelivered(entry.ref.handle, delivered.via, delivered.observedAt, entry);
-          }
-          if (!delivered) this.noteSave(entry, 'saved', file);
-          this.port.ledger.resultRecovery(entry.coordinatorId, entry.ref.handle, delivered ? undefined : 'delivery-unknown');
+          ledger.batchChanges(() => {
+            if (delivered) ledger.recordDeliveryDelivered(entry.ref.handle, delivered.via, delivered.observedAt, entry);
+            else this.noteSave(entry, 'saved', file);
+            ledger.resultRecovery(entry.coordinatorId, entry.ref.handle, delivered ? undefined : 'delivery-unknown');
+          });
           continue; // An intent without a recovered marker is unknown; never blindly replay it.
         }
         if (this.mailbox.restore(entry) || recoveredKeys.has(key)) {
           recoveredKeys.add(key);
           if (delegation) this.rows.set(key, { handle: entry.ref.handle, ref: delegation.agentId, text: entry.body.text, resultRevision: entry.ref.revision,
             restoredProvenance: { source: 'result-mailbox', attemptId: entry.attemptId, ...(delegation.settledAt ? { observedAt: delegation.settledAt } : {}) } });
-          this.port.ledger.resultRecovery(entry.coordinatorId, entry.ref.handle, undefined);
+          ledger.resultRecovery(entry.coordinatorId, entry.ref.handle, undefined);
         }
       }
       for (const id of new Set(this.mailbox.index().filter(row => recoveredKeys.has(row.key)).map(row => row.coordinatorId))) {
@@ -278,12 +284,14 @@ export class ResultDeliveryHost {
     this.storeOpening = false;
     const held = [...this.unsaved.values()]; this.unsaved.clear();
     let reported: string | undefined;
-    for (const { identity } of held) {
-      // As at the ordinary save: a result that stopped being current, or was already handed over, owes no recovery.
-      if (!this.current(identity) || this.mailbox.lookup(identity.coordinatorId, identity.ref)?.delivery === 'delivered') continue;
-      this.port.ledger.resultRecovery(identity.coordinatorId, identity.ref.handle, 'recovery-data-not-saved');
-      this.warn(identity.coordinatorId, 'retained-save-failed'); reported = identity.coordinatorId;
-    }
+    this.port.ledger.batchChanges(() => {
+      for (const { identity } of held) {
+        // As at the ordinary save: a result that stopped being current, or was already handed over, owes no recovery.
+        if (!this.current(identity) || this.mailbox.lookup(identity.coordinatorId, identity.ref)?.delivery === 'delivered') continue;
+        this.port.ledger.resultRecovery(identity.coordinatorId, identity.ref.handle, 'recovery-data-not-saved');
+        this.warn(identity.coordinatorId, 'retained-save-failed'); reported = identity.coordinatorId;
+      }
+    });
     if (reported) void this.enqueue(reported, () => this.port.saveLedger());
   }
 
@@ -294,16 +302,20 @@ export class ResultDeliveryHost {
    */
   private async reconcileUnavailableResults(found: ReadonlySet<string>): Promise<void> {
     try {
-      let changed = false;
-      for (const { coordinatorId, handle } of this.port.ledger.resultsAwaitingCollection()) {
-        const identity = this.port.ledger.resultIdentity(coordinatorId, handle);
-        if (!identity || !this.current(identity) || this.mailbox.lookup(coordinatorId, identity.ref)
-          || found.has(resultMailboxKey(coordinatorId, identity.ref))) continue;
-        this.port.ledger.resultRecovery(coordinatorId, handle, 'body-unavailable');
-        this.unavailable.add(coordinatorId);
-        this.warn(coordinatorId, 'body-unavailable');
-        changed = true;
-      }
+      const { ledger } = this.port;
+      const changed = ledger.batchChanges(() => {
+        let unavailable = false;
+        for (const { coordinatorId, handle } of ledger.resultsAwaitingCollection()) {
+          const identity = ledger.resultIdentity(coordinatorId, handle);
+          if (!identity || !this.current(identity) || this.mailbox.lookup(coordinatorId, identity.ref)
+            || found.has(resultMailboxKey(coordinatorId, identity.ref))) continue;
+          ledger.resultRecovery(coordinatorId, handle, 'body-unavailable');
+          this.unavailable.add(coordinatorId);
+          this.warn(coordinatorId, 'body-unavailable');
+          unavailable = true;
+        }
+        return unavailable;
+      });
       if (changed) await this.port.saveLedger();
     } catch { /* The next reload reconciles again. */ }
   }
@@ -375,14 +387,29 @@ export class ResultDeliveryHost {
     }).map(([, result]) => ({ ...result }));
   }
   canDeliver(coordinatorId: string, handle: string, revision?: number): boolean {
-    if (this.enforcementHeld.has(coordinatorId) || this.port.ledger.pmTaskFollowUpBlocked(coordinatorId, handle)) return false;
+    return this.deliverableIdentity(coordinatorId, handle, revision) !== undefined;
+  }
+  canCollect(coordinatorId: string, handle: string, revision?: number): boolean {
+    if (revision !== undefined) return this.canDeliver(coordinatorId, handle, revision);
+    if (this.closed || this.isHeld(coordinatorId) || this.port.ledger.pmTaskFollowUpBlocked(coordinatorId, handle)) return false;
+    // With no revision there is no custody to claim. A numbered or terminal ledger entry cannot use this fallback.
+    const facts = this.port.ledger.resultDeliveryFacts(handle, 0, coordinatorId);
+    try {
+      this.port.assertCurrent();
+      return !facts || (this.port.owns(coordinatorId, handle) && facts.reservedRevision === undefined && !facts.delivered && !facts.recovery);
+    } catch { return false; }
+  }
+  private deliverableIdentity(coordinatorId: string, handle: string, revision?: number): ResultCompletionIdentity | undefined {
+    if (this.closed || this.enforcementHeld.has(coordinatorId) || this.port.ledger.pmTaskFollowUpBlocked(coordinatorId, handle)) return;
     const identity = this.port.ledger.resultIdentity(coordinatorId, handle);
-    if (!identity || revision !== undefined && identity.ref.revision !== revision || !this.current(identity)) return false;
+    if (!identity || revision !== undefined && identity.ref.revision !== revision || !this.current(identity)) return;
     const entry = this.mailbox.lookup(coordinatorId, identity.ref);
-    const row = this.port.ledger.resultDeliveryFacts(handle, identity.ref.revision);
+    const row = this.port.ledger.resultDeliveryFacts(handle, identity.ref.revision, coordinatorId);
     const result = row?.result;
-    if (result?.scope === 'suspended' || result?.scope === 'closed' || result?.decision) return false;
-    return entry ? entry.delivery === 'pending' && !entry.conflict : !row?.delivered;
+    if (result?.scope === 'suspended' || result?.scope === 'closed' || result?.decision || row?.delivered) return;
+    // In a live prepare the body is still offered. On an uncertain reload only the mailbox retains it for closure.
+    if (row?.recovery === 'delivery-unknown' && !this.rows.has(resultMailboxKey(coordinatorId, identity.ref))) return;
+    if (!entry || entry.delivery === 'pending' && !entry.conflict) return identity;
   }
   retain(coordinatorId: string, result: AsyncDelegationResult): number | undefined {
     const identity = this.port.ledger.resultIdentity(coordinatorId, result.handle);
@@ -512,10 +539,34 @@ export class ResultDeliveryHost {
     await this.withinRecoveryBudget(work);
   }
   delivered(coordinatorId: string, handle: string, via: Via, revision?: number): void {
-    const identity = this.port.ledger.resultIdentity(coordinatorId, handle);
-    if (!identity || revision !== undefined && identity.ref.revision !== revision || !this.current(identity)) return;
+    this.claim(coordinatorId, handle, via, revision)?.('sent');
+  }
+
+  claimCollection(coordinatorId: string, handle: string, via: Exclude<Via, 'auto-wake'>, revision?: number): boolean {
+    if (revision === undefined) return this.canCollect(coordinatorId, handle);
+    const identity = this.deliverableIdentity(coordinatorId, handle, revision);
+    if (!identity) return false;
+    if (this.mailbox.lookup(coordinatorId, identity.ref)) return this.claim(coordinatorId, handle, via, revision)?.('sent') ?? false;
+    // Capacity kept the body in TeamTools. Record its exact handoff without creating a mailbox entry.
+    this.port.ledger.recordDeliveryDelivered(handle, via, undefined, identity);
+    return true;
+  }
+
+  claim(coordinatorId: string, handle: string, via: Via, revision?: number): import('../../session/SessionManager').ResultHandover | undefined {
+    const identity = this.deliverableIdentity(coordinatorId, handle, revision);
+    if (!identity) return;
     const token = this.mailbox.tryClaim(coordinatorId, identity.ref, via, { coordinatorId, sessionId: coordinatorId, requestId: identity.settledEventId });
-    if (!token || !this.mailbox.ackDelivery(token)) return;
+    if (!token) return;
+    return outcome => {
+      if (outcome === 'released') return this.mailbox.releaseClaim(token);
+      if (!this.mailbox.ackDelivery(token)) return false;
+      this.recordClaimDelivery(identity, via);
+      return true;
+    };
+  }
+
+  private recordClaimDelivery(identity: ResultCompletionIdentity, via: Via): void {
+    const { coordinatorId, ref: { handle } } = identity;
     this.rows.delete(resultMailboxKey(coordinatorId, identity.ref));
     // The live handoff is confirmed even when the recovery journal is still saving.
     if (this.port.ledger.inspectTaskStatus(coordinatorId, [handle])[0]?.result?.recovery === 'delivery-unknown') {
@@ -534,9 +585,20 @@ export class ResultDeliveryHost {
     if (!this.closed) this.enforcementHeld.add(coordinatorId);
   }
 
+  resumeEnforcement(coordinatorId: string): void {
+    if (this.enforcementHeld.delete(coordinatorId) && !this.held.has(coordinatorId)) {
+      this.port.recoveryReady?.(coordinatorId, this.recover(coordinatorId));
+    }
+  }
+
   resumeDirected(coordinatorId: string): void {
     const released = this.enforcementHeld.delete(coordinatorId);
     this.scope(coordinatorId, 'explicit-resume', false, released);
+  }
+
+  async resumeOnStart(coordinatorId: string, stillAllowed: () => boolean): Promise<void> {
+    await this.recovery;
+    if (!this.closed && !this.isHeld(coordinatorId) && stillAllowed()) this.scope(coordinatorId, 'explicit-resume');
   }
 
   /** `turnStopped`: this Stop ended a running turn of the coordinator, the one Stop the reminder says closes a result with no body. */

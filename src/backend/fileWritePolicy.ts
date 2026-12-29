@@ -36,6 +36,7 @@
 
 import { createHash, randomBytes } from 'crypto';
 import { WorkspaceFileActivity, type FolderTrash } from './TemporaryFolders';
+import { APPROVAL_EXPIRED_NOTE } from './WebAccessPolicy';
 import { constants as fsConstants, realpathSync, type BigIntStats } from 'fs';
 import * as fs from 'fs/promises';
 import * as path from 'path';
@@ -339,7 +340,7 @@ export interface OverwriteDecisionRequest {
   signal?: AbortSignal;
 }
 /** Legacy string answers remain valid; a human decline note belongs only to this one decision. */
-export type OverwriteDecision = 'once' | 'deny' | { action: 'deny'; userNote: string };
+export type OverwriteDecision = 'once' | 'deny' | 'expired' | { action: 'deny'; userNote: string };
 export type OverwriteDecisionResult = OverwriteDecision | 'unavailable';
 export type OverwriteDecider = (request: OverwriteDecisionRequest) => Promise<OverwriteDecision>;
 
@@ -461,7 +462,7 @@ export interface SecurityControlWrite {
 }
 
 export type SecurityControlAuthorization =
-  | { status: 'refused'; reason: 'declined' | 'unavailable' | 'ended' | 'content-unknown'; userNote?: string }
+  | { status: 'refused'; reason: 'declined' | 'expired' | 'unavailable' | 'ended' | 'content-unknown'; userNote?: string }
   | { status: 'ready'; required: boolean; recheck(): Promise<string | undefined> };
 
 function controlText(bytes: Buffer | undefined, observed?: TargetState): string | undefined {
@@ -1154,6 +1155,7 @@ export class AgentFileWrites {
       const pending = this.decide(request);
       const answer = await (options.wait ? options.wait(pending) : pending);
       if (ended()) return { status: 'refused', reason: 'ended' };
+      if (answer === 'expired') return { status: 'refused', reason: 'expired' };
       if (answer !== 'once') return { status: 'refused', reason: answer === 'unavailable' ? 'unavailable' : 'declined',
         ...(overwriteDecisionUserNote(answer) ? { userNote: overwriteDecisionUserNote(answer) } : {}) };
     }
@@ -1241,7 +1243,7 @@ export class AgentFileWrites {
     try {
       const answer = await this.options.decide(request);
       if (request.signal?.aborted) return 'deny';
-      if (answer === 'once') return 'once';
+      if (answer === 'once' || answer === 'expired') return answer;
       const userNote = overwriteDecisionUserNote(answer);
       return userNote ? { action: 'deny', userNote } : 'deny';
     } catch {
@@ -1653,6 +1655,7 @@ export async function prepareNativeFileChanges(
 }
 
 export function securityControlAuthorizationRefusal(reason: Extract<SecurityControlAuthorization, { status: 'refused' }>['reason']): string {
+  if (reason === 'expired') return APPROVAL_EXPIRED_NOTE;
   if (reason === 'ended') return 'The request ended before the security-setting change. Nothing was changed.';
   if (reason === 'content-unknown') return 'This tool did not supply the exact proposed security-setting contents. Nothing was changed. Use write_file or edit_file with the exact proposed change for review.';
   if (reason === 'unavailable') return 'This security-setting change needs the user\'s approval, and no approval surface is available. Nothing was changed. Open UnodeAi chat for this agent and request the change again.';

@@ -83,6 +83,8 @@ export class MessageLogProvider implements vscode.WebviewViewProvider {
     private readonly presentation: SessionPresentationModel = new SessionPresentationModel(),
     private readonly reportClock?: (view: ClockFacts) => Promise<number | undefined>,
     private readonly onSurfaceInteraction: () => Promise<void> = ensureAdminPolicyRead,
+    private readonly away?: { available: () => boolean; open: () => void },
+    private readonly onVisibility?: (visible: boolean, disposed?: boolean) => void,
   ) {
     this.messageBus.on('message.sent', (msg: unknown) => {
       this.appendProjectedMessage(msg as Message);
@@ -97,6 +99,7 @@ export class MessageLogProvider implements vscode.WebviewViewProvider {
       const parsed = parseChatWebviewInboundMessage(raw);
       if (!parsed.ok || !webviewView.visible) return;
       if (parsed.message.command === 'surfaceInteraction') void this.onSurfaceInteraction().catch(() => undefined);
+      if (parsed.message.command === 'openAwaySummary' && this.away?.available()) this.away.open();
       if (parsed.message.command === 'clockReport') {
         void this.reportClock?.(parsed.message).then((windowsBias) => {
           if (typeof windowsBias === 'number' && this._views.has(webviewView)) {
@@ -108,16 +111,19 @@ export class MessageLogProvider implements vscode.WebviewViewProvider {
     // Messages that arrive while the Activity panel is hidden remain in the shared presentation model;
     // re-render it when visible again so the projection misses no entries.
     const visibility = webviewView.onDidChangeVisibility(() => {
+      this.onVisibility?.(this.isVisible());
       if (webviewView.visible) {
         webviewView.webview.html = this._getHtml(webviewView.webview);
       }
     });
     const disposed = webviewView.onDidDispose(() => {
       this._views.delete(webviewView);
+      this.onVisibility?.(this.isVisible(), true);
       incoming?.dispose();
       visibility.dispose();
       disposed.dispose();
     });
+    this.onVisibility?.(this.isVisible());
   }
 
   refresh(): void {
@@ -354,9 +360,11 @@ export class MessageLogProvider implements vscode.WebviewViewProvider {
   body.compact .head { gap: 6px; }
 </style></head><body class="${this.compact ? 'compact' : ''}">
   ${orchestration}
+  ${this.away?.available() ? '<button type="button" id="openAwaySummary">While you were away</button>' : ''}
   <div id="feed">${body}</div>
   <script nonce="${scriptNonce}">
     const vscode = acquireVsCodeApi();
+    document.getElementById('openAwaySummary')?.addEventListener('click', () => vscode.postMessage({ command: 'openAwaySummary' }));
     (${observeSurfaceInteraction.toString()})(() => {
       vscode.postMessage({ command: 'surfaceInteraction' });
       (${observeDisplayedClock.toString()})(facts => vscode.postMessage({ command: 'clockReport', ...facts }));

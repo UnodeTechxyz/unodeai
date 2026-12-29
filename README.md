@@ -8,7 +8,7 @@
 
 **Any AI can draft a document in seconds. UnodeAi checks the work so you can put it in front of a client.**
 
-Fewer approval pop-ups: a second AI checks actions first and can approve them for you. The Workbench opens after install. [How it works and how to turn it off](https://github.com/UnodeTechxyz/unodeai/blob/main/README.md#safe-and-smooth-without-stopping-you-every-minute)
+Fewer approval pop-ups: a second AI checks actions first and can approve them for you. The Workbench opens after install and when you click the UnodeAi icon. When background work finishes, your team can continue the same request by itself. [How it works and how to turn it off](https://github.com/UnodeTechxyz/unodeai/blob/main/README.md#safe-and-smooth-without-stopping-you-every-minute)
 
 [![Install for VS Code](https://img.shields.io/badge/Install_for_VS_Code-007ACC?style=for-the-badge)](https://marketplace.visualstudio.com/items?itemName=unode.unodeai)
 
@@ -57,8 +57,9 @@ Most AI agents make you choose: approve every command, or give full access and h
 - **Routine work keeps going.** Everyday work inside your project runs without asking, so long tasks keep moving while you do something else.
 - **Fewer interruptions.** When an agent would stop to ask for approval, a second AI looks at the action and your task messages first, and can approve it for you. If it sees a risk, it sends the action back or asks you, with its reason in front of you. It uses your Claude Code or Codex login, or an API key you allow.
 - **You stay in control.** The second AI is on by default. Turn it off any time in **Security**, or choose to approve everything yourself.
+- **Work goes on while you are away.** When a background command finishes, your team can continue the same request, with the same permissions and limits. **Stop** ends it. Keep the editor open and the computer awake.
 
-After a fresh install, the Workbench and sidebar will open. Set `unode.workbench.autoOpen` to `false` to turn this off.
+After a fresh install, the Workbench and sidebar will open. The Workbench also opens when you click the UnodeAi icon. Set `unode.workbench.autoOpen` to `false` to turn this off.
 
 Your API keys stay in VS Code's secure storage. UnodeAi sends no telemetry. [Security model](https://github.com/UnodeTechxyz/unodeai/blob/main/SECURITY.md) · [Privacy policy](https://github.com/UnodeTechxyz/unodeai/blob/main/PRIVACY.md)
 

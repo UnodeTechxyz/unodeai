@@ -92,6 +92,31 @@ describe('a Stop ends the turn now and the process only on evidence (L0)', () =>
     }, 'high', handle);
   }
 
+  const codexConfig = { backend: 'codex', provider: { providerId: 'codex', apiKeySecretName: 'NONE' }, model: 'test-model' } as const;
+
+  it('reports the Codex error in the transcript when the person stops the failed turn', async () => {
+    const { bus, backends, sessions } = await setup(codexConfig);
+    const notices: string[] = [];
+    sessions.on('session.runtimeNotice', event => notices.push(event.data.text));
+    assign(bus, 'h-failed-codex', false);
+    await flush();
+    backends[0].emit({ kind: 'error', message: 'Fixture Codex turn error' });
+    backends[0].emit({ kind: 'provider_stopping' });
+    expect(sessions.getTurnPhase('writer')?.providerStopping).toBe(true);
+    await sessions.stop('writer');
+    backends[0].endStop({ stopped: true });
+    expect(notices).toContain('Codex reported: Fixture Codex turn error');
+    expect(bus.getThread('h-failed-codex').find(message => message.type === 'system.error')?.payload.instruction).toBe('Stopped by user.');
+  });
+
+  it('keeps the observed Codex exit after a second Stop without claiming the tree stopped', async () => {
+    const { backends, sessions } = await setup(codexConfig);
+    backends[0].emit({ kind: 'exit', code: 1 });
+    await vi.waitFor(() => expect(sessions.get('writer')?.status).toBe('stopped'));
+    await sessions.stop('writer');
+    expect(sessions.get('writer')?.stopEvidence).toMatchObject({ state: 'unconfirmed', processExited: true });
+  });
+
   it.each([true, false])('narrowing may persist after stop=%s while executable starts still require the existing evidence', async stopped => {
     const { sessions, backends } = await setup();
     const prepared = sessions.prepareToolRevocation('writer');
@@ -344,6 +369,23 @@ describe('a Stop ends the turn now and the process only on evidence (L0)', () =>
 
     expect(calls.filter((call) => call.startsWith('create'))).toHaveLength(2);
     expect(sessions.delegationExecution('writer', 'h-old')).toEqual({ state: 'not-running' });
+  });
+
+  it('does not restart by itself a process that reported an error and ended before it was ready', async () => {
+    vi.useFakeTimers();
+    const { bus, calls, backends } = await setup({ autoRestart: true });
+    assign(bus, 'h-old');
+    await vi.advanceTimersByTimeAsync(0);
+    backends[0].emit({ kind: 'exit', code: 1, treeSeenStopped: true });
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(calls.filter((call) => call.startsWith('create'))).toHaveLength(2);
+
+    // The restarted process never becomes ready: it reports why, then ends. Its error changes the agent's status first.
+    backends[1].endStop();
+    backends[1].emit({ kind: 'error', message: 'Fixture startup error' });
+    backends[1].emit({ kind: 'exit', code: 1, treeSeenStopped: true });
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(calls.filter((call) => call.startsWith('create'))).toHaveLength(2);
   });
 
   it('D11: lets the person start the agent after an unconfirmed end, through the shown unconfirmed stop', async () => {

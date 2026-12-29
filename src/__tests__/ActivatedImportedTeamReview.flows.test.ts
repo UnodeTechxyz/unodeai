@@ -100,7 +100,9 @@ function showTeam() {
   const webview = { get html() { return html; }, set html(value: string) { html = value; renders++; },
     options: {}, cspSource: 'test:', asWebviewUri: (uri: unknown) => uri,
     onDidReceiveMessage: (handler: typeof receive) => { receive = handler; return { dispose() {} }; } };
-  view.resolveWebviewView({ webview, visible: true });
+  const staticViewEvent = () => ({ dispose() {} });
+  view.resolveWebviewView({ webview, visible: true,
+    onDidChangeVisibility: staticViewEvent, onDidDispose: staticViewEvent });
   return { webview, renders: () => renders, requestReview: (agentId: string) => {
     const row = webview.html.split('\n').find(line => line.includes('data-command="reviewImportedPermissions"') && line.includes('data-agent-id="' + agentId + '"'));
     receive?.({ command: 'reviewImportedPermissions', agentId, reviewToken: row?.match(/data-review-token="([^"]+)"/)?.[1] });
@@ -311,7 +313,7 @@ function gate() {
   return { wait, release };
 }
 
-const wakeResult = { handle: 'team-file-wake-result', ref: 'reviewer-after-workflow', text: 'The imported PM has a result to review.' };
+const resultFor = (handle: string) => ({ handle, resultRevision: 1, ref: 'reviewer-after-workflow', text: 'The imported PM has a result to review.' });
 const modelRequests = (model: string, offset: number) => requests.slice(offset).filter(request => request.model === model);
 const toolNames = (request: (typeof requests)[number]) => request.tools?.map(tool => tool.function.name);
 
@@ -441,7 +443,7 @@ it.each(scopeCases.slice(0, 2))('keeps the $state HTTP agent on its backend unti
     const narrowed = [{ path: path.join(workspace, 'docs', 'review'), permission: 'read' }];
     const expectUnchangedLaunch = () => {
       expect(calls.filter(call => !call.background), 'Unexpected process attempt').toEqual([]);
-      expect(manager['backendReplacements'].has(member.id), 'Replacement before turn admission').toBe(false);
+      expect(manager.deliverySnapshot(member.id).replacing, 'Replacement before turn admission').toBe(false);
       expect(manager.getBackend(member.id), 'Backend changed before turn admission').toBe(backend);
       expect(manager.get(member.id)?.status).toBe(state);
       expect(manager.get(member.id)?.config.folderAccess, 'Narrowed folder intersection').toEqual(narrowed);
@@ -587,6 +589,7 @@ it.each(nativeCases)('rebuilds the $route launch with narrowed tools before deli
 });
 
 it('delivers a prepared result once when an intervening turn is refused', async () => {
+  const wakeResult = resultFor('prepared-result');
   const { manager } = showTeam();
   const deps = manager['deps'];
   const available = vi.spyOn(deps, 'workspaceAvailable');
@@ -623,6 +626,7 @@ it('delivers a prepared result once when an intervening turn is refused', async 
 });
 
 it.each(['empty review save', 'lost result wake'])('reads again when the %s sends no turn', async outcome => {
+  const wakeResult = resultFor(outcome);
   const { manager } = showTeam();
   const deps = manager['deps'];
   const pause = gate();
@@ -666,6 +670,7 @@ it.each(['empty review save', 'lost result wake'])('reads again when the %s send
 });
 
 it('keeps user messages and the owed result when the wake’s team-file read fails', async () => {
+  const wakeResult = resultFor('failed-team-file-read');
   const { member } = scopeCases[4];
   const { manager } = showTeam();
   const pause = gate();
@@ -769,11 +774,14 @@ it('keeps Stop terminal when imported environment resolution fails after it', as
 });
 
 it('relaunches the idle imported PM before the result wake and the automatic review turn', async () => {
+  const wakeResult = resultFor('review-after-relaunch');
   const { manager } = showTeam();
   const deps = manager['deps'];
   const ledger = new RunLedger();
   const taskStatus = vi.spyOn(deps, 'coordinatorTaskStatus')
     .mockImplementation((id, keep) => ledger.inspectTaskStatusWhere(id, keep));
+  const reviewStatus = vi.spyOn(deps, 'coordinatorReviewStatus')
+    .mockImplementation((id, handle) => ledger.inspectTaskStatus(id, [handle])[0]);
   const consumeReview = vi.spyOn(deps, 'consumeReviewContinuationDurably').mockImplementation(async (id, refs) => ({
     consumed: refs.filter(ref => ledger.recordReviewContinuation(id, ref, 'consumed')), saved: true,
   }));
@@ -822,6 +830,7 @@ it('relaunches the idle imported PM before the result wake and the automatic rev
   } finally {
     await manager.stop(pm.id);
     taskStatus.mockRestore();
+    reviewStatus.mockRestore();
     consumeReview.mockRestore();
     scripts.delete(pm.model);
     await fs.writeFile(teamFile, original);

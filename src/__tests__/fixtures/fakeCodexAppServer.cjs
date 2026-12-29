@@ -429,6 +429,10 @@ if (args[0] === '--version') {
           }
           reply({ turn: { id: TURN, status: 'inProgress' } });
           notify('turn/started', { threadId: THREAD, turn: { id: TURN, status: 'inProgress' } });
+          if (readControl().scenario.failedTurn) {
+            notify('error', { threadId: THREAD, turnId: TURN, willRetry: false, message: readControl().scenario.failedTurn });
+            break;
+          }
           if (readControl().scenario.pauseNative) {
             const resumed = message.params.input.some(item => item.type === 'text' && item.text.includes('Reissue the exact native shell command'));
             escapeIndex = resumed ? 1 : 0;
@@ -451,7 +455,9 @@ if (args[0] === '--version') {
           if (documentTask) {
             const text = message.params?.input?.find(item => item.type === 'text')?.text ?? '';
             if (text.startsWith(documentTask.marker)) {
-              documentCall('doc-dispatch', 'dispatch_task', documentTask.dispatch, () => finishTurn('Word comparison dispatched.'));
+              documentCall('doc-dispatch', 'dispatch_task', documentTask.dispatch, () => {
+                if (!documentTask.holdCoordinator) finishTurn('Word comparison dispatched.');
+              });
             } else if (text.includes(documentTask.assignment) && !text.includes('Async delegation result')) {
               documentRead(documentTask);
             } else finishTurn();

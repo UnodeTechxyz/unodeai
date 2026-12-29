@@ -30,7 +30,7 @@ export interface PathAccessOfferPorts {
    * record of the request's own continues it; undefined offers no Continue. Asked once per such grant. It starts nothing.
    */
   continuation?(requestId: string): RequestContinuation | undefined;
-  unavailable(): void;
+  unavailable(reason?: 'assignment-ended'): void;
   /** The person chose For this request after that request ended: nothing was granted, and why is not one of unavailable's reasons. */
   requestEnded(): void;
   /** v0.9.101 (F2): the request's own item for this target, shown again whenever its state changes. */
@@ -64,7 +64,7 @@ export interface PathAccessNotice {
 
 /** What a target's item in the request shows now, and its Grant access, which runs the same handler as the notice's. */
 export interface PathAccessItem {
-  /** Host-issued: one per target and request. */
+  /** Host-issued for the current offer. A reassignment gets its own id. */
   id: string;
   requestId?: string;
   label: string;
@@ -154,12 +154,12 @@ export function pathAccessItemView(item: PathAccessItem, agent?: string): PathAc
     const detail = item.state === 'choosing' ? 'Choose access in the open picker.'
       : item.decision === 'declined' ? 'Work requiring this file is blocked.'
       : item.state === 'granted' ? 'Access granted.'
-      : !live ? 'No access was granted for it.'
+      : !live ? 'This access offer has ended. If the file is still needed, ask the Project Manager to assign the work again.'
       : item.decision === 'cancelled' ? 'Access still needed.'
       : actionable ? needed : '';
     const title = item.decision === 'declined' && item.state !== 'choosing' ? 'Access declined.'
       : item.state === 'granted' ? pathAccessItemTitle(item)
-      : !live ? 'This request has ended.'
+      : !live ? 'This assignment has ended.'
       : actionable || item.state === 'choosing' ? 'Waiting for your access' : pathAccessItemTitle(item);
     const scope = item.missingParent ? 'Grant access to an existing parent folder and its contents'
       : item.kind === 'Folder' ? 'This folder and its contents' : 'This file only';
@@ -245,7 +245,7 @@ export interface PathAccessTargetState {
 }
 
 /**
- * v0.9.101 (H2a, H3): the items of every request, shared by the offers of every agent. One item per request and target:
+ * v0.9.101 (H2a, H3): the items of every request, shared by the offers of every agent. One active item per request and target:
  * the request naming it, a worker's refused file call and the PM's dispatch all update it, and one grant on it reaches
  * every participant. Requests keep their own items. Without one, an offer keeps its own items, as before.
  */
@@ -261,11 +261,18 @@ export class PathAccessRequestItems {
    * the first offer makes one judged by its owner's grants alone.
    */
   table?: AccessTable;
-  /** Redraws the items of the rows a table transaction changed; set once, by the first offer. */
-  redrawing = false;
+  /** Draws a target with current access and assignment state. Registered by the first offer. */
+  redraw?: (state: PathAccessTargetState) => void;
   /** `granted`: a grant was made on an item of `requestId`, before its participants are told. */
   constructor(readonly hooks: { granted?(grant: SessionPathAccessGrant, requestId: string | undefined): void } = {}, table?: AccessTable) {
     this.table = table;
+  }
+
+  redrawEndedAssignments(agentId: string): void {
+    for (const state of this.targets.values()) {
+      if (!state.request.delegation || state.request.delegation.current()) continue;
+      if ([...state.participants].some(participant => participant.agentId === agentId)) this.redraw?.(state);
+    }
   }
 }
 
@@ -474,6 +481,15 @@ export function createPathAccessOffer(ports: PathAccessOfferPorts, shared?: Path
   const handle = async (state: PathAccessTargetState, via: PathAccessOfferPorts = ports, onAsked?: () => void,
     viewCurrent: () => boolean = () => true): Promise<void> => {
     const ports = portsFor(state, via);
+    const unavailable = () => {
+      if (state.request.delegation && !state.request.delegation.current()) ports.unavailable('assignment-ended');
+      else ports.unavailable();
+    };
+    if (state.request.delegation && !state.request.delegation.current()) {
+      show(state);
+      unavailable();
+      return;
+    }
     // The picker is open already. A second click asks nothing more.
     if (state.choosing) return;
     // The person chose Grant access on the item: its rows are judged again first (R2 §3).
@@ -482,7 +498,7 @@ export function createPathAccessOffer(ports: PathAccessOfferPorts, shared?: Path
       show(state);
       const held = facts(state).held;
       if (held) ports.satisfied?.(state.label, held);
-      else ports.unavailable();
+      else unavailable();
       return;
     }
     const request = state.request;
@@ -494,7 +510,7 @@ export function createPathAccessOffer(ports: PathAccessOfferPorts, shared?: Path
     const requestRunning = () => (request.requestCurrent ?? request.isCurrent)();
     if (!decisionCurrent()) {
       show(state);
-      ports.unavailable();
+      unavailable();
       return;
     }
     let dismissed = false;
@@ -521,7 +537,7 @@ export function createPathAccessOffer(ports: PathAccessOfferPorts, shared?: Path
     if (!grant) {
       if (dismissed && state.decision !== 'declined') state.decision = 'cancelled';
       show(state);
-      if (!dismissed || !decisionCurrent()) ports.unavailable();
+      if (!dismissed || !decisionCurrent()) unavailable();
       return;
     }
     state.decision = undefined;
@@ -563,8 +579,8 @@ export function createPathAccessOffer(ports: PathAccessOfferPorts, shared?: Path
   };
 
   // One redraw for every item of every row a table transaction changed (R1 §2.3).
-  if (!items.redrawing) {
-    items.redrawing = true;
+  if (!items.redraw) {
+    items.redraw = show;
     table.onChange((change) => {
       for (const state of targets.values()) {
         const host = table.target(state.rowId)?.shownOn ?? state.rowId;
@@ -594,6 +610,12 @@ export function createPathAccessOffer(ports: PathAccessOfferPorts, shared?: Path
     const shown = table.target(row.shownOn) ?? row;
     const key = `${requestId}\u0000${shown.id}`;
     let state = targets.get(key);
+    // The row and its needs belong to the request. An offer belongs to the assignment that asked.
+    // A fresh item identity keeps clicks on the old card or native notice bound to the expired assignment.
+    if (state?.request.delegation && !state.request.delegation.current() && request.delegation?.current()) {
+      show(state);
+      state = undefined;
+    }
     if (!state) {
       state = { id: `path-access-${randomUUID()}`, key: shown.key, rowId: shown.id, named: shown.named, request, kind: shown.kind,
         label: shown.label, noticeOpen: false, choosing: false, shownFor: new Set(), upgradeShown: false, participants: new Set([ports]) };

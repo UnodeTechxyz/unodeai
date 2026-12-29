@@ -8,6 +8,9 @@ import { ContentAssetStore } from '../../content/ContentAssetStore';
 import { compileTaskContract, TaskInputResolver, type TaskAttemptCard } from '../../backend/TaskContract';
 import { WorkspaceTools } from '../../backend/WorkspaceTools';
 import { TeamTools } from '../../backend/TeamTools';
+import { NativeCommandReissue } from '../../backend/NativeCommandReissue';
+import { deferred } from './deliveryOrdersFixture';
+import { handleOf, readContract } from './support/hostStopHarness';
 
 /**
  * v0.9.103 slice 2 (design §4 G2, G3, §5.3, §5.5, §5.6, §7): a teammate's question opens an exchange the coordinator
@@ -61,9 +64,11 @@ describe('v0.9.103 slice 2: a teammate\'s question, its exchange and the answer 
   let ended: string[];
   let notices: Array<{ sessionId: string; text: string }>;
   let accessRequests: Array<string | undefined>;
+  let refreshTeam: () => Promise<void>;
 
   beforeEach(async () => {
     accessRequests = [];
+    refreshTeam = async () => {};
     bus = new MessageBus();
     backends = new Map();
     steerable = new Set();
@@ -79,7 +84,9 @@ describe('v0.9.103 slice 2: a teammate\'s question, its exchange and the answer 
         return backend;
       },
       resolveEnv: async () => ({}),
+      admitTaskExecution: () => ({ allowed: true, policyId: 'fixture', code: 'allow' }),
       coordinatorHeld: () => held,
+      refreshImportedTeamAuthority: () => refreshTeam(),
       onTaskAttemptTerminal: (attemptId) => { terminal.push(attemptId); },
       endTaskAttempt: (attemptId) => { ended.push(attemptId); resolver.endAttempt(attemptId, 'cancelled'); },
       // The scope's ceiling as the host resolves it, each time from the assignment's own scope and request.
@@ -120,7 +127,7 @@ describe('v0.9.103 slice 2: a teammate\'s question, its exchange and the answer 
     bus.send('user', 'pm', 'ask.question', { instruction: 'Request A' });
     const requestId = mgr.currentRequestId('pm')!;
     const card = await attempt(handle);
-    bus.send('pm', 'dev', 'task.assign', { instruction: 'Write the summary.', taskAttempt: card, taskScope: scope }, 'high', handle);
+    bus.send('pm', 'dev', 'task.assign', { instruction: 'Write the summary.', taskAttempt: card, taskScope: scope, delegationContentSources: [] }, 'high', handle);
     endTurn('pm', 'Dev is on it.');
     await tick();
     return { card, requestId };
@@ -152,6 +159,178 @@ describe('v0.9.103 slice 2: a teammate\'s question, its exchange and the answer 
     .filter((message) => !fact || (message.payload.metadata as { taskExchange: { fact: string } }).taskExchange.fact === fact) as never;
   const results = (handle = 'handle-a') => bus.query().filter((message) => message.from === 'dev' && message.correlationId === handle
     && (message.type === 'task.complete' || message.type === 'task.partial' || message.type === 'system.error'));
+
+  it.each(['exit', 'exit with a background command', 'host', 'person'] as const)('only reports a waiting attempt when it ends by %s and still needs PM attention', async boundary => {
+    await team();
+    const { card } = await delegated();
+    await asked(card);
+    const worker = backends.get('dev')!;
+    if (boundary === 'exit with a background command') worker.emit({ kind: 'claude_background_command', phase: 'started',
+      taskId: 'job', allowManualContinue() {}, attributeToRequest() {} });
+    endTurn('pm', 'Waiting for direction.');
+    endTurn('dev', '', { responseOutcome: { kind: 'empty-reply' } });
+    await tick();
+    const pm = backends.get('pm')!;
+    expect(pm.turns).toHaveLength(2);
+    expect(mgr.taskExchangeFacts('handle-a').waiting).toBe(true);
+    expect(results()).toEqual([]);
+
+    if (boundary.startsWith('exit')) worker.emit({ kind: 'exit', code: 2, treeSeenStopped: true });
+    else await mgr.stop('dev', undefined, boundary === 'host' ? 'host' : 'user');
+    await tick();
+    expect(results()).toHaveLength(1);
+    if (boundary === 'person') {
+      expect(pm.turns).toHaveLength(2);
+    } else {
+      expect(pm.turns).toHaveLength(3);
+      expect(pm.turns[2]).toContain('Task handle-a');
+      expect(pm.turns[2]).toContain('waited for');
+      expect(pm.turns[2]).toContain('before repeating');
+      expect(pm.turns[2].match(/Task handle-a\b/gi)).toHaveLength(1);
+      endTurn('pm', 'I will check what ran.');
+      await tick();
+      expect(pm.turns).toHaveLength(3);
+    }
+  });
+
+  it.each(['failure', 'exit'] as const)('keeps a member %s in the PM’s await_tasks reply', async boundary => {
+    await team();
+    bus.send('user', 'pm', 'ask.question', { instruction: 'Prepare the summary.' });
+    const view = { list: () => [{ id: 'dev', name: 'Dev', role: 'developer', status: 'idle' as const, workspaceRoot: process.cwd(),
+      capabilities: { read: true, write: false, shell: false, verificationSensors: [], toolFamilies: ['read'], taskScope: 'per-turn' as const } }],
+    resolve: (ref: string) => ref === 'dev' ? { id: ref } : undefined,
+    execution: (id: string, handle: string) => mgr.delegationExecution(id, handle) };
+    const teamTools = new TeamTools('pm', view, bus, {
+      cwd: process.cwd(), evidenceEnabled: true, taskInputResolver: resolver, waitForTaskAdmission: true,
+    });
+    const handle = handleOf(await teamTools.run('dispatch_task', { agent: 'dev', instruction: 'Write the summary.', contract: readContract('Summarise the draft.') }));
+    expect(handle).toBeTruthy();
+    await tick();
+    expect(backends.get('dev')!.turns[0]).toContain('Write the summary.');
+    let answer: string | undefined;
+    void teamTools.run('await_tasks', { handles: [handle] }).then(text => { answer = text; });
+    await tick();
+    expect(answer).toBeUndefined();
+    if (boundary === 'exit') backends.get('dev')!.emit({ kind: 'exit', code: 2, treeSeenStopped: true });
+    else endTurn('dev', 'The provider stopped before finishing.', { isError: true, responseOutcome: { kind: 'error' } });
+    await tick();
+    expect(answer).toContain('[INTERRUPTED]');
+    expect(answer).toContain('before repeating');
+    expect(await teamTools.run('collect_ready_tasks', { handles: [handle] })).toContain('No delegated result is ready');
+    endTurn('pm', 'I will check what ran.');
+    await tick();
+    expect(backends.get('pm')!.turns).toEqual(['Prepare the summary.']);
+  });
+
+  it.each([
+    ['answer', 'retry'], ['answer', 'person'], ['answer', 'cancel by handle'], ['answer', 'exit'],
+    ['background', 'person'], ['background', 'host'],
+  ])('settles a queued %s continuation once after %s', async (kind, boundary) => {
+    await team();
+    const { card } = await delegated();
+    const exchange = await asked(card);
+    const worker = backends.get('dev')!;
+    if (kind === 'background') worker.emit({ kind: 'claude_background_command', phase: 'started', taskId: 'job',
+      allowManualContinue() {}, attributeToRequest() {} });
+    endTurn('dev', 'Waiting for direction.');
+    await tick();
+    const deliveries = mgr['deliveries'];
+    const transition = deliveries.transition.bind(deliveries);
+    const read = deferred<void>();
+    const refuse = vi.spyOn(deliveries, 'transition').mockImplementation((id, event) => {
+      if (id === 'dev' && kind === 'answer' && event.kind === 'admit' && event.message.payload.metadata?.taskContinuation) return false;
+      if (id === 'dev' && event.kind === 'offer' && event.details?.backgroundContinuation) {
+        mgr.get('dev')!.config.importedTeamMember = true;
+        refreshTeam = () => read.promise;
+      }
+      return transition(id, event);
+    });
+    try {
+      if (kind === 'answer') expect(mgr.replyToTask('pm', 'handle-a', exchange, 'Markdown.').status).toBe('queued');
+      else worker.emit({ kind: 'claude_background_command', phase: 'finished', taskId: 'job' });
+      await tick();
+      expect(mgr.deliverySnapshot('dev').queuedIds).toHaveLength(1);
+      expect(results()).toEqual([]);
+      if (boundary === 'person') mgr.interrupt('dev');
+      if (boundary === 'host') await mgr.stop('dev', undefined, 'host');
+      if (boundary === 'cancel by handle') expect(mgr.cancelDelegation('dev', 'handle-a', 'Cancelled.')).toBe(true);
+      if (boundary === 'exit') worker.emit({ kind: 'exit', code: 2, treeSeenStopped: true });
+    } finally { refuse.mockRestore(); read.resolve(); }
+    mgr['flushInbox']('dev');
+    await tick();
+    expect(mgr.deliverySnapshot('dev').pendingSlots).toEqual([]);
+    if (boundary === 'retry') {
+      expect(worker.attachments[1]?.taskAttempt).toEqual(card);
+      expect(records('answer-delivered')).toHaveLength(1);
+      endTurn('dev', 'Finished.');
+    } else {
+      expect(worker.turns).toHaveLength(1);
+      if (boundary === 'exit') expect(terminal).toEqual([card.attemptId]);
+      else expect(ended).toEqual([card.attemptId]);
+      expect(records('closed')).toHaveLength(1);
+    }
+    expect(results()).toHaveLength(1);
+    if (boundary === 'person' || boundary === 'cancel by handle') expect(results()[0].payload.metadata).toMatchObject({ cancelled: true });
+    if (boundary === 'host') {
+      expect(results()[0].payload.metadata).toMatchObject({ interrupted: true, interruptionReason: 'host-stopped' });
+      endTurn('pm', 'I sent the requested direction.');
+      await tick();
+      expect(backends.get('pm')!.turns[2]).toContain('Task handle-a was interrupted');
+    }
+  });
+
+  it.each(['person', 'host'] as const)('ends the PM wait when a queued native reissue is stopped by the %s', async cause => {
+    await team();
+    bus.send('user', 'pm', 'ask.question', { instruction: 'Prepare the summary.' });
+    const view = { list: () => [{ id: 'dev', name: 'Dev', role: 'developer', status: 'idle' as const, workspaceRoot: process.cwd(),
+      capabilities: { read: true, write: false, shell: false, verificationSensors: [], toolFamilies: ['read'], taskScope: 'per-turn' as const } }],
+    resolve: (ref: string) => ref === 'dev' ? { id: ref } : undefined,
+    execution: (id: string, handle: string) => mgr.delegationExecution(id, handle) };
+    const pm = new TeamTools('pm', view, bus, { cwd: process.cwd(), evidenceEnabled: true, taskInputResolver: resolver,
+      replyToTask: (handle, exchange, answer) => mgr.replyToTask('pm', handle, exchange, answer) });
+    const dispatched = await pm.run('dispatch_task', { agent: 'dev', instruction: 'Write the summary.', contract: readContract('Summarise the draft.') });
+    const handle = handleOf(dispatched);
+    expect(handle, dispatched).toBeTruthy();
+    const worker = backends.get('dev')!;
+    const card = worker.attachments[0]!.taskAttempt!;
+    await ask(card, 'Which format?');
+    await ask(card, 'Which audience?');
+    let live = true;
+    const requestId = mgr.currentRequestId('dev')!;
+    const claim = (await NativeCommandReissue.capture({ owner: {}, turn: {}, itemId: 'command', command: 'echo fixture',
+      shell: 'bash', cwd: process.cwd(), authority: () => 'fixture', live: () => live,
+      request: { sessionId: 'dev', taskId: requestId, requestId, mode: 'act', available: () => true } }, Date.now() + 60_000))!;
+    expect(mgr.trackNativeCommandApproval('dev', claim, () => {})).toBe(true);
+    live = false;
+    endTurn('dev', 'Waiting at approval.');
+    const read = deferred<void>();
+    mgr.get('dev')!.config.importedTeamMember = true;
+    refreshTeam = () => read.promise;
+    mgr.answerNativeCommandApproval(claim, true);
+    await tick();
+    expect(mgr.deliverySnapshot('dev').queuedIds).toHaveLength(1);
+    const owed = mgr.taskExchangeFacts(handle)!.owed;
+    expect(owed).toHaveLength(2);
+    const answers = await Promise.all(owed.map(({ exchangeId }) =>
+      pm.run('reply_to_task', { handle, exchange_id: exchangeId, text: 'For the team, in Markdown.' })));
+    let answer: string | undefined;
+    void pm.run('await_tasks', { handles: [handle] }).then(text => { answer = text; });
+    await tick();
+    expect(answer).toBeUndefined();
+    if (cause === 'person') mgr.interrupt('dev');
+    else await mgr.stop('dev', undefined, 'host');
+    read.resolve();
+    await tick();
+    expect(answers).toEqual([expect.stringContaining('Answer accepted'), expect.stringContaining('Answer accepted')]);
+    expect(answer).toEqual(expect.stringMatching(cause === 'person' ? /stopped while the task was waiting to continue/i : /interrupt/i));
+    expect(results(handle)).toHaveLength(1);
+    expect(results(handle)[0].payload.metadata).toMatchObject(cause === 'person'
+      ? { cancelled: true } : { interrupted: true, interruptionReason: 'host-stopped' });
+    expect(ended).toEqual([card.attemptId]);
+    expect(records('closed')).toHaveLength(2);
+    expect(worker.turns).toHaveLength(1);
+    expect(mgr.deliverySnapshot('dev').pendingSlots).toEqual([]);
+  });
 
   it.each(['answer', 'stop'] as const)('v0.9.112 keeps the original dispatch through a waiting checkpoint and %s', async mode => {
     await team(); const handle = 'workflow-run';
@@ -420,16 +599,43 @@ describe('v0.9.103 slice 2: a teammate\'s question, its exchange and the answer 
     expect(backends.get('dev')!.turns).toHaveLength(1);
   });
 
-  it('cancel_task on a waiting attempt cancels it (cancelDelegation)', async () => {
+  it.each(['cancel', 'interrupt'] as const)('settles a waiting attempt with %s without waking the PM again', async disposition => {
     await team();
     const { card } = await delegated();
     await asked(card);
     endTurn('pm', 'Asked.');
     endTurn('dev', 'Waiting.');
     await tick();
-    expect(mgr.cancelDelegation('dev', 'handle-a', 'Not needed any more.')).toBe(true);
-    expect(results()[0]).toMatchObject({ type: 'system.error', payload: { instruction: 'Not needed any more.', metadata: { cancelled: true } } });
-    expect(ended).toEqual([card.attemptId]);
+    expect(mgr.taskExchangeFacts('handle-a').waiting).toBe(true);
+    const reason = 'The coordinator already settled the task.';
+    expect(mgr.cancelDelegation('dev', 'handle-a', reason, disposition)).toBe(true);
+    await tick();
+    expect(results()).toMatchObject([{ type: 'system.error', payload: disposition === 'cancel'
+      ? { instruction: reason, metadata: { cancelled: true } }
+      : { metadata: { interrupted: true, interruptionReason: 'host-stopped' } } }]);
+    expect(disposition === 'cancel' ? ended : terminal).toEqual([card.attemptId]);
+    expect(backends.get('pm')!.turns).toHaveLength(2);
+  });
+
+  it.each([true, false])('keeps a failed or empty segment open while command approval is pending (isError=%s)', async isError => {
+    await team();
+    const { card } = await delegated();
+    const requestId = mgr.currentRequestId('dev')!;
+    const claim = (await NativeCommandReissue.capture({ owner: {}, turn: {}, itemId: 'command', command: 'echo fixture',
+      shell: 'bash', cwd: process.cwd(), authority: () => 'fixture', live: () => true,
+      request: { sessionId: 'dev', taskId: requestId, requestId, mode: 'act', available: () => true } }, Date.now() + 60_000))!;
+    const paused = vi.fn();
+    expect(mgr.trackNativeCommandApproval('dev', claim, paused)).toBe(true);
+    endTurn('dev', isError ? 'The segment failed.' : '', { isError, responseOutcome: { kind: isError ? 'error' : 'empty-reply' } });
+    await tick();
+    expect(paused).toHaveBeenCalledOnce();
+    expect(results()).toEqual([]);
+    expect(terminal).toEqual([]);
+
+    mgr.answerNativeCommandApproval(claim, false);
+    expect(results()).toMatchObject([{ type: 'task.partial', payload: { metadata: { continuesInTurn: true } } }]);
+    expect(results()[0].payload.metadata).not.toHaveProperty('interruptedWork');
+    expect(terminal).toEqual([card.attemptId]);
   });
 
   it('receipts and duplicates start no turn: the answer, its receipts and a re-delivered answer are non-actionable', async () => {

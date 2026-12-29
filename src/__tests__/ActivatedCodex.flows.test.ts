@@ -12,6 +12,7 @@ import * as path from 'path';
 import { once } from 'node:events';
 import type { ChildProcess } from 'node:child_process';
 import { samePath } from '../backend/folderAccess';
+import { ResultDeliveryHost } from '../host/orchestration/ResultDeliveryHost';
 
 /**
  * v0.9.102 (the Owner, 2026-11-12): Codex sandbox crossings through the extension's real entry. `activate()` runs with
@@ -213,8 +214,10 @@ function setScenario(scenario: { escapes: string[]; sandboxAttemptBetween: boole
   computerUse?: { app: string; persist: string[] }; readFile?: { path: string };
   commandReview?: { inner: string; result: string };
   waitForReviewerAdvice?: boolean;
+  failedTurn?: string;
   pauseNative?: 'waiting' | 'end';
-  taskDocument?: { marker: string; assignment: string; comparison: string; older: boolean; files: string[]; dispatch: Record<string, unknown> } }) {
+  taskDocument?: { marker: string; assignment: string; comparison: string; older: boolean; files: string[]; dispatch: Record<string, unknown>;
+    holdCoordinator?: boolean } }) {
   fs.writeFileSync(host.control, JSON.stringify({ log: logFile, scenario }));
 }
 const fakeLog = (): LogEntry[] => (fs.existsSync(logFile)
@@ -290,6 +293,13 @@ function chatScreen(provider: { resolveWebviewView(view: unknown, ...rest: unkno
       await pump();
       (page!.elements.get('input') as any).value = message;
       page!.dispatchElementEvent(page!.elements.get('send') as never, 'click');
+      await pump();
+    },
+    stop: async () => {
+      await pump();
+      const stop = page!.elements.get('stop');
+      expect(stop?.hidden).toBe(false);
+      page!.dispatchElementEvent(stop as never, 'click');
       await pump();
     },
   };
@@ -408,6 +418,7 @@ beforeAll(async () => {
     { ...codexSolo('context-codex-b', 'Shared context B'), workingDirectory: sharedContextFixture.nested },
     codexSolo('asker', 'Asker', 'ask-for-approval'),
     codexSolo('approval-pause', 'Approval pause', 'ask-for-approval'),
+    codexSolo('failed-turn-stop', 'Failed turn stop'),
     // One fresh agent per later flow, so each starts with no grant, no network and its own App Server.
     codexSolo('granter', 'Granter'),
     codexSolo('networker', 'Networker'),
@@ -466,6 +477,7 @@ async function until(condition: () => boolean, deadlineMs = 30_000): Promise<voi
   }
 }
 
+// Let startup failure exercise the shared program's once-per-window idle check before any healthy start.
 describe('Codex App Server startup through activate()', () => {
   it('shows why the chosen Codex CLI exited in the chat before a task reaches it', async () => {
     const reason = "config.toml:220:23: unknown configuration field computer_use.windows.always_allowed_app_ids";
@@ -792,6 +804,25 @@ describe('Codex App Server startup through activate()', () => {
     }
   });
 
+});
+
+it('keeps the Codex error in Chat when the person presses Stop during the failed turn', async () => {
+  const id = 'failed-turn-stop';
+  const error = 'Fixture Codex could not finish the turn.';
+  const before = fakeLog().length;
+  setScenario({ escapes: [], sandboxAttemptBetween: false, reply: '', failedTurn: error });
+  try {
+    await screen.select(id);
+    await screen.send('Start the failing fixture turn.');
+    await until(() => fakeLog().slice(before).some(entry => entry.message?.method === 'turn/interrupt')
+      && chatProvider.turnPhases.get(id)?.providerStopping === true, 10_000);
+    await screen.stop();
+    await until(() => historyText(id).includes('Stopped by user.'), 10_000);
+    expect(historyText(id)).toContain(`Codex reported: ${error}`);
+  } finally {
+    setScenario({ escapes: [], sandboxAttemptBetween: false, reply: '' });
+    await host.commands.get('unode.stopAllAgents')!();
+  }
 });
 
 it('reviews automatically through the granted tools-off Codex CLI, shows notice once, and turns off from chat', async () => {
@@ -1642,6 +1673,51 @@ it.each([
   expect(JSON.stringify(report?.message.params.input)).toContain('a.docx · lines 1–1 · source version');
   expect(JSON.stringify(report?.message.params.input)).toContain('b.docx · lines 1–1 · source version');
   expect(docxInputs.map(file => fs.readFileSync(path.join(workspace, file)))).toEqual(bytes);
+});
+
+it('wakes the Codex coordinator once for a result left waiting when App Server exits', async () => {
+  await host.commands.get('unode.stopAllAgents')!();
+  await until(() => runningAppServers.size === 0, 10_000);
+  await writeTaskDocuments(workspace);
+  const marker = 'Send a document task before the Codex exit.';
+  const assignment = 'Read the three Word files before the Codex exit.';
+  const comparison = 'Codex exit fixture: Clause 4 conflicts [[D1:1-1]].';
+  const person = 'Check the Codex fixture schedule.';
+  const base = fakeLog().length;
+  const pmTurns = () => fakeLog().slice(base).filter(entry => entry.message?.method === 'turn/start'
+    && !JSON.stringify(entry.message.params.input).includes(assignment));
+  const retained = vi.spyOn(ResultDeliveryHost.prototype, 'retain');
+  try {
+    setScenario({ escapes: [], sandboxAttemptBetween: false, reply: 'Codex fixture reviewed.', taskDocument: {
+      marker, assignment, comparison, older: false, files: docxInputs, holdCoordinator: true,
+      dispatch: { agent: 'doc-codex', instruction: assignment, contract: taskDocumentContract() },
+    } });
+    await screen.select('doc-pm');
+    await screen.send(`${marker} ${docxInputs.join(', ')}.`);
+    const savedAt = () => retained.mock.calls.findIndex(([id, result]) => id === 'doc-pm' && result.text.includes(comparison));
+    await until(() => savedAt() >= 0, 10_000);
+    const [id, result] = retained.mock.calls[savedAt()];
+    const saved = retained.mock.contexts[savedAt()];
+    expect(saved.canDeliver(id, result.handle)).toBe(true);
+    expect(pmTurns()).toHaveLength(1);
+    const [pm] = runningAppServers;
+    const exited = once(pm, 'exit');
+    pm.kill();
+    await exited;
+    await until(() => pmTurns().length === 2 && !saved.canDeliver(id, result.handle), 10_000);
+    expect(JSON.stringify(pmTurns()[1].message.params.input)).toContain(comparison);
+    await until(() => historyText('doc-pm').includes('Codex fixture reviewed.'), 10_000);
+    await screen.send(person);
+    await until(() => pmTurns().length === 3, 10_000);
+    const turns = pmTurns().map(entry => JSON.stringify(entry.message.params.input));
+    expect(turns.join('\n').split(comparison).length - 1).toBe(1);
+    expect(turns.join('\n').split(person).length - 1).toBe(1);
+    expect(turns[1]).not.toContain(person);
+    expect(turns[2]).not.toContain(comparison);
+  } finally {
+    retained.mockRestore();
+    await host.commands.get('unode.stopAllAgents')!();
+  }
 });
 
 it('allows reading from the named site through the real approval broker and declines raw curl', async () => {

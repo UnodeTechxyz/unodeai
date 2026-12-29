@@ -38,6 +38,8 @@ import { TaskInputResolver } from '../backend/TaskContract';
 import { ResultDeliveryHost, recoveredResultDelivery, resultDeliveryMarkerMatches } from '../host/orchestration/ResultDeliveryHost';
 import { workspaceRootIdentity } from '../state/WorkspaceRootIdentity';
 import { DelegationResultBodyStore } from '../state/DelegationResultBodyStore';
+import { RulesFile } from '../session/RulesFile';
+import { ProjectKnowledge } from '../session/ProjectKnowledge';
 
 import {
   endFakeTimers, flush, memento, scripts, requests, textOf, latestUser, lastToolResult, chatScreen, base, workspace, sibling, elsewhere, context, agent, reloadedStrip, readReloadedStrip, storedDelegations, storedDelegationIn, replies, installActivatedExtension, type ModelRequest, type ModelAnswer, untilCurrent, pumpWhile, wallDeadline, beforeDeadline,
@@ -47,7 +49,81 @@ vi.setConfig({ testTimeout: 60_000, hookTimeout: 60_000 });
 
 let screen: ReturnType<typeof chatScreen>;
 let chatProvider: any;
+const startupLogs: string[] = [];
+const hostGaps: string[] = [];
+let forcedStartupGaps: string[] = [];
+const forcedStallMs = 1300;
+const sleepCell = new Int32Array(new SharedArrayBuffer(4));
+const reconcileContinuations = RunLedger.prototype.reconcileRestoredContinuations;
+vi.spyOn(RunLedger.prototype, 'reconcileRestoredContinuations').mockImplementationOnce(function (this: RunLedger, ...args) {
+  const beforeStall = hostGaps.length;
+  Atomics.wait(sleepCell, 0, 0, forcedStallMs);
+  // The missed sample is already due. Capture its output before later startup work can add gaps.
+  setTimeout(() => { forcedStartupGaps = hostGaps.slice(beforeStall); }, 0);
+  return reconcileContinuations.apply(this, args);
+});
+host.overrides['vscode.window.createOutputChannel'] = () => ({
+  info: (line: string) => {
+    if (line.startsWith('[startup]')) startupLogs.push(line);
+    if (line.startsWith('[host-gap]')) hostGaps.push(line);
+  },
+  warn() {}, error() {}, debug() {}, dispose() {}, show() {},
+});
+class RelativePattern {
+  constructor(readonly base: string, readonly pattern: string) {}
+}
+const fileChanges: Array<{ pattern: string | RelativePattern; change: () => void }> = [];
+host.overrides['vscode.RelativePattern'] = RelativePattern;
+host.overrides['vscode.workspace.createFileSystemWatcher'] = (pattern: string | RelativePattern) => ({
+  onDidChange: (change: () => void) => { fileChanges.push({ pattern, change }); },
+  onDidCreate: () => undefined,
+  onDidDelete: () => undefined,
+  dispose: () => undefined,
+});
+
+function fireFileChange(file: string): void {
+  for (const watcher of fileChanges) {
+    const base = typeof watcher.pattern === 'string' ? workspace : watcher.pattern.base;
+    const glob = typeof watcher.pattern === 'string' ? watcher.pattern : watcher.pattern.pattern;
+    if (typeof glob !== 'string') continue;
+    const relative = path.relative(base, file).split(path.sep).join('/');
+    if (!relative.startsWith('../') && !path.isAbsolute(relative) && path.posix.matchesGlob(relative, glob)) watcher.change();
+  }
+}
 installActivatedExtension(host, (ready) => { chatProvider = ready.chatProvider; screen = ready.screen; });
+
+it('reloads the bound root indexes and ignores instruction and docs edits in nested worktrees', async () => {
+  const rulesLoad = vi.spyOn(RulesFile.prototype, 'load');
+  const docsLoad = vi.spyOn(ProjectKnowledge.prototype, 'load');
+  const rootRules = path.join(workspace, 'AGENTS.md');
+  const docs = path.join(workspace, 'docs');
+  const rootDoc = path.join(docs, 'indexed.md');
+  try {
+    fireFileChange(path.join(workspace, 'worktrees', 'branch', 'AGENTS.md'));
+    fireFileChange(path.join(workspace, 'worktrees', 'branch', 'docs', 'indexed.md'));
+    expect(rulesLoad).not.toHaveBeenCalled();
+    expect(docsLoad).not.toHaveBeenCalled();
+
+    fs.writeFileSync(rootRules, '# Root instructions');
+    fs.mkdirSync(docs, { recursive: true });
+    fs.writeFileSync(rootDoc, '# Root document');
+    fireFileChange(rootRules);
+    fireFileChange(rootDoc);
+    expect(rulesLoad).toHaveBeenCalledTimes(1);
+    expect(docsLoad).toHaveBeenCalledTimes(1);
+    await Promise.all([rulesLoad.mock.results[0].value, docsLoad.mock.results[0].value]);
+    expect(rulesLoad.mock.instances[0].getRepositorySummaryContext()).toContain('Headings: Root instructions');
+    expect(docsLoad.mock.instances[0].promptBlock()).toContain('Headings: Root document');
+  } finally {
+    fs.rmSync(rootRules, { force: true });
+    fs.rmSync(rootDoc, { force: true });
+    fireFileChange(rootRules);
+    fireFileChange(rootDoc);
+    await Promise.allSettled([...rulesLoad.mock.results, ...docsLoad.mock.results].map((result) => result.value));
+    rulesLoad.mockRestore();
+    docsLoad.mockRestore();
+  }
+});
 
 const reportContract = (file: string) => ({
   version: 2, objective: `Write ${file}.`, expected_deliverable: file,
@@ -57,6 +133,24 @@ const reportContract = (file: string) => ({
   execution_strategy: 'delegate-required' });
 
 describe('v0.9.102 the extension through activate(): a PM and its teammate on scripted models', () => {
+  it('logs elapsed and process CPU time once per startup stage, through the first chat view', () => {
+    const timings = startupLogs.map(line => line.match(/^\[startup\] ([a-z-]+) elapsedMs=(\d+\.\d{2}) cpuMs=(\d+\.\d{2})$/));
+    expect(timings.map(match => match?.[1])).toEqual([
+      'ledger-read', 'ledger-merge', 'ledger-write', 'second-ledger', 'reconciliation',
+      'view-registration', 'members', 'activation', 'first-view',
+    ]);
+    const elapsed = (stage: string) => Number(timings.find(match => match?.[1] === stage)?.[2]);
+    expect(elapsed('activation')).toBeGreaterThan(elapsed('reconciliation'));
+  });
+
+  it('logs a host gap after a forced startup stall', async () => {
+    await new Promise<void>(resolve => setTimeout(resolve, 0));
+    const gapFormat = /^\[host-gap\] elapsedMs=(\d+\.\d{2}) cpuMs=(\d+\.\d{2})(?: stage=[a-z-]+)?$/;
+    const gaps = forcedStartupGaps.map(line => line.match(gapFormat));
+    expect(gaps.some(gap => gap && Number(gap[1]) >= forcedStallMs && Number(gap[2]) < Number(gap[1])))
+      .toBe(true);
+  });
+
   it('a message to the PM, typed and sent in the chat, reaches its model and its reply is kept in the PM\'s chat', async () => {
     scripts.set('pm-model', () => ({ text: 'Hello from the PM.' }));
     await screen.select('pm');
@@ -189,11 +283,20 @@ describe('v0.9.102 the extension through activate(): a PM and its teammate on sc
     const saveMessages = vi.spyOn(PersistenceManager.prototype, 'saveMessages');
     let pmInTurn!: () => void;
     const pmWaiting = new Promise<void>((resolve) => { pmInTurn = resolve; });
+    const mayReport = Promise.withResolvers<void>();
     scripts.set('pm-model', (request) => {
       const said = latestUser(request);
       if (said.includes('Please review the finished results')) return { text: 'The report is in report.txt.' };
       // The result's wake: the PM is still reading it when the person presses Stop.
-      if (said.includes('Async delegation result')) { pmInTurn(); return new Promise<ModelAnswer>(() => { /* reading */ }); }
+      if (said.includes('Async delegation result')) {
+        const { sessionManager } = host.views.get('unode.teamPanel') as { sessionManager: import('../session/SessionManager').SessionManager };
+        const dispose = sessionManager.getBackend('pm')!.onEvent(event => {
+          if (event.kind !== 'turn_input_delivered') return;
+          dispose();
+          pmInTurn();
+        });
+        return { text: '', hold: mayReport.promise };
+      }
       if (lastToolResult(request)) return { text: 'Dev is writing the report.' };
       return { calls: [{ name: 'dispatch_task', args: { agent: 'dev', instruction: 'Write report.txt.', contract: reportContract('report.txt') } }] };
     });
@@ -299,6 +402,7 @@ describe('v0.9.102 the extension through activate(): a PM and its teammate on sc
       const kept = state.get<Record<string, string>>('unode.pmRepliedAt')!;
       expect(Date.now() - Date.parse(kept.pm)).toBeLessThan(60_000);
     } finally {
+      mayReport.resolve();
       releaseSave();
       slowSave.mockRestore();
       saveMessages.mockRestore();
@@ -523,11 +627,11 @@ describe('v0.9.102 the extension through activate(): a PM and its teammate on sc
       const said = latestUser(request);
       const tool = lastToolResult(request);
       if (said.includes('Saved b.txt.')) {
-        if (!tool) { inTurnOfB(); await turnOfBMayClose; return decide(handleB); }
+        if (!tool) { inTurnOfB(); return { ...decide(handleB), hold: turnOfBMayClose }; }
         return { text: 'b.txt is written.' };
       }
       if (said.includes('Revised a.txt.')) {
-        if (!tool) { inRevisionTurn(); await revisionTurnMayClose; return decide(handleA); }
+        if (!tool) { inRevisionTurn(); return { ...decide(handleA), hold: revisionTurnMayClose }; }
         return { text: 'a.txt now has its second line.' };
       }
       if (said.includes('Saved a.txt.')) {
@@ -578,10 +682,13 @@ describe('v0.9.102 the extension through activate(): a PM and its teammate on sc
     await within(revisionTurn, 'the turn of A\'s revision');
     expect(fs.readFileSync(path.join(workspace, 'a.txt'), 'utf8')).toBe('Line one.\nLine two.');
     // 3. While that turn runs, B's result is ready and queued: it does not enter that turn.
+    const reviewing = 'Dev finished. The PM is reviewing it now. Ask the PM Cancel';
+    // A's durable delivery can reach the strip after its model turn starts and before its reply.
+    await waitFor(() => screen.strip().includes(reviewing), 'A’s delivery appears before B finishes');
     finishB();
     const queuedB = 'Dev finished. The PM gets the result when its current turn ends. Ask the PM Cancel';
     await waitFor(() => screen.strip().includes(queuedB), 'B queued behind the turn');
-    expect(screen.strip()).toEqual(['Dev finished. The PM is reviewing it now. Ask the PM Cancel', queuedB]);
+    expect(screen.strip()).toEqual([reviewing, queuedB]);
 
     // 4. The PM closes that turn with a final reply. A's revision is reported; B is not: it is reviewed only now, in the
     // next turn, and is owed its report and its decision until that turn's reply.
@@ -591,10 +698,9 @@ describe('v0.9.102 the extension through activate(): a PM and its teammate on sc
     await waitFor(() => !!replyTo('a.txt now has its second line.'), 'the reply to A\'s revision');
     // B5: B's accepted queued wake owns the next step. A's report must not append an abandonment reminder.
     expect(replyTo('a.txt now has its second line.')).toBe('a.txt now has its second line.');
-    const reviewingB = 'Dev finished. The PM is reviewing it now. Ask the PM Cancel';
     // The durable delivery receipt can reach the strip after B's model turn starts.
-    await waitFor(() => screen.strip().includes(reviewingB), 'B’s delivery appears in the strip after A’s report');
-    expect(screen.strip()).toEqual([reviewingB]);
+    await waitFor(() => screen.strip().includes(reviewing), 'B’s delivery appears in the strip after A’s report');
+    expect(screen.strip()).toEqual([reviewing]);
     expect(replyTo('b.txt is written.')).toBeUndefined();
     // The request closeout agrees: the turn that reported A did not conclude the request, whose run is still open.
     const cards = () => chatProvider.requestSummaryCards('pm') as Array<{ recordId: string; state: string }>;
@@ -931,7 +1037,13 @@ describe('v0.9.103 F1 the extension through activate(): a restart of the PM inte
   it('keeps a worker’s recorded write when the turn ends without a reply', async () => {
     const file = 'interrupted-work.txt';
     let handle = '';
+    const notices: string[] = [];
     scripts.set('pm-model', request => {
+      const input = latestUser(request);
+      if (input.includes('An update on delegated work arrived.')) {
+        notices.push(input);
+        return { text: 'I will check the recorded work before trying again.' };
+      }
       const tool = lastToolResult(request);
       if (tool) {
         handle = /Handle: ([^\s.]+)/.exec(tool)?.[1] ?? handle;
@@ -954,6 +1066,9 @@ describe('v0.9.103 F1 the extension through activate(): a restart of the PM inte
         lifecycle: 'interrupted', interruption: { work: { execution: 'observed-end', changedFiles: [file] } },
       });
     }, { timeout: 20_000 });
+    await pumpWhile(() => !notices.length, screen.pump);
+    expect(notices).toEqual([expect.stringContaining(`Task ${handle} was interrupted.`)]);
+    expect(notices[0]).toContain('before repeating');
     expect(fs.readFileSync(path.join(workspace, file), 'utf8')).toBe('Keep the draft.');
     const descendants = (node: any): any[] => (node?.children ?? []).flatMap((child: any) => [child, ...descendants(child)]);
     const row = () => descendants(screen.page().elements.get('transcript')).find(node => node.id === 'delegation-attempt-' + handle);
@@ -1191,4 +1306,13 @@ it('B3.7: a failed wake marker shows the task-record notice and keeps the result
     notice.mockRestore();
     marker.mockRestore();
   }
+});
+
+it('stops logging host gaps after deactivation', async () => {
+  const { deactivate } = await import('../extension');
+  await deactivate();
+  const beforeStall = hostGaps.length;
+  Atomics.wait(sleepCell, 0, 0, forcedStallMs);
+  await new Promise<void>(resolve => setTimeout(resolve, 100));
+  expect(hostGaps).toHaveLength(beforeStall);
 });

@@ -83,6 +83,9 @@ describe('Settings automatic refresh controls', () => {
     });
     await vi.waitFor(() => expect(state.panel.webview.html).toContain('Roam reference: 1 models'));
     const html = state.panel.webview.html;
+    expect(html).toMatch(/value="unode"> <strong>Use Unode prices<\/strong>/);
+    expect(html).toMatch(/value="roam" checked> <strong>Use Roam prices<\/strong>/);
+    expect(html).toMatch(/value="token-only"> <strong>Count tokens only<\/strong>/);
     expect(html).toContain(`Unode reference: 1 models, captured 2026-12-22${estimatedLongContextCache ? '*' : ''} —`);
     expect(html).toContain('Roam reference: 1 models, captured 2026-12-21</li>');
     if (estimatedLongContextCache) expect(html).toMatch(/<\/ul>\s*<p class="meta">\* For very long input/);

@@ -1,7 +1,8 @@
-import { adminPolicyInstalled, refreshAdminPolicy } from '../settings/AuthoritySettings';
+import { adminCommandMode, adminPolicyInstalled, refreshAdminPolicy } from '../settings/AuthoritySettings';
 import { promises as fs } from 'fs';
 import * as path from 'path';
-import { CommandPolicy, DESTRUCTIVE_PATTERN_REASON, literalCommandSegments, literalDeleteProofTargets, noPolicyVerdict, supportedDeleteTargets, type CommandVerdict } from './CommandPolicy';
+import { CommandPolicy, DESTRUCTIVE_PATTERN_REASON, commandMayDelete, inspectCommand, literalCommandPrefixForDisplay, literalCommandSegments, literalDeleteOperands, literalDeleteProofTargets, noPolicyVerdict, startsWithDeleteVerb, supportedDeleteTargets, type CommandVerdict } from './CommandPolicy';
+import { gitPathStatus, type GitPathEntry } from './gitPathStatus';
 import { commandNamesCliHome } from './CodexReview';
 import { isPathInsideOrEqual, isPathStrictlyInside } from './pathContainment';
 import { reachesAnotherComputer } from '../host/namedOutsidePaths';
@@ -11,9 +12,11 @@ import type { BeforeCommandEffect, CommandPreparationFailure } from './CommandEx
 import { isOutwardPreview, prepareOutwardCommand, prepareOutwardBinding, type PreparedOutwardEffect, type PreparedOutwardCommand, type PreparedOutwardBinding } from './OutwardActionPreparation';
 import { classifyOutwardCommand } from './OutwardActionClassification';
 import { globalInstallNote, recognizeGlobalInstalls } from './GlobalInstallRecognition';
-import { captureCwdIdentity, composeCommandStartCheck, CWD_CHANGED_MESSAGE } from './commandStartCheck';
+import { isPowerShellSingleHereEnd } from './powerShellInput';
+import { captureCwdIdentity, composeCommandStartCheck, sameCwdIdentity, CWD_CHANGED_MESSAGE } from './commandStartCheck';
 import { SKILL_RESOURCE_CHANGED_MESSAGE, type SkillResourceScope } from '../skills/SkillResourceScope';
 import type { PathAccessMatch } from './localReadScope';
+import { hasReviewSecret } from '../security/ApprovalReview';
 
 /**
  * Human-visible prefix for a shell-path heuristic refusal. It is not a sandbox boundary and must never
@@ -26,6 +29,7 @@ export interface CommandApprovalDecision {
   nativeOnce?: true;
   /** Host-owned approvals may depend on which policy required the decision. */
   approvalCurrent?: () => boolean;
+  deleteEffectCurrent?: () => Promise<boolean>;
   note?: string;
   /** Unmarked notes are legacy human input. Expiry/withdrawal notices must use host provenance. */
   noteOrigin?: 'human' | 'host';
@@ -49,11 +53,16 @@ export interface CommandApprovalContext {
    */
   singleUse?: boolean;
   dangerous?: boolean;
+  prepareDeleteReview?: () => Promise<DeleteReviewEvidence>;
+  deleteSummary?: string;
+  deleteDecidedByPerson?: () => void;
   cwd?: string;
   /** Host facts for a reviewer, supplied only from the execution gate. */
   reviewScope?: { writeRoots: readonly string[]; sandbox: string; reason?: string; verifiedTargets?: readonly string[] };
   /** Aborted when the host disposes the agent before the command ran: the prompt closes at once. */
   signal?: AbortSignal;
+  /** Claude's existing command deadline, used by the destructive modal to settle as expired. */
+  approvalExpiry?: AbortSignal;
   /** Exact human-facing proposal for this invocation only. No private fingerprints or environment values. */
   outward?: readonly PreparedOutwardEffect[];
   /** A one-use action can be approved with this disclosure when its destination/content are unknown. */
@@ -80,10 +89,10 @@ export interface CommandApprovalContext {
  * was already latched (session/project) — the template is approved, the new detail (e.g. an out-of-root
  * path) is not.
  */
-export type CommandApprover = (
+export type CommandApprover = ((
   command: string,
   context: CommandApprovalContext
-) => Promise<CommandApprovalDecision>;
+) => Promise<CommandApprovalDecision>) & { verifiedDelete?(): void; canVerifyTextWrite?(): boolean; canReviewUnusualDelete?(): boolean };
 
 export type ShellCommandSource = 'model' | 'config' | 'native';
 
@@ -103,6 +112,8 @@ export interface ShellCommandGateOptions {
    * resolves a delete's targets from here; never a first root or the extension's own directory.
    */
   cwd: string;
+  /** The native hook's observed cwd for the additional project delete check. */
+  deleteReviewCwd?: string;
   source: ShellCommandSource;
   /** The prepared shell identity. Required: the gate never infers a grammar from the host platform. */
   shell: CommandShellIdentity;
@@ -280,6 +291,7 @@ export async function gateShellCommand(options: ShellCommandGateOptions): Promis
   const revocation = opts.commandPolicy?.revocationRevision;
   let approved = false;
   let approvalCurrent: CommandApprovalDecision['approvalCurrent'];
+  let deleteEffectCurrent: CommandApprovalDecision['deleteEffectCurrent'];
   let rememberApproval: (() => void) | undefined;
   const approver = opts.requestApproval;
   if (approver) opts.requestApproval = async (command, context) => {
@@ -288,6 +300,7 @@ export async function gateShellCommand(options: ShellCommandGateOptions): Promis
     if (decision.allow && !decision.withdrawn && !opts.signal?.aborted) {
       approved = true;
       approvalCurrent = decision.approvalCurrent;
+      deleteEffectCurrent = decision.deleteEffectCurrent ?? deleteEffectCurrent;
     }
     return decision;
   };
@@ -303,12 +316,20 @@ export async function gateShellCommand(options: ShellCommandGateOptions): Promis
     opts.onCommandDisabled?.(message);
     return { ok: false, kind: 'policy', reason: verdict.reason, message };
   }
+  // Only the reviewed workspace profile can discard inert bytes from command inspection. The original
+  // bytes still go to policy, approval and the executor, and the physical write is rechecked before start.
+  const textWrite = (verdict.allowed || verdict.ask) && opts.commandPolicy?.approvalMode === 'all'
+    && adminCommandMode() !== 'ask' && opts.source !== 'config' && opts.ordinaryDeleteScope
+    && approver?.canVerifyTextWrite?.() && await prepareQuotedTextWrite(opts.command, opts.cwd, shell, opts.ordinaryDeleteScope);
+  const inspectedCommand = textWrite ? textWrite.header : opts.command;
+  if (textWrite && !verdict.dangerous) deleteEffectCurrent = textWrite.current;
   const proveDelete = () => opts.ordinaryDeleteScope && proveOrdinaryDelete(opts.command, opts.cwd, shell, opts.ordinaryDeleteScope);
-  const ordinaryDelete = verdict.dangerous || (opts.commandPolicy?.usesProjectApprovalRules && verdict.ask && !verdict.opaque)
-    ? await proveDelete() : undefined;
+  const needsOrdinaryDeleteProof = verdict.dangerous || (opts.commandPolicy?.usesProjectApprovalRules && verdict.ask && !verdict.opaque);
+  const ordinaryDelete = needsOrdinaryDeleteProof ? await proveDelete() : undefined;
   if (ordinaryDelete && opts.commandPolicy) verdict = opts.commandPolicy.check(opts.command, { shell, ordinaryDelete: true });
   opts.verifiedDeleteTargets = ordinaryDelete;
-  const problem = shellCompatibilityProblem(opts.command, shell);
+  const problem = shellCompatibilityProblem(inspectedCommand, shell);
+  let physicalProtected = false;
   // Explicit Off and a policy hard denial win before filesystem or outward metadata probes.
   if (!verdict.allowed && !verdict.ask && supportedDeleteTargets(opts.command, shell).length === 0) {
     if (problem && opts.source !== 'native' && !verdict.dangerous && verdict.reason !== DESTRUCTIVE_PATTERN_REASON) {
@@ -323,8 +344,9 @@ export async function gateShellCommand(options: ShellCommandGateOptions): Promis
     const limits = opts.physicalDeleteGuardForTest
       ? { ...DEFAULT_PHYSICAL_LIMITS, ...opts.physicalDeleteGuardForTest }
       : DEFAULT_PHYSICAL_LIMITS;
-    const physical = await deletesProtectedTarget(opts.command, opts.cwd, opts.roots, shell, limits);
+    const physical = await deletesProtectedTarget(inspectedCommand, opts.cwd, opts.roots, shell, limits);
     if (physical === 'protected') {
+      physicalProtected = true;
       verdict = { allowed: false, ask: true, dangerous: true, reason: DESTRUCTIVE_PATTERN_REASON };
     } else if (physical === 'uncertain') {
       verdict = opts.commandPolicy
@@ -363,7 +385,7 @@ export async function gateShellCommand(options: ShellCommandGateOptions): Promis
   // any approval wait, for every command (an ordinary `npm test` as much as an outward one).
   const cwdIdentity = await captureCwdIdentity(opts.cwd);
 
-  const recognized = classifyOutwardCommand(opts.command, shell).operations;
+  const recognized = classifyOutwardCommand(inspectedCommand, shell).operations;
   let outward: PreparedOutwardCommand | undefined;
   let unknownBinding: PreparedOutwardBinding | undefined;
   let outwardUnknownReason: string | undefined;
@@ -408,7 +430,7 @@ export async function gateShellCommand(options: ShellCommandGateOptions): Promis
     if (!resource) return true;
     const paths = resources.get(resource) ?? new Set<string>(); paths.add(target); resources.set(resource, paths);
     return false;
-  }).join(' ')).join(' ; ') : opts.command;
+  }).join(' ')).join(' ; ') : inspectedCommand;
   const scannedOutside = detectOutsideRootPath(scanCommand, opts.roots, { shell, resourcePathAllowed });
   // Native commands keep their historical outside-path policy; collected resource leases still revalidate.
   const outsidePath = opts.source === 'native' ? undefined : scannedOutside;
@@ -421,7 +443,7 @@ export async function gateShellCommand(options: ShellCommandGateOptions): Promis
   // segment, as the allowlist reads it) is not asked again: such a command runs as before, with no card.
   const explicitlyGranted = verdict.allowed && !verdict.opaque
     && opts.commandPolicy?.explicitlyGranted(opts.command, { shell }) === true;
-  const installs = opts.source === 'config' || explicitlyGranted ? [] : await recognizeGlobalInstalls(opts.command, shell, {
+  const installs = opts.source === 'config' || explicitlyGranted ? [] : await recognizeGlobalInstalls(inspectedCommand, shell, {
     cwd: opts.cwd, roots: Array.isArray(opts.roots) ? opts.roots : [opts.roots], environment: opts.environment,
     platform: opts.installRecognitionPlatformForTest });
   const installNote = installs.length > 0 ? globalInstallNote(installs) : undefined;
@@ -462,22 +484,68 @@ export async function gateShellCommand(options: ShellCommandGateOptions): Promis
     if (ambiguousOutside && verdict.allowed) verdict = { allowed: false, ask: true };
   }
   const outsideWarning = pendingOutside ? `This command names "${pendingOutside}", outside the agent's writable folder(s) (${formatRoots(opts.roots)}).` : undefined;
+  const uncommitted = !textWrite && opts.source !== 'config' && opts.commandPolicy?.approvalMode === 'all'
+    && (approver?.canVerifyTextWrite?.() || approver?.canReviewUnusualDelete?.()) && opts.ordinaryDeleteScope
+    ? await prepareUncommittedDelete(opts.command, opts.cwd, shell, opts.ordinaryDeleteScope) : undefined;
+  const uncommittedSummary = uncommitted?.summary;
+  if (uncommittedSummary) verdict = { ...verdict, allowed: false, ask: true, dangerous: true };
+  const reviewCwd = opts.deleteReviewCwd ?? opts.cwd;
+  const checkProjectDelete = verdict.allowed && !verdict.ask && !verdict.dangerous && !ordinaryDelete && !textWrite
+    && !problem && !outward && !outwardUnknownReason && !installNote && !pendingOutside && !ambiguousOutside
+    && opts.source !== 'config' && opts.commandPolicy?.approvalMode === 'all' && adminCommandMode() !== 'ask'
+    && approver?.canReviewUnusualDelete?.() && opts.ordinaryDeleteScope && commandMayDelete(opts.command)
+    && (approver.canVerifyTextWrite?.() || !await prepareQuotedTextWrite(opts.command, opts.cwd, shell, opts.ordinaryDeleteScope));
+  let projectDelete: Awaited<ReturnType<typeof prepareProjectDelete>> | undefined;
+  if (checkProjectDelete && opts.ordinaryDeleteScope) {
+    const scope = opts.ordinaryDeleteScope;
+    projectDelete = await prepareProjectDelete(reviewCwd, scope);
+    const { evidence, untracked } = projectDelete;
+    if (projectDelete.needsReview && evidence.git !== 'unknown' && !evidence.localOnly) {
+      const proveFiles = () => proveOrdinaryDelete(opts.command, opts.cwd, shell, scope, 'files');
+      const verifiedFiles = needsOrdinaryDeleteProof || verdict.opaque ? undefined : await proveFiles();
+      // Preserve review for newly created work even when its paths are literal.
+      const verifiedCurrent = verifiedFiles && !verifiedFiles.some(target => untracked.some(entry =>
+        isPathInsideOrEqual(entry.path, target)))
+        ? async () => JSON.stringify(await proveFiles()) === JSON.stringify(verifiedFiles)
+        : await prepareIgnoredPowerShellWildcard(opts.command, opts.cwd, shell, scope);
+      if (verifiedCurrent) {
+        deleteEffectCurrent = verifiedCurrent;
+        projectDelete = undefined;
+      }
+    }
+    if (projectDelete) deleteEffectCurrent = projectDelete.evidence.current;
+  }
+  if (projectDelete?.needsReview) verdict = { ...verdict, dangerous: true };
   let gated: ShellCommandGateResult;
   if (verdict.dangerous || outward || outwardUnknownReason) {
+    const deleteSummary = projectDelete?.evidence.summary ?? (verdict.dangerous ? uncommittedSummary
+      ?? describeDeleteOrWrite(opts.command, opts.cwd, shell, adminCommandMode() === 'ask') : undefined);
+    const warning = (outward || outwardUnknownReason) && deleteSummary
+      ? [deleteSummary, outsideWarning].filter(Boolean).join('\n') : outsideWarning;
     const context: CommandApprovalContext = {
-      ...approvalContext(opts, outsideWarning, undefined, installNote),
+      ...approvalContext(opts, warning, undefined, installNote),
       cwd: opts.cwd, singleUse: true, forcePrompt: true,
       outsidePath, unreadable: verdict.opaque,
-      ...(verdict.dangerous ? { dangerous: true } : {}),
+      ...(verdict.dangerous ? { dangerous: true, deleteSummary } : {}),
+      ...(!projectDelete && verdict.dangerous && opts.commandPolicy?.approvalMode === 'all' && adminCommandMode() !== 'ask'
+        && !uncommittedSummary && !physicalProtected && !problem && !outward && !outwardUnknownReason && !installNote
+        && !outsidePath && opts.source !== 'config' && opts.ordinaryDeleteScope
+        ? { prepareDeleteReview: async () => textWrite || prepareDeleteReview(opts.command, opts.cwd, shell, opts.ordinaryDeleteScope!) }
+        : {}),
+      ...(projectDelete ? { cwd: reviewCwd, prepareDeleteReview: async () => projectDelete.evidence } : {}),
       ...(outward || outwardUnknownReason ? { outward: outward?.effects ?? [] } : {}),
       ...(outwardUnknownReason ? { outwardUnknownReason } : {}),
     };
     const decision = await opts.requestApproval?.(opts.command, context);
+    const refusal = verdict.dangerous
+      ? (quotedWriteTargets(opts.command, shell)?.kind === 'text-write'
+        ? 'The user did not confirm this write.' : 'The user did not confirm this delete.')
+      : 'The user did not approve this outward action. It was not run; do not retry it unchanged.';
     gated = decision?.allow && !decision.withdrawn && !opts.signal?.aborted ? { ok: true }
       : decision?.withdrawn || opts.signal?.aborted ? withdrawnRefusal(outsidePath)
         : { ok: false, kind: 'approval', reason: verdict.dangerous ? 'dangerous-delete' : 'outward-unapproved',
           ...humanDeclineNote(decision),
-          ...approvalRefusalMessage(decision, verdict.dangerous ? 'The user did not confirm this delete.' : 'The user did not approve this outward action. It was not run; do not retry it unchanged.') };
+          ...approvalRefusalMessage(decision, refusal) };
   } else if (installNote) {
     gated = await gateGlobalInstall(opts, verdict, outsidePath, outsideWarning, installNote);
   } else gated = opts.source === 'model' || checkFolders && (pendingOutside || ambiguousOutside)
@@ -485,6 +553,12 @@ export async function gateShellCommand(options: ShellCommandGateOptions): Promis
   if (!gated.ok) return gated;
 
   const boundEffect: BeforeCommandEffect = async () => {
+    if (deleteEffectCurrent && !await deleteEffectCurrent()) return {
+      ok: false, reason: 'effect-changed', message: 'Command not run: the files changed after review.',
+    };
+    if (uncommitted && !await uncommitted.current()) return {
+      ok: false, reason: 'effect-changed', message: 'Command not run: the uncommitted files affected by the delete changed.',
+    };
     if (ordinaryDelete && JSON.stringify(await proveDelete()) !== JSON.stringify(ordinaryDelete)) return {
       ok: false, reason: 'effect-changed', message: 'Command not run: its delete targets changed while it was waiting.',
     };
@@ -501,8 +575,9 @@ export async function gateShellCommand(options: ShellCommandGateOptions): Promis
     return undefined;
   };
   // Live policy/revocation/Stop, then the physical cwd identity, then the bound effect, then live policy again.
+  const wasDangerous = verdict.dangerous === true && !projectDelete;
   const revalidateCurrent = composeCommandStartCheck(boundEffect, cwdIdentity,
-    () => livePolicyRefusal(opts, approved, true, revocation, verdict.dangerous === true, !!ordinaryDelete) ?? (approvalCurrent?.() === false
+    () => livePolicyRefusal(opts, approved, true, revocation, wasDangerous, !!ordinaryDelete) ?? (approvalCurrent?.() === false
       ? { ok: false, reason: 'policy-changed', message: 'Command not run: the approval no longer applies to this request under the current permissions.' }
       : undefined), opts.signal);
   const revalidate = async () => {
@@ -510,7 +585,10 @@ export async function gateShellCommand(options: ShellCommandGateOptions): Promis
     return revalidateCurrent();
   };
   const changed = await revalidate();
-  if (!changed) rememberApproval?.();
+  if (!changed) {
+    rememberApproval?.();
+    if (ordinaryDelete) approver?.verifiedDelete?.();
+  }
   return changed ? gateFromPreparationRefusal(changed) : { ...gated, revalidate,
     ...(outward?.status === 'ready' ? { outwardEffects: outward.effects } : {}) };
 }
@@ -640,6 +718,7 @@ type PhysicalDeleteResult = 'protected' | 'clear' | 'uncertain';
 /** The recursive check uses the same bounded physical-query budget as the existing destructive guard. */
 export async function proveOrdinaryDelete(command: string, cwd: string, shell: CommandShellIdentity,
   scope: NonNullable<ShellCommandGateOptions['ordinaryDeleteScope']>,
+  targetsKind: 'files' | 'files-and-folders' = 'files-and-folders',
 ): Promise<readonly string[] | undefined> {
   const targets = literalDeleteProofTargets(command, shell);
   const limits = DEFAULT_PHYSICAL_LIMITS;
@@ -667,6 +746,7 @@ export async function proveOrdinaryDelete(command: string, cwd: string, shell: C
       if (!isPathInsideOrEqual(physical, target) || !isPathInsideOrEqual(target, physical)
         || !writeRoots.some(root => isPathStrictlyInside(root, physical))
         || [...roots, ...writeRoots, realCwd].some(root => isPathInsideOrEqual(physical, root))) return undefined;
+      if (targetsKind === 'files' && !(await fs.lstat(physical)).isFile()) return undefined;
       if (!await hasLinkFreeDeleteTree(physical, deadline)) return undefined;
       verified.push(physical);
     }
@@ -676,9 +756,565 @@ export async function proveOrdinaryDelete(command: string, cwd: string, shell: C
   return result.timedOut ? undefined : result.value;
 }
 
+type DeleteFileState = 'ignored' | 'unchanged' | 'uncommitted';
+export type ProjectDeleteGitFacts = 'unknown' | {
+  relativeTo?: string;
+  uncommittedPaths: readonly string[];
+  uncommittedFolders?: readonly string[];
+  uncommittedFilesByFolder?: readonly { path: string; fileCount: number }[];
+  pathCount: number;
+};
+export type DeleteReviewEvidence =
+  | { kind: 'human'; summary?: string; current?(): Promise<boolean> }
+  | { kind: 'unknown' | 'unbound-script'; summary: string }
+  | { kind: 'text-write' | 'script'; summary: string; current(): Promise<boolean> }
+  | { kind: 'project'; summary: string; git: ProjectDeleteGitFacts; localOnly: boolean; current(): Promise<boolean> }
+  | { kind: 'resolved'; summary: string; files: readonly { path: string; state: DeleteFileState }[];
+      current(): Promise<boolean> };
+
+const UNKNOWN_DELETE_FOLDER = 'UnodeAi couldn’t determine which folder this command may delete.';
+
+function summarizeProjectPaths(entries: readonly GitPathEntry[], roots: readonly string[]) {
+  const files = entries.filter(entry => !entry.folder).map(entry => entry.path);
+  const folders = entries.filter(entry => entry.folder).map(entry => entry.path);
+  const base = roots.find(root => entries.every(entry => isPathInsideOrEqual(root, entry.path)));
+  const fit = (files: string[], folders: string[], direct: { path: string; fileCount: number }[] = [], relativeTo?: string) => {
+    const display = (name: string) => relativeTo ? path.relative(relativeTo, name) || '.' : name;
+    const facts = { ...(relativeTo ? { relativeTo } : {}), uncommittedPaths: files.map(display),
+      ...(folders.length ? { uncommittedFolders: folders.map(display) } : {}),
+      ...(direct.length ? { uncommittedFilesByFolder: direct.map(row => ({ ...row, path: display(row.path) })) } : {}),
+      pathCount: entries.length };
+    return JSON.stringify(facts).length <= 3200 ? { facts, shown: [...files, ...folders, ...direct.map(row => row.path)] } : undefined;
+  };
+  const exact = fit(files, folders) ?? (base && fit(files, folders, [], base));
+  if (exact) return exact;
+  const counts = new Map<string, number>();
+  for (const file of files) {
+    const parent = path.dirname(file);
+    counts.set(parent, (counts.get(parent) ?? 0) + 1);
+  }
+  const direct = [...counts].flatMap(([folder, fileCount]) => fileCount > 1 ? [{ path: folder, fileCount }] : []);
+  const grouped = fit(files.filter(file => counts.get(path.dirname(file)) === 1), folders, direct, base);
+  if (grouped) return grouped;
+  // Only widen a row to an entire subtree if direct-file grouping still exceeds the budget.
+  return fit(files.filter(file => !roots.some(root => isPathInsideOrEqual(root, file))),
+    [...new Set(entries.map(entry => roots.find(root => isPathInsideOrEqual(root, entry.path))
+      ?? (entry.folder ? entry.path : undefined)).filter(root => root !== undefined))], [], base);
+}
+
+async function prepareProjectDelete(cwd: string, scope: DeleteScope): Promise<{
+  needsReview: boolean; evidence: Extract<DeleteReviewEvidence, { kind: 'project' }>; untracked: readonly GitPathEntry[];
+}> {
+  const roots = new Set(scope.workspaceRoots.map(root => path.resolve(root)));
+  const cwdInScope = scope.writeRoots.some(root => isPathInsideOrEqual(root, cwd)) && !reachesAnotherComputer(cwd);
+  const directory = cwdInScope ? await captureCwdIdentity(cwd) : undefined;
+  if (directory?.kind === 'physical') roots.add(path.resolve(cwd));
+  const limits = DEFAULT_PHYSICAL_LIMITS;
+  const observe = async () => {
+    if (directory?.kind !== 'physical' || reachesAnotherComputer(directory.realpath) || [...roots].some(reachesAnotherComputer)) return undefined;
+    const boundaries = [...roots];
+    const all = await Promise.all(boundaries.map(root => limits.queries.start(() => gitPathStatus(root, 'directory', false, 'compact'))
+      .catch(() => undefined)));
+    // A second pathspec inside the same worktree must not reopen folders covered by the outer status.
+    const reports = all.filter((report, index) => report?.repository !== true || !all.some((outer, parent) =>
+      outer?.repository === true && outer.compactStatus?.top === report.compactStatus?.top
+      && isPathStrictlyInside(boundaries[parent], boundaries[index])));
+    const paths = reports.flatMap(report => report?.repository === true ? report.entries : []);
+    const listed = [...new Map(paths.map(entry => [entry.path, entry])).values()];
+    const localOnly = listed.some(entry => hasReviewSecret(entry.path));
+    const summary = reports.every(report => report?.repository === true) ? summarizeProjectPaths(listed, boundaries) : undefined;
+    const stats = await withinBudget(limits.queries.start(() => Promise.all((summary?.shown ?? []).map(async name => {
+      const stat = await fs.lstat(name).catch((error: NodeJS.ErrnoException) => {
+        if (error.code !== 'ENOENT' && error.code !== 'ENOTDIR') throw error;
+      });
+      return stat?.isDirectory() ? [stat.dev, stat.ino, stat.mode] : stat && fileIdentity(stat);
+    }))).catch(() => undefined), limits.budgetMs);
+    const identities = stats.timedOut ? undefined : stats.value;
+    return {
+      facts: identities && summary ? summary.facts : 'unknown' as const,
+      localOnly,
+      untracked: listed.filter(entry => entry.state === 'untracked'),
+      identity: JSON.stringify([reports.map(report => report?.repository === true ? report.compactStatus : report?.repository), identities]),
+    };
+  };
+  const held = await observe();
+  const git = held?.facts ?? 'unknown';
+  return { needsReview: git === 'unknown' || git.pathCount !== 0 || held?.localOnly === true, untracked: held?.untracked ?? [], evidence: {
+    kind: 'project', summary: UNKNOWN_DELETE_FOLDER, git, localOnly: held?.localOnly === true,
+    current: async () => held?.identity === (await observe())?.identity
+      && (!directory || await sameCwdIdentity(directory) !== 'changed'),
+  } };
+}
+
+/** Resolve a review candidate read-only. This never replaces a refusal or a verified ordinary delete. */
+export async function prepareDeleteReview(command: string, cwd: string, shell: CommandShellIdentity,
+  scope: NonNullable<ShellCommandGateOptions['ordinaryDeleteScope']>): Promise<DeleteReviewEvidence> {
+  const text = await prepareQuotedTextWrite(command, cwd, shell, scope);
+  if (text) return text;
+  if (inspectCommand(command, shell, true).kind === 'blocked' || commandNamesCliHome(command, cwd)
+      || [cwd, ...scope.workspaceRoots, ...scope.writeRoots].some(reachesAnotherComputer)) {
+    return { kind: 'human', summary: describeDeleteOrWrite(command, cwd, shell) ?? UNKNOWN_DELETE_FOLDER };
+  }
+  const paths = quotedWriteTargets(command, shell);
+  if (paths?.kind === 'script') {
+    if (!paths.targets) return { kind: 'unbound-script', summary: 'UnodeAi couldn’t verify which files the script may change.' };
+    const targets = paths.targets;
+    const snapshot = () => captureReviewWrite(targets, cwd, scope, 'script');
+    const held = await snapshot();
+    return held === undefined ? { kind: 'unbound-script', summary: 'UnodeAi couldn’t verify which files the script may change.' } : {
+      kind: 'script', summary: 'UnodeAi asks before writing these files.',
+      current: async () => held === await snapshot(),
+    };
+  }
+  if (paths?.kind === 'text-write') return { kind: 'human', summary: textWriteSummary(paths) };
+  const direct = startsWithDeleteVerb(command);
+  const operand = direct ? wildcardDeleteDirectory(command, shell) : await echoedDeleteDirectory(command, cwd, shell, scope);
+  if (operand === undefined) {
+    if (!direct) return { kind: 'human' };
+    const targets = literalDeleteProofTargets(command, shell);
+    if (targets?.length) return { kind: 'human', summary: describeDeleteOrWrite(command, cwd, shell) };
+    return { kind: 'unknown', summary: describeDeleteOrWrite(command, cwd, shell) ?? UNKNOWN_DELETE_FOLDER };
+  }
+  const dir = path.resolve(cwd, operand);
+  const summary = direct ? deleteFolderSummary(dir) : deleteTargetSummary([dir]);
+  const snapshot = () => captureWildcardDelete(dir, scope);
+  const held = await snapshot();
+  if (held === 'protected') return { kind: 'human', summary };
+  if (!held) return { kind: 'unknown', summary };
+  const current = async () => {
+    const latest = await snapshot();
+    return latest !== 'protected' && latest?.identity === held.identity && JSON.stringify(latest.files) === JSON.stringify(held.files);
+  };
+  if (held.files.some(file => file.state === 'uncommitted')) return {
+    kind: 'human', summary: summary + ' Some files are uncommitted.', current,
+  };
+  return { kind: 'resolved', summary, files: held.files, current };
+}
+
+/** An exact echo prefix cannot change the working directory or the filesystem. Prove the delete separately. */
+async function echoedDeleteDirectory(command: string, cwd: string, shell: CommandShellIdentity,
+  scope: NonNullable<ShellCommandGateOptions['ordinaryDeleteScope']>): Promise<string | undefined> {
+  if (shell.grammar !== 'posix') return undefined;
+  const list = literalCommandSegments(command, shell);
+  if (list?.length !== 2 || list[0][0] !== 'echo') return undefined;
+  const boundary = command.indexOf('&&');
+  if (boundary < 0 || literalCommandSegments(command.slice(0, boundary), shell)?.length !== 1) return undefined;
+  const body = command.slice(boundary + 2).trimStart();
+  const targets = await proveOrdinaryDelete(body, cwd, shell, scope);
+  return targets?.length === 1 ? targets[0] : undefined;
+}
+
+function deleteFolderSummary(folder: string): string {
+  return 'Delete files in ' + quoteApprovalPath(folder) + '?\nUnodeAi couldn’t confirm these files are safe to delete.';
+}
+
+const DELETE_REVIEW_REASON = 'UnodeAi couldn’t confirm these targets are safe to delete.';
+const INCOMPLETE_DELETE_LIST = 'This command may delete more than this. Choose Show command to check.';
+
+function deleteTargetSummary(targets: readonly string[], reason = DELETE_REVIEW_REASON, complete = true): string {
+  return 'Delete ' + targets.map(quoteApprovalPath).join(', ') + '?\n' + reason
+    + (complete ? '' : '\n' + INCOMPLETE_DELETE_LIST);
+}
+
+function quoteApprovalPath(target: string): string {
+  return JSON.stringify(target).replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029');
+}
+
+function textWriteSummary(write: Extract<QuotedWrite, { kind: 'text-write' }>, reason?: string): string {
+  return 'Write text to ' + quoteApprovalPath(write.target) + '?\n'
+    + (reason ?? 'UnodeAi couldn’t verify the destination is safe to write.');
+}
+
+export function describeDeleteOrWrite(command: string, cwd: string, shell: CommandShellIdentity, managed = false): string | undefined {
+  const write = quotedWriteTargets(command, shell);
+  const reason = managed ? 'Your organization requires approval.' : undefined;
+  if (write?.kind === 'text-write') return textWriteSummary(write, reason);
+  const display = deleteTargetsForDisplay(command, cwd, shell);
+  if (!display) return undefined;
+  return display.targets.length ? deleteTargetSummary(display.targets, reason, display.complete)
+    : [UNKNOWN_DELETE_FOLDER, reason].filter(Boolean).join('\n');
+}
+
+function deleteTargetsForDisplay(command: string, cwd: string, shell: CommandShellIdentity):
+  { targets: string[]; complete: boolean } | undefined {
+  const parsed = literalCommandPrefixForDisplay(command, shell);
+  const { segments } = parsed;
+  if (!startsWithDeleteVerb(command) && !segments.some(([verb]) => startsWithDeleteVerb(verb ?? ''))) return undefined;
+  let complete = parsed.complete;
+  const targets = new Set<string>();
+  for (const [index, segment] of segments.entries()) {
+    const operands = literalDeleteOperands(segment, shell);
+    if (!operands?.length) {
+      complete = false;
+      continue;
+    }
+    for (const operand of operands) {
+      const written = provenWrittenPath(operand, shell, shell.grammar);
+      if (!written || (index > 0 && (!path.isAbsolute(written)
+        || (path.sep === '\\' && path.parse(written).root.length === 1)))) {
+        complete = false;
+        continue;
+      }
+      targets.add(path.resolve(cwd, written));
+    }
+  }
+  return { targets: [...targets], complete };
+}
+
+/** Use the existing literal parser, with only the terminal wildcard made literal for inspection. */
+function wildcardDeleteDirectory(command: string, shell: CommandShellIdentity): string | undefined {
+  const text = command.trim();
+  if (shell.grammar === 'posix' && !text.endsWith('/*')) return undefined;
+  if (shell.grammar !== 'posix' && shell.grammar !== 'powershell') return undefined;
+  const marker = '__unode_wildcard_operand__';
+  if (text.includes(marker)) return undefined;
+  const literal = text.replace(/([/\\])\*(?=["']?(?:[ \t]|$))/, '$1' + marker);
+  if (literal === text) return undefined;
+  const words = literalCommandSegments(literal, shell)?.[0];
+  if (shell.grammar === 'powershell' && !words?.some(word => word.toLowerCase() === '-path')) return undefined;
+  const targets = literalDeleteProofTargets(literal, shell);
+  if (targets?.length !== 1 || !targets[0].endsWith(marker)) return undefined;
+  const dir = provenWrittenPath(targets[0].slice(0, -marker.length), shell, shell.grammar);
+  return dir && !dir.split(/[/\\]/).includes('..') ? dir : undefined;
+}
+
+type DeleteScope = NonNullable<ShellCommandGateOptions['ordinaryDeleteScope']>;
+
+/** Preserve the silent PowerShell cleanup when the bounded wildcard evidence accounts for ignored output. */
+async function prepareIgnoredPowerShellWildcard(command: string, cwd: string, shell: CommandShellIdentity, scope: DeleteScope):
+  Promise<(() => Promise<boolean>) | undefined> {
+  if (shell.grammar !== 'powershell' || !startsWithDeleteVerb(command)) return undefined;
+  const evidence = await prepareDeleteReview(command, cwd, shell, scope);
+  return evidence.kind === 'resolved' && evidence.files.every(file => file.state === 'ignored') ? evidence.current : undefined;
+}
+
+/** Positive evidence for the human floor. An unrecognized operand cannot prove that work is committed. */
+export async function prepareUncommittedDelete(command: string, cwd: string, shell: CommandShellIdentity, scope: DeleteScope):
+  Promise<{ summary?: string; current(): Promise<boolean> } | undefined> {
+  if (shell.grammar !== 'posix' && shell.grammar !== 'powershell') return undefined;
+  if ([cwd, ...scope.workspaceRoots, ...scope.writeRoots].some(reachesAnotherComputer)) return undefined;
+  const { selections, complete } = uncommittedDeleteSelections(command, cwd, shell);
+  if (!selections.length) return undefined;
+  const observe = async () => {
+    const result: { target: string; directoryIdentity: number[]; matches?: string; dirty: Array<[string, string, string]> }[] = [];
+    const limits = DEFAULT_PHYSICAL_LIMITS;
+    for (const selection of selections) {
+      const folder = await withinBudget(limits.queries.start(async () => {
+        if (!await reviewPathInScope(selection.directory, scope, selection.matches !== undefined)) return undefined;
+        const stat = await fs.lstat(selection.directory);
+        return stat.isDirectory() ? [stat.dev, stat.ino] : undefined;
+      }).catch(() => undefined), limits.budgetMs);
+      if (folder.timedOut || !folder.value) continue;
+      // As in captureWildcardDelete, Git has its own process deadline. A slow Git query must not use up the
+      // time available to read an otherwise clear path or prevent checking the next operand.
+      const status = await limits.queries.start(() => gitPathStatus(selection.directory, 'directory')).catch(() => undefined);
+      if (status?.repository !== true) continue;
+      const dirty: Array<[string, string, string]> = [];
+      const deadline = limits.now() + limits.budgetMs;
+      const snapshot = await withinBudget(limits.queries.start(async () => {
+        for (const entry of status.entries) {
+          if (limits.now() >= deadline) break;
+          if (entry.state === 'ignored' || !isPathInsideOrEqual(selection.directory, entry.path)) continue;
+          const relative = path.relative(selection.directory, entry.path).split(path.sep);
+          if (selection.matches?.(relative[0]) === false || !selection.recursive && relative.length > 1) continue;
+          const file = await fs.lstat(entry.path).catch(() => undefined);
+          if (file && (selection.recursive || !file.isDirectory())) dirty.push([entry.path, entry.state, fileIdentity(file)]);
+        }
+        return selection.matches && readDeleteTree(selection.directory, deadline, selection.matches, selection.recursive);
+      }).catch(() => undefined), limits.budgetMs);
+      const tree = !snapshot.timedOut && snapshot.value;
+      // Retain positive Git evidence even when the 32-entry snapshot or physical clock runs out.
+      result.push({ target: selection.target, directoryIdentity: folder.value, dirty: dirty.slice(),
+        ...(tree && tree !== 'protected' ? { matches: tree.identity } : {}) });
+    }
+    return result;
+  };
+  const held = await observe();
+  const dirty = held.some(selection => selection.dirty.length);
+  let summary: string | undefined;
+  if (dirty) {
+    const targets = new Set(selections.map(selection => selection.target));
+    const display = complete ? undefined : deleteTargetsForDisplay(command, cwd, shell);
+    for (const target of display?.targets ?? []) targets.add(target);
+    summary = deleteTargetSummary([...targets], 'At least one target contains uncommitted work.', complete || display?.complete === true);
+  }
+  return {
+    ...(summary ? { summary } : {}),
+    current: async () => {
+      const latest = await observe();
+      return dirty ? JSON.stringify(latest) === JSON.stringify(held)
+        : !latest.some(selection => selection.dirty.length) && held.every(selection => latest.some(current =>
+          current.target === selection.target && JSON.stringify(current.directoryIdentity) === JSON.stringify(selection.directoryIdentity)
+          && (selection.matches === undefined || current.matches === selection.matches)));
+    },
+  };
+}
+
+interface DeleteSelection { target: string; directory: string; recursive: boolean; matches?(name: string): boolean }
+
+/** Match literal relatives and simple wildcards whose parent is written out. No shell expansion is executed. */
+function uncommittedDeleteSelections(command: string, cwd: string, shell: CommandShellIdentity):
+  { selections: DeleteSelection[]; complete: boolean } {
+  const marker = '__unode_match_operand__';
+  if (command.includes(marker)) return { selections: [], complete: false };
+  const wildcards = new Map<string, string>();
+  const masked = command.replace(
+    /(^|[ \t])(?:([\w.:/\\*-]*[?*][\w.:/\\?*-]*)|(["'])([\w .:/\\*-]*[?*][\w .:/\\?*-]*)\3)(?=[ \t;&]|$)/g,
+    (word, prefix: string, naked: string | undefined, quote: string | undefined, quoted: string | undefined) => {
+      if (quote && shell.grammar === 'posix') return word;
+      const operand = naked ?? quoted ?? '';
+      if (operand.startsWith('-')) return word;
+      const name = marker + wildcards.size;
+      wildcards.set(name, operand);
+      return prefix + name;
+    },
+  );
+  const selections: DeleteSelection[] = [];
+  const segments = literalCommandSegments(masked, shell) ?? [];
+  for (const [index, segment] of segments.entries()) {
+    const comment = segment.findIndex(word => word.startsWith('#'));
+    const words = comment === -1 ? segment : segment.slice(0, comment);
+    const literalPath = words.some(arg => /^-literalpath$/i.test(arg));
+    const recursive = shell.grammar !== 'posix'
+      || words.slice(1).some(word => word === '--recursive' || /^-[dfirRv]*[rR][dfirRv]*$/.test(word));
+    const operands = literalDeleteOperands(words, shell) ?? [];
+    for (const operand of operands) {
+      const pattern = wildcards.get(operand);
+      const literal = !pattern && recursive && provenWrittenPath(operand, shell, shell.grammar);
+      if (literal) {
+        const target = path.resolve(cwd, literal);
+        selections.push({ target, directory: target, recursive });
+      } else if (pattern && !literalPath) {
+        const selection = uncommittedWildcard(pattern, cwd, shell, recursive);
+        if (selection) selections.push(selection);
+      }
+    }
+    // Later relative operands are interpretable only after fixed output commands.
+    if (comment !== -1 || !/^(?:echo|Write-Output)$/i.test(words[0] ?? '')) {
+      return { selections, complete: comment === -1 && index === segments.length - 1 && selections.length === operands.length };
+    }
+  }
+  return { selections, complete: false };
+}
+
+function uncommittedWildcard(operand: string, cwd: string, shell: CommandShellIdentity, recursive: boolean): DeleteSelection | undefined {
+  const slashed = shell.grammar === 'powershell' ? operand.replace(/\\/g, '/') : operand;
+  if (slashed.includes('\\')) return undefined;
+  const split = slashed.lastIndexOf('/');
+  const pattern = slashed.slice(split + 1);
+  const parent = split < 0 ? '.' : slashed.slice(0, split + 1);
+  if (!/^[\w.\-?*]+$/.test(pattern) || /[?*]/.test(parent) || !/[?*]/.test(pattern)) return undefined;
+  const directory = provenWrittenPath(parent, shell, shell.grammar);
+  if (!directory) return undefined;
+  return { directory: path.resolve(cwd, directory), target: path.resolve(cwd, slashed), recursive,
+    matches: name => (shell.grammar !== 'posix' || !name.startsWith('.') || pattern.startsWith('.'))
+      && matchesDeleteWildcard(pattern, name, shell.grammar === 'powershell') };
+}
+
+/** One row per pattern character keeps repeated wildcards from backtracking over directory entries. */
+function matchesDeleteWildcard(pattern: string, name: string, powerShell: boolean): boolean {
+  const letters = powerShell ? name.toLowerCase().split('') : [...name];
+  let before = new Uint8Array(letters.length + 1);
+  let after = new Uint8Array(letters.length + 1);
+  before[0] = 1;
+  for (const token of powerShell ? pattern.toLowerCase() : pattern) {
+    const acceptsEmpty = token === '*' || powerShell && token === '?';
+    after[0] = acceptsEmpty ? before[0] : 0;
+    for (let at = 1; at <= letters.length; at++) {
+      if (token === '*') after[at] = before[at] || after[at - 1];
+      else if (token === '?') after[at] = before[at - 1] || (powerShell ? before[at] : 0);
+      else after[at] = token === letters[at - 1] ? before[at - 1] : 0;
+    }
+    [before, after] = [after, before];
+  }
+  return before[letters.length] === 1;
+}
+
+async function reviewPathInScope(target: string, scope: DeleteScope, includeRoot = false): Promise<boolean> {
+  const roots = await Promise.all(scope.workspaceRoots.map(root => fs.realpath(root)));
+  const writable = await Promise.all(scope.writeRoots.map(root => fs.realpath(root)));
+  const contains = includeRoot ? isPathInsideOrEqual : isPathStrictlyInside;
+  const root = roots.find(held => contains(held, target));
+  if (!root || !writable.some(held => contains(held, target))) return false;
+  let current = root;
+  for (const segment of path.relative(root, target).split(path.sep)) {
+    if (isProtectedSegmentName(segment)) return false;
+    current = path.join(current, segment);
+    if ((await fs.lstat(current)).isSymbolicLink()) return false;
+  }
+  const physical = await fs.realpath(target);
+  return isPathInsideOrEqual(target, physical) && isPathInsideOrEqual(physical, target);
+}
+
+function fileIdentity(stat: Awaited<ReturnType<typeof fs.lstat>>): string {
+  return JSON.stringify([stat.dev, stat.ino, stat.mode, stat.nlink, stat.ctimeMs, stat.mtimeMs, stat.size]);
+}
+
+async function readDeleteTree(dir: string, deadline: number, matches?: (name: string) => boolean, recursive = true):
+  Promise<{ paths: string[]; identity: string } | 'protected' | undefined> {
+  const limits = DEFAULT_PHYSICAL_LIMITS;
+  const found: { path: string; identity: string; directory: boolean }[] = [];
+  const walk = async (folder: string): Promise<'protected' | 'uncertain' | undefined> => {
+    for await (const entry of await fs.opendir(folder)) {
+      if (limits.now() >= deadline) return 'uncertain';
+      if ((folder === dir && matches?.(entry.name) === false) || (!recursive && entry.isDirectory())) continue;
+      if (found.length >= limits.maxTargets) return 'uncertain';
+      if (isProtectedSegmentName(entry.name) || entry.isSymbolicLink()
+        || entry.name.startsWith('.') || isSensitiveDeleteName(entry.name)) return 'protected';
+      const target = path.join(folder, entry.name);
+      const stat = await fs.lstat(target);
+      if (!(stat.isFile() && stat.nlink === 1) && !stat.isDirectory()) return 'protected';
+      found.push({ path: target, identity: fileIdentity(stat), directory: stat.isDirectory() });
+      if (stat.isDirectory()) {
+        const result = await walk(target);
+        if (result) return result;
+      }
+    }
+    return undefined;
+  };
+  const outcome = await walk(dir);
+  if (outcome) return outcome === 'protected' ? outcome : undefined;
+  const ordered = found.sort((a, b) => a.path.localeCompare(b.path));
+  // Empty subdirectories have no tracked contents. Their identity still forms part of the held effect.
+  const directory = await fs.lstat(dir);
+  return { paths: ordered.filter(entry => !entry.directory).map(entry => entry.path),
+    identity: JSON.stringify([matches ? [directory.dev, directory.ino, directory.mode] : fileIdentity(directory), ordered]) };
+}
+
+async function captureWildcardDelete(dir: string, scope: DeleteScope):
+  Promise<{ files: { path: string; state: DeleteFileState }[]; identity: string } | 'protected' | undefined> {
+  const limits = DEFAULT_PHYSICAL_LIMITS;
+  const run = async () => {
+    const deadline = limits.now() + limits.budgetMs;
+    if (!await reviewPathInScope(dir, scope)) return 'protected' as const;
+    return readDeleteTree(dir, deadline);
+  };
+  const result = await withinBudget(limits.queries.start(run).catch(() => undefined), limits.budgetMs);
+  if (result.timedOut) return undefined;
+  if (!result.value || result.value === 'protected') return result.value;
+  if (!result.value.paths.length) return undefined;
+  // Git probes have their own process deadline. Do not strand a Git process in the directory when the
+  // physical filesystem deadline expires.
+  const git = await limits.queries.start(() => gitPathStatus(dir, 'directory', true)).catch(() => undefined);
+  if (git?.repository !== true || !git.checkedTracked) return undefined;
+  const tracked = git.checkedTracked;
+  const classify = (target: string): DeleteFileState => {
+    const records = git.entries.filter(entry => entry.folder ? isPathInsideOrEqual(entry.path, target)
+      : isPathInsideOrEqual(entry.path, target) && isPathInsideOrEqual(target, entry.path));
+    if (records.some(entry => entry.state !== 'ignored')) return 'uncommitted';
+    if (records.length) return 'ignored';
+    return tracked.includes(target) ? 'unchanged' : 'uncommitted';
+  };
+  return { files: result.value.paths.map(target => ({ path: target, state: classify(target) })), identity: result.value.identity };
+}
+
+type QuotedWrite = { kind: 'text-write'; target: string; header: string; folder?: string; append: boolean }
+  | { kind: 'script'; targets?: string[] };
+
+function quotedWriteTargets(command: string, shell: CommandShellIdentity): QuotedWrite | undefined {
+  // A POSIX shell sees CR as part of its delimiter. Do not prove a command by normalizing its bytes.
+  if (shell.grammar === 'posix' && command.includes('\r')) return undefined;
+  if (shell.grammar === 'powershell' && /\r(?!\n)/.test(command)) return undefined;
+  const lines = command.replace(/\r?\n$/, '').split(/\r?\n/);
+  const [header, ...body] = lines;
+  const last = body.pop();
+  if (shell.grammar === 'posix') {
+    const change = /^cd[ \t]+(?:'([\w .:/-]+)'|"([\w .:/-]+)"|([\w.:/-]+))[ \t]+&&[ \t]+(cat[ \t].*)$/.exec(header);
+    const folder = change && (change[1] ?? change[2] ?? change[3]);
+    const first = change?.[4] ?? header;
+    const cat = /^cat[ \t]+(>>?)[ \t]*([a-zA-Z0-9_./-]+)[ \t]+<<'([a-zA-Z_][a-zA-Z0-9_]*)'$/.exec(first);
+    const reversed = /^cat[ \t]+<<'([a-zA-Z_][a-zA-Z0-9_]*)'[ \t]+(>>?)[ \t]*([a-zA-Z0-9_./-]+)$/.exec(first);
+    const target = cat?.[2] ?? reversed?.[3];
+    const delimiter = cat?.[3] ?? reversed?.[1];
+    if (target && delimiter && delimiter === last && !body.includes(last)) {
+      return { kind: 'text-write', target, header, append: (cat?.[1] ?? reversed?.[2]) === '>>',
+        ...(folder ? { folder } : {}) };
+    }
+    const interpreter = /^(?:node[ \t]+-|bash|sh)[ \t]+<<'([a-zA-Z_][a-zA-Z0-9_]*)'$/.exec(first);
+    if (interpreter && !first.startsWith('node') && interpreter[1] === last && !body.includes(last)) return { kind: 'script' };
+    const node = interpreter;
+    if (!node || node[1] !== last || body.includes(last)) return undefined;
+    // A literal script is still code. Admit only exact filesystem writes to paths the host can bind,
+    // and send the entire script for review rather than treating it as inert heredoc text.
+    const json = '"(?:[^"\\\\]|\\\\.)*"';
+    const write = new RegExp("^require\\('node:fs'\\)\\.writeFileSync\\((" + json + "),[ \\t]*" + json + "\\);?$");
+    const statements = body.map(line => write.exec(line.trim()));
+    if (!statements.length || statements.some(match => !match)) return { kind: 'script' };
+    try {
+      return { kind: 'script', targets: statements.map(match => JSON.parse(match![1]) as string) };
+    } catch { return { kind: 'script' }; }
+  }
+  // PowerShell recognizes typographic single quotes as delimiters too. Leave ambiguous body boundaries to code review.
+  if (shell.grammar === 'powershell' && header === "@'" && !body.some(line => isPowerShellSingleHereEnd(line.trimStart()))) {
+    const here = /^'@[ \t]+>[ \t]+([a-zA-Z0-9_./-]+)$/.exec(last ?? '');
+    if (here) return { kind: 'text-write', target: here[1], header: here[0], append: false };
+  }
+  return undefined;
+}
+
+async function prepareQuotedTextWrite(command: string, cwd: string, shell: CommandShellIdentity,
+  scope: NonNullable<ShellCommandGateOptions['ordinaryDeleteScope']>):
+  Promise<{ kind: 'text-write'; header: string; summary: string; current(): Promise<boolean> } | undefined> {
+  const write = quotedWriteTargets(command, shell);
+  if (write?.kind !== 'text-write') return undefined;
+  let destinationFolder = cwd;
+  if (write.folder) {
+    const folder = process.platform === 'win32' ? msysDrivePath(write.folder) ?? write.folder : write.folder;
+    // Only explicit paths are independent of CDPATH. Check components before normalizing away anything.
+    if ((!path.isAbsolute(folder) && !folder.startsWith('./') && folder !== '.')
+      || write.folder.split('/').some(segment => segment === '..' || isProtectedSegmentName(segment))
+      || reachesAnotherComputer(folder)) return undefined;
+    destinationFolder = path.resolve(cwd, folder);
+  }
+  if ([cwd, destinationFolder, ...scope.workspaceRoots, ...scope.writeRoots].some(reachesAnotherComputer)
+    || commandNamesCliHome(write.header, cwd)) return undefined;
+  const snapshot = () => captureReviewWrite([write.target], destinationFolder, scope, write.append ? 'append' : 'new');
+  const held = await snapshot();
+  return held === undefined ? undefined : {
+    kind: 'text-write', header: write.header, summary: 'UnodeAi asks before writing this file.',
+    current: async () => held === await snapshot(),
+  };
+}
+
+async function captureReviewWrite(targets: string[], cwd: string,
+  scope: NonNullable<ShellCommandGateOptions['ordinaryDeleteScope']>, operation: 'new' | 'append' | 'script'): Promise<string | undefined> {
+  const snapshots = [];
+  const limits = DEFAULT_PHYSICAL_LIMITS;
+  if (targets.length > limits.maxTargets) return undefined;
+  try {
+    for (const target of targets) {
+      if (!/^[a-zA-Z0-9_.-]+(?:\/[a-zA-Z0-9_.-]+)*$/.test(target)
+        || target.split('/').some(segment => segment === '..' || isProtectedSegmentName(segment)
+          || isSensitiveDeleteName(segment) || /^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\.|$)/i.test(segment))) return undefined;
+      if (target.endsWith('.')) return undefined;
+      const absolute = path.resolve(cwd, target);
+      const parent = path.dirname(absolute);
+      // A destination in the project root is valid, while a destination outside a held root is not.
+      if (!(scope.workspaceRoots.some(root => path.relative(root, parent) === '')
+        && scope.writeRoots.some(root => isPathInsideOrEqual(root, parent)))
+        && !await reviewPathInScope(parent, scope)) return undefined;
+      if (path.relative(parent, await fs.realpath(parent)) !== '') return undefined;
+      const stat = await fs.lstat(absolute).catch((error: NodeJS.ErrnoException) => {
+        if (error.code !== 'ENOENT') throw error;
+        return undefined;
+      });
+      if (stat) {
+        if (operation === 'new' || !stat.isFile() || stat.nlink !== 1) return undefined;
+        if (operation === 'script') {
+          const git = await gitPathStatus(absolute, 'file', true);
+          if (git.repository !== true || git.entries.length || !git.checkedTracked?.includes(absolute)) return undefined;
+        }
+      }
+      const { dev, ino } = await fs.lstat(parent);
+      snapshots.push([absolute, dev, ino, stat && fileIdentity(stat)]);
+    }
+    return JSON.stringify(snapshots);
+  } catch { return undefined; }
+}
+
 async function hasLinkFreeDeleteTree(target: string, deadline: number): Promise<boolean> {
   if (Date.now() >= deadline || isProtectedSegmentName(path.basename(target))
-    || /^(?:\.env(?:\.|$)|credentials?|secrets?|id_(?:rsa|ed25519))|\.(?:pem|key|pfx|p12)$/i.test(path.basename(target))) return false;
+    || isSensitiveDeleteName(path.basename(target))) return false;
   const entry = await fs.lstat(target);
   if (entry.isFile()) return entry.nlink === 1;
   if (!entry.isDirectory()) return false;
@@ -687,6 +1323,10 @@ async function hasLinkFreeDeleteTree(target: string, deadline: number): Promise<
     if (!await hasLinkFreeDeleteTree(path.join(target, child.name), deadline)) return false;
   }
   return true;
+}
+
+function isSensitiveDeleteName(name: string): boolean {
+  return /^(?:\.env(?:\.|$)|credentials?|secrets?|id_(?:rsa|ed25519))|\.(?:pem|key|pfx|p12)$/i.test(name);
 }
 
 async function deletesProtectedTarget(

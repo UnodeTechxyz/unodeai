@@ -111,6 +111,15 @@ describe('approval reviewer', () => {
     ]) expect(() => parseApprovalReviewReply(reply)).toThrow('Invalid approval reviewer reply');
   });
 
+  it('accepts the explicit no-project-delete verdict only for unavailable project Git facts', async () => {
+    const reply = async () => '{"decision":"allow-no-project-delete"}';
+    const pending = request();
+    const check = (deleteReview: object) => reviewApproval({ ...pending, facts: { deleteReview } }, reply);
+    await expect(check({ kind: 'project', git: 'unknown' })).resolves.toEqual({ decision: 'allow', noProjectDelete: true });
+    await expect(check({ kind: 'project', git: { pathCount: 2 } })).rejects.toThrow('Invalid approval reviewer reply');
+    await expect(check({ kind: 'unknown' })).rejects.toThrow('Invalid approval reviewer reply');
+  });
+
   it('retries a failed reviewer, then uses the human path when it cannot finish', async () => {
     const review = vi.fn().mockRejectedValue(new Error('unavailable'));
     await expect(attemptApprovalReview(request(), review, Date.now() + 60_000)).resolves.toMatchObject({ decision: 'ask' });

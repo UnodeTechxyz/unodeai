@@ -293,7 +293,10 @@ export interface PathGrantRows {
 
 export class SessionLocalReadScopeConsent implements LocalReadScopeConsentGate {
   private readonly pathAccess: Map<string, SessionPathAccessGrant>;
-  private readonly pendingPathAccess = new Map<string, Promise<SessionPathAccessGrant | undefined>>();
+  private readonly pendingPathAccess = new Map<string, {
+    decision: Promise<SessionPathAccessGrant | undefined>;
+    current(): boolean;
+  }>();
   private pathAccessGeneration = 0;
   private readonly decisions = new Map<string, LocalReadScopeConsentStatus>();
   private readonly impliedGrants = new Set<string>();
@@ -342,7 +345,9 @@ export class SessionLocalReadScopeConsent implements LocalReadScopeConsentGate {
     const keyPath = missingParent ? path.resolve(named) : target.realPath;
     const key = `${process.platform === 'win32' ? keyPath.toLowerCase() : keyPath}\0${owner.requestId ?? ''}`;
     const pending = this.pendingPathAccess.get(key);
-    if (pending) return pending;
+    // Coalesce clicks for a live choice. A replacement assignment owns a new choice even if the
+    // old picker has not finished. Its result is still checked against its original owner below.
+    if (pending?.current()) return pending.decision;
     // The person's choice still stands: no Stop, cleared chat or revocation since the picker opened.
     const decided = () => owner.isCurrent() && generation === this.pathAccessGeneration;
     const decision: Promise<SessionPathAccessGrant | undefined> = Promise.resolve().then(async () => {
@@ -386,8 +391,8 @@ export class SessionLocalReadScopeConsent implements LocalReadScopeConsentGate {
       this.pathAccess.set(id, grant);
       this.grantRows.changed();
       return grant;
-    }).finally(() => { if (this.pendingPathAccess.get(key) === decision) this.pendingPathAccess.delete(key); });
-    this.pendingPathAccess.set(key, decision);
+    }).finally(() => { if (this.pendingPathAccess.get(key)?.decision === decision) this.pendingPathAccess.delete(key); });
+    this.pendingPathAccess.set(key, { decision, current: decided });
     return decision;
   }
 

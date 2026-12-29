@@ -88,6 +88,7 @@ export class TeamViewProvider implements vscode.WebviewViewProvider {
     private readonly defaultTranscriptionModel: () => MediaModel | undefined = () => undefined,
     private readonly defaultImageModel: () => MediaModel | undefined = () => undefined,
     private readonly onSurfaceInteraction: () => Promise<void> = ensureAdminPolicyRead,
+    private readonly onVisibility?: (visible: boolean, disposed?: boolean) => void,
   ) {
     this.rosterOrder = new TeamRosterOrder(orderStorage?.get(TEAM_ROSTER_ORDER_KEY),
       ids => Promise.resolve(orderStorage?.update(TEAM_ROSTER_ORDER_KEY, ids)),
@@ -118,6 +119,17 @@ export class TeamViewProvider implements vscode.WebviewViewProvider {
     };
 
     webviewView.webview.html = this._getHtml(webviewView.webview);
+    if (this.onVisibility) {
+      const changed = () => {
+        if (this._view === webviewView) this.onVisibility?.(webviewView.visible);
+      };
+      const visibility = webviewView.onDidChangeVisibility(changed);
+      webviewView.onDidDispose(() => {
+        visibility.dispose();
+        if (this._view === webviewView) this.onVisibility?.(false, true);
+      });
+      changed();
+    }
 
     // Handle messages from the webview
     webviewView.webview.onDidReceiveMessage((msg) => {
@@ -905,8 +917,10 @@ export class TeamViewProvider implements vscode.WebviewViewProvider {
       return {
         key: 'stop-unconfirmed',
         label: 'Stop unconfirmed',
-        detail: `its process may still be running${session.stopEvidence.detail ? ` (${session.stopEvidence.detail})` : ''}; `
-          + 'UnodeAi will not start it again by itself',
+        detail: session.stopEvidence.processExited
+          ? 'The agent process ended. UnodeAi could not confirm that the processes it started stopped.'
+          : `its process may still be running${session.stopEvidence.detail ? ` (${session.stopEvidence.detail})` : ''}; `
+            + 'UnodeAi will not start it again by itself',
       };
     }
     if (session.stopEvidence?.state === 'stopping' && (session.status === 'stopped' || session.status === 'starting')) {

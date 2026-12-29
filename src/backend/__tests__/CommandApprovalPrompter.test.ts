@@ -59,6 +59,48 @@ describe('single-use destructive command confirmation', () => {
     expect(second[0]).toBe(first[0]);
     expect(second[1].detail).toContain('rm -rf output');
   });
+
+  it.each(['\n', '\r\n'])('keeps every delete warning line in both modals (%j)', async newline => {
+    showWarningMessage.mockReset().mockResolvedValueOnce('Show command').mockResolvedValueOnce("Don't run");
+    const command = 'rm -r ./draft';
+    const title = 'Delete "draft"?';
+    const reason = 'At least one target contains uncommitted work.';
+    const warning = 'This command may delete more than this. Choose Show command to check.';
+    const note = 'Fixture note';
+    const detail = [reason + ' Requested by Architect.', warning, note].join('\n');
+    const summary = [title, reason, warning].join(newline);
+    await expect(confirmDangerousCommand(command, 'Architect', resolve('project'), 'delete', open => open(), note, undefined, summary))
+      .resolves.toBe(false);
+    expect(showWarningMessage).toHaveBeenNthCalledWith(1, title, { modal: true, detail }, "Don't run", 'Run it', 'Show command');
+    expect(showWarningMessage).toHaveBeenNthCalledWith(2, title, { modal: true, detail: detail + '\n\n' + command }, "Don't run", 'Run it');
+  });
+
+  it('a withdrawn first modal ignores Show command while the separate retry can reveal it', async () => {
+    let clickOriginal!: (answer: string) => void;
+    let clickRetry!: (answer: string) => void;
+    const original = new Promise<string>(resolve => { clickOriginal = resolve; });
+    const retry = new Promise<string>(resolve => { clickRetry = resolve; });
+    const stop = new AbortController();
+    const decided = vi.fn();
+    showWarningMessage.mockReset().mockReturnValueOnce(original).mockReturnValueOnce(retry)
+      .mockResolvedValueOnce("Don't run");
+    const command = "rm -rf /fixture/output\npython - <<'PY'\nprint('fixture')\nPY";
+    const first = confirmDangerousCommand(command, 'Architect', undefined, 'first', open => open(), undefined, stop.signal, undefined, decided);
+    expect(showWarningMessage).toHaveBeenCalledTimes(1);
+    stop.abort();
+    const second = confirmDangerousCommand(command, 'Architect', undefined, 'retry', open => open());
+    expect(showWarningMessage).toHaveBeenCalledTimes(2);
+
+    clickOriginal('Show command');
+    expect(await first).toBe(false);
+    expect(decided).not.toHaveBeenCalled();
+    expect(showWarningMessage).toHaveBeenCalledTimes(2);
+
+    clickRetry('Show command');
+    expect(await second).toBe(false);
+    expect(showWarningMessage).toHaveBeenCalledTimes(3);
+    expect(showWarningMessage.mock.calls[2][1].detail).toContain(command);
+  });
 });
 
 describe('promptCommandApproval', () => {

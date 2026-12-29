@@ -12,6 +12,7 @@ import { ModelCatalog } from '../models/ModelCatalog';
 import { connectionProfile } from '../routes/ConnectionRegistry';
 import { secretStorageKey } from '../secrets/secretStorageKey';
 import { canonicalDestination } from '../security/ModelEgressAuthority';
+import { ConsentGrantRegistry } from '../security/ConsentGrants';
 import { RootScopedWorkspaceState } from '../state/RootScopedWorkspaceState';
 import { runReplySuggestionCli } from '../suggestions/ReplySuggestionCli';
 import { configureActivatedCli } from './support/activatedCliIsolation';
@@ -475,6 +476,59 @@ it.each([
   } finally {
     await vscode.workspace.getConfiguration('unode').update('claudeCliPath', undefined);
     cli.mockReset();
+  }
+});
+
+it('uses the already-allowed API route when Claude inventory exists without its access grant', async () => {
+  setKey(allowedKey);
+  const posts = modelPosts.length;
+  const claudeAccess = vi.spyOn(ConsentGrantRegistry.prototype, 'hasModel').mockReturnValue(false);
+  const cli = vi.mocked(runReplySuggestionCli).mockReset().mockResolvedValue('{"decision":"allow"}');
+  await vscode.workspace.getConfiguration('unode').update('claudeCliPath', program('claude'));
+  try {
+    expect(await read('Claude inventory without grant')).toContainEqual(expect.stringContaining('fixture outside read'));
+    expect(cli).not.toHaveBeenCalled();
+    expect(modelPosts.slice(posts)).toEqual([flash]);
+  } finally {
+    claudeAccess.mockRestore();
+    cli.mockReset();
+    await vscode.workspace.getConfiguration('unode').update('claudeCliPath', undefined);
+  }
+});
+
+it('preserves this project’s Automatic after two Turn on messages', async () => {
+  const preference = 'unode.codexReview.preference';
+  const state = new RootScopedWorkspaceState(context.workspaceState as never, workspace);
+  const globalChoice = context.globalState.get(preference);
+  const previous = state.get(preference);
+  const originalPanel = host.overrides['vscode.window.createWebviewPanel'];
+  let receive: ((message: unknown) => void) | undefined;
+  let close: (() => void) | undefined;
+  host.overrides['vscode.window.createWebviewPanel'] = () => ({
+    webview: { html: '', cspSource: 'test:', asWebviewUri: (uri: vscode.Uri) => uri,
+      onDidReceiveMessage: (listener: (message: unknown) => void) => { receive = listener; return new vscode.Disposable(() => {}); } },
+    onDidDispose: (listener: () => void) => { close = listener; return new vscode.Disposable(() => {}); },
+    onDidChangeViewState: () => new vscode.Disposable(() => {}), reveal() {}, dispose() {},
+  });
+  try {
+    await context.globalState.update(preference, { enabled: false });
+    await host.commands.get('unode.showSecurity')!();
+    expect(receive).toBeDefined();
+    receive!({ command: 'setCodexReviewEnabled', enabled: true });
+    await vi.waitFor(() => expect(state.get(preference)).toEqual({ enabled: true }));
+    await context.globalState.update(preference, { enabled: true, model: { connectionId: 'openai', modelId: flash } });
+    receive!({ command: 'setCodexReviewEnabled', enabled: false });
+    await vi.waitFor(() => expect(state.get(preference)).toEqual({ enabled: false, automatic: true }));
+    // Deliver both clicks before the panel redraw can retire the old button.
+    receive!({ command: 'setCodexReviewEnabled', enabled: true });
+    receive!({ command: 'setCodexReviewEnabled', enabled: true });
+    await screen.pump();
+    expect(state.get(preference)).toEqual({ enabled: true });
+  } finally {
+    close?.();
+    await state.update(preference, previous);
+    await context.globalState.update(preference, globalChoice);
+    host.overrides['vscode.window.createWebviewPanel'] = originalPanel;
   }
 });
 

@@ -173,7 +173,7 @@ describe('ordinary host handlers and unjoined diagnostics (no process or socket)
     await h.flush();
     expect(h.stop).toHaveBeenCalledTimes(1);
     const lines = h.events.filter(event => event.kind === 'log');
-    expect(lines).toEqual([{ kind: 'log', stream: 'stderr', line: '[claude-unjoined] tool=read_fixture host-owned=yes is_error=true errorClass=InputValidationError metadataKeys=id,input_invalid,remedy gateCallback=no serverAdmission=yes cliVersion=2.1.335 reason=contradictory-evidence hostDecision=absent gateStage=unobserved cliPermission=absent' }]);
+    expect(lines).toEqual([{ kind: 'log', stream: 'stderr', line: '[claude-unjoined] tool=read_fixture host-owned=yes is_error=true errorClass=InputValidationError metadataKeys=id,input_invalid,remedy gateCallback=no serverAdmission=yes cliVersion=2.1.335 reason=contradictory-evidence hostDecision=absent gateStage=unobserved cliPermission=absent cliDecision=none cliSource=none cliReason=none' }]);
     expect(JSON.stringify(lines)).not.toContain(secret);
     expect(JSON.stringify(lines)).not.toContain(privatePath);
     expect(h.events).toContainEqual(expect.objectContaining({ kind: 'runtime_notice', text: expect.stringContaining('could not confirm whether read_fixture ran') }));
@@ -184,12 +184,13 @@ describe('ordinary host handlers and unjoined diagnostics (no process or socket)
   });
 
   it.each([
-    { state: 'absent', stage: 'closed-after-write', source: 'hook', reason: 'missing-allow', permission: 'accept' },
-    { state: 'pending', stage: 'awaiting-reply', source: 'hook', reason: 'missing-allow', permission: 'accept' },
-    { state: 'mismatch', stage: 'unobserved', source: 'hook', reason: 'decision-mismatch', permission: 'accept' },
-    { state: 'deny', stage: 'reply-written', source: 'hook', reason: 'contradictory-evidence', permission: 'accept' },
-    { state: 'allow', stage: 'reply-written', source: '/private/unrecognized-source', reason: 'permission-metadata', permission: 'invalid' },
-  ])('records $state host decision, $stage gate stage and $permission CLI permission at a stop', async ({ state, stage, source, reason, permission }) => {
+    { state: 'absent', stage: 'closed-after-write', source: 'hook', reason: 'missing-allow', permission: 'accept', decision: 'accept', shown: 'hook' },
+    { state: 'pending', stage: 'awaiting-reply', source: 'hook', reason: 'missing-allow', permission: 'accept', decision: 'accept', shown: 'hook' },
+    { state: 'mismatch', stage: 'unobserved', source: 'hook', reason: 'decision-mismatch', permission: 'accept', decision: 'accept', shown: 'hook' },
+    { state: 'deny', stage: 'reply-written', source: 'hook', reason: 'contradictory-evidence', permission: 'accept', decision: 'accept', shown: 'hook' },
+    { state: 'absent', stage: 'closed-after-write', source: '/private/unrecognized-source', reason: 'permission-metadata', permission: 'accept-other', decision: 'accept', shown: 'other' },
+    { state: 'allow', stage: 'reply-written', source: '/private/unrecognized-source', reason: 'permission-metadata', permission: 'invalid', decision: 'reject', shown: 'other' },
+  ])('records $state host decision, $stage gate stage and $permission CLI permission at a stop', async ({ state, stage, source, reason, permission, decision, shown }) => {
     const h = harness();
     const id = 'toolu_fixture';
     const name = 'PowerShell';
@@ -204,12 +205,74 @@ describe('ordinary host handlers and unjoined diagnostics (no process or socket)
       check: { correlation: '0123456789ab', toolClass: 'native', terminal: stage === 'unobserved' ? 'reply-written' : stage },
     });
     h.result('private command output', { tool_result_meta: [{ id, permission_decision: {
-      decision: 'accept', source, reason_type: 'hook',
+      decision, source, reason_type: 'hook',
     } }] }, id, false);
     await h.flush();
     expect(h.stop).toHaveBeenCalledTimes(1);
     const logs = h.events.filter(event => event.kind === 'log' && event.line.startsWith('[claude-unjoined]'));
-    expect(logs).toEqual([{ kind: 'log', stream: 'stderr', line: `[claude-unjoined] tool=PowerShell host-owned=no is_error=false errorClass=other metadataKeys=id,permission_decision gateCallback=yes serverAdmission=no cliVersion=2.1.335 reason=${reason} hostDecision=${state} gateStage=${stage} cliPermission=${permission}` }]);
+    expect(logs).toEqual([{ kind: 'log', stream: 'stderr', line: `[claude-unjoined] tool=PowerShell host-owned=no is_error=false errorClass=other metadataKeys=id,permission_decision gateCallback=yes serverAdmission=no cliVersion=2.1.335 reason=${reason} hostDecision=${state} gateStage=${stage} cliPermission=${permission} cliDecision=${decision} cliSource=${shown} cliReason=hook` }]);
+  });
+
+  const otherAccepts: { source: string; reason_type?: string }[] = [
+    { source: 'config', reason_type: 'rule' },
+    { source: 'config', reason_type: 'subcommandResults' },
+    { source: 'config', reason_type: 'classifier' },
+    { source: 'config', reason_type: 'permissionPromptTool' },
+    { source: 'config' },
+    { source: 'user_temporary' },
+    { source: 'user_permanent', reason_type: 'rule' },
+    { source: 'a-later-source', reason_type: 'a-later-reason' },
+  ];
+  const acceptName = (accept: { source: string; reason_type?: string }) => `${accept.source}/${accept.reason_type ?? 'none'}`;
+  const settled = async (state: 'allow' | 'deny' | 'absent' | 'pending' | 'other name' | 'other session' | 'other turn' | 'prompt denied',
+    metadata: unknown[], isError = false) => {
+    const h = harness();
+    const id = 'toolu_fixture';
+    const name = 'PowerShell';
+    h.use(name, id);
+    h.launch.callbacks.add(id);
+    if (state === 'pending') h.launch.pendingChecks.set(id, new AbortController());
+    else if (state !== 'absent') h.launch.decisions.set(id, { name: state === 'other name' ? 'Bash' : name, allow: state !== 'deny',
+      session: state === 'other session' ? 'stale' : undefined, turn: state === 'other turn' ? {} : undefined });
+    if (state === 'prompt denied') {
+      h.internal.recordPermissionPromptRefusal(id, name, 'user', 'Declined');
+    }
+    h.result('command output', { tool_result_meta: metadata }, id, isError);
+    await h.flush();
+    return h;
+  };
+  const meta = (permission: Record<string, unknown>, id = 'toolu_fixture') => ({ id, permission_decision: { decision: 'accept', ...permission } });
+
+  it.each(otherAccepts.flatMap(accept => [false, true].map(isError => ({ accept, isError, as: acceptName(accept) }))))(
+    'goes on after the host allowed the call and the CLI accepted it as $as (error $isError)', async ({ accept, isError }) => {
+      const h = await settled('allow', [meta(accept)], isError);
+      expect(h.stop).not.toHaveBeenCalled();
+      expect(h.events.filter(event => event.kind === 'tool_result')).toHaveLength(1);
+      expect(h.events).not.toContainEqual(expect.objectContaining({ kind: 'tool_coverage_gap' }));
+    });
+
+  it.each((['deny', 'absent', 'pending', 'other name', 'other session', 'other turn', 'prompt denied'] as const)
+    .flatMap(state => otherAccepts.flatMap(accept => [false, true].map(isError => ({ state, accept, isError, as: acceptName(accept) }))))
+    // A failed result of a call the person declined is an ordinary refusal; only its success contradicts the answer.
+    .filter(({ state, isError }) => state !== 'prompt denied' || !isError))(
+    'stops a result the CLI accepted as $as when the host decision is $state (error $isError)', async ({ state, accept, isError }) => {
+      const h = await settled(state, [meta(accept)], isError);
+      expect(h.stop).toHaveBeenCalledTimes(1);
+    });
+
+  it.each([
+    ['a reject', [meta({ decision: 'reject', source: 'user_reject' })]],
+    ['a cancel', [meta({ decision: 'cancelled', source: 'user_abort' })]],
+    ['a framed accept', [meta({ source: 'config', reason_type: 'rule', hook_framing: { lead: 'x' } })]],
+    ['no source', [meta({})]],
+    ['a source that is no text', [meta({ source: 7 })]],
+    ['a reason that is no text', [meta({ source: 'config', reason_type: null })]],
+    ['two entries for the call', [meta({ source: 'config' }), meta({ source: 'config' })]],
+    ['an entry for another call', [meta({ source: 'config' }, 'toolu_other')]],
+  ])('still stops a success with %s after the host allowed the call', async (_name, metadata) => {
+    const h = await settled('allow', metadata);
+    expect(h.stop).toHaveBeenCalledTimes(1);
+    expect(h.events).toContainEqual(expect.objectContaining({ kind: 'log', line: expect.stringContaining('reason=permission-metadata hostDecision=allow') }));
   });
 
   it.each(['mcp__fixture__read_fixture', 'mcp__fixture__not_exported', 'mcp__other__read_fixture'])('continues an unknown rejection for %s without admission or callback', async name => {

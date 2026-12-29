@@ -1501,6 +1501,14 @@ describe('OpenAICompatBackend', () => {
 
       const tools = requests[0].tools as Array<{ function: { name: string; parameters: any } }>;
       expect(tools.map((tool) => tool.function.name)).toContain('close_assignment');
+      expect(tools.map((tool) => tool.function.name)).toContain('report_context_gap');
+      const input = requests[0].messages.find((message: ChatMessage) => message.role === 'user')?.content;
+      const card = typeof input === 'string' ? input.match(/\[host task card\][\s\S]*?\[\/host task card\]/)?.[0] : undefined;
+      expect(card?.split('\n').filter(line => line.includes('report_context_gap'))).toEqual([
+        'If a granted read returns a host-observed access failure for a required input, call report_context_gap with only its inputId. '
+        + 'The host derives the failure reason; semantic insufficiency belongs in your task result. '
+        + 'Do not substitute web content for a declared input the host could not supply; that input stays reported as a gap.',
+      ]);
       expect(tools.find((tool) => tool.function.name === 'read_file')!.function.parameters.properties.line_numbers.type).toBe('boolean');
 
       const results = requests.at(-1).messages.filter((message: any) => message.role === 'tool').map((message: any) => String(message.content));

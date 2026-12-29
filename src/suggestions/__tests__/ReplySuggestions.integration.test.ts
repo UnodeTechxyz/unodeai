@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import { ReviewAttemptError } from '../../backend/CodexReview';
 import { RequestCeilingGate, type RequestCeilingDecision, type RequestLimits } from '../../host/RequestCeiling';
 import { RequestLimitMeter } from '../../host/RequestLimitMeter';
 import { SpendCoordinator } from '../../host/SpendCoordinator';
@@ -591,6 +592,40 @@ describe('Codex audit F4: a parent budget that cannot be shown funds nothing', (
 });
 
 describe('Codex audit F6: why there was no suggestion is shown in Providers', () => {
+  it.each([
+    ['timeout', 'The CLI took too long to return a reply suggestion.'],
+    ['empty', 'The model had no useful reply to suggest.'],
+    ['invalid-reply', 'The model did not return a single short reply.'],
+  ] as const)('names a %s reason and settles reported usage even without a suggestion', async (reason, problem) => {
+    const h = setup({
+      model: { connectionId: 'claude-cli', modelId: 'haiku' },
+      connection: { connectionId: 'claude-cli', displayName: 'Claude CLI', revision: 1, textApi: false, cliInstalled: true },
+      runCli: async request => {
+        if (!request.admit()) throw new Error('budget');
+        request.onSpawn();
+        if (reason === 'timeout') throw new ReviewAttemptError('timeout');
+        request.onUsage({ inputTokens: 15, outputTokens: 4, usageBasis: 'reported' });
+        return reason === 'empty' ? '' : 'Two\nlines';
+      },
+    });
+    h.spend.beginRequest('r1', 'dev');
+    expect(await h.ask()).toMatchObject({ kind: 'none', reason });
+    expect(h.service.settingView().problem).toBe(problem);
+    await flush(h.spend);
+    const events = h.ledger.snapshot().events.map(({ event }) => event);
+    if (reason === 'timeout') {
+      expect(events).toContainEqual(expect.objectContaining({ kind: 'coverage-gap', reason: 'no-terminal-usage' }));
+    } else {
+      expect(events).toContainEqual(expect.objectContaining({
+        kind: 'usage-receipt',
+        receipt: expect.objectContaining({
+          purpose: 'reply-suggestion',
+          tokens: expect.objectContaining({ input: 15, output: 4, basis: 'reported' }),
+        }),
+      }));
+    }
+  });
+
   it('a missing stored key: no request, and the row says so with the key-setting action', async () => {
     const h = setup({ key: undefined });
     expect(await h.ask()).toEqual({ kind: 'none', reason: 'no-key' });

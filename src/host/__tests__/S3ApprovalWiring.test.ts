@@ -11,6 +11,13 @@ import { FileWritePolicy, type OverwriteDecisionRequest } from '../../backend/fi
 import { WorkspaceTools } from '../../backend/WorkspaceTools';
 import { NoopFileCoordinator } from '../../backend/FileCoordinator';
 import { CommandPolicy } from '../../backend/CommandPolicy';
+import { confirmDangerousCommand } from '../../backend/CommandApprovalPrompter';
+import { TranscriptClaudeBackend } from '../../backend/__tests__/TranscriptClaudeBackend';
+import { commandShellIdentity } from '../../backend/CommandShell';
+import type { CommandApprover } from '../../backend/ShellCommandGate';
+import { attentionAppearance, untimedPrompt } from '../../views/attentionSignal';
+import { AwayProjectSource } from '../AwayProjectSource';
+import { readExpiredApprovals, retainExpiredApproval } from '../../state/ExpiredApprovalReceipts';
 import { createUnifiedDiff } from '../../backend/diff';
 import { SecurityControlLocationAdapter, isFileBackedStorageScheme } from '../../security/SecurityControlLocations';
 import type { SecurityControlArtifactLocation } from '../../security/SecurityControlArtifacts';
@@ -20,6 +27,13 @@ import { hostFileToolCapabilities } from '../HostFileToolCapabilities';
 import { executionHostLocation } from '../ExecutionHostFacts';
 import type { ExecutableSkillApprovalRequest } from '../../skills/ExecutableSkillHost';
 
+const showWarningMessage = vi.hoisted(() => vi.fn<(title: string, options: { modal: boolean; detail: string }, ...buttons: string[]) => Promise<string>>());
+const showInformationMessage = vi.hoisted(() => vi.fn());
+// The person chose Dialog for results. A late answer's message must still not open one over the agent's next question.
+const getConfiguration = () => ({ get: () => undefined,
+  inspect: (key: string) => key === 'notifications.resultStyle' ? { key, globalValue: 'dialog' } : undefined });
+vi.mock('vscode', () => ({ window: { showWarningMessage, showInformationMessage }, workspace: { getConfiguration: () => getConfiguration() } }));
+
 // This file parses and compiles the host functions out of extension.ts and runs real files and processes. On a CI
 // runner its baseline did not finish green within the warm mutation worker's 5 s budget.
 vi.setConfig({ testTimeout: 30_000 });
@@ -28,7 +42,7 @@ vi.setConfig({ testTimeout: 30_000 });
 const source = ts.createSourceFile('extension.ts', readFileSync('src/extension.ts', 'utf8'), ts.ScriptTarget.Latest, true);
 const names = ['requestCommandApproval', 'requestOutwardActionApproval', 'requestSecurityControlApproval', 'requestSignaturePlacementApproval', 'requestExactSingleUseDecision', 'requestWriteApproval', 'requestExecutableSkillApproval',
   'nativeExactEffectApprovalChoice', 'securityControlApprovalPreview', 'redactApprovalPreview', 'writeDiffPreview',
-  'timedApproval', 'abortableBrokeredApproval', 'openBrokeredApproval', 'localApproverIdentity',
+  'timedApproval', 'pausingTurnClock', 'abortableBrokeredApproval', 'openBrokeredApproval', 'localApproverIdentity',
   'recordBrokeredApproval', 'recordApprovalMetric', 'approvalMetricDecision',
   'createSecurityControlLocationAdapter', 'publishRuntimeControlFiles', 'makeFileWritePolicy', 'cliHostFileTools'];
 const actual = ts.transpileModule(names.map(name => {
@@ -54,15 +68,16 @@ const actualCliExecute = actualInitializer('cliMayExecute');
 
 interface ApprovalContext {
   shell: { grammar: string; label: string }; cwd: string; dangerous?: boolean; signal?: AbortSignal;
+  deleteDecidedByPerson?: () => void;
   outward?: { kind: string; destination: string; content: string }[];
   outwardUnknownReason?: string;
 }
 interface Handlers {
   requestExecutableSkillApproval(request: ExecutableSkillApprovalRequest, origin: { agentId: string }, signal?: AbortSignal): Promise<{ allow: boolean; note?: string; cancelled?: boolean }>;
-  requestCommandApproval(command: string, agent: string, context: ApprovalContext, origin: { agentId: string }): Promise<{ allow: boolean; note?: string; withdrawn?: boolean }>;
-  requestSecurityControlApproval(request: OverwriteDecisionRequest, agent: string, origin: { agentId: string }): Promise<'once' | 'deny' | { action: 'deny'; userNote: string }>;
-  requestSignaturePlacementApproval(request: OverwriteDecisionRequest, agent: string, origin: { agentId: string }): Promise<'once' | 'deny' | { action: 'deny'; userNote: string }>;
-  requestWriteApproval(request: OverwriteDecisionRequest, agent: string, origin: { agentId: string }): Promise<'once' | 'always' | 'deny' | { action: 'deny'; userNote: string }>;
+  requestCommandApproval(command: string, agent: string, context: ApprovalContext, origin: { agentId: string }): Promise<{ allow: boolean; note?: string; noteOrigin?: 'human' | 'host'; withdrawn?: boolean }>;
+  requestSecurityControlApproval(request: OverwriteDecisionRequest, agent: string, origin: { agentId: string }): Promise<'once' | 'deny' | 'expired' | { action: 'deny'; userNote: string }>;
+  requestSignaturePlacementApproval(request: OverwriteDecisionRequest, agent: string, origin: { agentId: string }): Promise<'once' | 'deny' | 'expired' | { action: 'deny'; userNote: string }>;
+  requestWriteApproval(request: OverwriteDecisionRequest, agent: string, origin: { agentId: string }): Promise<'once' | 'always' | 'deny' | 'expired' | { action: 'deny'; userNote: string }>;
   securityControlApprovalPreview(request: Partial<OverwriteDecisionRequest>): string;
   redactApprovalPreview(value: string): string;
   createSecurityControlLocationAdapter(context: unknown): SecurityControlLocationAdapter;
@@ -86,7 +101,7 @@ async function folder() {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'unode-s3-host-')));
   folders.push(root); return root;
 }
-function fixture() {
+function fixture(dangerousPrompt: typeof confirmDangerousCommand = vi.fn(async () => true)) {
   const broker = new ApprovalDecisionBroker(); brokers.push(broker);
   const events: ApprovalEvent[] = []; broker.subscribe({ onEvent: event => events.push(event) });
   const ledger = new RunLedger();
@@ -114,17 +129,23 @@ function fixture() {
     securityControlLocations: undefined as SecurityControlLocationAdapter | undefined,
     runtimeSecurityControlLocations: new Map<string, readonly SecurityControlArtifactLocation[]>(),
     customGatewayRegistryPath: '', OWN_FILE_EFFECTS_KEY: 'fixture-effects', writeApprovedAll: false,
-    rootWorkspaceState: { get: (key: string) => values.get(key), update: async (key: string, value: unknown) => { values.set(key, value); } },
+    rootWorkspaceState: { keys: () => [...values.keys()], get: <T>(key: string) => values.get(key) as T | undefined,
+      update: async (key: string, value: unknown) => { values.set(key, value); } },
     gitPathStatus: async () => ({ kind: 'outside-git' }), preChangeCheckpoints: undefined, fileWriterLeases: () => undefined,
     recordCheckpoint: undefined, taskInputResolver: undefined, configuredSetting: () => 'none',
     sessionApprovedCommands: { has: vi.fn(() => true), add: vi.fn() },
     isPersistedCommandShellGrammar: () => true, SAFE_COMMAND_TEMPLATES: [], autoAllowSegments: (command: string) => [command],
-    confirmDangerousCommand: vi.fn(async () => true), attentionAppearance: vi.fn(), pausingTurnClock: vi.fn(),
+    confirmDangerousCommand: dangerousPrompt, attentionAppearance, untimedPrompt,
   };
   const handlers = new Function('host', `with (host) { ${actual}; return { ${names.join(',')} }; }`)(host) as Handlers;
   return { ...handlers, host, broker, ledger, events, opened };
 }
 const origin = { agentId: 'dev-subject' };
+const unansweredCommand = {
+  allow: false,
+  note: 'Nobody answered. It did not run. Go on with the work that does not need it.',
+  noteOrigin: 'host',
+};
 const context = (signal?: AbortSignal): ApprovalContext => ({ shell: { grammar: 'bash', label: 'Bash' }, cwd: '/fixture', signal,
   outward: [{ kind: 'push', destination: 'https://git.example/public-repo', content: 'main -> refs/heads/release' }] });
 const securityRequest = (signal?: AbortSignal): OverwriteDecisionRequest => ({ purpose: 'security-control',
@@ -136,6 +157,81 @@ const securityRequest = (signal?: AbortSignal): OverwriteDecisionRequest => ({ p
     after: '{"unode.commandApproval":"all","password":"PRIVATE-AFTER"}' }] });
 
 describe('actual S3 host approvals through the real broker', () => {
+  it.each([
+    ['hook', 'Run it', false], ['hook', 'Show command', false],
+    ['permission prompt', 'Run it', true], ['permission prompt', "Don't run", false],
+  ] as const)('expires the Claude %s destructive modal before a late %s (revealed: %s)', async (route, lateChoice, revealed) => {
+    const cwd = await folder();
+    vi.useFakeTimers();
+    const h = fixture(confirmDangerousCommand);
+    const away = new AwayProjectSource(h.host.rootWorkspaceState, () => { throw new Error('Cannot save approval'); });
+    h.broker.subscribe({ onEvent: event => {
+      away.approval(event, 'request');
+      if (event.type === 'expired') void retainExpiredApproval(h.host.rootWorkspaceState, event, 'request');
+    } });
+    const modal = deferred<void>();
+    const click = deferred<string>();
+    showWarningMessage.mockReset();
+    showInformationMessage.mockClear();
+    if (revealed) showWarningMessage.mockResolvedValueOnce('Show command');
+    showWarningMessage.mockImplementationOnce(() => { modal.resolve(); return click.promise; });
+    showWarningMessage.mockResolvedValue("Don't run");
+    const deleteDecidedByPerson = vi.fn();
+    const approval = deferred<Awaited<ReturnType<CommandApprover>>>();
+    const requestApproval: CommandApprover = async (command, context) => {
+      const result = await h.requestCommandApproval(command, 'Writer', { ...context, cwd, deleteDecidedByPerson }, origin);
+      approval.resolve(result);
+      return result;
+    };
+    const backend = new TranscriptClaudeBackend({ id: origin.agentId, name: 'Writer', role: 'developer', skill: '',
+      provider: { providerId: 'claude', apiKeySecretName: 'FIXTURE_ONLY' }, model: 'fixture-model', systemPrompt: '',
+      autoApprove: true, allowedTools: ['read', 'write', 'execute'], backend: 'claude', workingDirectory: cwd,
+    }, undefined, undefined, { commandPermission: { policy: new CommandPolicy('all'), requestApproval },
+      writeRoots: [cwd], humanApprovalTimeoutMs: 50, approvalTimerGraceMs: 5 });
+    const runtime = backend as any;
+    const turn = new AbortController();
+    runtime.turnBoundaryAbort = turn;
+    const input = { command: 'rm -rf ../fixture-that-does-not-exist' };
+    const ask = () => route === 'hook'
+      ? runtime.handlePreToolUse({ tool_name: 'Bash', tool_input: input }, () => true, turn.signal)
+      : runtime.buildPermissionTool().handler({ tool_name: 'Bash', input }).then(JSON.parse);
+    const pending = ask();
+    await modal.promise;
+    await vi.advanceTimersByTimeAsync(54);
+    expect.soft(h.events.map(event => event.type)).toEqual(['pending']);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(await pending).toMatchObject(route === 'hook'
+      ? { allow: false, reason: 'Nobody approved Bash within 1 minutes.' }
+      : { behavior: 'deny', message: 'Nobody approved Bash within 1 minutes.' });
+    expect(turn.signal.aborted).toBe(false);
+    const receipts = readExpiredApprovals(h.host.rootWorkspaceState);
+    expect.soft(receipts).toEqual([expect.objectContaining({ kind: 'command', agentName: 'Writer', requestId: 'request' })]);
+    await away.flush();
+    expect.soft(away.read('pm', { projectId: 'fixture', runs: [], closeouts: [], requestTitles: new Map() }, new Date().toISOString())
+      .decisionsAtReturn).toEqual([expect.objectContaining({ state: 'expired', title: 'Writer: Command approval' })]);
+
+    click.resolve(lateChoice);
+    expect.soft(await approval.promise).toMatchObject({ allow: false });
+    await vi.advanceTimersByTimeAsync(0);
+    expect.soft(deleteDecidedByPerson).not.toHaveBeenCalled();
+    expect.soft(showWarningMessage).toHaveBeenCalledTimes(revealed ? 2 : 1);
+    expect.soft(showInformationMessage).toHaveBeenCalledExactlyOnceWith('This question expired. The command did not run.');
+    expect.soft(h.events.map(event => event.type)).toEqual(['pending', 'expired']);
+    expect(h.ledger.snapshot().flatMap(run => run.permissions)).toEqual([
+      expect.objectContaining({ kind: 'command-approval', decision: 'expired' }),
+    ]);
+    expect(h.host.sessionApprovedCommands.add).not.toHaveBeenCalled();
+
+    // Closing the question refuses this command and settles nothing about the task.
+    showWarningMessage.mockResolvedValueOnce(undefined as unknown as string);
+    expect(await ask()).toMatchObject(route === 'hook' ? { allow: false } : { behavior: 'deny' });
+    expect(deleteDecidedByPerson).not.toHaveBeenCalled();
+    showWarningMessage.mockResolvedValueOnce('Run it');
+    expect(await ask()).toMatchObject(route === 'hook' ? { allow: true } : { behavior: 'allow' });
+    expect(deleteDecidedByPerson).toHaveBeenCalledOnce();
+    expect(readExpiredApprovals(h.host.rootWorkspaceState)).toEqual(receipts);
+  });
+
   it.each(['signal', 'session', 'shutdown', 'human'] as const)('settles pending executable Skill approval on %s without a false human refusal', async (end) => {
     const h = fixture();
     const controller = new AbortController();
@@ -174,8 +270,19 @@ describe('actual S3 host approvals through the real broker', () => {
       const pending = kind === 'outward' ? h.requestCommandApproval('git push', 'Writer', context(), origin)
         : h.requestSecurityControlApproval(securityRequest(), 'Writer', origin);
       const card = await h.opened.promise; h.broker.settle(card.id, { action: 'deny', note: 'HOST-GENERATED-NOT-A-USER-NOTE' }, by);
-      expect(await pending).toEqual(kind === 'outward' ? { allow: false } : 'deny');
+      const expected = by === 'expired'
+        ? (kind === 'outward' ? unansweredCommand : 'expired')
+        : (kind === 'outward' ? { allow: false } : 'deny');
+      expect(await pending).toEqual(expected);
       expect(JSON.stringify(h.ledger.snapshot())).not.toContain('HOST-GENERATED-NOT-A-USER-NOTE');
+    }
+    // Stopping the agent withdraws its card. The broker's own withdrawal text must not come back as the user's words.
+    for (const kind of ['outward', 'security']) {
+      const h = fixture();
+      const pending = kind === 'outward' ? h.requestCommandApproval('git push', 'Writer', context(), origin)
+        : h.requestSecurityControlApproval(securityRequest(), 'Writer', origin);
+      await h.opened.promise; expect(h.broker.leave(origin.agentId)).toBe(1);
+      expect(await pending).toEqual(kind === 'outward' ? { allow: false, withdrawn: true } : 'deny');
     }
   });
 
@@ -183,10 +290,51 @@ describe('actual S3 host approvals through the real broker', () => {
     for (const by of ['human', 'expired', 'host-disposed'] as const) {
       const h = fixture(); const pending = h.requestWriteApproval(securityRequest(), 'Writer', origin); const card = await h.opened.promise;
       h.broker.settle(card.id, { action: 'deny', note: 'WRITE-ASK-INSTRUCTION' }, by);
-      expect(await pending).toEqual(by === 'human' ? { action: 'deny', userNote: 'WRITE-ASK-INSTRUCTION' } : 'deny');
+      expect(await pending).toEqual(by === 'human'
+        ? { action: 'deny', userNote: 'WRITE-ASK-INSTRUCTION' }
+        : (by === 'expired' ? 'expired' : 'deny'));
       expect(JSON.stringify(h.ledger.snapshot())).not.toContain('WRITE-ASK-INSTRUCTION');
     }
+    const h = fixture(); const pending = h.requestWriteApproval(securityRequest(), 'Writer', origin); await h.opened.promise;
+    expect(h.broker.leave(origin.agentId)).toBe(1);
+    expect(await pending).toBe('deny');
   });
+  it('keeps the direct delete confirmation answerable with its warning in both dialogs', async () => {
+    const tmp = path.resolve('tmp');
+    await fs.mkdir(tmp, { recursive: true });
+    const fixtureRoot = await fs.mkdtemp(path.join(tmp, 'delete-modal-'));
+    folders.push(fixtureRoot);
+    const cwd = await fs.realpath(fixtureRoot);
+    const target = path.join(cwd, 'task-output');
+    await fs.mkdir(target);
+    const command = 'rm -rf ./task-output && rm -rf "$TARGET"';
+    const h = fixture(confirmDangerousCommand);
+    vi.useFakeTimers();
+    const revealed = deferred<void>();
+    const click = deferred<string>();
+    showWarningMessage.mockReset().mockResolvedValueOnce('Show command')
+      .mockImplementationOnce(() => { revealed.resolve(); return click.promise; });
+    const execute = vi.fn(async () => ({ status: 'exited' as const, code: 0, output: '' }));
+    const tools = new WorkspaceTools(cwd, new Set(['execute']), origin.agentId, undefined, new CommandPolicy('all'), 120_000,
+      (proposed, context) => h.requestCommandApproval(proposed, 'Writer', { ...context, cwd }, origin), undefined, undefined,
+      { acquire: async () => ({ ok: true, shell: commandShellIdentity('bash', 'direct-fallback'), transport: 'direct',
+        signal: new AbortController().signal, execute, release: async () => undefined }) });
+    const pending = tools.run('run_command', { command });
+    await revealed.promise;
+    await vi.advanceTimersByTimeAsync(16 * 60_000);
+    expect(execute).not.toHaveBeenCalled();
+    expect(h.events).toEqual([]);
+    click.resolve('Run it');
+    expect(await pending).toMatchObject({ status: 'success', exitCode: 0 });
+    expect(execute).toHaveBeenCalledOnce();
+    expect(showWarningMessage).toHaveBeenCalledTimes(2);
+    const detail = 'UnodeAi couldn’t confirm these targets are safe to delete. Requested by Writer.\n'
+      + 'This command may delete more than this. Choose Show command to check.';
+    const title = `Delete ${JSON.stringify(target)}?`;
+    expect.soft(showWarningMessage).toHaveBeenNthCalledWith(1, title, { modal: true, detail }, "Don't run", 'Run it', 'Show command');
+    expect.soft(showWarningMessage).toHaveBeenNthCalledWith(2, title, { modal: true, detail: `${detail}\n\n${command}` }, "Don't run", 'Run it');
+  });
+
   it('outward consent precedes dangerous and remembered command grants, once for the exact proposal', async () => {
     const h = fixture(); const ctx = { ...context(), dangerous: true };
     const result = h.requestCommandApproval('git push --token PRIVATE-CLI', 'Writer', ctx, origin);
@@ -267,7 +415,7 @@ describe('actual S3 host approvals through the real broker', () => {
       const h = fixture(); const pending = kind === 'outward' ? h.requestCommandApproval('git push', 'Writer', context(), origin)
         : h.requestSecurityControlApproval(securityRequest(), 'Writer', origin);
       const card = await h.opened.promise; await vi.advanceTimersByTimeAsync(15 * 60 * 1000);
-      expect(await pending).toEqual(kind === 'outward' ? { allow: false } : 'deny');
+      expect(await pending).toEqual(kind === 'outward' ? unansweredCommand : 'expired');
       expect(h.broker.settle(card.id, { action: 'once' }, 'human')).toBe(false);
       expect(h.ledger.snapshot().flatMap(run => run.permissions)).toEqual([expect.objectContaining({ decision: 'expired' })]);
     }
@@ -296,7 +444,7 @@ describe('actual S3 host approvals through the real broker', () => {
       const pending = h.requestSecurityControlApproval(securityRequest(), 'Writer', origin);
       await Promise.resolve(); await Promise.resolve();
       expect(h.host.vscode.window.showWarningMessage).toHaveBeenCalledWith(expect.any(String), { modal: true }, 'Deny', 'Allow once');
-      await vi.advanceTimersByTimeAsync(15 * 60 * 1000); expect(await pending).toBe('deny');
+      await vi.advanceTimersByTimeAsync(15 * 60 * 1000); expect(await pending).toBe('expired');
       answer.resolve('Allow once'); await Promise.resolve(); await Promise.resolve();
       expect(h.ledger.snapshot().flatMap(run => run.permissions)).toEqual([expect.objectContaining({ decision: 'expired' })]);
     }

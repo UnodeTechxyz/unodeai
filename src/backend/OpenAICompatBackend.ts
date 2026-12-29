@@ -525,6 +525,7 @@ export class OpenAICompatBackend implements AgentBackend {
   public readonly agentId: string;
   /** The kind this backend signs its snapshots with, and the only kind it takes back. */
   public readonly snapshotKind = 'openai-compat' as const;
+  readonly reportsTurnInputDelivery = true;
   public readonly pid = undefined; // in-process: no OS process
   /** v0.9.110 R2 (F1): a recovery notice is its own host entry in this conversation, not text in the person's message. */
   public readonly recoveryNoticeDelivery = 'history-entry' as const;
@@ -1560,7 +1561,7 @@ export class OpenAICompatBackend implements AgentBackend {
 
   sendUserTurn(instruction: string, attachments?: TurnAttachments): void {
     if (!this.alive) {
-      this.emit({ kind: 'error', message: 'Backend not started.' });
+      this.emit({ kind: 'error', message: 'Backend not started.', ...attachments?.wakeDeliveryReceipt && { inputNotSent: attachments } });
       return;
     }
     this.queue.push({ instruction, attachments });
@@ -1723,7 +1724,8 @@ export class OpenAICompatBackend implements AgentBackend {
         && !isRequestBoundaryStopped(err) && !(err instanceof PostToolProgressExpiredError)
         ? classifyTurnInterruption(err, { phase: 'unknown', retry: this.activeTurnEvidence?.hadToolActions ? 'after-tool' : 'not-retryable' }) : undefined;
       const detail = interruption ? diagnostic : undefined;
-      this.emit({ kind: 'error', message: detail?.message ?? message });
+      this.emit({ kind: 'error', message: detail?.message ?? message,
+        ...this.turnRequestOrdinal === 0 && next.attachments?.wakeDeliveryReceipt && { inputNotSent: next.attachments } });
       this.emit({ kind: 'turn_complete', result: { workflowDispatch, text: interruption ? interruptionReason(interruption) : message,
         isError: true, ...(err instanceof GatewayRedirectRefusedError ? { gatewayRedirectRefused: true } : {}),
         ...(interruption ? { interruption, interruptionDetail: detail, reportHttpFailure: reportHttpFailureOf(err) } : {}), responseOutcome: { kind: 'error' } } });

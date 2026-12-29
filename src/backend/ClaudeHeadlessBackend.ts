@@ -30,7 +30,7 @@ import type { SecurityControlArtifactLocation } from '../security/SecurityContro
 import { claudeGateWrapperPaths, writeClaudeGateWrappers, SESSION_START_TIMEOUT_SECONDS, TOOL_GATE_HEARTBEAT_MS } from './claudeGateWrapper';
 import { prepareNeutralFolder } from './cliRuntime';
 import { ChildProcess, spawn as nodeSpawn } from 'child_process';
-import { classifyTurnInterruption, interruptionReason, processExitInterruption, providerResponseInterruption } from './TurnInterruption';
+import { classifyTurnInterruption, interruptionReason, nativeProviderConnectionInterruption, processExitInterruption, providerResponseInterruption } from './TurnInterruption';
 import { interruptionDetail } from './InterruptionDetail';
 import type { ServerResponse } from 'http';
 import * as fs from 'fs';
@@ -129,7 +129,7 @@ import { WorkbookReader } from '../content/WorkbookReader';
 import { reviewEvidenceParameter } from './ReviewEvidence';
 import { runContentReceiptRead } from './contentReceiptRead';
 import { turnVerbatimOf } from './TurnContentDelivery';
-import { CLAUDE_SHELL_TOOLS, claudePermissionResponse, decideCommandPermission, PERMISSION_TOOL_NAME } from './commandPermission';
+import { CLAUDE_SHELL_TOOLS, claudePermissionResponse, decideCommandPermission, PERMISSION_TOOL_NAME, type CommandPermissionDeps } from './commandPermission';
 import { pythonCacheEnvironment, type OwnedPythonCache } from './PythonCache';
 import {
   hostToolRefused,
@@ -198,6 +198,7 @@ interface ClaudeGateLaunch {
   session?: string;
   resolvedResults: Map<string, { digest: string; kind: ClaudeGateDisposition['kind']; admitted: boolean }>;
   backgroundStarts: Map<string, string>;
+  joinedBackgroundCommands: Map<string, { toolUseId: string; attributed: boolean; manualContinue: boolean }>;
   deferredOutput?: { ids: Set<string>; events: unknown[] };
   checkTimings: Map<string, { name: unknown; session: unknown; turn: object | undefined; check: ClaudeToolCheck }>;
   /** Diagnostic only: exact registered endpoint/tool pairs and positive admission observations. */
@@ -216,6 +217,7 @@ interface ClaudeGateLaunch {
   toolsUnknown?: boolean;
   /** Every CLI version the init events reported (`claude_code_version`); a missing one is recorded as ''. */
   versions: Set<string>;
+  reportVersion?: (version: string) => void;
   failed: boolean;
 }
 
@@ -252,7 +254,7 @@ function unjoinedToolDiagnostic(launch: ClaudeGateLaunch, name: string | undefin
     hostDecision = 'pending';
   }
   const cliPermission = event && block && isClaudeToolUseId(id) ? claudePermissionMetadata(event, id).kind : 'unobserved';
-  return `[claude-unjoined] tool=${label} host-owned=${yesNo(!!name && launch.hostOwnedTools.has(name))} is_error=${typeof block?.is_error === 'boolean' ? block.is_error : 'unknown'} errorClass=${errorClass} metadataKeys=${[...keys].sort().join(',') || 'none'} gateCallback=${yesNo(callbackSeen)} serverAdmission=${yesNo(!!id && !!name && launch.admissions.get(id)?.has(name) === true)} cliVersion=${version} reason=${reason} hostDecision=${hostDecision} gateStage=${check?.terminal ?? 'unobserved'} cliPermission=${cliPermission}`;
+  return `[claude-unjoined] tool=${label} host-owned=${yesNo(!!name && launch.hostOwnedTools.has(name))} is_error=${typeof block?.is_error === 'boolean' ? block.is_error : 'unknown'} errorClass=${errorClass} metadataKeys=${[...keys].sort().join(',') || 'none'} gateCallback=${yesNo(callbackSeen)} serverAdmission=${yesNo(!!id && !!name && launch.admissions.get(id)?.has(name) === true)} cliVersion=${version} reason=${reason} hostDecision=${hostDecision} gateStage=${check?.terminal ?? 'unobserved'} cliPermission=${cliPermission} ${claudePermissionNames(event, id)}`;
 }
 
 /** One tool call as this launch's stream reported it. */
@@ -280,9 +282,28 @@ type ClaudeGateDisposition =
   | { kind: 'enforcement-lost'; reason: ClaudeUnjoinedReason }
   | { kind: 'blocked-before-run' | 'cli-validation-rejection' | 'joined' | 'read-unavailable' | 'outcome-unknown' | 'duplicate' };
 
+const CLI_PERMISSION_NAMES = {
+  decision: ['accept', 'reject', 'cancelled'],
+  source: ['config', 'hook', 'user_permanent', 'user_temporary', 'user_abort', 'user_reject'],
+  reason_type: ['rule', 'mode', 'subcommandResults', 'permissionPromptTool', 'hook', 'asyncAgent', 'sandboxOverride',
+    'workingDir', 'safetyCheck', 'classifier'],
+} as const;
+
+/** The CLI's permission names for the log. Only names from the fixed list are printed; any other value is `other`. */
+function claudePermissionNames(event: Record<string, unknown> | undefined, id: string | undefined): string {
+  const entries = Array.isArray(event?.tool_result_meta) ? event.tool_result_meta : [];
+  const matches = id ? entries.filter(entry => entry?.id === id) : [];
+  const permission = matches.length === 1 ? matches[0].permission_decision : undefined;
+  const name = (key: keyof typeof CLI_PERMISSION_NAMES) => {
+    const value = permission?.[key];
+    return value === undefined ? 'none' : (CLI_PERMISSION_NAMES[key] as readonly unknown[]).includes(value) ? value : 'other';
+  };
+  return `cliDecision=${name('decision')} cliSource=${name('source')} cliReason=${name('reason_type')}`;
+}
+
 function claudePermissionMetadata(event: Record<string, unknown>, id: string):
   | { kind: 'absent' | 'invalid' }
-  | { kind: 'accept' | 'reject'; framing: unknown } {
+  | { kind: 'accept' | 'accept-other' | 'reject'; framing: unknown } {
   const entries = event.tool_result_meta;
   if (entries === undefined) return { kind: 'absent' };
   if (!Array.isArray(entries) || entries.some(entry => !entry || typeof entry.id !== 'string')) return { kind: 'invalid' };
@@ -296,6 +317,12 @@ function claudePermissionMetadata(event: Record<string, unknown>, id: string):
   const hook = permission.source === 'hook' && permission.reason_type === 'hook';
   if (permission.decision === 'accept' && (hook || permission.source === 'config' && permission.reason_type === 'mode')) {
     return { kind: 'accept', framing: permission.hook_framing };
+  }
+  // Another well-formed accept: the CLI settled the call by its own rule, classifier or permission prompt after the
+  // host's allow. It never replaces that allow; without it the turn stops.
+  if (permission.decision === 'accept' && typeof permission.source === 'string'
+    && (permission.reason_type === undefined || typeof permission.reason_type === 'string')) {
+    return { kind: 'accept-other', framing: permission.hook_framing };
   }
   return hook && permission.decision === 'reject' ? { kind: 'reject', framing: permission.hook_framing } : { kind: 'invalid' };
 }
@@ -354,7 +381,8 @@ function classifyClaudeGateResult(launch: ClaudeGateLaunch, event: Record<string
   if (exactHookError) return { kind: 'blocked-before-run' };
   if (validShape && claudeRejectedBeforeExecution(event, block, use, launch)) return { kind: 'cli-validation-rejection' };
   if (metadata.kind === 'invalid' || metadata.kind === 'reject'
-    || (metadata.kind === 'accept' && metadata.framing !== undefined)) return { kind: 'enforcement-lost', reason: 'permission-metadata' };
+    || (metadata.kind === 'accept-other' && !decision?.allow)
+    || ((metadata.kind === 'accept' || metadata.kind === 'accept-other') && metadata.framing !== undefined)) return { kind: 'enforcement-lost', reason: 'permission-metadata' };
   if (registeredRead) {
     const text = validShape ? exactToolResultText(block.content) : undefined;
     if (!decision?.allow || !admission?.has(use.name) || bridge?.fact.observedBy !== 'host' || bridge.qualifiedName !== use.name
@@ -471,6 +499,8 @@ function schemaIssuesNameOnlyMissing(toolUseResult: unknown, input: Record<strin
   return namesIt;
 }
 
+const CLAUDE_UPDATE_VERSION = /^\d{1,4}\.\d{1,4}\.\d{1,6}(?:-[0-9A-Za-z.-]+)?$/;
+
 /** Records one system/init of this launch's process, before or after SessionStart. */
 function noteClaudeGateInit(launch: ClaudeGateLaunch, evt: Record<string, unknown>): void {
   if (typeof evt.session_id === 'string' && evt.session_id) launch.session ??= evt.session_id;
@@ -554,7 +584,7 @@ const CLAUDE_WRITE_TOOLS = ['Write', 'Edit', 'NotebookEdit'];
  */
 const WAKE_PASSTHROUGH_EVENTS = new Set<BackendEvent['kind']>([
   'runtime_notice', 'unrequested_turn', 'log', 'error', 'exit', 'ready', 'start_pending', 'consent_required',
-  'model_observed', 'steer_support_observed', 'turn_input_delivered',
+  'model_observed', 'steer_support_observed', 'turn_input_delivered', 'pm_enforcement_stop', 'pm_recovery_unconfirmed',
 ]);
 /** v0.9.103 (F2): a CLI-supplied string shown as data: one line, bounded. */
 function boundedCliText(value: unknown, max: number): string {
@@ -884,6 +914,7 @@ export class ClaudeHeadlessBackend implements AgentBackend {
   private handlers = new Set<BackendEventHandler>();
   private firstTurnSent = false;
   readonly snapshotKind = 'claude' as const;
+  readonly reportsTurnInputDelivery = true;
   private native: ClaudeNativeIdentity | undefined;
   private resumeIdentity: ClaudeNativeIdentity | undefined;
   private launchModel: string | undefined;
@@ -991,9 +1022,9 @@ export class ClaudeHeadlessBackend implements AgentBackend {
    * no host turn is open is a turn the CLI starts on its own (`unrequestedTurn`). Cleared at that init, at the CLI's
    * read of a held request and at the end of the unrequested turn.
    */
-  private pendingWake: { taskId: string; summary: string } | undefined;
+  private pendingWake: { taskId: string; summary: string; attributed?: boolean; beforeTurnEnd?: boolean; manualContinue?: boolean } | undefined;
   /** v0.9.103 (F2): a CLI turn nobody requested is running. Its tool calls see the ended request's aborted boundary. */
-  private unrequestedTurn: { taskId: string; summary: string } | undefined;
+  private unrequestedTurn: { taskId: string; summary: string; attributed?: boolean } | undefined;
   /**
    * v0.9.103 (F2): a person's request written to the CLI during a wake. It opens (host turn state, boundary, scope,
    * evidence) only when the CLI reads this packet, in whichever CLI turn that is.
@@ -1412,7 +1443,7 @@ export class ClaudeHeadlessBackend implements AgentBackend {
         if (this.proc !== proc) return;
         if (!gateLaunch.started && this.gateLaunch === gateLaunch) this.gateLaunch = undefined;
         this.emit({ kind: 'error', message: interruptionDetail(err).message ?? 'Claude process error.' });
-        this.failOpenTurn(`Claude process error: ${err.message}`, processExitInterruption(err));
+        this.failOpenTurn(`Claude process error: ${err.message}`, processExitInterruption(err), 'Claude reported a process error before finishing the turn.');
       });
 
       proc.on('exit', (code: number | null) => {
@@ -1500,7 +1531,13 @@ export class ClaudeHeadlessBackend implements AgentBackend {
       await this.eventChain;
       if (this.nativeFailed || this.startCancelled) throw new Error(CLAUDE_RESUME_FAILURE + ' request was not sent.');
       this.emitReady(this.launchModel);
-      if (!recovery) this.deps.onProgramStarted?.(executable, version);
+      if (!recovery && this.deps.onProgramStarted) {
+        const observedVersion = [...gateLaunch.versions].find(value => CLAUDE_UPDATE_VERSION.test(value));
+        this.deps.onProgramStarted(executable, observedVersion ?? version);
+        if (!observedVersion && !CLAUDE_UPDATE_VERSION.test(version ?? '')) {
+          gateLaunch.reportVersion = value => this.deps.onProgramStarted?.(executable, value);
+        }
+      }
     } catch (err) {
       this.stopAdminRestrictionWatch?.(); this.stopAdminRestrictionWatch = undefined;
       // Spawn failed (e.g. missing/broken claude binary): the 'exit' handler won't fire, so the local
@@ -1538,13 +1575,19 @@ export class ClaudeHeadlessBackend implements AgentBackend {
     this.handoffPacket = undefined;
     if (this.nativeFailed || (this.resumeIdentity && !this.nativeConfirmed && this.resumePacketSent)) return;
     if (this.proc && (!this.gateLaunch?.started || this.gateLaunch.failed || this.startCancelled)) return;
-    // v0.9.103 (F2): during a wake, the packet is written now and the request opens when the CLI reads it.
-    if ((this.pendingWake || this.unrequestedTurn) && !this.turnOpen && this.proc?.stdin) {
+    // A CLI wake can be queued behind another turn, too. A host continuation always waits for its own read receipt.
+    if ((this.pendingWake || this.unrequestedTurn || attachments?.claudeBackgroundContinuation) && !this.turnOpen && this.proc?.stdin) {
       this.holdUserTurn(instruction, attachments);
       return;
     }
     this.openUserTurn(instruction, attachments);
     if (this.nativeConfirmed && this.resumePacketSent) this.pmResumePending = false;
+  }
+
+  hasUnrequestedTurn(): boolean {
+    // A notice seen inside a turn may be followed by a separate wake. A host packet can
+    // already queue in that case, and still waits for its own CLI read receipt.
+    return (this.pendingWake !== undefined && !this.pendingWake.beforeTurnEnd) || this.unrequestedTurn !== undefined;
   }
 
   /**
@@ -1727,7 +1770,7 @@ export class ClaudeHeadlessBackend implements AgentBackend {
     if (!this.proc?.stdin) {
       this.endTurnWatchdog();
       const message = 'Agent process is not running; cannot send turn.';
-      this.emit({ kind: 'error', message });
+      this.emit({ kind: 'error', message, ...!preserveEvidence && attachments?.wakeDeliveryReceipt && { inputNotSent: attachments } });
       this.failOpenTurn(message);
       return;
     }
@@ -1808,25 +1851,27 @@ export class ClaudeHeadlessBackend implements AgentBackend {
   }
 
   /**
-   * v0.9.103 (F2, the Owner's option A): the CLI began a turn of its own for a finished background task. The person
-   * is told once for this turn; the host offers Continue. Nothing about authority changes: the ended request's boundary
-   * stays aborted, so a command in this turn is refused as before.
+   * The CLI's own wake stays read-only until it reads a host-admitted packet. For an unknown origin the host offers
+   * Continue. A known origin uses the normal request queue and needs no manual offer.
    */
-  private beginUnrequestedTurn(wake: { taskId: string; summary: string }): void {
+  private beginUnrequestedTurn(wake: NonNullable<ClaudeHeadlessBackend['pendingWake']>): void {
     this.pendingWake = undefined;
     this.unrequestedTurn = wake;
     this.wakeText = [];
     const name = this.config.name;
     const what = wake.summary ? ` (${wake.summary})` : '';
-    this.emit({ kind: 'runtime_notice', text: `${name}: something it started in the background finished after your request `
-      + `ended${what}. It can read files in that turn but cannot run commands or change files. To let it act on the result, `
+    if (!wake.attributed) this.emit({ kind: 'runtime_notice', text: (wake.manualContinue
+      ? `${name}: a background command finished${what}. The original request could not continue automatically.`
+      : `${name}: something it started in the background finished after your request ended${what}.`)
+      + ' It can read files in that turn but cannot run commands or change files. To let it act on the result, '
       + 'press Continue in the notification, or send it a message.' });
     this.emit({ kind: 'unrequested_turn', phase: 'started', ...(wake.taskId ? { taskId: wake.taskId } : {}),
-      ...(wake.summary ? { summary: wake.summary } : {}) });
+      ...(wake.summary ? { summary: wake.summary } : {}), ...(wake.attributed ? { attributed: true } : {}) });
   }
 
   /** v0.9.103 (F2): end the unrequested turn's own part: its text, shown once and apart, then `ended`. */
   private endUnrequestedTurn(usage?: TurnUsage): void {
+    const wake = this.unrequestedTurn;
     const text = this.wakeText.join('\n\n').trim();
     this.wakeText = [];
     this.unrequestedTurn = undefined;
@@ -1835,12 +1880,13 @@ export class ClaudeHeadlessBackend implements AgentBackend {
       this.emitToHandlers({ kind: 'runtime_notice', text: `${this.config.name}, in a turn it began on its own: ${shown}` });
     }
     // `usage` only when the wake's own result ended it; a wake a request folded into is in that request's usage.
-    this.emitToHandlers({ kind: 'unrequested_turn', phase: 'ended', ...(usage ? { usage } : {}) });
+    this.emitToHandlers({ kind: 'unrequested_turn', phase: 'ended', ...(usage ? { usage } : {}),
+      ...(wake?.attributed ? { attributed: true } : {}) });
   }
 
   /** v0.9.103 §3.7: the person's messages written into the open turn that this process has not read, oldest first. */
   unreadSteers(): string[] {
-    return this.unreadSteerPackets().map((entry) => entry.text ?? '');
+    return this.unreadSteerPackets().filter(entry => !entry.noticeShown).map(entry => entry.text ?? '');
   }
 
   private unreadSteerPackets(): PacketLedgerEntry[] {
@@ -1932,6 +1978,18 @@ export class ClaudeHeadlessBackend implements AgentBackend {
   private enforcementStopped = false;
   private enforcementExitObserved = false;
   private pmRecoveryStop?: Promise<boolean>;
+
+  pmRecoveryRepositoryMode(): RepositoryAutomationMode {
+    return this.repositoryAutomationMode;
+  }
+
+  stopForPmRecovery(): void {
+    const stopped = this.stop(undefined, { kind: 'pm-enforcement' }, true);
+    this.pmRecoveryStop = stopped.then(outcome => outcome.stopped, () => false);
+    void this.pmRecoveryStop.then(confirmed => {
+      if (!confirmed) this.emit({ kind: 'pm_recovery_unconfirmed' });
+    });
+  }
 
   async stop(forceTimeoutMs = 10000, reason?: TeamBridgeStop, settleWithEnforcement = false): Promise<BackendStopOutcome> {
     this.endCommandReissues();
@@ -2138,7 +2196,8 @@ export class ClaudeHeadlessBackend implements AgentBackend {
     const ready = new Promise<void>(resolve => { notify = resolve; });
     const launch: ClaudeGateLaunch = { started: false, notify, ready, callbacks: new Set(), pendingChecks: new Map(), decisions: new Map(),
       hostOwnedTools: new Set(), safeHostedReads: new Map(), admissions: new Map(), admissionTurns: new Map(), resolvedDiagnostics: new Map(), uses: new Map(), resolved: new Set(),
-      resolvedResults: new Map(), backgroundStarts: new Map(), checkTimings: new Map(), versions: new Set(), failed: false };
+      resolvedResults: new Map(), backgroundStarts: new Map(), joinedBackgroundCommands: new Map(),
+      checkTimings: new Map(), versions: new Set(), failed: false };
     this.gateLaunch = launch;
     const decide = async (body: Record<string, unknown>, transport?: AbortSignal, connected = () => true,
       onSent = (commit: () => void) => commit()) => {
@@ -3393,7 +3452,7 @@ export class ClaudeHeadlessBackend implements AgentBackend {
           this.recordPermissionPromptRefusal(args.tool_use_id, toolName, denial.refusal, denial.note);
           return JSON.stringify({ behavior: 'deny', message: denial.note });
         }
-        const decision = await this.awaitHumanDecision(decideCommandPermission(toolName, input, {
+        const decision = await this.awaitCommandPermission(toolName, input, {
           policy: gate?.policy,
           cwd: this.workspaceRoot,
           roots: this.deps.writeRoots, ordinaryDeleteScope: this.nativeDeleteScope(),
@@ -3406,11 +3465,7 @@ export class ClaudeHeadlessBackend implements AgentBackend {
           readOnly: this.isNoWriteScope(),
           readOnlyRefusal: this.noWriteScopeRefusal(),
           allowedLocalMcpTools: this.allowedLocalMcpTools(),
-        }), () => ({
-          behavior: 'deny' as const,
-          message: `Nobody approved ${toolName} within ${Math.ceil(this.humanApprovalTimeoutMs() / 60_000)} minutes.`,
-          reason: 'consent' as const,
-        }));
+        });
         if (decision.behavior === 'deny') this.recordPermissionPromptRefusal(args.tool_use_id, toolName, decision.reason, decision.message);
         return JSON.stringify(claudePermissionResponse(decision));
       },
@@ -3440,7 +3495,8 @@ export class ClaudeHeadlessBackend implements AgentBackend {
       }
       const toolUseId = isClaudeToolUseId(body.tool_use_id) ? body.tool_use_id : undefined;
       const invocation = this.commandInvocation(toolName, input, toolUseId, body.cwd, active, signal);
-      let decision = await this.decidePreToolUse(toolName, input, toolUseId, signal, invocation);
+      const hookCwd = typeof body.cwd === 'string' && path.isAbsolute(body.cwd) ? body.cwd : undefined;
+      let decision = await this.decidePreToolUse(toolName, input, toolUseId, signal, invocation, false, hookCwd);
       if (!active()) return { allow: false, reason: REQUEST_LIMIT_STOPPED_REFUSAL };
       if (decision.allow && decision.commitApproval && !decision.commitApproval()) {
         decision = decision.resumedApproval
@@ -3598,7 +3654,7 @@ export class ClaudeHeadlessBackend implements AgentBackend {
   }
 
   private async decidePreToolUse(toolName: string, input: Record<string, unknown>, toolUseId?: string,
-    signal = this.turnBoundaryAbort?.signal, invocation?: NativeCommandInvocation, skipReissue = false): Promise<ClaudeGateDecision> {
+    signal = this.turnBoundaryAbort?.signal, invocation?: NativeCommandInvocation, skipReissue = false, hookCwd?: string): Promise<ClaudeGateDecision> {
     if (this.hostHookBlockReason) {
       return { allow: false, refusal: 'execution-hook', note: this.hostHookBlockReason };
     }
@@ -3693,15 +3749,16 @@ export class ClaudeHeadlessBackend implements AgentBackend {
         const candidate = await NativeCommandReissue.capture(invocation, deadline);
         if (candidate) await prepareReissue(invocation.request.settleMovedRetry(candidate));
       }
-      const permission = await this.awaitHumanDecision(decideCommandPermission(toolName, input, {
+      const permission = await this.awaitCommandPermission(toolName, input, {
         policy: gate?.policy,
         cwd: this.workspaceRoot,
+        deleteReviewCwd: hookCwd ?? (invocation && path.isAbsolute(invocation.cwd) ? invocation.cwd : undefined),
         roots: this.deps.writeRoots, ordinaryDeleteScope: this.nativeDeleteScope(),
         outsideFolderAccess: this.filesBridgeTools?.commandOutsideFolderAccess(),
         resourceScopes: this.deps.skillRegistry?.resourceScopes(() => this.config.playbooks),
         signal,
         onCommandDisabled: text => this.emit({ kind: 'runtime_notice', text }),
-        requestApproval: approve && (async (command, context) => {
+        requestApproval: approve && Object.assign(async (...[command, context]: Parameters<CommandApprover>) => {
           // Native Bash outward effects already stop in the shell gate when the environment cannot be verified.
           // The destructive native modal is separate from the command cards that carry a paused decision.
           if (resumedApproval && !context.dangerous) return { allow: true };
@@ -3715,16 +3772,12 @@ export class ClaudeHeadlessBackend implements AgentBackend {
           if (pending && answer.allow && answer.nativeOnce) commitApproval = bindReply(pending, pending.prepareOriginal());
           else pending?.finishWait();
           return answer;
-        }),
+        }, { canReviewUnusualDelete: approve.canReviewUnusualDelete }),
         isTrusted: gate?.isTrusted ? gate.isTrusted() : undefined,
         readOnly: this.isNoWriteScope(),
         readOnlyRefusal: this.noWriteScopeRefusal(),
         allowedLocalMcpTools: this.allowedLocalMcpTools(),
-      }), () => ({
-        behavior: 'deny' as const,
-        message: `Nobody approved ${toolName} within ${Math.ceil(this.humanApprovalTimeoutMs() / 60_000)} minutes.`,
-        reason: 'consent' as const,
-      }), signal);
+      }, signal);
       if (turn?.aborted || signal?.aborted || turn !== this.turnBoundaryAbort?.signal) return { allow: false, refusal: 'consent',
         note: 'The request ended before this command. Nothing was run.' };
       if (this.activeTurnMode === 'plan' || this.isNoWriteScope()) return { allow: false,
@@ -3856,8 +3909,20 @@ export class ClaudeHeadlessBackend implements AgentBackend {
       : WEB_ACCESS_HUMAN_WINDOW_MS;
   }
 
+  private awaitCommandPermission(toolName: string, input: Record<string, unknown>, deps: CommandPermissionDeps, signal?: AbortSignal) {
+    const expiry = new AbortController();
+    const approve = deps.requestApproval;
+    const requestApproval = approve && Object.assign((...[command, context]: Parameters<CommandApprover>) =>
+      approve(command, { ...context, approvalExpiry: expiry.signal }), approve);
+    return this.awaitHumanDecision(decideCommandPermission(toolName, input, { ...deps, requestApproval }), () => ({
+      behavior: 'deny' as const,
+      message: `Nobody approved ${toolName} within ${Math.ceil(this.humanApprovalTimeoutMs() / 60_000)} minutes.`,
+      reason: 'consent' as const,
+    }), signal, expiry);
+  }
+
   /** A lapsed human window is an ordinary policy denial, never a broken-hook transport error. */
-  private async awaitHumanDecision<T>(decision: Promise<T>, onTimeout: () => T, signal?: AbortSignal): Promise<T> {
+  private async awaitHumanDecision<T>(decision: Promise<T>, onTimeout: () => T, signal?: AbortSignal, expiry?: AbortController): Promise<T> {
     // A host-owned approval surface is a known, actionable wait. It is not arbitrary CLI chatter, so it
     // legitimately holds the watchdog while the bounded human decision is open.
     this.noteMaterialOutput();
@@ -3872,9 +3937,12 @@ export class ClaudeHeadlessBackend implements AgentBackend {
         signal?.removeEventListener('abort', abort);
         resolve(value);
       };
-      // A last-resort net only: the host broker owns the card and its deadline and settles both together, so
-      // this fires a grace period after the same window and never before the broker.
-      const timer = setTimeout(() => finish(onTimeout()), this.humanApprovalTimeoutMs() + this.approvalTimerGraceMs());
+      // Cards have their own deadline. The destructive modal uses this existing deadline so it stays
+      // answerable for as long as Claude is waiting, and expires before Claude receives the denial.
+      const timer = setTimeout(() => {
+        expiry?.abort();
+        finish(onTimeout());
+      }, this.humanApprovalTimeoutMs() + this.approvalTimerGraceMs());
       const abort = () => finish(onTimeout());
       decision.then(finish, () => finish(onTimeout()));
       if (signal?.aborted) abort();
@@ -4498,7 +4566,15 @@ export class ClaudeHeadlessBackend implements AgentBackend {
       // A full assistant tool_use (and its streamed start) may precede the hook. The result
       // is the first conclusive observation of a missing callback, so check it on ingress,
       // not behind asynchronous event/card processing.
-      if (evt.type === 'system' && evt.subtype === 'init') noteClaudeGateInit(launch, evt);
+      if (evt.type === 'system' && evt.subtype === 'init') {
+        noteClaudeGateInit(launch, evt);
+        if (this.gateLaunch === launch && !this.startCancelled && launch.reportVersion && typeof evt.claude_code_version === 'string'
+          && CLAUDE_UPDATE_VERSION.test(evt.claude_code_version)) {
+          const report = launch.reportVersion;
+          launch.reportVersion = undefined;
+          report(evt.claude_code_version);
+        }
+      }
       const replay = isClaudeReplayEcho(evt);
       if (launch.started && evt.type === 'system' && evt.subtype === 'task_started'
         && evt.task_type === 'local_bash' && evt.is_backgrounded === true && isClaudeToolUseId(evt.task_id)
@@ -4620,7 +4696,8 @@ export class ClaudeHeadlessBackend implements AgentBackend {
     const prior = diagnosticId ? launch.resolvedDiagnostics.get(diagnosticId) : undefined;
     const name = use ? typeof use.name === 'string' && !use.conflict ? use.name : undefined : prior?.name;
     const label = shortUnjoinedToolLabel(name);
-    const uncertainty = `UnodeAi stopped this turn: it could not confirm whether ${label} ran, so it may or may not have taken effect. Check its result before repeating it.`;
+    const failureReason = `UnodeAi stopped this turn: it could not confirm whether ${label} ran, so it may or may not have taken effect.`;
+    const uncertainty = `${failureReason} Check its result before repeating it.`;
     const detail = uncertainty + ' Send another message when you are ready. UnodeAi starts Claude again if needed and attempts to resume the same conversation; if it cannot confirm the conversation, it reports that instead.';
     const pmStopped = 'The PM stopped. Teammates can finish work already assigned.\nSend the PM a message to review saved results.';
     const diagnostic = unjoinedToolDiagnostic(launch, name, label, diagnosticId, reason, this.turnRun, event,
@@ -4633,12 +4710,10 @@ export class ClaudeHeadlessBackend implements AgentBackend {
       && (!event || event.session_id === launch.session);
     const bridge = this.deps.teamMcpBridge;
     let claimed = false;
-    if (bridge) {
-      const recovery = this.turnOpen && reason !== 'contradictory-evidence' && reason !== 'background-start'
-        ? { notices: [detail, pmStopped], repositoryMode: this.repositoryAutomationMode, claim: () => { claimed = true; } }
-        : undefined;
-      this.emit({ kind: 'pm_enforcement_stop', recovery });
-    }
+    const recovery = bridge && this.turnOpen && reason !== 'contradictory-evidence' && reason !== 'background-start'
+      ? { notices: [detail, pmStopped], repositoryMode: this.repositoryAutomationMode, claim: () => { claimed = true; } }
+      : undefined;
+    this.emit({ kind: 'pm_enforcement_stop', recovery });
     // stop() below marks the start as cancelled, and then failOpenTurn no longer names the unread messages.
     const unread = this.turnOpen && !this.startCancelled ? this.unreadSteerPackets() : [];
     // Queue the terminal work before signalling. A child that exits immediately must join this work too.
@@ -4653,17 +4728,19 @@ export class ClaudeHeadlessBackend implements AgentBackend {
         if (bridge) this.emit({ kind: 'runtime_notice', text: pmStopped });
       }
       // An event queued before this work can still show that Claude read one of them.
-      for (const { state, text } of unread) {
-        if (state === 'written') this.emit({ kind: 'runtime_notice', text: unreadSteerNotice(text ?? '') });
+      for (const entry of unread) {
+        if (entry.state !== 'written' || entry.noticeShown) continue;
+        entry.noticeShown = true;
+        this.emit({ kind: 'runtime_notice', text: unreadSteerNotice(entry.text ?? '') });
       }
-      this.failOpenTurn(claimed ? '' : detail);
+      this.failOpenTurn(claimed ? '' : detail, undefined, failureReason);
     });
-    const stopped = this.stop(undefined, bridge ? { kind: 'pm-enforcement', offendingToolUseId: teamTool ? diagnosticId : undefined } : undefined, claimed);
-    if (claimed) this.pmRecoveryStop = stopped.then(outcome => outcome.stopped);
+    const stopped = this.stop(undefined, bridge ? { kind: 'pm-enforcement', offendingToolUseId: teamTool ? diagnosticId : undefined } : undefined, true);
+    if (!bridge || claimed) this.pmRecoveryStop = stopped.then(outcome => outcome.stopped);
     this.emit({ kind: 'log', stream: 'stderr', line: diagnostic });
     void stopped.then(outcome => {
       const detail = !outcome.stopped ? outcome.detail : undefined;
-      if (bridge && !this.enforcementExitObserved) {
+      if (!this.enforcementExitObserved) {
         void this.eventChain.then(() => {
           if (this.enforcementExitObserved) {
             if (detail) this.emit({ kind: 'runtime_notice', text: detail });
@@ -4685,7 +4762,7 @@ export class ClaudeHeadlessBackend implements AgentBackend {
       .catch((error) => {
         const message = `Claude event processing failed: ${error instanceof Error ? error.message : String(error)}`;
         this.emit({ kind: 'log', stream: 'stderr', line: message });
-        this.failOpenTurn(message, error);
+        this.failOpenTurn(message, error, 'UnodeAi could not finish processing Claude’s events.');
       });
   }
 
@@ -4718,10 +4795,23 @@ export class ClaudeHeadlessBackend implements AgentBackend {
           return;
         }
         if (evt.subtype === 'task_notification') {
-          // v0.9.103 (F2): a background task of the CLI finished. With no host turn open, the CLI starts a turn of its
-          // own next (native probe, CLI 2.1.318). During a host turn the CLI handles it inside that turn.
-          if (!this.turnOpen && !this.unrequestedTurn) {
-            this.pendingWake = { taskId: boundedCliText(evt.task_id, 100), summary: boundedCliText(evt.summary, 300) };
+          if (evt.isReplay === true || observationProc !== this.proc || this.startCancelled) return;
+          const launch = this.gateLaunch;
+          const taskId = boundedCliText(evt.task_id, 100);
+          const summary = boundedCliText(evt.summary, 300);
+          const joined = isClaudeToolUseId(evt.task_id) ? launch?.joinedBackgroundCommands.get(evt.task_id) : undefined;
+          const matched = !!launch?.session && evt.session_id === launch.session && joined?.toolUseId === evt.tool_use_id
+            ? joined : undefined;
+          const finished = evt.status === 'completed' || evt.status === 'failed' || evt.status === 'stopped';
+          if (!this.unrequestedTurn && (!this.turnOpen || (finished && (matched?.attributed || matched?.manualContinue)))) {
+            // These notifications take the native wake's existing read-only path until a host packet is read.
+            // The host can still decline continuation when the open turn's result arrives.
+            if (!this.pendingWake?.attributed) this.pendingWake = { taskId, summary, beforeTurnEnd: this.turnOpen,
+              get attributed() { return matched?.attributed; },
+              get manualContinue() { return matched?.manualContinue; } };
+          }
+          if (matched?.attributed && finished) {
+            this.emitToHandlers({ kind: 'claude_background_command', phase: 'finished', taskId: evt.task_id });
           }
           return;
         }
@@ -4745,6 +4835,9 @@ export class ClaudeHeadlessBackend implements AgentBackend {
         return;
 
       case 'assistant': {
+        // Claude emits a synthetic assistant message before an API failure's terminal result.
+        // The result supplies the diagnostic and decides the outcome.
+        if (evt.is_api_error_message === true) return;
         if (this.autoCompaction?.boundary) this.emitAutoCompaction(undefined);
         this.observeRequestUsage(evt.message?.id, evt.message?.usage);
         const content = evt.message?.content;
@@ -4756,7 +4849,7 @@ export class ClaudeHeadlessBackend implements AgentBackend {
             if (block?.type === 'redacted_thinking' && typeof block.data === 'string' && block.data.length > 0) {
               this.emit({ kind: 'provider_activity', activity: 'thinking' });
             }
-            if (block?.type === 'text' && block.text) {
+            if (block?.type === 'text' && block.text && evt.aborted !== true) {
               this.noteMaterialOutput();
               this.replies?.noteText(block.text);
               this.emitAssistantText(block.text);
@@ -4831,6 +4924,9 @@ export class ClaudeHeadlessBackend implements AgentBackend {
         if (this.resumeIdentity && !this.nativeConfirmed) { this.failNativeResume(); return; }
         // v0.9.103 (F2): the CLI's own turn ended with no host turn open; it completes nothing.
         if (!this.turnOpen && (this.unrequestedTurn || this.pendingWake)) {
+          if (!this.unrequestedTurn && this.pendingWake && evt.origin?.kind === 'task-notification') {
+            this.beginUnrequestedTurn(this.pendingWake);
+          }
           this.pendingWake = undefined;
           if (this.unrequestedTurn) {
             // v0.9.103 (Codex's audit of 6b332fa3, finding 1; the Owner: its own receipt): the process totals move past
@@ -4857,7 +4953,7 @@ export class ClaudeHeadlessBackend implements AgentBackend {
             + [...this.turnImageNames].join(', ') + '. To send images again, choose another model in Agent Builder.' });
         }
         const attemptUsage = this.reportedResultUsage(evt.usage, turnCostUsd);
-        if (typeof evt.result === 'string') this.replies?.noteText(evt.result);
+        if (!isError && typeof evt.result === 'string') this.replies?.noteText(evt.result);
         // v0.9.103 §3.4: a steer of this turn is still unread. The CLI runs it as its next turn, so this result is
         // held: the host turn stays open across both CLI turns, and nothing of its finalization runs now.
         if (this.hasUnreadSteer()) {
@@ -4873,10 +4969,12 @@ export class ClaudeHeadlessBackend implements AgentBackend {
         // sent now is queued and runs as the next turn. Set before the delivery is consumed and before EndTurn.
         this.admissionClosed = true;
         // v0.9.103 §3.4: an earlier segment's error is not resolved by a later acknowledgement.
-        const heldError = this.turnAttempts.some((entry) => entry.held && entry.isError);
+        const heldFailure = this.turnAttempts.find(entry => entry.held && entry.isError);
+        const heldError = !!heldFailure;
         const result: LiveTurnResult = {
           text: typeof evt.result === 'string' ? evt.result : '',
           isError: isError || heldError,
+          failureReason: isError ? undefined : heldFailure?.text,
           usage: addAttemptUsage([...this.turnAttempts.map((entry) => entry.usage), attemptUsage]),
           responseOutcome: isError || heldError ? { kind: 'error' } : this.turnResponseOutcome(),
           delegationEvidence: {
@@ -4898,7 +4996,10 @@ export class ClaudeHeadlessBackend implements AgentBackend {
           workflowBranchLabel: this.filesBridgeTools?.takeWorkflowBranchLabel(this.workflowDispatch?.dispatchId),
         };
         if (isError && !this.startCancelled) {
-          const failure = providerResponseInterruption(new Error(typeof evt.result === 'string' ? evt.result : 'Claude returned a failed result.'), 'native-turn');
+          const error = new Error(typeof evt.result === 'string' ? evt.result : 'Claude returned a failed result.');
+          // Claude can label this failed result with subtype "success". The error fields carry its outcome.
+          const failure = evt.is_error === true && evt.api_error === 'connection_failed'
+            ? nativeProviderConnectionInterruption(error) : providerResponseInterruption(error, 'native-turn');
           result.interruption = classifyTurnInterruption(failure, { phase: 'native-turn', retry: 'native-unknown' });
           result.interruptionDetail = interruptionDetail(failure);
           this.emit({ kind: 'error', message: result.interruptionDetail.message ?? 'Claude returned a failed result.' });
@@ -5091,7 +5192,10 @@ export class ClaudeHeadlessBackend implements AgentBackend {
         + 'background result. Its reported usage includes that earlier work.' });
     }
     // v0.9.103 §3.7: the held segments' texts stay before the interruption reason.
-    if (result.interruption) result = { ...result, text: [...this.heldTexts(), interruptionReason(result.interruption)].join('\n\n'), verbatim: undefined };
+    if (result.interruption) {
+      const reason = interruptionReason(result.interruption);
+      result = { ...result, text: [...this.heldTexts(), reason].join('\n\n'), failureReason: result.failureReason ?? reason, verbatim: undefined };
+    }
     this.handoffAttempt?.finish();
     this.turnOpen = false;
     this.turnBoundaryAbort?.abort();
@@ -5101,7 +5205,7 @@ export class ClaudeHeadlessBackend implements AgentBackend {
     this.emit({ kind: 'turn_complete', result: { ...result, workflowDispatch } });
   }
 
-  private failOpenTurn(message: string, source?: unknown): void {
+  private failOpenTurn(message: string, source?: unknown, failureReason = message): void {
     if (!this.turnOpen) return;
     this.endTurnWatchdog();
     const interruption = source !== undefined && !this.startCancelled
@@ -5114,6 +5218,7 @@ export class ClaudeHeadlessBackend implements AgentBackend {
     // The held segments' results and their confirmed usage stay with the failed turn.
     const held = this.heldSegmentCount() > 0;
     this.emitTurnComplete({ text: [...this.heldTexts(), ...(message ? [message] : [])].join('\n\n'), isError: true,
+      failureReason: failureReason || this.turnAttempts.find(entry => entry.held && entry.isError)?.text,
       ...(held ? { usage: this.partialTurnUsage() } : {}),
       ...(interruption ? { interruption, interruptionDetail: interruptionDetail(source) } : {}), responseOutcome: { kind: 'error' } });
   }
@@ -5620,6 +5725,16 @@ export class ClaudeHeadlessBackend implements AgentBackend {
       void this.settleNativeFileEvidence(id, outcome.status);
       const backgroundDetail = 'The command started in the background. Check its status for the result.';
       const liveResult = liveObservation && this.turnOpen && !this.startCancelled && observationRun === this.turnRun && observationProc === this.proc && !!id;
+      const launch = this.backgroundResultLaunches.get(block);
+      const nativeTask = launch?.backgroundStarts.get(id);
+      if (liveResult && !replay && succeeded && nativeTask && launch && launch === this.gateLaunch
+        && launch.decisions.get(id)?.turn === observationRun && !launch.joinedBackgroundCommands.has(nativeTask)) {
+        const joined = { toolUseId: id, attributed: false, manualContinue: false };
+        launch.joinedBackgroundCommands.set(nativeTask, joined);
+        this.emit({ kind: 'claude_background_command', phase: 'started', taskId: nativeTask,
+          attributeToRequest: () => { joined.attributed = true; },
+          allowManualContinue: () => { joined.attributed = false; joined.manualContinue = true; } });
+      }
       if (liveResult && !replay) for (const approval of this.sentCommandReissues) approval.observe(observationRun, id);
       const hostWorkCategory = liveResult && succeeded && disposition?.kind === 'joined' && bridgeFact.fact?.qualifiedName === name
         && outcome.status === 'success' && outcome.observedBy === 'host' ? bridgeFact.fact.hostWorkCategory : undefined;
@@ -6148,6 +6263,7 @@ interface PacketLedgerEntry {
   state: 'written' | 'read';
   /** A steer's text, for the person's notice when it is never read. */
   text?: string;
+  noticeShown?: true;
   message: unknown;
 }
 

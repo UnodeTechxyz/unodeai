@@ -1931,7 +1931,7 @@ export class TaskInputResolver {
   }
 }
 
-export function formatTaskAttemptCard(card: TaskAttemptCard): string {
+export function formatTaskAttemptCard(card: TaskAttemptCard, options?: { requiredInputGapInReply: boolean }): string {
   const { contract } = card;
   const inputs = contract.inputs.map((input) => {
     const grant = card.grants.find((candidate) => candidate.inputId === input.inputId);
@@ -1985,8 +1985,11 @@ export function formatTaskAttemptCard(card: TaskAttemptCard): string {
     ] : []),
     `Verification sensors: ${contract.verificationPlan?.sensors.join(', ') || 'none applicable / not declared'}`,
     ...(contract.inputs.some((input) => input.required)
-      ? ['If a granted read returns a host-observed access failure for a required input, call report_context_gap with only its inputId. '
-        + 'The host derives the failure reason; semantic insufficiency belongs in your task result. Do not substitute web content for a declared input the host could not supply; that input stays reported as a gap.']
+      ? [(options?.requiredInputGapInReply
+        ? 'The report_context_gap tool is unavailable here, so describe any missing required input in your reply. '
+        : 'If a granted read returns a host-observed access failure for a required input, call report_context_gap with only its inputId. '
+        + 'The host derives the failure reason; semantic insufficiency belongs in your task result. ')
+        + 'Do not substitute web content for a declared input the host could not supply; that input stays reported as a gap.']
       : ['This task declares no required inputs, so no input-substitution rule applies to it.']),
     ...(contract.review ? [REVIEW_EVIDENCE_GUIDANCE] : []),
     // v0.9.106: the findings this review checks again, and how to report each.

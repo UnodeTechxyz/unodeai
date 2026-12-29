@@ -41,6 +41,7 @@ export interface CommandPermissionDeps {
   /** The same CommandPolicy that gates OpenAI-compat run_command. Absent → allow (no gating configured). */
   policy?: CommandPolicy;
   cwd?: string;
+  deleteReviewCwd?: string;
   /** Host-owned actual launch environment; never input.env supplied by a model. */
   environment?: Readonly<NodeJS.ProcessEnv>;
   signal?: AbortSignal;
@@ -142,6 +143,7 @@ export async function decideCommandPermission(
   // The host supplies cwd/environment. A model's input.cwd/input.env never become execution metadata.
   const cwd = deps.cwd ?? process.cwd();
   const gate = await gateShellCommand({ command, shell, cwd, roots: deps.roots ?? cwd, source: 'native',
+    deleteReviewCwd: deps.deleteReviewCwd,
     resourceScopes: deps.resourceScopes, ordinaryDeleteScope: deps.ordinaryDeleteScope,
     outsideFolderAccess: deps.outsideFolderAccess,
     statedPurpose: typeof input.description === 'string' ? input.description : undefined,

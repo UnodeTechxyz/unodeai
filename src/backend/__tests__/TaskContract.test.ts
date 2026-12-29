@@ -334,8 +334,11 @@ describe('v0.9.61 Task Contract', () => {
       grants: [{ attemptId: 'attempt-required', agentId: 'worker', inputId: 'required-source', kind: 'workspacePath', sourceRef: 'docs/required.md', suppliedAt: '2026-01-01T00:00:00.000Z' }],
       baselineWorkspaceAuthority: 'independent-agent-authority',
     });
-    expect(requiredCard).toContain('report_context_gap');
-    expect(requiredCard).toContain('declared input the host could not supply');
+    expect(requiredCard.split('\n').filter(line => line.includes('report_context_gap'))).toEqual([
+      'If a granted read returns a host-observed access failure for a required input, call report_context_gap with only its inputId. '
+      + 'The host derives the failure reason; semantic insufficiency belongs in your task result. '
+      + 'Do not substitute web content for a declared input the host could not supply; that input stays reported as a gap.',
+    ]);
   });
 
   it('keeps read_files as a pointer while task scope and read capability remain enforced', () => {

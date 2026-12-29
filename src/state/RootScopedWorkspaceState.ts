@@ -2,7 +2,8 @@ import type { WorkspaceMemento } from '../settings/ProjectCommandApprovals';
 import { bindWorkspaceRootIdentity, workspaceRootIdentity, type WorkspaceRootBinding } from './WorkspaceRootIdentity';
 
 export const ROOT_STATE_PREFIX = 'unode.workspaceRoot.v1.';
-export const GLOBAL_WORKSPACE_STATE_KEYS = new Set(['unode.workbenchInspectorOpen']);
+export const WORKBENCH_SIDEBAR_VISIBILITY_KEY = 'unode.workbench.sidebarWasVisible';
+export const GLOBAL_WORKSPACE_STATE_KEYS = new Set(['unode.workbenchInspectorOpen', WORKBENCH_SIDEBAR_VISIBILITY_KEY]);
 
 export interface KeyedWorkspaceMemento extends WorkspaceMemento {
   get<T>(key: string): T | undefined;

@@ -708,11 +708,13 @@ describe('v0.9.103 the extension through activate(): a teammate\'s question and 
     try {
       let handle = '';
       let resultWakes = 0;
+      let lossNotices = 0;
       let asked = false;
       scripts.set('pm-model', (request) => {
         const said = latestUser(request);
         const tool = lastToolResult(request);
         if (said.includes('Async delegation result')) { resultWakes++; return { text: 'An audit result came in.' }; }
+        if (said.includes(`Task ${handle} was interrupted.`)) { lossNotices++; return { text: 'Dev stopped before the audit was written.' }; }
         if (messageWake.test(said)) { asked = true; return { text: 'I will ask the person about the audit scope.' }; }
         if (tool) { handle = /Handle: ([^\s.]+)/.exec(tool)?.[1] ?? handle; return { text: 'Dev is writing the audit.' }; }
         return { calls: [{ name: 'dispatch_task', args: { agent: 'dev', instruction: 'Write audit.txt.', contract: contractFor('audit.txt') } }] };
@@ -747,6 +749,8 @@ describe('v0.9.103 the extension through activate(): a teammate\'s question and 
       expect(ends[0].message.payload.instruction).not.toContain('Waiting for the audit scope.');
       // The result consumers: no result woke the PM, and the stored task reads interrupted, not settled.
       expect(resultWakes).toBe(0);
+      // The PM hears once that the task ended.
+      expect(lossNotices).toBe(1);
       expect((await storedDelegationIn(handle, 'interrupted'))?.state).toBe('interrupted');
       // Its grants end once, as a lost worker's attempt; the PM is told about the question; nothing starts.
       expect(endAttempt.mock.calls.filter((call) => call[0] === attemptId)).toEqual([[attemptId, 'interrupted']]);

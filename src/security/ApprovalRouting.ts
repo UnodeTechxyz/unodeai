@@ -1,5 +1,5 @@
 import type { ApprovalTaskContext } from '../host/ApprovalTaskContext';
-import type { CommandApprovalContext, CommandApprover } from '../backend/ShellCommandGate';
+import type { CommandApprovalContext, CommandApprover, DeleteReviewEvidence, ProjectDeleteGitFacts } from '../backend/ShellCommandGate';
 import { commandNamesCliHome } from '../backend/CodexReview';
 import type { PreparedOutwardEffect } from '../backend/OutwardActionPreparation';
 import { attemptApprovalReview, hasReviewSecret, prepareApprovalReviewPayload, type ApprovalReviewDecision, type ApprovalReviewer } from './ApprovalReview';
@@ -38,6 +38,8 @@ export interface CommandReviewFacts {
   outwardUncertainty?: string;
   assignedBranch?: string;
   unreadable?: boolean;
+  deleteReview?: { kind: 'unknown' | 'resolved' | 'script' | 'unbound-script'; fileCount?: number;
+    files?: Extract<DeleteReviewEvidence, { kind: 'resolved' }>['files'] } | { kind: 'project'; git: ProjectDeleteGitFacts };
 }
 
 export interface HostCommandReviewPorts {
@@ -45,6 +47,7 @@ export interface HostCommandReviewPorts {
   captureCurrent(): () => boolean;
   captureHumanCurrent?(): () => boolean;
   mayReview(): boolean;
+  mayUseDeleteReview?(): boolean;
   timeoutMs(): number;
   askMemory?: ApprovalAskMemory;
 }
@@ -105,7 +108,7 @@ export async function reviewPendingApproval(input: {
   return { current: liveDecision, apply: () => {
     if (applied || !liveDecision()) return undefined;
     applied = true;
-    return task.applyDecision(decision);
+    return facts.deleteReview ? decision : task.applyDecision(decision);
   } };
 }
 
@@ -118,12 +121,71 @@ export function reviewPendingCommand(input: Omit<Parameters<typeof reviewPending
   return reviewPendingApproval({ ...context, proposal: { command, cwd }, facts: { ...facts } });
 }
 
+// The next unclear proposal from this member is the retry, regardless of the spelling of its command.
+const DELETE_PATH_CLARIFICATION_LIMIT = 1;
+const deleteClarifications = new WeakMap<ApprovalTaskContext, number>();
+
+export function resetDeleteClarification(route: ApprovalRoute): void {
+  const task = route.taskContext();
+  if (task) deleteClarifications.delete(task);
+}
+
+export async function reviewDeleteCommand(input: Parameters<typeof reviewPendingCommand>[0] & {
+  prepare(): Promise<DeleteReviewEvidence>;
+  mayCallReviewer(): boolean;
+  liveProposal?(): { command: unknown; cwd: unknown };
+}): Promise<{
+  summary?: string;
+  advice?: string;
+  allow?: { current: () => boolean; effectCurrent: () => Promise<boolean> };
+  effectCurrent?: () => Promise<boolean>;
+  settledByPerson?(): void;
+}> {
+  const current = () => {
+    const proposal = input.liveProposal?.();
+    return input.current() && (!proposal || (proposal.command === input.command && proposal.cwd === input.cwd));
+  };
+  if (!current()) return {};
+  const task = input.route.taskContext();
+  const evidence = await input.prepare();
+  if (!current()) return {};
+  const settledByPerson = () => { if (task) deleteClarifications.delete(task); };
+  const fallback = { summary: evidence.summary, settledByPerson,
+    effectCurrent: 'current' in evidence ? evidence.current : undefined };
+  if (evidence.kind === 'human' || evidence.kind === 'project' && evidence.localOnly) return fallback;
+  const allow = (current: () => boolean, effectCurrent: () => Promise<boolean>) => {
+    if (task) deleteClarifications.delete(task);
+    return { summary: evidence.summary, allow: { current, effectCurrent } };
+  };
+  if (evidence.kind === 'text-write') return allow(current, evidence.current);
+  const mayNeedPaths = evidence.kind === 'unknown' || evidence.kind === 'project';
+  if (task && !mayNeedPaths) deleteClarifications.delete(task);
+  if (!task || !input.mayCallReviewer()) return fallback;
+  if (mayNeedPaths && (deleteClarifications.get(task) ?? 0) >= DELETE_PATH_CLARIFICATION_LIMIT) return fallback;
+  const deleteReview: CommandReviewFacts['deleteReview'] = evidence.kind === 'project'
+    ? { kind: 'project', git: evidence.git } : {
+    kind: evidence.kind, ...(evidence.kind === 'resolved' ? { fileCount: evidence.files.length, files: evidence.files } : {}),
+  };
+  const result = await reviewPendingCommand({ ...input, current, facts: { ...input.facts, deleteReview } });
+  const decision = result?.apply();
+  if (!decision || !result) return fallback;
+  if (evidence.kind === 'project' && evidence.git === 'unknown'
+      && decision.decision === 'allow' && !decision.noProjectDelete) return fallback;
+  if (evidence.kind === 'unknown' || evidence.kind === 'project' && decision.decision === 'return-to-agent') {
+    if (decision.decision === 'ask' || (deleteClarifications.get(task) ?? 0) >= DELETE_PATH_CLARIFICATION_LIMIT) return fallback;
+    deleteClarifications.set(task, DELETE_PATH_CLARIFICATION_LIMIT);
+    return { ...fallback, advice: 'Resubmit using the exact literal paths to delete.' };
+  }
+  if (decision.decision === 'allow' && 'current' in evidence) return allow(result.current, evidence.current);
+  return fallback;
+}
+
 /** Shared host runner adapter, also used by the Claude Bash permission gate. */
 export function commandApprovalWithReview(ports: HostCommandReviewPorts & {
   backend: CommandReviewFacts['route'];
   human: CommandApprover;
 }): CommandApprover {
-  return async (command, context) => {
+  const approve: CommandApprover = async (command, context) => {
     const human = (reason?: string, conversationApproval?: string, packageSessionApproval?: string) => ports.human(command, {
       ...context,
       ...(reason ? { warning: [reason, context.warning].filter(Boolean).join('\n\n') } : {}),
@@ -135,6 +197,22 @@ export function commandApprovalWithReview(ports: HostCommandReviewPorts & {
     if (!humanCurrent() || context.signal?.aborted) return { allow: false, withdrawn: true };
     const humanOnly = () => ports.route.requiresHuman?.(command, context.cwd) === true;
     const current = () => live() && ports.mayReview() && !context.signal?.aborted && !humanOnly();
+    const canUseDeleteReview = () => live() && humanCurrent() && !context.signal?.aborted && !humanOnly()
+      && (ports.mayUseDeleteReview?.() ?? ports.mayReview());
+    if (context.prepareDeleteReview && !context.userConfigured && !commandReviewNeedsLocalDecision(command, context.cwd)
+        && canUseDeleteReview()) {
+      const reviewed = await reviewDeleteCommand({ route: ports.route, command, cwd: context.cwd,
+        facts: { route: ports.backend, writableRoots: context.reviewScope?.writeRoots },
+        agentReason: context.reviewScope?.reason, current: canUseDeleteReview, mayCallReviewer: current,
+        deadline: Date.now() + ports.timeoutMs(), signal: context.signal, prepare: context.prepareDeleteReview });
+      if (!humanCurrent() || context.signal?.aborted) return { allow: false, withdrawn: true };
+      if (reviewed.advice) return { allow: false, reviewerAdvice: reviewed.advice };
+      if (reviewed.allow) return { allow: true, approvalCurrent: reviewed.allow.current, deleteEffectCurrent: reviewed.allow.effectCurrent };
+      const decision = await ports.human(command, { ...context, deleteSummary: reviewed.summary ?? context.deleteSummary,
+        deleteDecidedByPerson: reviewed.settledByPerson });
+      return decision.allow && reviewed.effectCurrent
+        ? { ...decision, deleteEffectCurrent: reviewed.effectCurrent } : decision;
+    }
     if (context.dangerous || context.userConfigured || commandReviewNeedsLocalDecision(command, context.cwd) || humanOnly()) return human();
     const memory = ports.askMemory;
     const conversation = memory?.currentConversation();
@@ -189,8 +267,12 @@ export function commandApprovalWithReview(ports: HostCommandReviewPorts & {
     if (decision.decision === 'return-to-agent') return { allow: false, reviewerAdvice: decision.advice };
     return ask(decision.reason);
   };
+  approve.verifiedDelete = () => resetDeleteClarification(ports.route);
+  approve.canVerifyTextWrite = () => ports.mayUseDeleteReview?.() ?? ports.mayReview();
+  approve.canReviewUnusualDelete = () => ports.backend !== 'codex' && (ports.mayUseDeleteReview?.() ?? ports.mayReview());
+  return approve;
 }
 
 export function commandReviewNeedsLocalDecision(command: string, cwd?: string): boolean {
-  return hasReviewSecret(command) || commandNamesCliHome(command, cwd ?? process.cwd());
+  return hasReviewSecret(command) || hasReviewSecret(cwd ?? '') || commandNamesCliHome(command, cwd ?? process.cwd());
 }

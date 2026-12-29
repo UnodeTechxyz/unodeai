@@ -45,6 +45,24 @@ const FILE_C = 'export const c = () => 42;\n';
 const FILE_A_EDITED = FILE_A.replace('unused = 1', 'unused = 2');
 const POLICY_OFF = { version: 1 as const, requireDifferentReportedModelForArtifactReview: false };
 
+it('reports an unsent review only when the refused assignment explicitly declared a review', async () => {
+  const f = await fixture();
+  const bus = new MessageBus();
+  const tools = new TeamTools('pm', { list: () => [], resolve: () => undefined }, bus, {
+    cwd: f.root, taskInputResolver: f.resolver,
+  });
+  const instruction = 'Check the current artifact with a reviewer.';
+  const stated = await tools.run('dispatch_task', {
+    agent: 'reviewer', instruction, contract: f.rawFileReviewContract(),
+  });
+  expect(stated).toContain('Review not sent for this assignment.');
+  const unstated = await tools.run('dispatch_task', {
+    agent: 'reviewer', instruction, contract: f.rawFileReviewContract({ review: undefined }),
+  });
+  expect(unstated).not.toContain('Review not sent');
+  expect(bus.query({ type: 'task.assign' })).toHaveLength(0);
+});
+
 describe('v0.9.107 v2 binary review close', () => {
   async function binaryReview(recheck = false) {
     const f = await fixture(); const path = join(f.root, 'source.csv'); const original = 'label,value\nPRIVATE_CSV_VALUE,7\n'; await writeFile(path, original);
@@ -127,7 +145,13 @@ describe('v0.9.107 Codex review task delivery', () => {
       const names = transport.messages.find(message => message.method === 'thread/start').params.dynamicTools.map((tool: any) => tool.name);
       expect(names).toContain('close_assignment'); expect(names).toContain('read_file');
       const text = transport.messages.find(message => message.method === 'turn/start').params.input[0].text;
-      expect(text).toContain(formatTaskAttemptCard(card)); expect(text).toContain('Native command reads remain available');
+      const taskCard = text.match(/\[host task card\][\s\S]*?\[\/host task card\]/)?.[0];
+      expect(taskCard).toBe(formatTaskAttemptCard(card, { requiredInputGapInReply: true }));
+      expect(taskCard?.split('\n').filter((line: string) => line.includes('report_context_gap'))).toEqual([
+        'The report_context_gap tool is unavailable here, so describe any missing required input in your reply. '
+        + 'Do not substitute web content for a declared input the host could not supply; that input stays reported as a gap.',
+      ]);
+      expect(text).toContain('Native command reads remain available');
       expect(text).toContain('then call close_assignment with review_evidence before your final reply');
       expect(text).toContain('search_files and report_context_gap are not offered');
       // Explicit protocol fixture, not an actual OS command or host-read observation.
@@ -151,7 +175,8 @@ describe('v0.9.107 Codex review task delivery', () => {
       model: CODEX_CLI_DEFAULT_MODEL, provider: { providerId: 'codex', apiKeySecretName: 'CODEX_CLI_AUTH' } } as AgentConfig,
     undefined, { hostReadFile: true, taskInputResolver: f.resolver });
     const text = (backend as any).composeTurnText('Review.', { taskAttempt: card });
-    expect(text).toContain(formatTaskAttemptCard(card)); expect(text).toContain('does not offer the host review close tool');
+    expect(text).toContain(formatTaskAttemptCard(card, { requiredInputGapInReply: true }));
+    expect(text).toContain('does not offer the host review close tool');
     expect(text).toContain('New Model Conversation (keep chat)'); expect(text).toContain('have the coordinator dispatch the review again');
     expect(text).not.toContain('This session offers the dynamic tools'); expect((backend as any).threadId).toBeUndefined();
     expect((backend as any).composeTurnText('Ordinary task.')).not.toContain('[host review tools]');

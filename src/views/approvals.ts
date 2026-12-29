@@ -11,6 +11,8 @@ import {
   type RequestLimitCard,
   type RequestLimitCardSettlement,
 } from '../host/RequestLimitPrompt';
+import { APPROVAL_EXPIRED_NOTE } from '../backend/WebAccessPolicy';
+export { APPROVAL_EXPIRED_NOTE } from '../backend/WebAccessPolicy';
 
 /**
  * v0.9.101: what a tool approval's record says about the card: the tool's name only, never its arguments or content.
@@ -50,7 +52,7 @@ export interface ApprovalRequest {
   shellLabel?: string;
   nativeCommandPaused?: true;
   /** Live Codex command card text. The approval decision and its record do not use these descriptions. */
-  codexCommand?: { summary: string; crossing: string; help: string; workingDirectory?: string; locations?: readonly string[] };
+  codexCommand?: { summary: string; crossing: string; help: string; workingDirectory?: string; locations?: readonly string[]; foldCommand?: true };
   /** write kind */
   path?: string;
   verb?: 'create' | 'overwrite' | 'delete';
@@ -169,6 +171,7 @@ export interface ExpiredApprovalEvent {
   agent: ApprovalAgentIdentity;
   sessionId: string;
   expiredAt: string;
+  kind: ApprovalKind;
 }
 
 /** Every session waiting on the prompt left (Stop) before anyone decided; the prompt is gone, nothing was granted. */
@@ -226,7 +229,6 @@ interface BrokeredApproval {
   participants: Map<string, ApprovalParticipant>;
 }
 
-export const APPROVAL_EXPIRED_NOTE = 'The approval window expired.';
 export const APPROVAL_WITHDRAWN_NOTE = 'The approval was withdrawn because the agent was stopped.';
 
 /**
@@ -314,7 +316,7 @@ export class ApprovalDecisionBroker {
    */
   openModal(
     req: Omit<ApprovalRequest, 'id'>,
-    timeoutMs: number,
+    timeoutMs: number | undefined,
     show: () => Promise<ApprovalDecision>,
     approverId: string,
     signal?: AbortSignal,
@@ -378,6 +380,7 @@ export class ApprovalDecisionBroker {
         agent: approvalAgent(prompt.request),
         sessionId: approvalSessionId(prompt.request),
         expiredAt: new Date().toISOString(),
+        kind: prompt.request.kind,
       });
     } else {
       this.emit({

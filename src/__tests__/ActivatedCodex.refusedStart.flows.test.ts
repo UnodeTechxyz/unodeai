@@ -7,8 +7,8 @@ import { expect, it, vi } from 'vitest';
  * the refusal reached the reviewer's chat but never the PM, and the task, settled as a result nobody could deliver, owed
  * a decision forever: a later request's accepted result could not close `complete`, and every PM reply ended with
  * "1 delegation result still needs a decision". Now a start refused before the teammate took the task ends that dispatch
- * as a refused dispatch, with its reason, as a team policy refusal before admission does: the PM's next turn lists it
- * under its previous turn, and no decision is owed. `activate()` runs with production admission, result delivery, the
+ * as a refused dispatch, with its reason, as a team policy refusal before admission does. A wake tells the PM before
+ * the person sends another message, and no decision is owed. `activate()` runs with production admission, result delivery, the
  * run ledger and its persistence; only the VS Code API and the models' HTTP replies are stood in. No Codex program runs.
  */
 const host = await vi.hoisted(async () => (await import('./support/activatedVscode')).createActivatedHost());
@@ -76,6 +76,7 @@ it('a refused start reaches the PM as a refused dispatch; a later accepted resul
         firstDispatched = true;
         return { calls: [{ name: 'dispatch_task', args: { agent: 'reviewer', instruction: 'Review add.js.', contract: contract('Review add.js.') } }] };
       }
+      if (sent(request).includes(REFUSAL_LINE)) return { text: 'FIRST-PM-REFUSAL-READ' };
       return { text: 'FIRST-PM-WAITING' };
     }
     if (!laterDispatched) {
@@ -125,14 +126,19 @@ it('a refused start reaches the PM as a refused dispatch; a later accepted resul
   expect(teamRow('Codex Reviewer')).toMatch(/^Codex Reviewer — /);
   expect(teamRow('Codex Reviewer')).not.toMatch(/Blocked|blocked on/);
 
-  // A later request. Its first PM request lists the refused dispatch, with its reason, under the PM's previous turn.
+  // The PM wakes for the refusal before the person sends the next request.
+  await pumpWhile(() => !replies('pm').some((text) => text.includes('FIRST-PM-REFUSAL-READ')), screen.pump);
+  const refusalWake = pmRequests()[firstRequests];
+  expect(sent(refusalWake)).toContain('0 dispatches accepted, 1 refused');
+  expect(sent(refusalWake)).toContain(REFUSAL_LINE);
+  const requestsBeforeLater = pmRequests().length;
+
+  // The later request runs independently of the refusal.
   phase = 'later';
   await screen.send('LATER: give the later task to Dev and accept it.');
   await pumpWhile(() => !replies('pm').some((text) => text.includes('LATER-PM-DONE')), screen.pump);
-  const laterFirst = pmRequests()[firstRequests];
+  const laterFirst = pmRequests()[requestsBeforeLater];
   expect(sent(laterFirst)).toContain('LATER: give the later task to Dev');
-  expect(sent(laterFirst)).toContain('0 dispatches accepted, 1 refused');
-  expect(sent(laterFirst)).toContain(REFUSAL_LINE);
   // Dev's real result came back; the PM accepted it and closed the assignment as complete.
   expect(acceptResult).not.toMatch(/^Error/);
   expect(closeResult).toMatch(/^Recorded: assignment closed as complete/);

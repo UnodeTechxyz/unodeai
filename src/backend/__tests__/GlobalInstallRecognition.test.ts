@@ -95,9 +95,66 @@ describe('installs outside the project that the host recognises', () => {
     expect(await families('winget.exe install Git.Git', WINDOWS_POWERSHELL_SHELL)).toEqual(['system-package-manager']);
     expect(await families('choco install nodejs -y', PWSH_SHELL)).toEqual(['system-package-manager']);
   });
+
+  it('recognizes a global install following a PowerShell single here-string', async () => {
+    for (const quote of ['\u2018', '\u2019', '\u201a', '\u201b']) {
+      for (const eol of ['\n', '\r\n', '\r']) {
+        const following = 'npm install --global fixture-package';
+        const after = ["@'", "A literal note with apostrophes and a reference to 'npm install'.", quote + '@', following].join(eol);
+        expect(await families(after, WINDOWS_POWERSHELL_SHELL)).toEqual(['package-manager-global']);
+        const before = ['@' + quote, 'literal note', "'@", following].join(eol);
+        expect(await families(before, PWSH_SHELL)).toEqual(['package-manager-global']);
+        const literal = ['@' + quote, "A literal note with 'quoted words'.", following, quote + '@'].join(eol);
+        expect(await families(literal, PWSH_SHELL)).toEqual([]);
+      }
+    }
+  });
 });
 
 describe('project-local and ordinary commands that it leaves alone', () => {
+  it('recognises offline npm exec with installation declined as a tool invocation', async () => {
+    expect(await families('npm exec --offline --no -- local-check --fix')).toEqual([]);
+    expect(await families('npm exec --offline --no -- playwright install')).toEqual(['playwright-browsers']);
+  });
+
+  it.each([
+    ['npm exec --offline --no cowsay --offline=false --yes', 'npx-undeclared'],
+    ['npm exec --offline --no cowsay --no-offline --yes', 'npx-undeclared'],
+    ['npm exec --offline --no -- npm install -g x', 'package-manager-global'],
+  ])('still recognizes the install in %s', async (command, family) => {
+    expect(await families(command)).toEqual([family]);
+  });
+
+  it('treats a quoted Bash heredoc written to a Markdown file as data', async () => {
+    const command = ["cat > report.md <<'REPORT'", 'Commands mentioned in the report:',
+      'npm install -g example-tool', 'REPORT'].join('\n');
+    expect(await families(command)).toEqual([]);
+    expect(await families(command + '\nnpm install -g example-tool')).toEqual(['package-manager-global']);
+  });
+
+  const install = 'npm install -g example-tool';
+  const write = "cat >> a.md <<'E'";
+  it.each([
+    ['cd /work && ' + write, install, 'E'],
+    ['cd /work', write, install, 'E'],
+    ["cat >> C:/work/a.md <<'E'", install, 'E'],
+    [write, install, 'E', 'cat << "F" > b.md', install, 'F'],
+  ])('leaves literal documentation to the normal command gate (%j)', async (...lines) => {
+    expect(await families(lines.join('\n'))).toEqual([]);
+  });
+
+  it.each([
+    { label: 'an install before the write', lines: [install, write, install, 'E'] },
+    { label: 'an install on the heredoc header', lines: [write + ' && ' + install, install, 'E'] },
+    { label: 'an install after the write', lines: [write, 'text', 'E', install] },
+    { label: 'a document that Bash runs', lines: [write, install, 'E', 'bash a.md'] },
+    { label: 'a document named with quoted word fragments', lines: [write, install, 'E', "bash a'.md'"] },
+    { label: 'a sourced document', lines: [write, install, 'E', '. ./a.md'] },
+    { label: 'a document run by an inline shell', lines: [write, install, 'E', 'bash -c "bash ./a.md"'] },
+  ])('still scans $label', async ({ lines }) => {
+    expect(await families(lines.join('\n'))).toEqual(['package-manager-global']);
+  });
+
   it.each([
     'npm install',
     'npm install lodash',

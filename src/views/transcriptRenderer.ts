@@ -8,6 +8,10 @@ export const WEBVIEW_TRANSCRIPT_RENDERER_SOURCE = String.raw`
       if (m.kind === 'toolGroup') return 'toolGroup:' + m.tools.map(itemKey).join('|');
       const item = projectionReducer.current().orderedItems.find(item => item.row === m);
       if (!item) throw new Error('Reconciler received a row outside the accepted projection');
+      if (m.kind === 'tool' && m.phase === 'use' && typeof runningToolFacts === 'function') {
+        const { label, start } = runningToolFacts(m);
+        return JSON.stringify([item.id, item.version, label, start]);
+      }
       return m.live ? item.id + ':live' : item.id + ':' + item.version;
     }
 
@@ -45,7 +49,8 @@ export const WEBVIEW_TRANSCRIPT_RENDERER_SOURCE = String.raw`
         node = renderMessage({ ...item.row, blocks: [] });
         node.dataset.projectionIds = JSON.stringify([item.id]);
         const tail = document.getElementById('thinking-indicator');
-        transcript.insertBefore(node, tail || null);
+        const status = typeof pmLive === 'undefined' ? null : pmLive;
+        transcript.insertBefore(node, tail || status);
         nodeByKey.set(key, node);
       }
       const root = node.querySelector('[data-live-blocks="true"]');
@@ -141,6 +146,7 @@ export const WEBVIEW_TRANSCRIPT_RENDERER_SOURCE = String.raw`
         ordered.push(transcriptTail);
       }
       transcriptTailKey = tailKey;
+      if (typeof pmLive !== 'undefined' && pmLive) ordered.push(pmLive);
       const retained = new Set(ordered);
       for (const node of mounted) {
         if (!retained.has(node)) transcript.removeChild(node);

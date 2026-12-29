@@ -50,6 +50,13 @@ export class MessageBus {
     // Called with the stored publication before synchronous subscribers can reply.
     onPublished?: (message: Message<T>) => void
   ): Message<T> {
+    const message = this.createMessage(from, to, type, payload, priority, correlationId, ttl);
+    if (origin === 'typed-send') humanSends.add(message);
+    return this.publishMessage(message, onPublished);
+  }
+
+  createMessage<T extends MessageType>(from: string, to: string | '*', type: T, payload: MessagePayloadFor<T>,
+    priority: MessagePriority = 'normal', correlationId?: string, ttl?: number): Message<T> {
     const message = {
       id: uuidv4(),
       correlationId,
@@ -62,7 +69,10 @@ export class MessageBus {
       ttl,
     } as Message<T>;
 
-    if (origin === 'typed-send') humanSends.add(message);
+    return message;
+  }
+
+  publishMessage<T extends MessageType>(message: Message<T>, onPublished?: (message: Message<T>) => void): Message<T> {
     this.storeMessage(message);
     onPublished?.(message);
     this.emitter.emit('message.sent', message);

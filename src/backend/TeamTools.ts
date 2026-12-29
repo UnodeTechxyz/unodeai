@@ -51,7 +51,8 @@ import type { VerificationCheckOutcome } from './CompletionVerificationCheck';
 import { TaskClaimRegistry } from './TaskClaimRegistry';
 import { DelegationTurnEvidence, type EmptyReplyAttempt, type TurnResponseOutcome } from './AgentBackend';
 import { describeEmptyReply, emptyReplyReason, parseResponseOutcome } from './emptyReplyOutcome';
-import { describeInterruptedWork, parseInterruptedWork, type InterruptedWork } from './InterruptedWork';
+import { boundedTaskEndReason, CHECK_INTERRUPTED_TASK_EFFECTS, describeInterruptedWork,
+  markInterruptionDeliveredInTool, parseInterruptedWork, type InterruptedWork } from './InterruptedWork';
 import { undeliveredExchangeLine } from '../session/TaskExchanges';
 import { DelegationCompletionState, DelegationTaskScope, type Message, type SessionStatus } from '../types';
 import type { DelegationContentSource } from '../session/TurnContextManifest';
@@ -940,6 +941,11 @@ export function isAcceptanceDisposition(disposition: CoordinatorDisposition | un
   return disposition !== undefined && ACCEPTANCE_DISPOSITIONS.has(disposition);
 }
 
+function backgroundCommandNote(metadata: unknown): string {
+  return (metadata as { backgroundCommandRunning?: unknown } | undefined)?.backgroundCommandRunning === true
+    ? '\n\n[UnodeAi] A background command for this task is still running.' : '';
+}
+
 function isRejectionDisposition(disposition: CoordinatorDisposition | undefined): boolean {
   return disposition !== undefined && REJECTION_DISPOSITIONS.has(disposition);
 }
@@ -1166,6 +1172,8 @@ export interface TeamToolsOptions {
   }) => void;
   /** Receives a coordinator's explicit disposition so every rendered evidence surface can amend in place. */
   onDelegationDisposition?: (event: DelegationDispositionEvent) => void;
+  bindBackgroundReply?: (agentId: string, handle: string, open: () => void) => boolean;
+  retireBackgroundReply?: (agentId: string, handle: string) => boolean;
   /** Receives a rework-reply notice only if the existing async-result wake cannot be queued. */
   onDelegationReworkReply?: (event: DelegationReworkReplyEvent) => void;
   /** A rework request was held at the automatic cap; the host tells the person and offers Continue rework. */
@@ -1193,6 +1201,7 @@ export interface TeamToolsOptions {
    * await_tasks. Kept vscode-free so the ownership/race rules are unit-testable here.
    */
   onAsyncResultReady?: (result: AsyncDelegationResult) => boolean | void;
+  onDelegationNotStarted?: (handle: string, agentId: string, reason: string) => void;
   /** Settled-but-undelivered results restored after an extension-host restart. Live work is not resumed. */
   recoveredAsyncResults?: readonly AsyncDelegationResult[];
   /** Store a settled result before it can be collected or auto-delivered. */
@@ -1211,7 +1220,9 @@ export interface TeamToolsOptions {
   /** Remove a result from durable storage once the coordinator has consumed or cancelled it. */
   onAsyncResultConsumed?: (handle: string) => void;
   /** Records successful delivery separately from mailbox storage cleanup/cancellation. */
-  onAsyncResultDelivered?: (handle: string, via: 'auto-wake' | 'collect-ready' | 'blocking-tool', revision?: number) => void;
+  onAsyncResultDelivered?: (handle: string, via: 'auto-wake' | 'collect-ready' | 'blocking-tool', revision?: number, claimed?: boolean) => void;
+  claimAsyncResult?: (handle: string, via: 'collect-ready' | 'blocking-tool', revision?: number) => boolean;
+  isAsyncWakeQueued?: (handle: string, revision?: number) => boolean;
   prepareAsyncResultDelivery?: (handle: string, revision?: number) => Promise<void>;
   onResultReworkStarted?: (handle: string) => void;
   isAsyncResultEligible?: (handle: string, revision?: number) => boolean;
@@ -1362,6 +1373,8 @@ export class TeamTools {
   private onDelegationRefused?: TeamToolsOptions['onDelegationRefused'];
   private onDelegationEvidence?: TeamToolsOptions['onDelegationEvidence'];
   private onDelegationDisposition?: TeamToolsOptions['onDelegationDisposition'];
+  private bindBackgroundReply?: TeamToolsOptions['bindBackgroundReply'];
+  private retireBackgroundReply?: TeamToolsOptions['retireBackgroundReply'];
   private onDelegationReworkReply?: TeamToolsOptions['onDelegationReworkReply'];
   private onReworkHeld?: TeamToolsOptions['onReworkHeld'];
   private onAssignmentCloseout?: TeamToolsOptions['onAssignmentCloseout'];
@@ -1370,6 +1383,7 @@ export class TeamTools {
   private onDelegationCancelled?: TeamToolsOptions['onDelegationCancelled'];
   private onDelegationInterrupted?: TeamToolsOptions['onDelegationInterrupted'];
   private onAsyncResultReady?: TeamToolsOptions['onAsyncResultReady'];
+  private readonly onDelegationNotStarted?: TeamToolsOptions['onDelegationNotStarted'];
   private onAsyncResultRetained?: TeamToolsOptions['onAsyncResultRetained'];
   private resultRevisionFor?: TeamToolsOptions['resultRevisionFor'];
   private resolveFindingRefs?: TeamToolsOptions['resolveFindingRefs'];
@@ -1378,6 +1392,8 @@ export class TeamTools {
   private reviewReportsByHandle = new Map<string, ReviewReportCapture>();
   private onAsyncResultConsumed?: TeamToolsOptions['onAsyncResultConsumed'];
   private onAsyncResultDelivered?: TeamToolsOptions['onAsyncResultDelivered'];
+  private claimAsyncResult?: TeamToolsOptions['claimAsyncResult'];
+  private isAsyncWakeQueued?: TeamToolsOptions['isAsyncWakeQueued'];
   private prepareAsyncResultDelivery?: TeamToolsOptions['prepareAsyncResultDelivery'];
   private onResultReworkStarted?: TeamToolsOptions['onResultReworkStarted'];
   private isAsyncResultEligible?: TeamToolsOptions['isAsyncResultEligible'];
@@ -1562,6 +1578,8 @@ export class TeamTools {
     this.onDelegationRefused = opts.onDelegationRefused;
     this.onDelegationEvidence = opts.onDelegationEvidence;
     this.onDelegationDisposition = opts.onDelegationDisposition;
+    this.bindBackgroundReply = opts.bindBackgroundReply;
+    this.retireBackgroundReply = opts.retireBackgroundReply;
     this.onDelegationReworkReply = opts.onDelegationReworkReply;
     this.onReworkHeld = opts.onReworkHeld;
     this.onAssignmentCloseout = opts.onAssignmentCloseout;
@@ -1570,12 +1588,15 @@ export class TeamTools {
     this.onDelegationCancelled = opts.onDelegationCancelled;
     this.onDelegationInterrupted = opts.onDelegationInterrupted;
     this.onAsyncResultReady = opts.onAsyncResultReady;
+    this.onDelegationNotStarted = opts.onDelegationNotStarted;
     this.onAsyncResultRetained = opts.onAsyncResultRetained;
     this.resultRevisionFor = opts.resultRevisionFor;
     this.resolveFindingRefs = opts.resolveFindingRefs;
     this.undecidedReviewFindings = opts.undecidedReviewFindings;
     this.onAsyncResultConsumed = opts.onAsyncResultConsumed;
     this.onAsyncResultDelivered = opts.onAsyncResultDelivered;
+    this.claimAsyncResult = opts.claimAsyncResult;
+    this.isAsyncWakeQueued = opts.isAsyncWakeQueued;
     this.prepareAsyncResultDelivery = opts.prepareAsyncResultDelivery;
     this.onResultReworkStarted = opts.onResultReworkStarted;
     this.isAsyncResultEligible = opts.isAsyncResultEligible;
@@ -2372,6 +2393,7 @@ export class TeamTools {
     if (!intent) return undefined;
     await owner.persist();
     if (!owner.ledger.matchesPmTaskTarget(target)) return undefined;
+    this.retireBackgroundReply?.(target.agentId, target.handle);
     if (kind === 'close-follow-up' || previous && previous.state !== 'requested' && previous.state !== 'failed') {
       if (intent.followUpClosed) this.reworkHeldAtCap.delete(target.handle);
       return owner.ledger.pmTaskClosure(this.selfId, target.handle);
@@ -2504,6 +2526,10 @@ export class TeamTools {
     }
     // Distinguish "already finished" from "never existed": a coordinator acting on a stale handle needs
     // to know which, and an error that covers both teaches it to retry the wrong thing.
+    const backgroundAgent = this.settledDelegations.get(handle)?.agentId ?? this.durableTaskStatus(handle)?.agentId;
+    if (backgroundAgent && this.retireBackgroundReply?.(backgroundAgent, handle)) {
+      return `Cancelled the background follow-up for ${handle}. Its earlier reply is still available.`;
+    }
     const known = this.pending.has(handle) || this.awaiting.has(handle);
     if (known) {
       return `Assignment ${handle} has already settled; there is nothing running to stop. Its result is still collectable.`;
@@ -2598,6 +2624,10 @@ export class TeamTools {
       this.cancelQueuedDispatch(handle, queued, reason, provenance);
       queuedCancelled++;
     }
+    let backgroundCancelled = 0;
+    for (const [handle, settled] of this.settledDelegations) {
+      if (this.retireBackgroundReply?.(settled.agentId, handle)) backgroundCancelled++;
+    }
     const pendingHandles = [...this.pending.keys(), ...this.awaiting.keys()];
     for (const handle of pendingHandles) {
       // An active dispatch was already settled as a cancellation above. A ready result, by contrast,
@@ -2612,7 +2642,7 @@ export class TeamTools {
       this.releaseDispatchClaim(handle);
       this.onAsyncResultConsumed?.(handle);
     }
-    return activeHandles.size + pendingHandles.filter((handle) => !activeHandles.has(handle)).length + queuedCancelled;
+    return activeHandles.size + pendingHandles.filter((handle) => !activeHandles.has(handle)).length + queuedCancelled + backgroundCancelled;
   }
 
   /**
@@ -2792,6 +2822,10 @@ export class TeamTools {
     };
     this.assignmentCloseout = event;
     this.resultsCoveredByClose = new Set([...this.settledDelegations.keys()].filter((handle) => !this.isLiveHandle(handle)));
+    for (const handle of this.resultsCoveredByClose) {
+      const agentId = this.settledDelegations.get(handle)?.agentId;
+      if (agentId) this.retireBackgroundReply?.(agentId, handle);
+    }
     this.onAssignmentCloseout?.(event);
     this.beginAssignmentOnNextRequest();
     const recorded = outcome === 'complete'
@@ -3035,6 +3069,8 @@ export class TeamTools {
     }
     settled?.dispositions.push(event);
     this.onDelegationDisposition?.(event);
+    if (isAcceptanceDisposition(disposition) || disposition === 'rejected' || disposition === 'superseded'
+      || disposition === 'abandoned') this.retireBackgroundReply?.(agentId, key);
     const terminal = terminalTaskDisposition({ value: disposition, replacementHandle });
     if (terminal) this.terminalDispositionByHandle.set(key, terminal);
 
@@ -3321,7 +3357,8 @@ export class TeamTools {
       verificationFailed,
       idleWithNoLiveWork,
       hasLiveDelegationWork,
-      hasQueuedDelegationContinuation: [...this.readyAsync.values()].some(result => result.wakeQueued === true && this.isAsyncResultReady(result.handle)),
+      hasQueuedDelegationContinuation: [...this.readyAsync.values()].some(result =>
+        (this.isAsyncWakeQueued?.(result.handle, result.resultRevision) ?? result.wakeQueued) && this.isAsyncResultReady(result.handle)),
       ...(waitingForAccess ? { waitingForAccess } : {}),
       reworkHeldAtCap,
       hasVerificationPath: this.verifyCommand.trim().length > 0,
@@ -3350,7 +3387,8 @@ export class TeamTools {
    * the same pending/ready path as assign_task_async so SessionManager can issue its existing bounded PM
    * wake instead of leaving an idle coordinator unaware of the reply.
    */
-  private beginPendingRework(handle: string, agentId: string): void {
+  private beginPendingRework(handle: string, agentId: string,
+    replyHeader = `[rework reply] ${agentId} replied to the PM's rework request.`): void {
     // A rework asked for after a close brings a result that close did not see: the open assignment owes it.
     this.resultsCoveredByClose.delete(handle);
     this.closedAssignmentHandles.delete(handle);
@@ -3403,7 +3441,7 @@ export class TeamTools {
       // v0.9.106: a reply is a result of its teammate, which owes a decision whatever the first attempt was.
       if (settled && isReply) delete settled.notTaken;
       resolveResult(isReply
-        ? `[rework reply] ${agentId} replied to the PM's rework request.\n\n${this.recordReworkEvidence(handle, agentId, reply, message)}\n\n${this.withDispositionPrompt('', handle)}`
+        ? `${replyHeader}\n\n${this.recordReworkEvidence(handle, agentId, reply, message)}${backgroundCommandNote(message.payload.metadata)}\n\n${this.withDispositionPrompt('', handle)}`
         : `Error: ${agentId}'s rework turn ended without a reply. ${reply}`.trim());
     };
     offComplete = this.bus.onType('task.complete', (message) => {
@@ -3483,7 +3521,8 @@ export class TeamTools {
       this.selfId,
       agentId,
       'agent.message',
-      { instruction: `Coordinator requested rework for delegation ${handle}. Reason: ${reason}\n\nAddress this specific gap and return the corrected result with concrete evidence.` },
+      { instruction: `Coordinator requested rework for delegation ${handle}. Reason: ${reason}\n\nAddress this specific gap and return the corrected result with concrete evidence.`,
+        metadata: { delegationRework: true } },
       'high',
       handle,
     );
@@ -3728,6 +3767,7 @@ export class TeamTools {
     resume?: ResumeBinding,
   ): Promise<string> {
     const predecessor = rawReplacesHandle ?? resume?.reservation.predecessorHandle ?? resume?.reservation.preparationHandle;
+    const noExecutor = (reason: string, recovery?: string) => this.noExecutor(ref, reason, recovery, contract);
     if (predecessor && this.pmFollowUpBlocked(predecessor)) return 'The user closed this task’s PM follow-up.';
     if (!queued) this.noteDispatchAttempt();
     const replacement: { ok: true; value?: DispatchReplacement } | { ok: false; error: string } = resume
@@ -3741,7 +3781,7 @@ export class TeamTools {
       return this.toolFailure('Error: replacing interrupted work requires execution_strategy "delegate-required" so coordinator fallback cannot leave the replacement unrecorded.');
     }
     if (!this.taskInputResolver) {
-      return this.noExecutor(ref, 'the host input resolver is unavailable; no attempt was created');
+      return noExecutor('the host input resolver is unavailable; no attempt was created');
     }
     if (contract.executionStrategy === 'coordinator-only') return this.authorizeCoordinatorExecution(contract);
     // A queued dispatch already holds one in-flight place of its own.
@@ -3758,10 +3798,10 @@ export class TeamTools {
     // correct. A contract that allows the coordinator to do the work gets that at once, by the coordinator's
     // own filters; one that forbids it is refused.
     if (candidateSet.roster.length === 0) {
-      if (queued) return this.noExecutor(ref, 'there is no teammate to dispatch this queued assignment to');
+      if (queued) return noExecutor('there is no teammate to dispatch this queued assignment to');
       return contract.executionStrategy === 'delegate-preferred'
         ? this.authorizeCoordinatorExecution(contract, '[no teammate to dispatch to]')
-        : this.noExecutor(ref, 'there is no teammate to dispatch to');
+        : noExecutor('there is no teammate to dispatch to');
     }
     // v0.9.101 (the Owner, 2026-11-07, after the smoke): the access the contract declares is asked for all at once, before
     // the work starts. A required outside output the teammate cannot write yet, and a grant could open, holds it back as an
@@ -3780,7 +3820,7 @@ export class TeamTools {
     // teammate that failed a filter, so it is no ground for the coordinator to do the work instead. The
     // coordinator is told who can be named, and nobody is chosen for it.
     if (evaluated.length === 0) {
-      return this.noExecutor(ref, `no teammate matches "${ref}"`, this.unmatchedTargetRecovery(candidateSet.roster));
+      return noExecutor(`no teammate matches "${ref}"`, this.unmatchedTargetRecovery(candidateSet.roster));
     }
     if (survivors.length === 0) {
       // Every teammate the target names failed a filter, which is what a declared fallback is for. An exact id
@@ -3815,7 +3855,7 @@ export class TeamTools {
       this.offerOutsideInputs(contract, evaluated.map((entry) => entry.candidate));
       return contract.executionStrategy === 'delegate-preferred'
         ? this.authorizeCoordinatorExecution(contract, `[delegate filters exhausted] ${reasons}`)
-        : this.noExecutor(ref, reasons);
+        : noExecutor(reasons);
     }
     const target = this.rotateContractCandidates(survivors);
     // v0.9.101 (H2b): a resumed save takes over its kept draft, or is told why not; decided before the card is sent.
@@ -3861,7 +3901,7 @@ export class TeamTools {
       // startContractAttempt returned, so the coordinator's attempt is never a second one on the contract.
       return contract.executionStrategy === 'delegate-preferred'
         ? this.authorizeCoordinatorExecution(contract, `[delegate filters exhausted] ${started.error}`)
-        : this.noExecutor(ref, started.error);
+        : noExecutor(started.error);
     }
     this.onRoute?.(`Routed contract ${contract.contractId} "${ref}" -> ${target.id} (${target.reason})`);
     // A replacement already names its relation to the work it replaces; it is not an accidental duplicate.
@@ -4725,9 +4765,10 @@ export class TeamTools {
    * `recovery` is for the coordinator only: it is added to what the call returns and is not part of the refusal
    * the host records, which stays the bare fact.
    */
-  private noExecutor(ref: string, reason: string, recovery?: string): string {
+  private noExecutor(ref: string, reason: string, recovery?: string, contract?: EffectiveTaskContract): string {
     const text = `Error: task state no-executor for "${ref}". Unmet conditions: ${reason}. `
-      + 'No agent failure was recorded and Solo was not used as a fallback.';
+      + 'No agent failure was recorded and Solo was not used as a fallback.'
+      + unsentReviewNote(contract);
     this.recordRefusedDispatch(ref, text, 'no-executor', { refusalReason: 'capability' });
     return recovery ? `${text}\n${recovery}` : text;
   }
@@ -5251,8 +5292,10 @@ export class TeamTools {
       if (this.mcpCallEnded()) return this.toolFailure(ENDED_ATTEMPT_REFUSAL);
       await this.prepareAsyncResultDelivery?.(first.handle, typeof revision === 'number' ? revision : undefined);
       if (this.mcpCallEnded()) return this.toolFailure(ENDED_ATTEMPT_REFUSAL);
+      if (this.claimAsyncResult?.(first.handle, 'blocking-tool', revision) === false) return 'This result is no longer available for collection.';
       this.updateLiveDispatch(first.handle, { resultState: 'delivered' });
-      this.onAsyncResultDelivered?.(first.handle, 'blocking-tool', typeof revision === 'number' ? revision : undefined);
+      if (this.claimAsyncResult) this.onAsyncResultDelivered?.(first.handle, 'blocking-tool', revision, true);
+      else this.onAsyncResultDelivered?.(first.handle, 'blocking-tool', revision);
     }
     return `${result}${similar}`;
   }
@@ -5867,6 +5910,7 @@ export class TeamTools {
       ready = ready.filter(entry => this.readyAsync.get(entry.handle) === entry && this.pending.get(entry.handle) === entry.task
         && !this.pmFollowUpBlocked(entry.handle) && this.isAsyncResultEligible?.(entry.handle, entry.resultRevision) !== false);
     }
+    if (this.claimAsyncResult) ready = ready.filter(entry => this.claimAsyncResult!(entry.handle, 'collect-ready', entry.resultRevision));
     const pending = [...this.pending.entries()]
       .filter(([handle]) => !this.pmFollowUpBlocked(handle) && (!requested || requested.has(handle)) && !this.readyAsync.has(handle))
       .map(([handle, task]) => `${task.ref} (${handle})`);
@@ -5887,7 +5931,8 @@ export class TeamTools {
       this.updateLiveDispatch(entry.handle, { resultState: 'delivered' });
       this.releaseDispatchClaim(entry.handle);
       this.onAsyncResultConsumed?.(entry.handle);
-      this.onAsyncResultDelivered?.(entry.handle, 'collect-ready', entry.resultRevision);
+      if (this.claimAsyncResult) this.onAsyncResultDelivered?.(entry.handle, 'collect-ready', entry.resultRevision, true);
+      else this.onAsyncResultDelivered?.(entry.handle, 'collect-ready', entry.resultRevision);
       return `=== ${entry.ref} (${entry.handle}) ===\n${restoredResultNote(entry.restoredProvenance)}${body}`;
     });
     const header = this.delegationOutcomeHeader(facts);
@@ -5915,10 +5960,14 @@ export class TeamTools {
       this.readyAsync.delete(entry.handle);
     }
     const settled = await Promise.allSettled(entries.map((e) => e.promise));
+    const endedWithoutResult = (handle: string) => {
+      const state = this.liveDispatchStateByHandle.get(handle)?.waitState;
+      return state === 'interrupted' || state === 'cancelled-before-timeout' || state === 'timed-out-cancelled';
+    };
     const revisions = new Map<string, number>();
     for (let i = 0; i < entries.length; i++) {
       const value = settled[i]; const entry = entries[i];
-      if (this.pmFollowUpBlocked(entry.handle)) continue;
+      if (this.pmFollowUpBlocked(entry.handle) || endedWithoutResult(entry.handle)) continue;
       const text = value.status === 'fulfilled' ? value.value : `Error: ${String(value.reason)}`;
       this.onAsyncResultRetained?.({ handle: entry.handle, ref: entry.ref, text, ...this.takeReviewReport(entry.handle) });
       const revision = this.resultRevisionFor?.(entry.handle);
@@ -5926,18 +5975,27 @@ export class TeamTools {
       await this.prepareAsyncResultDelivery?.(entry.handle, revisions.get(entry.handle));
     }
     // Remove collected tasks and release their file claims so the paths free up for the next dispatch.
+    const unavailable = new Set<string>();
     for (const h of wanted) {
       this.awaiting.delete(h);
       if (this.pmFollowUpBlocked(h)) continue;
+      if (endedWithoutResult(h)) { this.releaseDispatchClaim(h); continue; }
+      if (this.claimAsyncResult?.(h, 'blocking-tool', revisions.get(h)) === false) {
+        unavailable.add(h);
+        this.delegationFacts.delete(h);
+        this.releaseDispatchClaim(h);
+        continue;
+      }
       this.updateLiveDispatch(h, { resultState: 'delivered' });
       this.releaseDispatchClaim(h);
       this.onAsyncResultConsumed?.(h);
-      this.onAsyncResultDelivered?.(h, 'blocking-tool', revisions.get(h));
+      if (this.claimAsyncResult) this.onAsyncResultDelivered?.(h, 'blocking-tool', revisions.get(h), true);
+      else this.onAsyncResultDelivered?.(h, 'blocking-tool', revisions.get(h));
     }
 
     const facts: Array<ToolResultFact | undefined> = [];
     const sections = entries.flatMap((e, i) => {
-      if (this.pmFollowUpBlocked(e.handle)) return [];
+      if (this.pmFollowUpBlocked(e.handle) || unavailable.has(e.handle)) return [];
       const r = settled[i];
       const text = r.status === 'fulfilled' ? r.value : `Error: ${String((r as PromiseRejectedResult).reason)}`;
       // A teammate that stayed empty through retry+escalation settles as failed, like any other failed subtask,
@@ -5949,7 +6007,8 @@ export class TeamTools {
     });
 
     const header = this.delegationOutcomeHeader(facts);
-    return sections.length ? header + sections.join('\n\n') : 'The user closed this task’s PM follow-up.';
+    if (sections.length) return header + sections.join('\n\n');
+    return unavailable.size ? 'No awaited result is available for collection.' : 'The user closed this task’s PM follow-up.';
   }
 
   /**
@@ -5957,10 +6016,11 @@ export class TeamTools {
    * result. Returning false means await_tasks/cancel won the race, so the host must not treat it as
    * delivered. This deliberately is not a model-facing tool.
    */
-  consumeAsyncResult(handle: string): boolean {
-    if (this.pmFollowUpBlocked(handle)) return false;
+  consumeAsyncResult(handle: string, revision?: number, claimed?: boolean): boolean {
+    if (!claimed && this.pmFollowUpBlocked(handle)) return false;
     const ready = this.readyAsync.get(handle);
-    if (!ready || this.pending.get(handle) !== ready.task || this.isAsyncResultEligible?.(handle, ready.resultRevision) === false) {
+    if (!ready || revision !== undefined && ready.resultRevision !== revision || this.pending.get(handle) !== ready.task
+      || !claimed && this.isAsyncResultEligible?.(handle, ready.resultRevision) === false) {
       return false;
     }
     this.readyAsync.delete(handle);
@@ -5970,7 +6030,8 @@ export class TeamTools {
     this.updateLiveDispatch(handle, { resultState: 'delivered' });
     this.releaseDispatchClaim(handle);
     this.onAsyncResultConsumed?.(handle);
-    this.onAsyncResultDelivered?.(handle, 'auto-wake', ready.resultRevision);
+    if (claimed) this.onAsyncResultDelivered?.(handle, 'auto-wake', ready.resultRevision, true);
+    else this.onAsyncResultDelivered?.(handle, 'auto-wake', ready.resultRevision);
     return true;
   }
 
@@ -6060,7 +6121,7 @@ export class TeamTools {
           reason: this.reworkResultHandles.has(result.handle) ? 'rework-reply' : 'delegation-result',
           ...(result.outcome ? { outcome: result.outcome } : {}),
         });
-        result.wakeQueued = queued === true;
+        if (!this.isAsyncWakeQueued) result.wakeQueued = queued === true;
         if (queued !== true) owner?.ledger.releasePmTaskWake(this.selfId, result.handle, wakeId);
         // Normal rework delivery uses the same durable async-result wake. Only a host that cannot queue
         // that wake (for example because Stop removed the PM backend) gets a static notice instead.
@@ -6196,6 +6257,12 @@ export class TeamTools {
     // framework proof this task is done" — which is exactly when the coordinator SHOULD still be nudged
     // to keep going. A timeout is deliberately distinct: the worker may still be alive, but the dispatch
     // wait ended without a result.
+    let backgroundReplyBound = false;
+    const bindBackground = (metadata: unknown) => {
+      if ((metadata as { backgroundReplyPending?: unknown } | undefined)?.backgroundReplyPending !== true) return;
+      backgroundReplyBound = this.bindBackgroundReply?.(target.id, pendingId, () =>
+        this.beginPendingRework(pendingId, target.id, `[background reply] ${target.id} continued this task after its command finished.`)) === true;
+    };
     const finish = (
       text: string,
       outcome: DelegationOutcome = 'no-evidence',
@@ -6216,7 +6283,7 @@ export class TeamTools {
       if (timer) { clearTimeout(timer); }
       this.activeDispatches.delete(pendingId);
       this.updateLiveDispatch(pendingId, { waitState: 'settled-on-time', resultState: 'pending', executionEnded: true });
-      if (taskAttempt) this.taskInputResolver?.endAttempt(taskAttempt.attemptId, 'settled');
+      if (taskAttempt && !backgroundReplyBound) this.taskInputResolver?.endAttempt(taskAttempt.attemptId, 'settled');
       this.markFree(target.id);
       const settledEvidence = evidence ?? this.settlementEvidence(outcome, noEvidenceRecord(outcome, completionState), taskAttempt, false, 'terminal');
       this.rememberSettledDelegation(pendingId, target.id, settledEvidence.outcome, settledEvidence, true);
@@ -6289,10 +6356,13 @@ export class TeamTools {
       detectedAt?: string,
       work?: InterruptedWork,
       exchangeNote = '',
+      receipt?: Message<'system.error'>,
     ) => {
       if (this.pmFollowUpBlocked(pendingId)) { closeUserWait(); return; }
       // v0.9.97: also after a timeout. The wait ended then, the attempt did not; its loss is still its end.
       if (cancelled || executionEnded || (settled && !timedOut)) { return; }
+      const toolOwnsInterruption = receipt && this.awaiting.has(pendingId);
+      if (toolOwnsInterruption) markInterruptionDeliveredInTool(receipt);
       settled = true;
       executionEnded = true;
       if (returnedHandle) withdrawPending();
@@ -6339,10 +6409,12 @@ export class TeamTools {
       } else deferredInterruption = event;
       // The worker may have acted before it was lost: whether the task took effect is unknown.
       this.noteDelegationFact(pendingId, delegationFailed(work?.execution === 'observed-end' ? 'error' : 'outcome_unknown'));
-      const text = work ? `[INTERRUPTED] Handle: ${pendingId}. ${describeInterruptedWork(work).join('\n')}${exchangeNote}`
+      const description = work ? `[INTERRUPTED] Handle: ${pendingId}. ${describeInterruptedWork(work).join('\n')}${exchangeNote}`
         : reason === 'host-stopped'
         ? `[INTERRUPTED] ${target.id}'s task was interrupted: its coordinator's session was stopped by UnodeAi before a terminal result was observed.`
         : `[INTERRUPTED] ${target.id} lost its live worker before a terminal result was observed.`;
+      const text = toolOwnsInterruption
+        ? `${description}\n${boundedTaskEndReason(receipt.payload.instruction ?? '')}\n${CHECK_INTERRUPTED_TASK_EFFECTS}` : description;
       // Only a promise that is still to settle carries the interruption; it must not become a ready result.
       if (!timedOut) {
         this.interruptedHandles.add(pendingId);
@@ -6381,7 +6453,7 @@ export class TeamTools {
         executionEnded: true,
       });
       // The timeout remains a wait fact; a terminal result after it settles this attempt normally.
-      if (taskAttempt) this.taskInputResolver?.endAttempt(taskAttempt.attemptId, 'settled');
+      if (taskAttempt && !backgroundReplyBound) this.taskInputResolver?.endAttempt(taskAttempt.attemptId, 'settled');
       const settledEvidence = evidence ?? this.settlementEvidence(
         outcome,
         noEvidenceRecord(outcome, completionState),
@@ -6409,6 +6481,7 @@ export class TeamTools {
       reply: string,
       metadata: unknown,
       completionState: Extract<DelegationCompletionState, 'complete' | 'partial'>,
+      backgroundNote: string,
     ) => {
       if (!lateTask) { return; }
       const classified = classifyDelegationEvidence(reply, delegationEvidenceFromMetadata(metadata), verificationPlan, completionState, responseOutcomeOf(metadata));
@@ -6417,10 +6490,10 @@ export class TeamTools {
         : undefined;
       // A completion is a result: its wording never turns it into a failure.
       if (!record) {
-        closeLate(frameLateResult(shownReply(reply, metadata)), 'no-evidence', undefined, completionState, 'terminal');
+        closeLate(frameLateResult(shownReply(reply, metadata) + backgroundNote), 'no-evidence', undefined, completionState, 'terminal');
         return;
       }
-      closeLate(frameLateResult(this.withDispositionPrompt(formatDelegationEvidence(shownReply(reply, metadata), record), pendingId)), record.outcome, record);
+      closeLate(frameLateResult(this.withDispositionPrompt(formatDelegationEvidence(shownReply(reply, metadata), record) + backgroundNote, pendingId)), record.outcome, record);
     };
 
     const timeOutBlockingWait = () => {
@@ -6479,8 +6552,10 @@ export class TeamTools {
       metadata: unknown,
       completionState: Extract<DelegationCompletionState, 'complete' | 'partial'>,
     ) => {
+      bindBackground(metadata);
+      const backgroundNote = backgroundCommandNote(metadata);
       if (timedOut) {
-        settleLateCompletion(reply, metadata, completionState);
+        settleLateCompletion(reply, metadata, completionState, backgroundNote);
         return;
       }
       // Before `finish` resolves the dispatch, so the empty-reply ladder reads this attempt's typed outcome.
@@ -6495,7 +6570,7 @@ export class TeamTools {
       const exchangesNote = undeliveredExchangesNote(metadata);
       // A completion is a result: its wording never turns it into a failure.
       if (!this.evidenceEnabled) {
-        finish(`${shownReply(reply, metadata)}${continuationPrompt}${exchangesNote}`, 'no-evidence', undefined, completionState);
+        finish(`${shownReply(reply, metadata)}${backgroundNote}${continuationPrompt}${exchangesNote}`, 'no-evidence', undefined, completionState);
         return;
       }
       const evidence = delegationEvidenceFromMetadata(metadata);
@@ -6510,7 +6585,7 @@ export class TeamTools {
       }
       const framed = formatDelegationEvidence(shownReply(reply, metadata), record,
         reviewReport ? { handle: pendingId, capture: reviewReport } : undefined);
-      finish(stopped ? `${framed}${continuationPrompt}${exchangesNote}` : `${this.withDispositionPrompt(framed, pendingId)}${exchangesNote}`, record.outcome, record);
+      finish(stopped ? `${framed}${continuationPrompt}${exchangesNote}` : `${this.withDispositionPrompt(framed + backgroundNote, pendingId)}${exchangesNote}`, record.outcome, record);
     };
 
     let workerTurnId: string | undefined;
@@ -6564,6 +6639,7 @@ export class TeamTools {
             typeof policyMetadata.detectedAt === 'string' ? policyMetadata.detectedAt : m.timestamp,
             parseInterruptedWork(policyMetadata.interruptedWork),
             undeliveredExchangesNote(m.payload.metadata),
+            m,
           );
           return;
         }
@@ -6598,7 +6674,8 @@ export class TeamTools {
           });
           // Recorded here as well: this callback runs outside the invocation, so only the handle carries the refusal.
           this.noteDelegationFact(pendingId, { status: 'refused', observedBy: 'host', reason: 'capability' });
-          const refused = `Error: task state policy-refused. ${reason}`;
+          const refused = `Error: task state policy-refused. ${reason}${!admitted ? unsentReviewNote(contract) : ''}`;
+          if (returnedHandle && !dispatchReceiptPublished) this.onDelegationNotStarted?.(pendingId, target.id, refused);
           // After a timeout the refusal is the late result, delivered as the refusal of an async dispatch is.
           if (timedOut) { lateTask = undefined; resolveLateResult?.(refused); } else resolvePromise(refused);
           return;
@@ -6639,7 +6716,8 @@ export class TeamTools {
           this.pmTaskClosure?.ledger.endPmPendingTask(this.selfId, pendingId, reason);
           this.recordRefusedDispatch(requestedRef, reason, 'not-started', { handle: pendingId });
           this.noteDelegationFact(pendingId, delegationFailed('error'));
-          const refused = `Error from ${ref}: ${reason}`;
+          const refused = `Error from ${ref}: ${reason}${unsentReviewNote(contract)}`;
+          if (returnedHandle) this.onDelegationNotStarted?.(pendingId, target.id, refused);
           if (timedOut) { lateTask = undefined; resolveLateResult?.(refused); } else resolvePromise(refused);
           return;
         }
@@ -6888,6 +6966,11 @@ export class TeamTools {
   private normalizeSharedPaths(instruction: string): string {
     return normalizeWorkspacePathsInInstruction(instruction, this.cwd);
   }
+}
+
+/** This attempt was refused before admission. Only a declared review relation supports this notice. */
+function unsentReviewNote(contract?: EffectiveTaskContract): string {
+  return contract?.review ? '\nReview not sent for this assignment.' : '';
 }
 
 /**

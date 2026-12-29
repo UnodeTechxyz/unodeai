@@ -2,6 +2,44 @@
 
 All notable changes to UnodeAi are documented here.
 
+## [1.0.10] - 2026-12-29
+
+### Startup and large projects
+
+- Fixed a startup crash when restoring projects with many saved results.
+- Very large incoming messages from Codex, a gateway or an MCP server are read as they arrive without repeatedly starting over and freezing the window.
+- Project instructions and the document index stay available during edits. Each document appears once, and edits in nested worktrees leave the parent index alone.
+- The extension log records startup time, CPU time for startup stages and pauses of more than one second.
+
+### Team work
+
+- When an eligible Claude Code background command finishes, the team can continue its original request with the same mode and limits, subject to current permissions. A teammate’s first reply can reach the Project Manager while the command runs.
+- When a teammate’s task fails or ends without a reply, the Project Manager hears which task ended. If the teammate’s process exits, queued tasks come back as not started. Team distinguishes a launcher exit from child processes whose exit could not be confirmed.
+- The Project Manager can receive a notice after 15 minutes without observed progress or after a tool runs for 60 minutes. The task stays open.
+- Codex teammates receive the full task card for delegated tasks, including the objective, the coordinator’s brief and the expected result.
+- Waiting results can start a fresh Project Manager turn after its process exits, once until a turn succeeds or you start it. Your queued message runs first. After an eligible Claude Code connection error, UnodeAi can resume the same request once, after confirming the old process and its commands stopped. If it cannot confirm the stop, Chat explains why recovery ended. **Stop** cancels recovery and any message queued for it.
+- A result saved for a stopped request stays on its original task. The Project Manager’s next eligible turn gets a reference once. Declining a result turn at its request limit leaves the Project Manager available for other work. If delivery is uncertain, Chat says so and keeps the result on its task without resending it.
+- A former Project Manager can take assignments after you change its role. Assigning a teammate the same work again can offer a fresh **Grant access** choice.
+
+### Chat and Workbench
+
+- **While you were away** in Project Manager Chat shows what finished, what is still open and what needs you. It can show expired approvals, including Claude Code delete prompts. Where offered, **Ask the PM to ask again** requests a fresh decision. Open saved summaries from **Activity**.
+- Chat messages can stay queued across a restart or settings change. Chat returns the reason, your wording and attachment names if UnodeAi cannot confirm the old process stopped and no result is waiting, a request limit stops the turn, or **Stop this request** stops a running turn. A message queued behind an unsent result still runs.
+- Chat keeps the Codex error when you stop a failed turn and reports unread Claude Code messages once.
+- Chat says when it is waiting for your approval. Project Manager status lines scroll with the conversation. **Back to latest** returns you to them.
+- Clicking the UnodeAi icon can open a closed Workbench. An open tab stays where it is. Restoring the sidebar at startup leaves a closed Workbench closed.
+- With reply suggestions enabled, Chat can prepare one after the Project Manager replies, even while teammates work. Chat shows when a suggestion is being prepared, Settings explains why one did not appear, and Spend includes reported CLI usage.
+- Claude Code update notices can use the version reported on first start. **Settings > Spend** uses the same names for reference prices as first-run setup.
+
+### Command approvals
+
+- Ordinary approvals expire after 15 minutes without an answer. The action stays unapproved, the agent is told to continue work that can proceed, and the project records the expiry. Clicking an expired native question runs nothing.
+- **Approve for me** skips false delete prompts for verified text writes and checks eligible deletes first. For Claude Code and API agents, additional recognized commands can go to the checker when Git shows uncommitted work or its status is unavailable. The checker can ask once for exact paths or leave the decision to you. Some shell deletions still fall outside these checks.
+- Recognized folder and wildcard deletes that would affect known uncommitted work ask you directly. The prompt names known targets and warns if the list may be incomplete. Choose **Show command** to see the full command.
+- Automatic checks use Claude Code only after you grant access. Repeated clicks on **Turn on automatic review** keep the project’s existing choice.
+- Claude Code can continue after an unfamiliar approval report when UnodeAi already allowed the exact call in that turn.
+- Verified Markdown writes can mention installs without triggering an install check. Checks still cover the surrounding command, documents it runs and installs requested by tools started from the npm cache.
+
 ## [1.0.9] - 2026-12-27
 
 ### Chat and Workbench

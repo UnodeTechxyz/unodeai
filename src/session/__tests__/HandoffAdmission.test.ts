@@ -557,7 +557,10 @@ describe('S1b central handoff admission, fake transport only', () => {
     env.human();
     env.bus.send('pm', agentId, 'task.assign', { instruction: 'delegate' });
     expect(env.created).not.toHaveBeenCalled();
-    expect(env.bus.query({ type: 'system.error' })).toHaveLength(2);
+    const refusals = env.bus.query({ type: 'system.error' });
+    expect(refusals).toHaveLength(2);
+    // The serve command reads this marker to report the request as held instead of failed.
+    expect(refusals.map(message => message.payload.metadata?.handoffHeld)).toEqual([true, true]);
   });
 
   it('ordinary Start and Send through a real connected store use zero extra refresh/append calls', async () => {

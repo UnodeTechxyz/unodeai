@@ -2,8 +2,9 @@ import type { ChildProcess } from 'node:child_process';
 import { PassThrough } from 'node:stream';
 import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
 import type { JSONRPCMessage } from '@modelcontextprotocol/sdk/types.js';
-import { ReadBuffer, serializeMessage } from '@modelcontextprotocol/sdk/shared/stdio.js';
+import { deserializeMessage, serializeMessage } from '@modelcontextprotocol/sdk/shared/stdio.js';
 import { captureChildProcessTree, hostShutdown, terminateCapturedChildTree } from '../backend/processTree';
+import { McpStdioLineBuffer } from './McpStdioLineBuffer';
 import { stdioChildEnvironment } from './stdioChildEnvironment';
 
 // The SDK used cross-spawn for user-configured commands. Keep its relative-command,
@@ -37,7 +38,7 @@ export class OwnedStdioTransport implements Transport {
   onerror?: (error: Error) => void;
   onmessage?: (message: JSONRPCMessage) => void;
   readonly stderr = new PassThrough();
-  private readonly readBuffer = new ReadBuffer();
+  private readonly readBuffer = new McpStdioLineBuffer();
   private child?: ChildProcess;
   private closing?: Promise<void>;
   private forgetShutdown?: () => void;
@@ -72,15 +73,14 @@ export class OwnedStdioTransport implements Transport {
       child.stdout.on('data', (chunk: Buffer) => {
         if (this.closing || this.closed) return;
         try {
-          this.readBuffer.append(chunk);
-          while (!this.closing && !this.closed) {
+          for (const line of this.readBuffer.readLines(chunk)) {
             try {
-              const message = this.readBuffer.readMessage();
-              if (message === null) break;
+              const message = deserializeMessage(line);
               this.onmessage?.(message);
             } catch (error) {
               this.onerror?.(error as Error);
             }
+            if (this.closing || this.closed) break;
           }
         } catch (error) {
           this.onerror?.(error as Error);

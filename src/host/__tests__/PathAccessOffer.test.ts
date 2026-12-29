@@ -5,7 +5,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 vi.mock('vscode', () => ({}));
-import { createPathAccessOffer, pathAccessItemView, pathAccessNoticeText, type PathAccessOfferCause } from '../PathAccessOffer';
+import { createPathAccessOffer, PathAccessRequestItems, pathAccessItemView, pathAccessNoticeText, type PathAccessItem, type PathAccessOfferCause } from '../PathAccessOffer';
 import { matchPathAccess, SessionLocalReadScopeConsent, type PathAccessChoice, type SessionPathAccessGrant } from '../../backend/localReadScope';
 import { WorkspaceTools } from '../../backend/WorkspaceTools';
 import { ChatViewProvider, type ChatViewDeps } from '../../views/ChatViewProvider';
@@ -59,6 +59,65 @@ async function harness() {
 }
 
 describe('recoverable path access over the real chat cancellation and scope stores', () => {
+  it.each([false, true])('renews access for a new assignment in the same request (old picker open: %s)', async (oldPickerOpen) => {
+    const { file, owner } = await harness();
+    const requests = new PathAccessRequestItems();
+    const first = { current: true };
+    const second = { current: false };
+    let assignment = first;
+    let clickOldNotice!: (chosen: boolean) => void;
+    const present = vi.fn<() => Promise<boolean>>()
+      .mockImplementationOnce(() => new Promise(resolve => { clickOldNotice = resolve; }))
+      .mockResolvedValue(false);
+    const choice = { permission: 'read', lifetime: 'request' } as const;
+    const choose = vi.fn<() => Promise<PathAccessChoice | undefined>>().mockResolvedValue(choice);
+    let finishOldPicker: ((answer: PathAccessChoice) => void) | undefined;
+    if (oldPickerOpen) choose.mockImplementationOnce(() => new Promise(resolve => { finishOldPicker = resolve; }));
+    const unavailable = vi.fn();
+    const drawn: PathAccessItem[] = [];
+    const offer = createPathAccessOffer({
+      owner, agentId: 'dev', canOffer: () => true,
+      captureRequest: () => {
+        const captured = assignment;
+        return { requestId: 'r1', isCurrent: () => true, requestCurrent: () => true,
+          delegation: { coordinatorId: 'pm', current: () => captured.current } };
+      },
+      present, choose, unavailable, granted: vi.fn(), requestEnded: vi.fn(),
+      item: item => drawn.push(item),
+    }, requests);
+
+    offer(file);
+    const original = drawn.at(-1)!;
+    expect(pathAccessItemView(original, 'Dev').actionable).toBe(true);
+    const oldPick = oldPickerOpen ? original.grant() : undefined;
+    if (oldPickerOpen) await vi.waitFor(() => expect(finishOldPicker).toBeDefined());
+    first.current = false;
+    requests.redrawEndedAssignments('dev');
+    expect(pathAccessItemView(drawn.at(-1)!, 'Dev')).toMatchObject({ actionable: false, title: 'This assignment has ended.' });
+
+    assignment = second;
+    second.current = true;
+    offer(file);
+    const renewed = drawn.at(-1)!;
+    expect(renewed.id).not.toBe(original.id);
+    expect(pathAccessItemView(renewed, 'Dev')).toMatchObject({ actionable: true, title: 'Waiting for your access' });
+    expect(present).toHaveBeenCalledTimes(2);
+    clickOldNotice(true);
+    await original.grant();
+    expect(choose).toHaveBeenCalledTimes(oldPickerOpen ? 1 : 0);
+    expect(owner.listPathAccess()).toEqual([]);
+
+    const newPick = renewed.grant();
+    await vi.waitFor(() => expect(choose).toHaveBeenCalledTimes(oldPickerOpen ? 2 : 1));
+    await newPick;
+    finishOldPicker?.(choice);
+    await oldPick;
+    expect(unavailable).toHaveBeenCalledWith('assignment-ended');
+    expect(owner.listPathAccess()).toHaveLength(1);
+    expect(matchPathAccess(owner.pathAccessFor('r1'), file, 'read')).toBeDefined();
+    expect(matchPathAccess(owner.pathAccessFor('r2'), file, 'read')).toBeUndefined();
+  });
+
   it('an existing restriction does not offer a choice it cannot grant', async () => {
     const h = await harness();
     h.restrict();
@@ -178,7 +237,7 @@ describe('recoverable path access over the real chat cancellation and scope stor
 
   // v0.9.100 field (T2): the first turn lasts seconds and the notice stays. A click after it did nothing at all.
   describe('a notice answered after its turn ended', () => {
-    async function late(request: { running: boolean; cancelled?: boolean }) {
+    async function late(request: { running: boolean; cancelled?: boolean; delegated?: boolean }) {
       const h = await harness();
       const lifetimes: boolean[] = [];
       const granted: Array<{ grant: SessionPathAccessGrant; running: boolean; requestId: string | undefined }> = [];
@@ -191,7 +250,8 @@ describe('recoverable path access over the real chat cancellation and scope stor
         captureRequest: () => {
           let turn = true;
           queueMicrotask(() => { turn = false; });
-          return { requestId: 'r1', isCurrent: () => turn, requestCurrent: () => request.running, decisionCurrent: decision };
+          return { requestId: 'r1', isCurrent: () => turn, requestCurrent: () => request.running, decisionCurrent: decision,
+            delegation: request.delegated ? { coordinatorId: 'pm', current: () => request.running } : undefined };
         },
         present: () => new Promise<boolean>((resolve) => { click = resolve; }),
         choose: (_target, forRequest) => { lifetimes.push(forRequest); return new Promise((resolve) => { answer = resolve; }); },
@@ -227,6 +287,13 @@ describe('recoverable path access over the real chat cancellation and scope stor
       const t = await late({ running: false, cancelled: true });
       expect(t.lifetimes).toEqual([]);
       expect(t.unavailable).toHaveBeenCalledTimes(1);
+      expect(t.h.owner.listPathAccess()).toEqual([]);
+    });
+
+    it('names the ended assignment when a teammate’s old notice is clicked', async () => {
+      const t = await late({ running: false, delegated: true });
+      expect(t.lifetimes).toEqual([]);
+      expect(t.unavailable).toHaveBeenCalledExactlyOnceWith('assignment-ended');
       expect(t.h.owner.listPathAccess()).toEqual([]);
     });
 

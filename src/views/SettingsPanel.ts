@@ -1238,9 +1238,9 @@ export class SettingsPanel {
       <div class="name" title="Used only when the real price is unknown.">Reference price for dollar reminders</div>
       <p class="meta">Dollar reminders use billed amounts or your account price when known.<br>A reference price is used only when neither is known.</p>
       ${mode('unselected', 'Not chosen', 'the dated Unode estimate is shown but never used for a dollar reminder')}
-      ${mode('unode', 'Unode estimate', 'dollar reminders may use the dated Unode reference')}
-      ${mode('roam', `${ROAM_DISPLAY_NAME} estimate`, `dollar reminders may use the dated ${ROAM_DISPLAY_NAME} reference`)}
-      ${mode('token-only', 'Token reminders only', 'reference dollars are shown, never used for a reminder')}
+      ${mode('unode', 'Use Unode prices', 'dollar reminders may use the dated Unode reference')}
+      ${mode('roam', `Use ${ROAM_DISPLAY_NAME} prices`, `dollar reminders may use the dated ${ROAM_DISPLAY_NAME} reference`)}
+      ${mode('token-only', 'Count tokens only', 'reference dollars are shown, never used for a reminder')}
       <ul class="meta">${catalogs}</ul>
       ${estimatedCache ? `<p class="meta">${LONG_CONTEXT_CACHE_NOTE}</p>` : ''}
       <div class="actions"><button class="btn" data-spend-action="updateUnode">Update Unode reference prices</button>

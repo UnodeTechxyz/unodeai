@@ -10,6 +10,15 @@ export function posixScopedCodexBody(command: string, actionCommands: readonly s
   return wrapper && actionCommands.length === 1 && wrapper[2] === actionCommands[0] ? wrapper[2] : undefined;
 }
 
+/** Labels the proposal only, when the action hint round-trips through the actual quoted POSIX wrapper. */
+export function posixCodexBodyForDisplay(command: string, actionCommands: readonly string[]): string | undefined {
+  const wrapper = /^(\/(?:usr\/)?bin\/(?:bash|sh)) -(?:c|lc) /.exec(command);
+  const body = actionCommands[0];
+  if (!wrapper || actionCommands.length !== 1 || !body || body.length > 16_384) return undefined;
+  const quoted = "'" + body.replaceAll("'", "'\\''") + "'";
+  return command === wrapper[0] + quoted ? body : undefined;
+}
+
 export function posixSystemRmArgv(body: string, shell: CommandShellIdentity): readonly string[] | undefined {
   // The literal scanner trims JS whitespace. A POSIX shell treats whitespace such as NBSP as part of a word.
   if (body.replace(/^[ \t]+|[ \t]+$/g, '') !== body.trim()) return undefined;

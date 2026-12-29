@@ -27,6 +27,46 @@ const textContract = (objective: string) => ({ version: 1, objective, expected_d
   required_capabilities: { version: 1, capabilities: [] }, execution_strategy: 'delegate-required' });
 
 describe('outside file access through activation', () => {
+  it('withdraws the teammate’s Grant access action when its assignment ends', async () => {
+    const file = 'ended-assignment.txt';
+    const target = path.join(elsewhere, file);
+    fs.writeFileSync(target, 'Outside this project.');
+    const prompt = `Read the delegated fixture ${file}.`;
+    const reply = 'I need access to continue.';
+    let release!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    scripts.set('dev-model', async request => {
+      if (!lastToolResult(request)) return { calls: [{ name: 'read_file', args: { path: target } }] };
+      await held;
+      return { text: reply };
+    });
+    scripts.set('pm-model', request => latestUser(request) === prompt && !lastToolResult(request)
+      ? { calls: [{ name: 'dispatch_task', args: { agent: 'dev', instruction: prompt, contract: textContract(prompt) } }] }
+      : { text: 'Assigned the work.' });
+    const pickerKey = 'vscode.window.showQuickPick';
+    const previous = host.overrides[pickerKey];
+    const picker = vi.fn();
+    host.overrides[pickerKey] = picker;
+    const card = () => descendants(screen.page().elements.get('transcript')!).find(node =>
+      String(node.className).includes('outcome-repair') && descendants(node).some(child => String(child.textContent).includes(target)));
+    const cardHas = (label: string) => !!card() && descendants(card()!).some(node => node.textContent === label);
+    try {
+      await screen.select('pm');
+      await screen.send(prompt);
+      await screen.select('dev');
+      await pumpWhile(() => !cardHas('Grant access'), screen.pump, { deadlineMs: 8_000 });
+      release();
+      await pumpWhile(() => !replies('dev').includes(reply), screen.pump, { deadlineMs: 8_000 });
+      await screen.pump();
+      expect(cardHas('This assignment has ended.')).toBe(true);
+      expect(cardHas('Grant access')).toBe(false);
+      expect(picker).not.toHaveBeenCalled();
+    } finally {
+      release();
+      host.overrides[pickerKey] = previous;
+    }
+  });
+
   it.each([0, 60])('offers a named file at request start and continues the original request after a grant (%i ms)', async delayMs => {
     const target = path.join(elsewhere, `named-${delayMs}.txt`);
     fs.writeFileSync(target, 'Named fixture.');

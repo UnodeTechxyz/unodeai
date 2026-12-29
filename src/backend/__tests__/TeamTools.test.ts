@@ -3074,6 +3074,19 @@ describe('TeamTools (PM coordinator)', () => {
     expect(await t.run('assign_task_async', { agent: 'tester', instruction: 'c', files: ['src/auth/x.ts'] })).toMatch(/Dispatched/);
   });
 
+  it.each(['cancelled', 'interrupted'])('await_tasks returns the %s attempt text without claiming a result', async outcome => {
+    const claimAsyncResult = vi.fn(() => false);
+    const t = new TeamTools('pm', view, bus, { timeoutMs: 60_000, claimAsyncResult });
+    expect(await t.run('assign_task_async', { agent: 'dev', instruction: 'work' })).toMatch(/Dispatched/);
+    const assignment = bus.query({ type: 'task.assign', to: 'dev' }).at(-1)!;
+    const awaiting = t.run('await_tasks', {});
+    if (outcome === 'cancelled') t.cancelPending('delegation cancelled by user');
+    else bus.send('dev', 'pm', 'system.error', { instruction: 'worker lost', metadata: { interrupted: true } },
+      'normal', assignment.correlationId ?? assignment.id);
+    expect(await awaiting).toContain(outcome === 'cancelled' ? 'Error: delegation cancelled by user.' : '[INTERRUPTED]');
+    expect(claimAsyncResult).not.toHaveBeenCalled();
+  });
+
   it('cancelPending releases async claims even when no await_tasks call is active', async () => {
     const claims = new TaskClaimRegistry();
     const t = new TeamTools('pm', view, bus, { timeoutMs: 60_000, claims });

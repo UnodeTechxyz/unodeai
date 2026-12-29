@@ -33,6 +33,7 @@ function describeCommand(request: CodexApprovalRequest): NonNullable<ApprovalReq
       : purpose ? `Stated purpose: ${purpose}` : 'UnodeAi couldn’t verify what this command does. Check the command below before allowing it.',
     ...(request.provenLocalEffect ? { summary: LOCAL_EFFECT_SUMMARIES[request.provenLocalEffect] } : {}),
     ...(request.siteReadHost ? { summary: 'Can read ' + request.siteReadHost + ' through UnodeAi without running the command.' } : {}),
+    ...(request.deleteSummary ? { summary: redactDiagnosticText(request.deleteSummary), foldCommand: true as const } : {}),
     crossing: 'Codex asked to run outside its sandbox.' + (networkOff ? '\nSandbox network is off.' : ''),
     help: `The sandbox limits what Codex can access. ${reason}`,
     ...(locations.length ? { locations } : {}),

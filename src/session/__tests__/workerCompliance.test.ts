@@ -380,6 +380,8 @@ for the implementer. Be specific and evidence-based; vague approval is worse tha
     expect(text).toContain('Your role sets your focus; it does not forbid adjacent work the result needs.');
     expect(text).toContain('That never waives a check the work needs or a review the project requires.');
     expect(text).toContain('What you have not verified, do not call passed.');
+    expect(text).toContain('When you need a temporary folder, create it inside the project or worktree, under a directory Git ignores.');
+    expect(text).toContain('If you delete with a command, issue each delete as a separate command with the full literal target path. Run other work in a separate command.');
     expect(text).toContain("Keep the person's limits and the project's review and release rules.");
     expect(text).toContain("Do not turn work down because of your role's title.");
     expect(text).not.toMatch(/risk table|probabilit|token budget|time ?out/i);

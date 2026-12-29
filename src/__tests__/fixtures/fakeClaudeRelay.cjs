@@ -104,6 +104,7 @@ async function start() {
   const lines = readline.createInterface({ input: socket, crlfDelay: Infinity });
   lines.on('line', async line => {
     const message = JSON.parse(line);
+    if (message.fixtureExit !== undefined) process.exit(message.fixtureExit);
     if (!message.fixtureHook) {
       process.stdout.write(JSON.stringify({ session_id: sessionId, ...message }) + '\n');
       return;

@@ -43,22 +43,42 @@ export async function confirmFolderDelete(request: OverwriteDecisionRequest, key
 }
 
 /** Never a remembered grant. The negative button is first and is NOT a close affordance. */
-export async function confirmDangerousCommand(command: string, agentName: string, cwd: string | undefined, key: string, wait: PromptWait,
-  note?: string, signal?: AbortSignal): Promise<boolean> {
-  const title = `${agentName} wants to run a potentially destructive command${cwd ? ' in ' + cwd : ''}.`;
+export async function confirmDangerousCommand(command: string, agentName: string, cwd: string | undefined, key: string | undefined, wait: PromptWait,
+  note?: string, signal?: AbortSignal, deleteSummary?: string, onDecided?: () => void, expiry?: AbortSignal): Promise<boolean> {
+  if (signal?.aborted || expiry?.aborted) return false;
+  const [effect, explanation, ...additionalWarnings] = deleteSummary?.split(/\r?\n/) ?? [];
+  const title = effect ?? `${agentName} wants to run a potentially destructive command${cwd ? ' in ' + cwd : ''}.`;
   const reason = 'UnodeAi could not confirm that the command only deletes authorized files.';
-  const detail = [reason, note].filter(Boolean).join('\n');
+  const detail = [effect ? [explanation, `Requested by ${agentName}.`].filter(Boolean).join(' ') : reason, ...additionalWarnings, note]
+    .filter(Boolean).join('\n');
+  const current = (choice?: string) => {
+    // Always a corner notice: the agent has gone on, and a dialog would keep its next question waiting behind OK.
+    if (expiry?.aborted && choice) void vscode.window.showInformationMessage('This question expired. The command did not run.');
+    return !signal?.aborted && !expiry?.aborted;
+  };
   const choice = await blockingPrompt(key, () => vscode.window.showWarningMessage(
     title, { modal: true, detail }, "Don't run", 'Run it', 'Show command',
   ), wait);
-  if (choice !== 'Run it' && choice !== 'Show command') return false;
-  if (signal?.aborted) return false;
-  if (choice === 'Run it') return true;
+  if (choice !== 'Run it' && choice !== 'Show command') {
+    if (choice === "Don't run" && current(choice)) onDecided?.();
+    return false;
+  }
+  if (!current(choice)) return false;
+  if (choice === 'Run it') {
+    onDecided?.();
+    return true;
+  }
 
   const revealedChoice = await blockingPrompt(key, () => vscode.window.showWarningMessage(
     title, { modal: true, detail: `${detail}\n\n${command}` }, "Don't run", 'Run it',
   ), wait);
-  return revealedChoice === 'Run it' && !signal?.aborted;
+  if (revealedChoice !== 'Run it') {
+    if (revealedChoice === "Don't run" && current(revealedChoice)) onDecided?.();
+    return false;
+  }
+  if (!current(revealedChoice)) return false;
+  onDecided?.();
+  return true;
 }
 
 export interface ProjectCommandApprovalWriter {

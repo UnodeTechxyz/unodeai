@@ -1,6 +1,6 @@
 import { publishedProjectionFields, isProjectionState } from '../views/__tests__/support/transcriptFixture';
-import { describe, expect, it, vi } from 'vitest';
-import { writeFileSync, unlinkSync, existsSync } from 'node:fs';
+import { beforeAll, describe, expect, it, vi } from 'vitest';
+import { appendFileSync, writeFileSync, unlinkSync, existsSync, readFileSync, realpathSync } from 'node:fs';
 import path from 'node:path';
 
 const host = await vi.hoisted(async () => (await import('./support/activatedVscode')).createActivatedHost());
@@ -12,7 +12,8 @@ vi.mock('../host/postWriteDiagnosticsSettle', () => ({ POST_WRITE_DIAGNOSTICS_SE
 import { recordPanels } from './support/setupGuidePage';
 import { secretStorageKey } from '../secrets/secretStorageKey';
 import { SettingsPanel } from '../views/SettingsPanel';
-import { base, context, fakeFetch, installActivatedExtension, pumpWhile, replies, requests, scripts } from './support/activatedHarness';
+import { base, context, fakeFetch, installActivatedExtension, lastToolResult, latestUser, pumpWhile, replies, requests, scripts, workspace } from './support/activatedHarness';
+import { configureActivatedCli } from './support/activatedCliIsolation';
 
 /*
  * v0.9.110 S2 (Codex audit F1): the reply suggestion through the real window. activate(), the registered sidebar, the
@@ -24,7 +25,119 @@ import { base, context, fakeFetch, installActivatedExtension, pumpWhile, replies
 const panels = recordPanels(host);
 let screen: any;
 let provider: any;
+const cliFixture = path.join(base, process.platform === 'win32' ? 'suggestion-fixture.exe' : 'suggestion-fixture');
+beforeAll(async () => {
+  context.globalStorageUri.fsPath = path.join(base, 'global');
+  writeFileSync(cliFixture, 'synthetic reply-suggestion program', { mode: 0o700 });
+  const physical = realpathSync.native(cliFixture);
+  await context.globalState.update('unode.egressConsentHosts', [{
+    host: 'api.anthropic.com', profileId: 'direct', destination: 'https://api.anthropic.com:443', profileRevision: 1,
+  }]);
+  await context.globalState.update('unode.codexEgressConsentHosts.v1', [{
+    host: 'api.openai.com', executablePath: process.platform === 'win32' ? physical.toLowerCase() : physical,
+  }]);
+});
 installActivatedExtension(host, (ready) => { screen = ready.screen; provider = ready.chatProvider; });
+
+describe.each(['claude-cli', 'codex-cli'] as const)('reply suggestion stand-in for %s', connectionId => {
+  it.each([0, 34])('times the activated flow and records CLI usage with %i older messages', async oldMessages => {
+    const claude = connectionId === 'claude-cli';
+    const modelId = claude ? 'haiku' : 'gpt-6.1-luna';
+    const setting = claude ? 'claudeCliPath' : 'codexCliPath';
+    const timestamps = path.join(base, connectionId + '-' + oldMessages + '.csv');
+    const config = (host.overrides['vscode.workspace.getConfiguration'] as Function)('unode');
+    const warningsBefore = host.warnings.length;
+    const phrase = 'I would use the simpler parser.';
+    const childOutput = claude
+      ? JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result: phrase,
+        usage: { input_tokens: 13, output_tokens: 4, cache_read_input_tokens: 2 } })
+      : [
+        { type: 'item.completed', item: { type: 'agent_message', text: phrase } },
+        { type: 'turn.completed', usage: { input_tokens: 15, output_tokens: 4, cached_input_tokens: 2 } },
+      ].map(line => JSON.stringify(line)).join('\n');
+    const fixtureScript = [
+      "const fs = require('node:fs');",
+      'const started = Date.now();',
+      'process.stdin.resume();',
+      "process.stdin.once('end', () => {",
+      "  fs.writeFileSync(process.argv[1], String(started) + ',' + String(Date.now()));",
+      '  process.stdout.write(process.argv[2]);',
+      '});',
+    ].join('\n');
+    const cliStarts: number[] = [];
+    configureActivatedCli({
+      executable: cliFixture,
+      args: () => ['-e', fixtureScript, timestamps, childOutput],
+      started: () => { cliStarts.push(Date.now()); },
+    });
+    const view = provider.sidebarView.webview;
+    const post = view.postMessage;
+    const onReply = provider.onReply;
+    let ended = 0;
+    let offered = 0;
+    let shown = 0;
+    provider.onReply = function (reply: { from: string; timing?: { settledAt: string } }) {
+      if (reply.from === 'pm' && reply.timing) ended = Date.parse(reply.timing.settledAt);
+      return onReply.call(this, reply);
+    };
+    view.postMessage = (message: { command: string }) => {
+      if (message.command === 'replySuggestionOffer') offered = Date.now();
+      const result = post(message);
+      if (message.command === 'replySuggestion' && (screen.page().elements.get('input') as HTMLTextAreaElement).placeholder === phrase) {
+        shown = Date.now();
+      }
+      return result;
+    };
+    try {
+      await config.update(setting, cliFixture);
+      await config.update('replySuggestions.model', { connectionId, modelId });
+      await screen.select('pm');
+      const floor: number = provider.nextSeqs.get('pm') ?? 0;
+      const history = Array.from({ length: oldMessages }, (_, index) => ({
+        role: index % 2 ? 'agent' : 'user', ts: new Date(index).toISOString(), seq: floor + index,
+        text: 'Earlier synthetic transcript. '.repeat(900),
+      }));
+      for (let index = 0; index < 8; index++) {
+        history.push({ role: index % 2 ? 'agent' : 'user', text: 'Recent synthetic transcript.',
+          seq: floor + oldMessages + index, ts: new Date(oldMessages + index).toISOString() });
+      }
+      provider.presentation.replaceTranscript('pm', history);
+      provider.nextSeqs.set('pm', floor + history.length);
+      provider.resetTranscriptProjection('pm');
+      scripts.set('pm-model', () => ({ text: 'Which parser should I use?' }));
+      await screen.send('Compare the parsers.');
+      await pumpWhile(() => !shown, screen.pump, {
+        detail: () => JSON.stringify([ended > 0, offered > 0, cliStarts.length, existsSync(timestamps)]),
+      });
+      expect(cliStarts).toHaveLength(1);
+      const [childStarted, childAnswered] = readFileSync(timestamps, 'utf8').split(',').map(Number);
+      const measure = [ended, offered, childStarted, childAnswered, shown].map(at => at - ended);
+      expect(measure).toEqual([...measure].sort((a, b) => a - b));
+      // One row of numbers only. No transcript, paths, model ids or output text.
+      const timingFile = process.env.UNODE_REPLY_SUGGESTION_TIMING_FILE;
+      if (timingFile) appendFileSync(timingFile, measure.join(',') + '\n');
+      expect(host.warnings).toHaveLength(warningsBefore);
+
+      await host.commands.get('unode.showDashboard')!();
+      try {
+        const panel = panels.findLast(candidate => candidate.viewType === 'unodeDashboard')!;
+        expect(panel.webview.html).toContain('Spend');
+        // Usage is saved to disk before Spend counts it. The open page refreshes itself when that write is done.
+        await pumpWhile(() => !panel.webview.html.includes('Reply suggestion (included above)'), screen.pump);
+        expect(panel.webview.html).toContain('Reply suggestion (included above)');
+        expect(panel.webview.html).toMatch(/Reply suggestion \(included above\)[\s\S]{0,600}\b19\b/);
+      } finally {
+        panels.findLast(candidate => candidate.viewType === 'unodeDashboard')?.dispose();
+      }
+    } finally {
+      view.postMessage = post;
+      provider.onReply = onReply;
+      await config.update('replySuggestions.model', undefined);
+      await config.update(setting, undefined);
+      configureActivatedCli();
+    }
+  });
+});
 
 /** The suggestion model answers as a plain chat completion; everything else is the harness's own scripted model. */
 async function withSuggestionModel(input: unknown, init?: { body?: unknown; signal?: AbortSignal }): Promise<Response> {
@@ -272,7 +385,94 @@ describe('reply suggestion in the activated window', () => {
       expect(requests.filter((request) => request.model === 'pm-model')).toHaveLength(pmRequestsBefore);
       expect(replies('pm').at(-1)).toBe('The parser is fixed.');
     } finally {
+      await (host.overrides['vscode.workspace.getConfiguration'] as Function)('unode').update('replySuggestions.model', undefined);
       vi.stubGlobal('fetch', fakeFetch);
     }
   });
+
+  it('explains an unusable suggestion in Settings and leaves Chat as it was', async () => {
+    const config = (host.overrides['vscode.workspace.getConfiguration'] as Function)('unode');
+    const before = replies('pm').length;
+    const reason = 'The model did not return a single short reply.';
+    vi.stubGlobal('fetch', async (input: unknown, init?: { body?: unknown; signal?: AbortSignal }) => {
+      if (typeof init?.body !== 'string' || JSON.parse(init.body).model !== 'sugg-model') return fakeFetch(input, init);
+      return new Response(JSON.stringify({ choices: [{ message: { content: { text: 'Wrong shape' } } }] }), { status: 200 });
+    });
+    scripts.set('pm-model', () => ({ text: 'Which report do you want?' }));
+    try {
+      await config.update('replySuggestions.model', { connectionId: 'unode', modelId: 'sugg-model' });
+      await screen.select('pm');
+      await screen.send('List the reports.');
+      await pumpWhile(() => replies('pm').at(-1) !== 'Which report do you want?', screen.pump);
+      await host.commands.get('unode.openSettings')!('providers');
+      const panel = panels.findLast(candidate => candidate.viewType === 'unodeSettings')!;
+      await pumpWhile(() => !panel.webview.html.includes(reason) && !JSON.stringify(panel.posted).includes(reason), screen.pump);
+      expect(replies('pm')).toHaveLength(before + 1);
+      expect((screen.page().elements.get('replySuggestionAccept') as HTMLButtonElement).hidden).toBe(true);
+      expect(screen.page().elements.get('replySuggestionText').textContent).toBe('');
+    } finally {
+      await config.update('replySuggestions.model', undefined);
+      SettingsPanel.current?.dispose();
+      vi.stubGlobal('fetch', fakeFetch);
+    }
+  });
+
+  it('suggests while the PM waits for a member and after that background result wakes the PM', async () => {
+    const config = (host.overrides['vscode.workspace.getConfiguration'] as Function)('unode');
+    let finishWorker!: () => void;
+    const workerMayFinish = new Promise<void>(resolve => { finishWorker = resolve; });
+    let finishReport!: () => void;
+    const reportMayFinish = new Promise<void>(resolve => { finishReport = resolve; });
+    let memberWriting = false;
+    let pmReporting = false;
+    const firstQuestion = 'Should we start with the short version?';
+    const report = 'The member finished the short version. Would you like me to review it?';
+    const file = 'outline-for-suggestion.md';
+    const priorCalls = requests.filter(request => request.model === 'sugg-model').length;
+    const suggestionCalls = () => requests.filter(request => request.model === 'sugg-model').slice(priorCalls);
+    const accept = () => screen.page().elements.get('replySuggestionAccept') as HTMLButtonElement;
+    vi.stubGlobal('fetch', withSuggestionModel);
+    scripts.set('pm-model', async request => {
+      if (latestUser(request).includes('Async delegation result')) {
+        pmReporting = true;
+        await reportMayFinish;
+        return { text: report };
+      }
+      if (lastToolResult(request)) return { text: firstQuestion };
+      return { calls: [{ name: 'dispatch_task', args: { agent: 'dev', instruction: 'Write a short outline.', contract: {
+        version: 2, objective: 'Write a short outline.', expected_deliverable: file, inputs: [],
+        effects: { read_files: [], expected_file_effect: 'create' },
+        outputs: [{ output_id: 'outline', path: path.join(workspace, file), kind: 'file', required: true }],
+        constraints: [], dependencies: [], required_capabilities: { version: 1, capabilities: ['write'] },
+        execution_strategy: 'delegate-required',
+      } } }] };
+    });
+    scripts.set('dev-model', async request => {
+      if (lastToolResult(request)) return { text: 'The outline is ready.' };
+      memberWriting = true;
+      await workerMayFinish;
+      return { calls: [{ name: 'write_file', args: { path: file, content: 'Short outline.' } }] };
+    });
+    try {
+      await config.update('replySuggestions.model', { connectionId: 'unode', modelId: 'sugg-model' });
+      await screen.select('pm');
+      await screen.send('Have the member draft an outline.');
+      await pumpWhile(() => !memberWriting || accept().hidden || suggestionCalls().length !== 1, screen.pump);
+      expect(JSON.stringify(suggestionCalls()[0].messages)).toContain(firstQuestion);
+      expect(pmReporting).toBe(false);
+      finishWorker();
+      await pumpWhile(() => !pmReporting, screen.pump);
+      expect(accept().hidden).toBe(true);
+      expect(suggestionCalls()).toHaveLength(1);
+      finishReport();
+      await pumpWhile(() => accept().hidden || suggestionCalls().length !== 2, screen.pump);
+      expect(JSON.stringify(suggestionCalls()[1].messages)).toContain(report);
+    } finally {
+      finishWorker();
+      finishReport();
+      await config.update('replySuggestions.model', undefined);
+      vi.stubGlobal('fetch', fakeFetch);
+    }
+  });
+
 });

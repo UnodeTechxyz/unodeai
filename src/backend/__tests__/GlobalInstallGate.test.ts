@@ -42,6 +42,19 @@ async function gate(command: string, root: string, mode: CommandApprovalMode, ap
 }
 
 describe('the shell gate sends an install outside the project to the existing card', () => {
+  it.each([
+    'npm exec --offline --no -- eslint src',
+    "cat <<'NOTES' > report.md\nnpm install -g example-tool\nNOTES",
+    "cd /work && cat >> report.md <<'NOTES'\nnpm install -g example-tool\nNOTES",
+  ])('keeps normal command permissions for %s', async command => {
+    const root = await project();
+    const { contexts, approve } = recorder();
+    expect(await gate(command, root, 'all', approve)).toMatchObject({ ok: true });
+    expect(contexts).toHaveLength(0);
+    expect(await gate(command, root, 'none', approve)).toMatchObject({ ok: false, kind: 'policy' });
+    expect(contexts).toHaveLength(0);
+  });
+
   it.each([['darwin', 'brew install jq', 'brew info jq'], ['linux', 'sudo apt-get install jq', 'apt-get --version']] as const)(
     'P5 %s: existing single-use card, query, explicit Off and revocation', async (platform, install, query) => {
       const root = await project();

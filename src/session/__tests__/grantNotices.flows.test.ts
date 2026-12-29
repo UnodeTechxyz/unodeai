@@ -9,7 +9,7 @@ import { RawCheckpointStore } from '../../backend/RawCheckpointStore';
 import { SessionLocalReadScopeConsent } from '../../backend/localReadScope';
 import { WorkspaceTools } from '../../backend/WorkspaceTools';
 import { TeamTools } from '../../backend/TeamTools';
-import { SessionManager } from '../SessionManager';
+import { SessionManager, type RequestLimitsPort } from '../SessionManager';
 import { MessageBus } from '../../bus/MessageBus';
 import { RunLedger } from '../../observability/RunLedger';
 import type { GrantNoticeReport } from '../GrantNotices';
@@ -59,7 +59,13 @@ const config = (id: string, role = 'senior-dev'): AgentConfig => ({
 });
 const tick = async () => { for (let i = 0; i < 6; i++) await Promise.resolve(); };
 
-function harness(options: { steered?: boolean; held?: () => boolean; onTurnComplete?: () => Promise<void> } = {}) {
+function harness(options: {
+  steered?: boolean;
+  held?: () => boolean;
+  onTurnComplete?: () => Promise<void>;
+  requestLimits?: RequestLimitsPort;
+  workspaceAvailable?: () => boolean;
+} = {}) {
   const bus = new MessageBus();
   const backends = new Map<string, ScriptedBackend>();
   let ledger = new RunLedger();
@@ -73,6 +79,8 @@ function harness(options: { steered?: boolean; held?: () => boolean; onTurnCompl
     resolveEnv: async () => ({}),
     coordinatorHeld: options.held,
     onTurnComplete: options.onTurnComplete,
+    requestLimits: options.requestLimits,
+    workspaceAvailable: options.workspaceAvailable,
     continuationDecided: (coordinatorId, correlationId) => ledger.beginContinuation(coordinatorId, correlationId),
     continuationAbandoned: (coordinatorId, correlationId) => ledger.abandonContinuation(coordinatorId, correlationId),
     threadRunOpen: (coordinatorId, correlationId) => ledger.threadRunOpen(coordinatorId, correlationId),
@@ -110,6 +118,53 @@ const correlationOf = (log: Message[], instruction: string) => {
 };
 
 describe('a grant during a turn that cannot be steered (Claude)', () => {
+  it('drains a queued teammate message after a refused grant', async () => {
+    let available = true;
+    const h = harness({ workspaceAvailable: () => available });
+    try {
+      const pm = await h.agent('pm', 'pm');
+      h.bus.send('user', 'pm', 'ask.question', { instruction: 'root' }, 'normal', 'root');
+      h.tell('pm', h.mgr.currentRequestId('pm')!, 'Refused grant.');
+      h.bus.send('dev', 'pm', 'agent.message', { instruction: 'Queued teammate message.' }, 'normal', 'teammate');
+      available = false;
+      h.bus.subscribe({ from: 'pm', to: 'unode', type: 'system.error' }, () => { available = true; });
+      h.finish(pm);
+      await tick();
+      expect(h.log.filter(message => message.payload.metadata?.autoWake === 'scope-update')).toHaveLength(1);
+      expect(h.bus.query({ type: 'system.error', to: 'unode' })).toHaveLength(1);
+      expect(pm.turns).toEqual(['root', 'Message from dev: Queued teammate message.']);
+      h.finish(pm);
+      expect(h.mgr.deliverySnapshot('pm').liveIds).toEqual([]);
+    } finally { h.mgr.dispose(); h.bus.dispose(); }
+  });
+
+  it('delivers a second grant offered while the same thread is publishing its first grant', async () => {
+    const h = harness();
+    try {
+      const pm = await h.agent('pm', 'pm');
+      h.bus.send('user', 'pm', 'ask.question', { instruction: 'root' }, 'normal', 'same-thread');
+      const request = h.mgr.currentRequestId('pm')!;
+      const first = h.tell('pm', request, 'First grant.');
+      const second = vi.fn<(report: GrantNoticeReport) => void>();
+      h.bus.on('message.sent', (message: Message) => {
+        if (message.payload.metadata?.autoWake === 'scope-update' && message.payload.instruction?.includes('First grant.'))
+          h.mgr.tellFileAccessGrant('pm', request, 'Second grant.', second);
+      });
+      h.finish(pm);
+      expect(first.at(-1)).toEqual({ kind: 'continues' });
+      expect(second.mock.calls).toEqual([[{ kind: 'continues' }]]);
+      expect(pm.turns).toHaveLength(2);
+      expect(pm.turns[1]).toContain('First grant.');
+      h.finish(pm);
+      await tick();
+      expect(pm.turns).toHaveLength(3);
+      expect(pm.turns[2]).toContain('Second grant.');
+      expect(h.mgr.currentTurnCorrelationId('pm')).toBe('same-thread');
+      h.finish(pm);
+      expect(h.mgr.deliverySnapshot('pm').liveIds).toEqual([]);
+    } finally { h.mgr.dispose(); h.bus.dispose(); }
+  });
+
   it('shows the current state, continues the same request after the turn, and starts no request of its own', async () => {
     const h = harness();
     const dev = await h.agent('dev');
@@ -765,9 +820,15 @@ describe('a wake that cannot be counted on', () => {
    * A coordinator in its turn, with one worker still out and another's result waiting for a wake of this request. The
    * grant comes during the turn. Usage: the coordinator's first turn 110, the worker 22, the turn that follows 55.
    */
-  async function waiting(options: { hold?: Promise<void>; prepare?: () => Promise<void>; runless?: boolean } = {}) {
-    const h = harness(options.hold ? { onTurnComplete: () => options.hold! } : {});
-    const pm = await h.agent('pm', 'project-manager');
+  async function waiting(options: {
+    hold?: Promise<void>;
+    prepare?: () => Promise<void>;
+    runless?: boolean;
+    review?: boolean;
+    requestLimits?: RequestLimitsPort;
+  } = {}) {
+    const h = harness({ ...(options.hold ? { onTurnComplete: () => options.hold! } : {}), requestLimits: options.requestLimits });
+    const pm = await h.agent('pm', options.review ? 'pm' : 'project-manager');
     const dev = await h.agent('dev');
     h.bus.send('user', 'pm', 'ask.question', { instruction: 'plan' });
     const correlation = correlationOf(h.log, 'plan');
@@ -966,6 +1027,63 @@ describe('a wake that cannot be counted on', () => {
     expect(pm.turns.join()).not.toContain('Grant');
   });
 
+  it('keeps a published result queued when the person stops the PM at admission, and settles the riding grant slot once', async () => {
+    let holdWake = false;
+    let heldSignal: AbortSignal | undefined;
+    let answerHeld!: (decision: 'proceed') => void;
+    const requestLimits: RequestLimitsPort = {
+      begin: () => undefined,
+      governs: () => true,
+      wouldHold: () => holdWake,
+      markObservedOnly: () => undefined,
+      boundary: async (_request, _kind, signal) => {
+        if (!holdWake) return 'proceed';
+        heldSignal = signal;
+        return new Promise<'proceed'>(resolve => { answerHeld = resolve; });
+      },
+      release: () => undefined,
+      facts: () => undefined,
+    };
+    const { h, pm, request, workerDone } = await waiting({ requestLimits });
+    expect(pm.turns).toEqual(['plan']);
+    holdWake = true;
+    h.finish(pm, 'first', { usage: usage(100, 10) });
+    await vi.waitFor(() => expect(heldSignal).toBeDefined());
+    expect(h.log).toContainEqual(expect.objectContaining({ from: 'unode', to: 'pm', payload: expect.objectContaining({
+      instruction: expect.stringContaining('Grant'), metadata: expect.objectContaining({ autoWake: 'async-delegation-result' }),
+    }) }));
+    expect(pm.turns).toEqual(['plan']);
+    expect(h.ledger().hasOwedContinuations()).toBe(true);
+
+    await h.mgr.stop('pm');
+    expect(heldSignal?.aborted).toBe(true);
+    holdWake = false;
+    answerHeld('proceed');
+    await tick();
+    expect(pm.turns).toEqual(['plan']);
+    expect(h.mgr.pendingAsyncDelegationWakeCount('pm')).toBe(1);
+    expect(h.ledger().hasOwedContinuations()).toBe(false);
+    expect(recorded(h)).toEqual([]);
+    workerDone();
+    expect(recorded(h)).toEqual([expect.objectContaining({ id: request, totalTokens: 132 })]);
+
+    await h.mgr.start('pm', { pin: 'reuse' });
+    const resumed = h.backends.get('pm')!;
+    resumed.emit({ kind: 'ready' });
+    await tick();
+    expect(resumed.turns).toEqual([]);
+    h.bus.send('user', 'pm', 'ask.question', { instruction: 'Continue.' });
+    await vi.waitFor(() => expect(resumed.turns).toEqual(['Continue.']));
+    h.finish(resumed, 'Continuing.');
+    await vi.waitFor(() => expect(resumed.turns).toEqual(['Continue.', expect.stringContaining('result of w2')]));
+    expect(resumed.turns[1]).not.toContain('Grant');
+    h.finish(resumed, 'Result reviewed.');
+    await tick();
+    expect(resumed.turns).toHaveLength(2);
+    expect(h.mgr.pendingAsyncDelegationWakeCount('pm')).toBe(0);
+    h.mgr.dispose();
+  });
+
   it('the wake goes away while its result is being saved: the notice still gets its turn', async () => {
     let collect!: () => void;
     const { h, pm, reports, ...rest } = await waiting({ prepare: async () => { collect(); } });
@@ -978,19 +1096,16 @@ describe('a wake that cannot be counted on', () => {
   });
 
   it('the wake goes away while its review is being saved: the notice still gets its turn', async () => {
-    const { h, pm, collect } = await waiting();
-    const manager = h.mgr as unknown as { pendingReviewContinuations: Map<string, unknown[]>;
-      consumeReviewDurably(info: unknown, refs: unknown[]): Promise<unknown[]>; deps: { consumeReviewContinuationDurably: unknown } };
-    manager.pendingReviewContinuations.set('pm', [{ handle: 'w2', revision: 1 }]);
-    manager.deps.consumeReviewContinuationDurably = async () => ({ consumed: [], saved: true });
-    manager.consumeReviewDurably = async (_info, refs) => { collect(); return refs; };
+    const { h, pm, collect } = await waiting({ review: true });
+    h.mgr['queueReviewContinuation']('pm', [{ handle: 'w2', revision: 1 }]);
+    h.mgr['deps'].consumeReviewContinuationDurably = async (_id, consumed) => { collect(); return { consumed: [...consumed], saved: true }; };
     h.finish(pm, 'first', { usage: usage(100, 10) });
     await vi.waitFor(() => expect(pm.turns).toHaveLength(2));
     expect(pm.turns[1]).toContain('Grant');
     expect(pm.turns[1]).not.toContain('result of w2');
   });
 
-  it('a wake that lost its race with nothing owed waits for the next idle transition, as before', async () => {
+  it('a runnable sibling proceeds after a stale preparation with nothing owed', async () => {
     const h = harness();
     const pm = await h.agent('pm', 'project-manager');
     h.bus.send('user', 'pm', 'ask.question', { instruction: 'plan' });
@@ -1004,8 +1119,9 @@ describe('a wake that cannot be counted on', () => {
     h.finish(pm, 'first');
     await tick();
     await tick();
-    expect(pm.turns).toHaveLength(1);
-    expect(h.mgr.pendingAsyncDelegationWakeCount('pm')).toBe(2);
+    expect(pm.turns).toHaveLength(2);
+    expect(pm.turns[1]).toContain('result of w2');
+    expect(h.mgr.pendingAsyncDelegationWakeCount('pm')).toBe(0);
   });
 });
 
@@ -1360,8 +1476,10 @@ describe('one turn owed at a time', () => {
     gate = new Promise<void>((resolve) => { release = resolve; });
     h.finish(pm, 'first reply');
     await tick();
-    (h.mgr as unknown as { pendingWakeRequest: Map<string, string> }).pendingWakeRequest.set('pm', request);
-    h.bus.send('unode', 'pm', 'ask.question', { instruction: 'a host turn' }, 'normal', thread);
+    h.mgr.queueAccessWake('pm', {
+      coordinatorId: 'pm', requestId: request, correlationId: thread, live: () => true,
+      open: () => 'a host turn', delivered: () => undefined, notDelivered: () => undefined,
+    });
     release();
     await vi.waitFor(() => expect(pm.turns.at(-1)).toBe('a host turn'));
     expect(h.mgr.currentRequestId('pm')).toBe(request);
@@ -1470,12 +1588,22 @@ describe('between the decision and the send', () => {
     const request = h.mgr.currentRequestId('pm')!;
     h.tell('pm', request, 'Host scope update: Read access.');
     (h.mgr as unknown as { rememberCorrelationRequest(handle: string, requestId: string): void }).rememberCorrelationRequest('w1', request);
-    h.mgr.queueAsyncDelegationWake('pm', { handle: 'w1', ref: 'dev', text: 'result of w1', runId: 'run-w1' } as never, () => true, () => true);
+    const consume = vi.fn(() => true);
+    h.mgr.queueAsyncDelegationWake('pm', { handle: 'w1', ref: 'dev', text: 'result of w1', runId: 'run-w1' }, () => true, consume);
     h.finish(pm, 'first');
     h.mgr.stopRequest(request);
-    await vi.waitFor(() => expect(pm.turns).toHaveLength(2));
-    expect(pm.turns[1]).toContain('result of w1');
+    await tick();
+    expect(pm.turns).toHaveLength(1);
+
+    h.bus.send('user', 'pm', 'ask.question', { instruction: 'Read the waiting result' });
+    expect(pm.turns[1]).toContain('Read the waiting result');
+    expect(pm.turns[1]).toContain('original tasks: "w1"');
     expect(pm.turns[1]).not.toContain('Host scope update');
+    expect(pm.turns[1]).not.toContain('result of w1');
+    h.finish(pm, 'second');
+    await tick();
+    expect(pm.turns).toHaveLength(2);
+    expect(consume).not.toHaveBeenCalled();
   });
 
   it('holds its request, so reachability and restore points see it, and releases it when it ends', async () => {

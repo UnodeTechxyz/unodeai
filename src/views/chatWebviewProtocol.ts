@@ -1,4 +1,5 @@
 import type { TranscriptEnvelope } from './transcriptProjectionProtocol';
+import type { AwayCardAction, AwayCardView } from './awaySummaryCard';
 import type { VoiceUpdate } from '../media/voice/VoiceInputHost';
 import { parseStagedAttachmentReference, STAGED_UPLOAD_ID, validateUserAttachments, type UserAttachmentInput } from '../attachments';
 import { ChatMode, CodexActPermissionProfile } from '../types';
@@ -151,10 +152,10 @@ export type ChatWebviewInboundMessage =
   | { command: 'pmTaskAction'; ref: string }
   | { command: 'composerInsertionApplied'; revision: number }
   /**
-   * v0.9.110: the composer of this view is empty, without files, at `composerRevision`, and may be offered the reply
-   * suggestion of the host's offer. Ids are host-issued and opaque.
+   * The composer accepts the host's offer at `composerRevision`, or returns null when the composer is already in use.
+   * Ids are host-issued and opaque.
    */
-  | { command: 'replySuggestionStart'; offerId: string; composerRevision: number }
+  | { command: 'replySuggestionStart'; offerId: string; composerRevision: number | null }
   /** v0.9.110: the person pressed Tab; the suggestion became an ordinary draft at that composer revision. Nothing is sent. */
   | { command: 'replySuggestionAccepted'; opId: string; composerRevision: number }
   /** v0.9.110: something in the composer ended the suggestion. Content-free. */
@@ -182,6 +183,11 @@ export type ChatWebviewInboundMessage =
       epochChanged: boolean;
     }
   | { command: 'surfaceInteraction' }
+  | { command: 'awayFocus'; page: string; focused: boolean }
+  | { command: 'awayInteraction'; page: string }
+  | { command: 'awayApplied'; page: string; receipt: number }
+  | { command: 'awayAction'; page: string; receipt: number; action: AwayCardAction; index: number }
+  | { command: 'openAwaySummary' }
   /** Clock facts from a page displaying a local time, for comparison and correction. */
   | { command: 'clockReport'; zone?: string; locale?: string; offsetMinutes: number; runtime?: string };
 
@@ -251,6 +257,8 @@ export type ChatWebviewOutboundMessage =
   /** v0.9.106 (first use): put the cursor into the goal box. */
   | { command: 'focusFirstUse' }
   | { command: 'focusApproval'; id: string }
+  | { command: 'awaySummary'; page: string; agentId: string; receipt: number; transcriptToken: number; revision: number; card?: AwayCardView }
+  | { command: 'awayRevealMessage'; page: string; turnId?: string }
   /** Play the attention chime once for a prompt that now waits on the user; the id is opaque and bounded. */
   | { command: 'attention'; id: string }
   /** v0.9.96: what became of the Workbench page's draft edits in the host's saved copy, once the write settled. */
@@ -295,6 +303,8 @@ export const CHAT_WEBVIEW_OUTBOUND_COMMANDS = [
   'toggleComposerFocus',
   'focusFirstUse',
   'focusApproval',
+  'awaySummary',
+  'awayRevealMessage',
   'attention',
   'draftBackup',
   'draftDropped',
@@ -415,6 +425,11 @@ const INBOUND_FIELDS: Record<string, readonly string[]> = {
   transcriptSnapshotRequest: ['command', 'page', 'selection'],
   renderedTranscriptItemsMissing: ['command', 'agentId', 'cause', 'previousItemCount', 'nextItemCount', 'missing', 'previousTurnEpoch', 'nextTurnEpoch', 'epochChanged'],
   surfaceInteraction: ['command'],
+  awayFocus: ['command', 'page', 'focused'],
+  awayInteraction: ['command', 'page'],
+  awayApplied: ['command', 'page', 'receipt'],
+  awayAction: ['command', 'page', 'receipt', 'action', 'index'],
+  openAwaySummary: ['command'],
   clockReport: ['command', 'zone', 'locale', 'offsetMinutes', 'runtime'],
 };
 
@@ -718,10 +733,13 @@ export function parseChatWebviewInboundMessage(value: unknown): ChatWebviewInbou
       return revision.ok ? accept({ command, revision: revision.value }) : revision;
     }
     case 'replySuggestionStart': {
+      if (typeof value.offerId !== 'string' || !SUGGESTION_ID.test(value.offerId) || !value.offerId.startsWith('offer-')) {
+        return reject('invalid offerId');
+      }
+      if (value.composerRevision === null) return accept({ command, offerId: value.offerId, composerRevision: null });
       const revision = nonNegativeSafeInteger(value.composerRevision, 'composerRevision');
       if (!revision.ok) return revision;
-      return typeof value.offerId === 'string' && SUGGESTION_ID.test(value.offerId) && value.offerId.startsWith('offer-')
-        ? accept({ command, offerId: value.offerId, composerRevision: revision.value }) : reject('invalid offerId');
+      return accept({ command, offerId: value.offerId, composerRevision: revision.value });
     }
     case 'replySuggestionAccepted': {
       const revision = nonNegativeSafeInteger(value.composerRevision, 'composerRevision');
@@ -798,7 +816,29 @@ export function parseChatWebviewInboundMessage(value: unknown): ChatWebviewInbou
     case 'renderedTranscriptItemsMissing':
       return parseRenderedTranscriptItemsMissing(value);
     case 'surfaceInteraction':
+    case 'openAwaySummary':
       return accept({ command });
+    case 'awayFocus':
+    case 'awayInteraction': {
+      const page = stringField(value.page, 512, 'page');
+      if (!page.ok) return page;
+      if (command === 'awayInteraction') return accept({ command, page: page.value });
+      return typeof value.focused === 'boolean' ? accept({ command, page: page.value, focused: value.focused }) : reject('focused must be boolean');
+    }
+    case 'awayApplied':
+    case 'awayAction': {
+      const page = stringField(value.page, 512, 'page');
+      const receipt = nonNegativeSafeInteger(value.receipt, 'receipt');
+      if (!page.ok || !receipt.ok) return firstFailure(page, receipt);
+      if (command === 'awayApplied') return accept({ command, page: page.value, receipt: receipt.value });
+      const index = nonNegativeSafeInteger(value.index, 'index');
+      const action = value.action as AwayCardAction;
+      if (!index.ok) return index;
+      const actions: readonly AwayCardAction[] = ['pm-message', 'repeat', 'approval', 'allow', 'deny', 'waiting-detail',
+        'finished', 'unfinished', 'answered', 'continue', 'dismiss'];
+      return actions.includes(action) ? accept({ command, page: page.value, receipt: receipt.value, action, index: index.value })
+        : reject('unknown away summary action');
+    }
     case 'clockReport':
       return parseClockReport(value);
     default:

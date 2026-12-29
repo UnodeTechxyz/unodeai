@@ -510,6 +510,9 @@ describe('TeamViewProvider — consent_required is distinct on the roster (UX7 r
     expect(unconfirmed).toContain('process 4242 was still running');
     expect(unconfirmed).not.toContain('status-marker status-stopped');
 
+    const exited = body({ ...SESSION, status: 'stopped', stopEvidence: { state: 'unconfirmed', processExited: true } });
+    expect(exited).toContain('The agent process ended. UnodeAi could not confirm that the processes it started stopped.');
+    expect(exited).not.toContain('its process may still be running');
     expect(body({ ...SESSION, status: 'stopped' })).toContain('status-marker status-stopped');
   });
 

@@ -114,6 +114,83 @@ describe('RulesFile (F4)', () => {
     expect(rf.get()).toBe('v2');
   });
 
+  it('keeps the previous instructions during a shared load and publishes removals with the new text', async () => {
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    let refreshing = false;
+    const reads: string[] = [];
+    const rf = new RulesFile('/ws/.unode/rules.md', async (file) => {
+      reads.push(file);
+      if (!refreshing) return `old ${file}`;
+      if (file.endsWith('AGENTS.md')) {
+        await held;
+        return 'new root instructions';
+      }
+      throw new Error('EACCES');
+    }, undefined, undefined, async (_root, file) => `/ws/${file}`);
+    await rf.load();
+    const old = [rf.get(), rf.getRepositoryContext(), rf.getRepositorySummaryContext(), rf.getRepositorySources()];
+    refreshing = true;
+    const load = rf.load();
+    const joined = rf.load();
+    try {
+      expect([rf.get(), rf.getRepositoryContext(), rf.getRepositorySummaryContext(), rf.getRepositorySources()]).toEqual(old);
+    } finally {
+      release();
+      await Promise.all([load, joined]);
+    }
+    expect(reads).toHaveLength(6);
+    expect(rf.get()).toBe('');
+    expect(rf.getRepositoryContext()).toContain('new root instructions');
+    expect(rf.getRepositorySummaryContext()).toContain('new root instructions');
+    expect(rf.getRepositorySources().map((source) => source.relativePath)).toEqual(['AGENTS.md']);
+  });
+
+  it('publishes each finished pass while instructions keep changing', async () => {
+    let body = '# Before';
+    let observing = false;
+    const visible: boolean[] = [];
+    const rf: RulesFile = new RulesFile('/ws/.unode/rules.md', async (file) => {
+      if (file.endsWith('AGENTS.md')) {
+        if (observing) visible.push(rf.getRepositorySummaryContext().includes('Headings: After'));
+        return body;
+      }
+      if (observing && file.endsWith('rules.md') && visible.length < 4) void rf.load(true);
+      return '';
+    }, undefined, undefined, async (_root, file) => `/ws/${file}`);
+    await rf.load();
+    body = '# After';
+    observing = true;
+    await rf.load(true);
+    expect(visible).toEqual([false, true, true, true]);
+  });
+
+  it('rereads already visited instructions once for a burst of changes during a load', async () => {
+    let release!: () => void;
+    let markRead!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    const waiting = new Promise<void>((resolve) => { markRead = resolve; });
+    let body = 'old AGENTS';
+    let agentReads = 0;
+    const rf = new RulesFile('/ws/.unode/rules.md', async (file) => {
+      if (file.endsWith('AGENTS.md')) {
+        agentReads++;
+        return body;
+      }
+      markRead();
+      await held;
+      return 'other instructions';
+    }, undefined, undefined, async (_root, file) => `/ws/${file}`);
+    const first = rf.load();
+    await waiting;
+    body = 'new AGENTS';
+    const updates = Array.from({ length: 20 }, () => rf.load(true));
+    release();
+    await Promise.all([first, ...updates]);
+    expect(agentReads).toBe(2);
+    expect(rf.getRepositorySummaryContext()).toContain('new AGENTS');
+  });
+
   it('builds the path under .unode', () => {
     expect(rulesFilePath('/ws')).toMatch(/[\\/]ws[\\/]\.unode[\\/]rules\.md$/);
   });

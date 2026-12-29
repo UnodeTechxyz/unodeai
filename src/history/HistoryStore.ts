@@ -1659,6 +1659,12 @@ export class HistoryStore {
     return this.fold.historyOfRequest.get(rootRequestId);
   }
 
+  goalOfRequest(rootRequestId: string): string | undefined {
+    const historyId = this.historyIdOfRequest(rootRequestId);
+    const start = historyId && !this.fold.deletedViews.has(historyId) ? this.fold.starts.get(historyId) : undefined;
+    return start && this.fold.messages.get(start.messageId)?.message.text;
+  }
+
   /** v0.9.110 R2: one recovery operation and its targets, as journaled. */
   recoveryOperation(operationId: string): RecoveryOperationRecord | undefined {
     const held = this.fold.operations.get(operationId);

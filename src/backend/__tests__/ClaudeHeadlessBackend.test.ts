@@ -10,6 +10,7 @@ import { existsSync } from 'fs';
 import * as http from 'http';
 import * as os from 'os';
 import * as path from 'path';
+import { execFileSync } from 'node:child_process';
 import { afterAll, describe, expect, it, vi } from 'vitest';
 import { resolveToolGateScript } from '../ClaudeHeadlessBackend';
 import { TranscriptClaudeBackend as ClaudeHeadlessBackend } from './TranscriptClaudeBackend';
@@ -19,6 +20,9 @@ import { PERMISSION_TOOL_NAME } from '../commandPermission';
 import { TeamMcpBridge } from '../../mcp/TeamMcpBridge';
 import { MCP_TOOL_CALL_NO_DEADLINE_MS } from '../../mcp/MCPHub';
 import { CommandPolicy } from '../CommandPolicy';
+import { TaskContext } from '../../host/ApprovalTaskContext';
+import { parseApprovalReviewReply, type ApprovalReviewer } from '../../security/ApprovalReview';
+import { projectReviewFolders, projectReviewRootFiles, seedProjectDeleteReview } from './deleteReviewCaseRows';
 import { SkillRegistry } from '../../skills/SkillRegistry';
 import { installedSkillFixture } from '../../skills/__tests__/skillResourceFixtures';
 import { MessageBus } from '../../bus/MessageBus';
@@ -1856,7 +1860,8 @@ describe('ClaudeHeadlessBackend streaming events', () => {
       { kind: 'delegation_receipt', text: 'Delegations this turn: 0 accepted · 0 refused.', receipt: { turn: 1, accepted: 0, refused: 0, pending: 0 } },
     ]);
     expect(events.filter((event) => event.kind === 'turn_complete')).toEqual([
-      expect.objectContaining({ result: { text: 'Claude event processing failed: boom', isError: true, responseOutcome: { kind: 'error' } } }),
+      expect.objectContaining({ result: { text: 'Claude event processing failed: boom', failureReason: 'Claude event processing failed: boom',
+        isError: true, responseOutcome: { kind: 'error' } } }),
     ]);
   });
 
@@ -3461,6 +3466,98 @@ describe('ClaudeHeadlessBackend fail-closed PreToolUse gate', () => {
     }
   });
 
+  async function projectDeleteHook(cwd: string, review: ApprovalReviewer) {
+    const gate = fakeLocalServer();
+    const reviewer = vi.fn(review);
+    const human = vi.fn(async () => ({ allow: false }));
+    const task = new TaskContext('fixture', [{ requestId: 'fixture', at: 1, text: 'Clean the build.' }]);
+    const backend = new ClaudeHeadlessBackend(makeConfig({ allowedTools: ['read', 'write', 'execute'], workingDirectory: cwd }),
+      undefined, undefined, { spawn: fakeSpawn().fn as any, toolGateServerFactory: () => gate,
+        toolGateWorkspaceRoots: () => [cwd], writeRoots: [cwd], commandPermission: {
+          policy: new CommandPolicy('all'), requestApproval: human,
+          review: { route: { taskContext: () => task, reviewer }, captureCurrent: () => () => true,
+            mayReview: () => true, mayUseDeleteReview: () => true, timeoutMs: () => 10_000 },
+        } });
+    await backend.start({}, { pin: 'take' });
+    const route = gate.jsonEndpoints.find(endpoint => endpoint.path === '/gate')!;
+    return {
+      reviewer, human, stop: () => backend.stop(50),
+      run: (command: string, hookCwd = cwd) => route.handler({ tool_name: 'Bash', tool_input: { command }, cwd: hookCwd }),
+    };
+  }
+
+  it('keeps the AI-first check in the actual Claude hook wrapper', async () => {
+    const cwd = await fs.realpath(await fs.mkdtemp(path.join(offline.workspace, 'delete-review-')));
+    execFileSync('git', ['init', '--quiet'], { cwd, windowsHide: true });
+    const hookCwd = path.join(cwd, 'nested');
+    await fs.mkdir(hookCwd);
+    const dirty = path.join(hookCwd, 'draft.txt');
+    await fs.writeFile(dirty, 'uncommitted');
+    const { reviewer, human, run, stop } = await projectDeleteHook(cwd, async () => ({ decision: 'ask' }));
+    try {
+      const command = 'find . -delete';
+      await expect(run(command, hookCwd)).resolves.toMatchObject({ allow: false });
+      expect(reviewer).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ proposal: { command, cwd: hookCwd },
+        facts: expect.objectContaining({ route: 'claude', deleteReview: { kind: 'project', git: {
+          uncommittedPaths: [], uncommittedFolders: expect.arrayContaining([hookCwd]), pathCount: expect.any(Number),
+        } } }) }));
+      expect(human).toHaveBeenCalledOnce();
+      expect(await fs.readFile(dirty, 'utf8')).toBe('uncommitted');
+    } finally {
+      await stop();
+    }
+  });
+
+  it('covers 4600 root files and 60 folders and checks for new work at the Claude hook', async () => {
+    const cwd = await fs.realpath(await fs.mkdtemp(path.join(offline.workspace, 'delete-review-folded-')));
+    await seedProjectDeleteReview(cwd);
+    const command = 'find build -name "*.o" -delete';
+    let newPath: string | undefined;
+    const { reviewer, human, run, stop } = await projectDeleteHook(cwd, async request => {
+      if (newPath) {
+        await fs.mkdir(path.dirname(newPath), { recursive: true });
+        await fs.writeFile(newPath, 'new work');
+      }
+      return (request.proposal as { command: string }).command === command ? { decision: 'allow' } : { decision: 'ask' };
+    });
+    try {
+      await expect(run(command)).resolves.toMatchObject({ allow: true });
+      expect(human).not.toHaveBeenCalled();
+      expect(reviewer).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ facts: expect.objectContaining({
+        deleteReview: { kind: 'project', git: {
+          relativeTo: cwd, uncommittedPaths: [], uncommittedFolders: projectReviewFolders,
+          uncommittedFilesByFolder: [{ path: '.', fileCount: projectReviewRootFiles }],
+          pathCount: projectReviewRootFiles + projectReviewFolders.length,
+        } },
+      }) }));
+      await expect(run('find . -maxdepth 1 -name "draft-*.txt" -delete')).resolves.toMatchObject({ allow: false });
+      expect(human).toHaveBeenCalledOnce();
+      newPath = path.join(cwd, projectReviewFolders[0], 'after-review.txt');
+      await expect(run(command)).resolves.toMatchObject({ allow: true });
+      newPath = path.join(cwd, 'unlisted-work', 'after-review.txt');
+      await expect(run(command)).resolves.toMatchObject({ allow: false });
+      expect(reviewer).toHaveBeenCalledTimes(4);
+      expect(human).toHaveBeenCalledOnce();
+    } finally {
+      await stop();
+    }
+  }, 30_000);
+
+  it.each([
+    [async () => parseApprovalReviewReply('{"decision":"allow-no-project-delete"}', 'project-unknown'), true],
+    [async () => ({ decision: 'ask' as const }), false],
+    [async () => undefined, false],
+  ] as const)('uses the no-project-delete verdict without Git at the Claude hook (%#)', async (review, allow) => {
+    const cwd = await fs.realpath(await fs.mkdtemp(path.join(offline.workspace, 'delete-review-no-git-')));
+    const { human, run, stop } = await projectDeleteHook(cwd, review);
+    try {
+      await expect(run('npm run delete-cache')).resolves.toMatchObject({ allow });
+      expect(human).toHaveBeenCalledTimes(allow ? 0 : 1);
+    } finally {
+      await stop();
+    }
+  }, 30_000);
+
   it.each(['live', 'resumed', 'lost result', 'two matching requests overlap', 'moved approval lookup',
     'policy allow', 'reviewer allow', 'policy refusal', 'destructive dialog refusal'] as const)('uses one native Claude Bash approval when %s', async scenario => {
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'unode-hook-reissue-'));
@@ -4707,6 +4804,38 @@ describe('v0.9.103 Claude mid-turn messages (design §3, acceptance §4)', () =>
     expect(t.completions().every((event) => event.result.usage === undefined)).toBe(true);
   });
 
+  it('reports a member enforcement stop that settles without an observed exit', async () => {
+    const t = await steeringTurn({ toolGateServerFactory: fakeLocalServer,
+      terminateProcessTree: async () => ({ status: 'unknown', detail: 'Tree stop failed.' }) });
+    try {
+      await t.acknowledge();
+      (t.backend as any).stopForUnjoinedTool((t.backend as any).gateLaunch, 'late-admission');
+      await vi.waitFor(() => expect(t.events).toContainEqual({ kind: 'pm_recovery_unconfirmed' }));
+      expect(t.events).toContainEqual({ kind: 'runtime_notice', text: 'Tree stop failed. Use Stop or Restart before sending more work.' });
+      expect(t.events.some(event => event.kind === 'exit')).toBe(false);
+      expect(t.completions()).toHaveLength(1);
+    } finally { t.proc.kill(); await t.backend.stop(); }
+  });
+
+  it('keeps the enforcement reason separate from held member text', async () => {
+    const t = await steeringTurn({ toolGateServerFactory: fakeLocalServer });
+    try {
+      await t.acknowledge();
+      expect(t.backend.interject('Check the draft again.')).toBe(true);
+      const interim = 'The member claimed success. '.repeat(20).trim();
+      await t.feed(steerResult(interim, 0.1));
+      (t.backend as any).stopForUnjoinedTool((t.backend as any).gateLaunch, 'late-admission');
+      await (t.backend as any).eventChain;
+      expect(t.completions().map(event => event.result)).toEqual([expect.objectContaining({
+        text: expect.stringContaining(interim),
+        failureReason: expect.stringContaining('UnodeAi stopped this turn: it could not confirm'),
+        isError: true,
+        responseOutcome: { kind: 'error' },
+      })]);
+      expect(t.completions()[0].result.failureReason).not.toContain('Send another message');
+    } finally { await t.backend.stop(); }
+  });
+
   it('7 error then steer: a held error segment followed by a successful one stays an error, and the text names it', async () => {
     const t = await steeringTurn();
     try {
@@ -4728,6 +4857,7 @@ describe('v0.9.103 Claude mid-turn messages (design §3, acceptance §4)', () =>
       const result = t.completions()[0].result;
       expect(result.isError).toBe(true);
       expect(result.responseOutcome).toEqual({ kind: 'error' });
+      expect(result.failureReason).toBe('The model provider returned an error. This turn did not finish normally.');
       expect(result.text).toBe('The model provider returned an error. This turn did not finish normally.\n\nUsed the other file.');
       expect(result.text).not.toContain('PRIVATE_');
       expect(result.usage).toMatchObject({ attributedAttempts: 2 });

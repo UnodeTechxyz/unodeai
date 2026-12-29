@@ -172,6 +172,8 @@ vi.mock('vscode', async () => {
 import type { AgentConfig } from '../types';
 import { PersistenceManager } from '../state/PersistenceManager';
 import { RootScopedWorkspaceState } from '../state/RootScopedWorkspaceState';
+import type { AwayReceipt, AwayStop } from '../views/AwaySummaryHost';
+import type { ChatHistoryMessage } from '../views/chatHistory';
 import { AgentConfigBuilder } from '../roles/RoleConfig';
 import { bootWebviewScript, type WebviewBootResult } from '../views/__tests__/support/webviewBoot';
 import { TeamTools, PUBLICATION_STEER_PENDING_ERROR } from '../backend/TeamTools';
@@ -179,6 +181,7 @@ import { ResultDeliveryHost } from '../host/orchestration/ResultDeliveryHost';
 import { CLI_UPDATE_PERMISSION_QUESTION } from '../host/CliUpdateNotices';
 import { STEER_QUEUED_NOTICE } from '../session/SessionManager';
 import { unreadSteerNotice } from '../backend/AgentBackend';
+import type { SessionManager } from '../session/SessionManager';
 import { OFFER_ENDED_NOTICE, continueMessageText } from '../host/unrequestedTurnOffer';
 
 vi.setConfig({ testTimeout: 90_000, hookTimeout: 90_000 });
@@ -312,6 +315,10 @@ function chatScreen(provider: { resolveWebviewView(view: unknown, ...rest: unkno
   };
   return {
     pump,
+    focus: async () => {
+      for (const listener of page!.listeners.focus ?? []) listener({});
+      await pump();
+    },
     /** The Send button as the person sees it: its glyph and its accessible name. */
     composer: () => {
       const button = page!.elements.get('send') as any;
@@ -378,8 +385,15 @@ function claudeAgent(template: string, id: string, name: string): AgentConfig {
 const receiptObservation = vi.spyOn(TeamTools.prototype, 'markTurnContentReceiptDelivered');
 let screen: ReturnType<typeof chatScreen>;
 let chatProvider: any;
+const windowState = { focused: false };
+let windowChanged: (state: typeof windowState) => void;
+host.overrides['vscode.window.state'] = windowState;
+host.overrides['vscode.window.onDidChangeWindowState'] = (listener: (state: typeof windowState) => void) => {
+  windowChanged = listener;
+  return { dispose() {} };
+};
 let reviewClaudeFixture: ApprovalReviewer | undefined;
-const history = (agentId: string): Array<{ role: string; text: string; runtimeNotice?: boolean }> => chatProvider.loadHistory(agentId);
+const history = (agentId: string): ChatHistoryMessage[] => chatProvider.loadHistory(agentId);
 const replies = (agentId: string): string[] => history(agentId).filter((message) => message.role === 'agent' && !message.runtimeNotice).map((message) => message.text);
 const notices = (agentId: string): string[] => history(agentId).filter((message) => message.runtimeNotice).map((message) => message.text);
 
@@ -1508,6 +1522,186 @@ it('an enforcement Stop preserves independent running and queued work through on
   }
 }, 45_000);
 
+it.each(['queued person', 'result only', 'two results', 'Stop before exit', 'Stop after exit', 'Restart', 'crash loop',
+  'result exits after replacement'] as const)(
+  'a waiting teammate result wakes a fresh Claude PM after exit [%s]', async scenario => {
+  await host.commands.get('unode.stopAllAgents')!();
+  await until(() => clis.every(cli => cli.closed), 'earlier fixture processes close', 10_000);
+  const manager = (host.views.get('unode.teamPanel') as { sessionManager: SessionManager }).sessionManager;
+  const binds = vi.spyOn(TeamTools.prototype, 'bindCoordinatorLaunch');
+  const retained = vi.spyOn(ResultDeliveryHost.prototype, 'retain');
+  const starts = vi.spyOn(manager, 'start');
+  const person = 'Please check the delivery schedule.';
+  const answer = 'The fixture measured exactly 173 units.';
+  const secondAnswer = 'The other fixture measured exactly 284 units.';
+  const holdPreparation = Promise.withResolvers<void>();
+  const prepare = ResultDeliveryHost.prototype.prepareWake;
+  const preparing = vi.spyOn(ResultDeliveryHost.prototype, 'prepareWake').mockImplementation(async function (this: ResultDeliveryHost, ...args) {
+    if (scenario === 'crash loop') await holdPreparation.promise;
+    return prepare.apply(this, args);
+  });
+  const stopAfterExit = (event: { sessionId: string; data: { exitCode: number | null } }) => {
+    if (scenario === 'Stop after exit' && event.sessionId === 'pm' && event.data.exitCode === 17) manager.interrupt('pm');
+  };
+  manager.on('session.stopped', stopAfterExit);
+  try {
+    await screen.select('pm');
+    await screen.send('Collect an independent fixture measurement.');
+    await until(() => !!cliOf('pm'), 'the original PM gets its turn', 10_000);
+    const pm = cliOf('pm')!;
+    const settle = async (agent: string, instruction: string, result: string) => {
+      const dispatched = await bridgeTool(pm, 'unode_team_bridge', 'dispatch_task', {
+        agent, instruction, contract: {
+          version: 2, objective: instruction, expected_deliverable: 'A short factual reply.',
+          effects: { read_files: [], expected_file_effect: 'none' }, inputs: [], outputs: [], constraints: [], dependencies: [],
+          required_capabilities: { version: 1, capabilities: ['read'] }, execution_strategy: 'delegate-required',
+        },
+      });
+      expect(dispatched.isError, dispatched.text).toBe(false);
+      const handle = /Handle: ([0-9a-f-]+)/i.exec(dispatched.text)![1];
+      await until(() => !!cliOf(agent), 'the worker gets its assignment', 10_000);
+      cliResult(cliOf(agent)!, result, 0);
+      return handle;
+    };
+    const handle = await settle('held-worker', 'Measure the fixture.', answer);
+    const otherHandle = scenario === 'two results' ? await settle('joined-worker', 'Measure the other fixture.', secondAnswer) : undefined;
+    const tools = binds.mock.contexts[0];
+    const saved = () => retained.mock.contexts[retained.mock.calls.findIndex(([id, row]) => id === 'pm' && row.handle === handle)];
+    await until(() => !!saved()?.canDeliver('pm', handle) && tools.isAsyncResultReady(handle), 'the result is saved and ready in the old bridge', 10_000);
+    if (otherHandle) await until(() => tools.isAsyncResultReady(otherHandle), 'the second result is ready');
+    for (const waiting of saved()!.recover('pm').filter(result => result.handle === handle || result.handle === otherHandle)) {
+      expect(manager.resultWakeQueued('pm', waiting.handle, waiting.resultRevision)).toBe(true);
+    }
+    const withPerson = scenario !== 'result only' && scenario !== 'crash loop';
+    if (withPerson) await screen.send(person);
+    expect(userPackets(pm)).toHaveLength(1);
+    expect(manager.deliverySnapshot('pm').queuedIds).toHaveLength(withPerson ? 1 : 0);
+    const launchCount = clis.length;
+    const historyFloor = history('pm').reduce((latest, message) => Math.max(latest, message.seq ?? 0), 0);
+    const newNotices = () => history('pm').filter(message => message.runtimeNotice && (message.seq ?? 0) > historyFloor)
+      .map(message => message.text);
+    const stops = () => newNotices().filter(line => line.startsWith('The Project Manager stopped at '));
+    const state = new RootScopedWorkspaceState(context.workspaceState as never, workspace);
+    const savedStop = () => state.get<AwayStop>('unode.awayEvidence.v1.stop.pm');
+    if (scenario === 'result exits after replacement') {
+      windowState.focused = true;
+      await screen.focus();
+      windowState.focused = false;
+      windowChanged(windowState);
+      await screen.pump();
+      expect(state.get<{ away?: unknown }>('unode.awaySummary.visit.v1')?.away).toBeDefined();
+    }
+    if (scenario === 'Stop before exit') await screen.stop();
+    else if (scenario === 'Restart') await host.commands.get('unode.agentRestart')!('pm');
+    else send(pm, { fixtureExit: 17 });
+    await until(() => pm.closed && !tools.isAsyncResultReady(handle), 'the old process exits and its bridge loses readiness', 10_000);
+    if (scenario === 'Stop before exit' || scenario === 'Stop after exit') {
+      await flush(20);
+      expect(manager.get('pm')?.status).toBe('stopped');
+      expect(manager.get('pm')?.pendingStart).not.toBe(true);
+      expect(manager.deliverySnapshot('pm').queuedIds).toEqual([]);
+      expect(clis).toHaveLength(launchCount);
+      expect(starts.mock.calls.filter(([id]) => id === 'pm')).toHaveLength(1);
+      expect(userPackets(pm)).toHaveLength(1);
+      expect(stops()).toHaveLength(scenario === 'Stop before exit' ? 0 : 1);
+      return;
+    }
+    expect(saved()!.recover('pm')).toContainEqual(expect.objectContaining({ handle, text: expect.stringContaining(answer) }));
+    expect(saved()!.canDeliver('pm', handle)).toBe(true);
+
+    if (scenario === 'crash loop') {
+      await until(() => clis.length > launchCount && preparing.mock.calls.length > 0, 'the replacement becomes ready and begins preparing the saved result');
+      const replacement = clis[launchCount];
+      expect(userPackets(replacement)).toHaveLength(0);
+      send(replacement, { fixtureExit: 17 });
+      await until(() => replacement.closed && manager.get('pm')?.status === 'stopped', 'the ready replacement exits before submission');
+      holdPreparation.resolve();
+      await flush(50);
+      expect(manager.get('pm')?.status).toBe('stopped');
+      expect(manager.get('pm')?.pendingStart).not.toBe(true);
+      expect(clis).toHaveLength(launchCount + 1);
+      expect(starts.mock.calls.filter(([id]) => id === 'pm')).toHaveLength(2);
+      expect(saved()!.canDeliver('pm', handle)).toBe(true);
+      expect(stops()).toHaveLength(1);
+      return;
+    }
+
+    const returned = () => newNotices().find(line => line.includes('Your queued message was not sent') && line.includes(person));
+    await until(() => !!cliOf('pm') || !!returned(), 'the saved result starts the replacement PM', 5_000);
+    expect(returned(), 'the saved result must wake the PM without returning the queued message').toBeUndefined();
+    const replacement = cliOf('pm')!;
+    expect(replacement).not.toBe(pm);
+    const packetText = () => userPackets(replacement).map(packet => textOf(packet.message?.content));
+    if (withPerson) {
+      expect(packetText()).toEqual([expect.stringContaining(person)]);
+      expect(packetText()[0]).not.toContain(answer);
+      expect(packetText()[0]).not.toContain(secondAnswer);
+      acknowledge(replacement, userPackets(replacement)[0]);
+      cliResult(replacement, 'The schedule is checked.', 0);
+    }
+    if (scenario === 'result exits after replacement') {
+      await until(() => packetText().length === 2, 'the PM takes the result after the successful reply');
+      expect(packetText()[1]).toContain(answer);
+      const firstStop = savedStop();
+      expect(firstStop?.reason).toBe('UnodeAi could not resume the interrupted PM request.');
+      expect(stops()).toHaveLength(1);
+      send(replacement, { fixtureExit: 17 });
+      await until(() => replacement.closed && manager.get('pm')?.status === 'stopped', 'the PM exits in its result turn');
+      await flush(50);
+      expect(starts.mock.calls.filter(([id]) => id === 'pm')).toHaveLength(2);
+      expect(stops()).toHaveLength(2);
+      expect(stops()[1]).toMatch(/^The Project Manager stopped at \d{2}:\d{2}\. The process ended and UnodeAi could not confirm that its commands stopped\.$/);
+      const latestStop = savedStop()!;
+      expect(latestStop.at > firstStop!.at).toBe(true);
+      const receipts = () => state.keys().filter(key => key.startsWith('unode.awaySummary.receipt.v1.'))
+        .map(key => state.get<AwayReceipt>(key));
+      windowState.focused = true;
+      await screen.focus();
+      await until(() => receipts().some(receipt => receipt?.stop?.at === latestStop.at), 'the return receipt carries the second stop time');
+      expect(receipts().find(receipt => receipt?.stop?.at === latestStop.at)?.stop).toEqual(latestStop);
+      return;
+    }
+    const remaining = new Set(otherHandle ? [answer, secondAnswer] : [answer]);
+    const firstWake = withPerson ? 1 : 0;
+    // The two bodies can be ready in one pass or finish saving at different times.
+    for (let index = firstWake; index < firstWake + 4 && remaining.size; index++) {
+      await until(() => packetText().length > index, 'the replacement gets its next result turn', 10_000);
+      const text = packetText()[index];
+      expect(text).not.toContain(person);
+      for (const body of remaining) if (text.includes(body)) remaining.delete(body);
+      acknowledge(replacement, userPackets(replacement)[index]);
+      const reply = `The measurement is checked (${scenario}, turn ${index}).`;
+      cliResult(replacement, reply, 0);
+      await until(() => replies('pm').includes(reply), 'the result turn ends');
+    }
+    expect([...remaining]).toEqual([]);
+    await until(() => !saved()!.canDeliver('pm', handle) && (!otherHandle || !saved()!.canDeliver('pm', otherHandle)), 'the receipts settle each saved result');
+    const sent = packetText().join('\n');
+    expect(sent.split(answer).length - 1).toBe(1);
+    expect(sent.split(person).length - 1).toBe(withPerson ? 1 : 0);
+    expect(sent.split(secondAnswer).length - 1).toBe(otherHandle ? 1 : 0);
+    if (scenario === 'queued person') {
+      expect(stops().filter(line => line.includes('could not resume the interrupted PM request.'))).toHaveLength(1);
+    } else if (scenario === 'Restart') {
+      expect(stops()).toEqual([]);
+    }
+  } finally {
+    if (scenario === 'result exits after replacement') {
+      windowState.focused = false;
+      windowChanged(windowState);
+    }
+    manager.off('session.stopped', stopAfterExit);
+    holdPreparation.resolve();
+    preparing.mockRestore();
+    starts.mockRestore();
+    // Each case ends its result scope before the shared fixture starts its next conversation.
+    retained.mock.contexts[0]?.scope('pm', 'coordinator-removed');
+    binds.mockRestore();
+    retained.mockRestore();
+    await host.commands.get('unode.stopAllAgents')!();
+  }
+}, 45_000);
+
 it('Chat says that the PM waits for a message after a stop it does not recover from, until the message is taken', async () => {
   await host.commands.get('unode.stopAllAgents')!();
   await until(() => clis.every(cli => cli.closed), 'earlier fixture processes close', 10_000);
@@ -1538,3 +1732,73 @@ it('Chat says that the PM waits for a message after a stop it does not recover f
     await host.commands.get('unode.stopAllAgents')!();
   }
 }, 45_000);
+
+it('lets the new PM assign work to a stopped former PM after saving the roles in Agent Builder', async () => {
+  await host.commands.get('unode.stopAllAgents')!();
+  await until(() => clis.every(cli => cli.closed), 'earlier fixture processes close', 10_000);
+  const manager = (host.views.get('unode.teamPanel') as { sessionManager: SessionManager }).sessionManager;
+  const originalPanel = host.overrides['vscode.window.createWebviewPanel'];
+  let html = '';
+  let receive: ((message: unknown) => Promise<void>) | undefined;
+  let dispose: (() => void) | undefined;
+  host.overrides['vscode.window.createWebviewPanel'] = () => {
+    html = '';
+    return { webview: { get html() { return html; }, set html(value: string) { html = value; },
+      cspSource: 'test:', options: {}, asWebviewUri: (uri: unknown) => uri,
+      onDidReceiveMessage: (listener: typeof receive) => { receive = listener; return { dispose() {} }; },
+      postMessage: () => Promise.resolve(true),
+    }, reveal() {}, dispose: () => dispose?.(),
+    onDidDispose: (listener: () => void) => { dispose = listener; return { dispose() {} }; },
+    onDidChangeViewState: () => ({ dispose() {} }) };
+  };
+  async function saveRole(id: string, roleKey: 'pm' | 'senior-dev') {
+    await host.commands.get('unode.openAgentBuilder')!(id);
+    await until(() => /let formToken = "([^"]+)"/.test(html), 'Agent Builder shows the editable form', 10_000);
+    const formToken = /let formToken = "([^"]+)"/.exec(html)![1];
+    const config = manager.get(id)!.config;
+    await receive?.({ command: 'save', formToken, payload: {
+      id, name: config.name, roleKey, providerId: 'anthropic', model: config.model,
+      systemPrompt: 'Complete the fixture task.',
+      skillIds: [roleKey === 'pm' ? 'project-management' : 'code-generation'], playbooks: [], mcpServers: [],
+    } });
+    expect(manager.get(id)?.config.role).toBe(roleKey);
+  }
+  const nextPmId = 'joined-worker';
+  try {
+    await screen.select('pm');
+    await screen.send('Start a check before changing roles.');
+    await until(() => !!cliOf('pm'), 'the original PM starts', 10_000);
+    const original = cliOf('pm')!;
+    cliInit(original);
+    send(original, { type: 'assistant', parent_tool_use_id: null, message: { content: [
+      { type: 'tool_use', id: 'toolu_role_background', name: 'Bash', input: { command: 'echo role-fixture' }, caller: { type: 'direct' } },
+    ] } });
+    send(original, { type: 'system', subtype: 'task_started', session_id: original.sessionId, task_type: 'local_bash',
+      task_id: 'toolu_role_task', tool_use_id: 'toolu_role_background', is_backgrounded: true });
+    await until(() => original.closed && saysPmWaits(), 'the original PM stops and waits', 10_000);
+    await saveRole('pm', 'senior-dev');
+    await saveRole(nextPmId, 'pm');
+    expect(manager.coordinatorId()).toBe(nextPmId);
+
+    await screen.select(nextPmId);
+    await screen.send('Ask the former PM for a fixture result.');
+    await until(() => !!cliOf(nextPmId), 'the new PM starts', 10_000);
+    const next = cliOf(nextPmId)!;
+    cliInit(next);
+    const instruction = 'Report the fixture result.';
+    const delegated = await bridgeTool(next, 'unode_team_bridge', 'dispatch_task', {
+      agent: 'pm', instruction, contract: {
+        version: 2, objective: instruction, expected_deliverable: 'A short factual reply.',
+        effects: { read_files: [], expected_file_effect: 'none' }, inputs: [], outputs: [],
+        constraints: [], dependencies: [], required_capabilities: { version: 1, capabilities: ['read'] },
+        execution_strategy: 'delegate-required',
+      },
+    });
+    expect(delegated.isError, delegated.text).toBe(false);
+    await until(() => !!cliOf('pm'), 'the former PM starts for the new assignment without a person starting it', 10_000);
+    expect(userPackets(cliOf('pm')!)[0].message?.content).toEqual(expect.stringContaining(instruction));
+  } finally {
+    await host.commands.get('unode.stopAllAgents')!();
+    host.overrides['vscode.window.createWebviewPanel'] = originalPanel;
+  }
+}, 75_000);

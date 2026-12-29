@@ -362,13 +362,17 @@ async function team(kind: 'claude' | 'codex', approval?: {
   };
   // The PM's team tools as the orchestration host builds them, for the parts these flows use.
   let tools!: TeamTools;
+  const revisions = new Map<string, number>();
   tools = new TeamTools('pm', view, bus, {
     cwd: dir,
     taskInputResolver: resolver,
     replyToTask: (handle, exchangeId, text) => mgr.replyToTask('pm', handle, exchangeId, text),
     cancelDelegatedWorker: (event) => mgr.cancelDelegation(event.agentId, event.handle, event.reason ?? 'cancelled'),
+    onAsyncResultRetained: ({ handle }) => { if (!revisions.has(handle)) revisions.set(handle, 1); },
+    onResultReworkStarted: handle => { revisions.set(handle, (revisions.get(handle) ?? 1) + 1); },
+    resultRevisionFor: handle => revisions.get(handle),
     onAsyncResultReady: (result) => mgr.queueAsyncDelegationWake('pm', result,
-      () => tools.isAsyncResultReady(result.handle), () => tools.consumeAsyncResult(result.handle)),
+      () => tools.isAsyncResultReady(result.handle, result.resultRevision), () => tools.consumeAsyncResult(result.handle, result.resultRevision)),
   });
   mgr.create(pmConfig());
   await mgr.start('pm', { pin: 'take' });

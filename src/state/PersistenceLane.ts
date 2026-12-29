@@ -77,6 +77,12 @@ export class PersistenceLane<T> {
     return this.enqueue(() => revision, false);
   }
 
+  /** A cumulative live projection can wait to be copied until its write starts. */
+  barrierCapture(capture: () => T): Promise<void> {
+    this.cancel();
+    return this.enqueue(() => structuredClone(capture()), false);
+  }
+
   private enqueue(capture: () => T, ordinary: boolean): Promise<void> {
     if (this.queued) {
       this.queued.capture = capture;

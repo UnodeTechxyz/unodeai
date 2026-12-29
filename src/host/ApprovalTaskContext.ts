@@ -39,6 +39,11 @@ export function hasApprovalWording(message: Message): boolean {
   return wording.has(message);
 }
 
+/** The original text, before the host expanded mentions or attached context. */
+export function originalMessageWording(message: Message): string | undefined {
+  return wording.get(message)?.text;
+}
+
 export function carryResubmittedApprovalWording(original: Message, resubmitted: Message): void {
   const binding = tasksByMessage.get(original)?.get(resubmitted.to);
   if (binding) {

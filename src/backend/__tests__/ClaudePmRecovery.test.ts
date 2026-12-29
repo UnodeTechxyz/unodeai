@@ -19,6 +19,7 @@ import { TaskInputResolver } from '../TaskContract';
 import { ContentAssetStore } from '../../content/ContentAssetStore';
 import type { AgentFileWrites, PreparedNativeChange } from '../fileWritePolicy';
 import { unreadSteerNotice, type BackendEvent, type ConversationSnapshot } from '../AgentBackend';
+import connectionFrames from './fixtures/claude-2.1.358-connection-failures.json';
 
 const sessionId = '74db4531-fd99-4cc2-b426-52b8a4bf5c61';
 const otherSession = '74db4531-fd99-4cc2-b426-52b8a4bf5c62';
@@ -44,7 +45,7 @@ class FixtureChild extends EventEmitter {
   };
 
   receive(event: unknown): void { this.stdout.emit('data', JSON.stringify(event) + '\n'); }
-  init(id = sessionId): void { this.receive({ type: 'system', subtype: 'init', session_id: id, model }); }
+  init(id = sessionId, selected = model): void { this.receive({ type: 'system', subtype: 'init', session_id: id, model: selected }); }
   kill(): boolean {
     if (this.exitCode !== null) return false;
     this.exitCode = 0;
@@ -56,7 +57,7 @@ class FixtureChild extends EventEmitter {
 function fakeServer(register?: (endpoint: LocalJsonEndpoint) => void): LocalMcpServer {
   let bridge: TeamMcpBridge | undefined;
   return {
-    port: 1, token: 'fixture', addJsonEndpoint: register,
+    port: 1, token: 'fixture', addJsonEndpoint: register, addLocalTool: () => undefined,
     async start(team?: TeamMcpBridge) { bridge = team; },
     async stop() { await bridge?.close(); },
     observeToolOutcomes: () => undefined,
@@ -69,6 +70,9 @@ const cleanups: Array<() => Promise<void>> = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0)) await cleanup(); });
 
 function fixture(options: {
+  autoRestart?: boolean;
+  confirmedNaturalExit?: boolean;
+  holdResultDeliveryReceipt?: boolean;
   bridge?: boolean;
   pm?: boolean;
   delayExit?: boolean;
@@ -82,6 +86,7 @@ function fixture(options: {
   holdSecondEnvironment?: boolean;
   refuseOrdinaryStart?: boolean;
   waitForCloseRecord?: boolean;
+  programVersion?: string;
   fileWrites?: AgentFileWrites;
 } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'pm-enforcement-'));
@@ -94,7 +99,7 @@ function fixture(options: {
     id: agentId, name: agentId, role: options.pm === false ? 'developer' : 'pm', skill: '',
     provider: { providerId: 'anthropic', apiKeySecretName: 'fixture' },
     backend: 'claude', model, workingDirectory: cwd, systemPrompt: 'Fixture',
-    autoApprove: false, allowedTools: ['read', 'execute'], autoRestart: options.pm !== false,
+    autoApprove: false, allowedTools: ['read', 'execute'], autoRestart: options.autoRestart ?? (options.pm !== false),
   };
   const bus = new MessageBus();
   const snapshots = new Map<string, ConversationSnapshot>();
@@ -130,12 +135,13 @@ function fixture(options: {
   );
   const policy = new CommandPolicy('all');
   const requestToolApproval = vi.fn(async () => ({ allow: false, note: 'Fixture decision.' }));
+  const programStarted = vi.fn();
   const resolveClaudeLaunch = vi.fn<NonNullable<import('../ClaudeHeadlessBackend').ClaudeHeadlessBackendDeps['resolveClaudeLaunch']>>(
     async ({ existingOnly }) => {
       if (existingOnly && options.refuseRecoveryProgram) {
         throw new CliStartRefused('program-not-chosen', NO_PROGRAM_TEXT['claude-cli']);
       }
-      return { executable: process.execPath, shell: false };
+      return { executable: process.execPath, shell: false, version: options.programVersion };
     },
   );
   let held = false;
@@ -172,12 +178,13 @@ function fixture(options: {
         localMcpServerFactory: () => fakeServer(),
         toolBridgeServerFactory: () => fakeServer(),
         teamMcpBridge: bridge,
-        commandPermission: { policy },
+        commandPermission: { policy, createServer: () => fakeServer() },
         requestToolApproval,
         fileWrites: options.fileWrites,
         onBeforeEgress: egress,
         onBeforeRepositoryConfig: repository,
         resolveClaudeLaunch,
+        onProgramStarted: programStarted,
         spawn: (_exe: string, args: readonly string[], _options: SpawnOptions) => {
           const child = new FixtureChild();
           Object.assign(launches[index], { child, argv: args, spawnSnapshot: snapshots.get(cfg.id) });
@@ -209,6 +216,15 @@ function fixture(options: {
         events.push(event);
         if (event.kind === 'pm_enforcement_stop') held = true;
       });
+      if (options.holdResultDeliveryReceipt || options.confirmedNaturalExit) {
+        const onEvent = backend.onEvent.bind(backend);
+        vi.spyOn(backend, 'onEvent').mockImplementation(listener => onEvent(event => {
+          // Let process loss reach the manager before the submission receipt for this result packet.
+          if (options.holdResultDeliveryReceipt && event.kind === 'turn_input_delivered' && event.input.wakeDeliveryReceipt) return;
+          listener(options.confirmedNaturalExit && event.kind === 'exit' && !event.stopReason
+            ? { ...event, treeSeenStopped: true } : event);
+        }));
+      }
       return backend;
     },
   });
@@ -278,7 +294,7 @@ function fixture(options: {
 
   return { agentId, manager, bus, snapshots, team, events, notices, errors, launches, child, start, send, steer,
     toolUse, unjoinedResult, refusedCommand, recoveryPacket, recovered, limits, egress, repository, requestToolApproval,
-    resumeHeld, oldTerminal, recoveryTerminal, closeRecord, secondEnvironment, spend, resolveClaudeLaunch };
+    resumeHeld, oldTerminal, recoveryTerminal, closeRecord, secondEnvironment, spend, resolveClaudeLaunch, programStarted };
 }
 
 async function expectLegacy(h: ReturnType<typeof fixture>, pm = true): Promise<void> {
@@ -287,10 +303,259 @@ async function expectLegacy(h: ReturnType<typeof fixture>, pm = true): Promise<v
   else expect(h.notices).not.toContain(legacyPm);
 }
 
+describe('11B recovery on the Claude backend', () => {
+  // From the offline Claude CLI probe. Reattach the fixture session to the captured frames.
+  function replayFailure(child: FixtureChild, name: keyof typeof connectionFrames): void {
+    for (const frame of connectionFrames[name]) child.receive({ ...frame, session_id: sessionId });
+  }
+
+  it('reports the first PM process loss in a result turn once', async () => {
+    const h = fixture({ autoRestart: false, holdResultDeliveryReceipt: true });
+    await h.start();
+    h.child().receive(terminal);
+    await vi.waitFor(() => expect(h.manager.get('pm')?.status).toBe('idle'));
+    const result = 'The teammate measured 173 units.';
+    expect(h.manager.queueAsyncDelegationWake('pm', { handle: 'result', ref: 'dev', text: result },
+      () => true, () => true)).toBe(true);
+    await vi.waitFor(() => expect(h.child().packets[1]?.message.content).toContain(result));
+    const stops = () => h.notices.filter(line => line.startsWith('The Project Manager stopped at '));
+    h.child().exitCode = 17;
+    h.child().emit('exit', 17);
+    await vi.waitFor(() => expect(h.manager.get('pm')?.status).toBe('stopped'));
+    expect(h.launches).toHaveLength(1);
+    expect(stops()).toEqual([expect.stringMatching(/The process ended and UnodeAi could not confirm that its commands stopped\.$/)]);
+  });
+
+  it('keeps one stop line if a confirmed unexpected exit is followed by a refused recovery launch', async () => {
+    const h = fixture({ autoRestart: false, confirmedNaturalExit: true, refuseRecoveryProgram: true });
+    await h.start(true, 'act');
+    h.child().exitCode = 17;
+    h.child().emit('exit', 17);
+    await vi.waitFor(() => expect(h.notices.some(line => line.includes('could not resume the interrupted PM request.'))).toBe(true));
+    expect(h.launches).toHaveLength(2);
+    expect(h.launches[1].child).toBeUndefined();
+    expect(h.notices.filter(line => line.startsWith('The Project Manager stopped at '))).toEqual([
+      expect.stringMatching(/The process ended before its reply was complete\.$/),
+    ]);
+  });
+
+  it.each(['exit', 'error then exit'] as const)(
+    'reports the exit of the one recovery process during the same PM request without starting another (%s)', async order => {
+    const member = fixture({ pm: false });
+    await member.start();
+    member.child().exitCode = 17;
+    member.child().emit('exit', 17);
+    await vi.waitFor(() => expect(member.manager.get(member.agentId)?.status).toBe('stopped'));
+    expect(member.notices.some(line => line.startsWith('The Project Manager stopped at '))).toBe(false);
+
+    const h = fixture({ autoRestart: false });
+    const { requestId } = await h.start(true, 'act');
+    replayFailure(h.child(), 'reset');
+    await h.recovered();
+    expect(h.manager.currentRequestId('pm')).toBe(requestId);
+    const stops = () => h.notices.filter(line => line.startsWith('The Project Manager stopped at '));
+    expect(stops()).toEqual([]);
+    if (order === 'error then exit') {
+      const errorCount = h.errors.length;
+      h.child(1).emit('error', new Error('Fixture process error.'));
+      expect(h.errors).toHaveLength(errorCount + 1);
+      expect(stops()).toEqual([]);
+    }
+    h.child(1).exitCode = 17;
+    h.child(1).emit('exit', 17);
+    await vi.waitFor(() => expect(h.manager.get('pm')?.status).toBe('stopped'));
+    expect(h.launches).toHaveLength(2);
+    expect(stops()).toEqual([expect.stringMatching(/The process ended and UnodeAi could not confirm that its commands stopped\.$/)]);
+  });
+
+  it('reports no stopped turn when the PM process ends while it is idle', async () => {
+    const h = fixture({ autoRestart: false });
+    await h.start();
+    h.child().receive(terminal);
+    await vi.waitFor(() => expect(h.manager.get('pm')?.status).toBe('idle'));
+    h.child().exitCode = 17;
+    h.child().emit('exit', 17);
+    await vi.waitFor(() => expect(h.manager.get('pm')?.status).toBe('stopped'));
+    await nextTick();
+    expect(h.launches).toHaveLength(1);
+    expect(h.notices.some(line => line.startsWith('The Project Manager stopped at '))).toBe(false);
+  });
+
+  it.each(['model selection', 'settings edit'])('sends one result packet on the original request after idle Claude %s', async change => {
+    const h = fixture();
+    const { user, requestId } = await h.start(true, 'act');
+    h.child().receive({ ...terminal, session_id: sessionId });
+    await vi.waitFor(() => expect(h.manager.get('pm')?.status).toBe('idle'));
+    const selected = 'claude-opus-4-5';
+    if (change === 'model selection') h.manager.setModel('pm', selected);
+    else {
+      h.manager.publishEditedConfig('pm', { ...h.manager.get('pm')!.config, model: selected });
+      await h.manager.configEdited('pm', { backendKindChanged: false, executionChanged: true, modelOnly: true });
+    }
+    (h.manager as unknown as { rememberCorrelationRequest(handle: string, requestId: string): void })
+      .rememberCorrelationRequest(user.id, requestId);
+    const consume = vi.fn(() => true);
+    h.manager.queueAsyncDelegationWake('pm', { handle: user.id, ref: 'dev', text: 'Saved teammate result.' },
+      () => !consume.mock.calls.length, consume);
+    const packet = await h.recoveryPacket();
+    expect(JSON.stringify(packet.message.content)).toContain('Saved teammate result.');
+    expect(h.manager.currentRequestId('pm')).toBe(requestId);
+    h.child(1).init(sessionId, selected);
+    h.child(1).receive({ ...terminal, session_id: sessionId });
+    await vi.waitFor(() => expect(h.manager.get('pm')?.status).toBe('idle'));
+    expect(consume).toHaveBeenCalledOnce();
+    expect(h.child(1).packets).toHaveLength(1);
+  });
+
+  it('starts once for waiting results after an unexpected unconfirmed PM exit', async () => {
+    const h = fixture();
+    const { user } = await h.start(true, 'act');
+    const queueResult = (handle: string, text: string) => {
+      const consume = vi.fn(() => true);
+      expect(h.manager.queueAsyncDelegationWake(h.agentId, { handle, ref: 'dev', text },
+        () => !consume.mock.calls.length, consume)).toBe(true);
+      return consume;
+    };
+    const waiting = queueResult('first', 'First waiting result.');
+    h.child().exitCode = 1;
+    h.child().emit('exit', 1);
+    const first = await h.recoveryPacket();
+    expect(first.message.content).toContain('First waiting result.');
+    expect(first.message.content).not.toContain(user.payload.instruction);
+    expect(h.events).toContainEqual({ kind: 'exit', code: 1 });
+    expect(h.notices.filter(line => line.includes('could not resume the interrupted PM request.'))).toHaveLength(1);
+    expect(h.notices).not.toContain(recoveryLine);
+
+    const later = queueResult('second', 'Second waiting result.');
+    h.child(1).init();
+    h.child(1).receive(terminal);
+    await vi.waitFor(() => expect(h.child(1).packets).toHaveLength(2));
+    expect(h.child(1).packets[1].message.content).toContain('Second waiting result.');
+    expect(waiting).toHaveBeenCalledOnce();
+    expect(later).toHaveBeenCalledOnce();
+    expect(h.launches).toHaveLength(2);
+  });
+
+  it('keeps configured crash restart when no result is waiting', async () => {
+    const h = fixture();
+    await h.start();
+    h.child().exitCode = 1;
+    h.child().emit('exit', 1);
+    await vi.waitFor(() => expect(h.launches[1]?.child).toBeDefined(), { timeout: 5000 });
+    expect(h.launches).toHaveLength(2);
+    expect(h.child(1).packets).toHaveLength(0);
+  });
+
+  it('delivers a message queued before the crash ahead of the waiting result', async () => {
+    const h = fixture();
+    await h.start();
+    h.send('The next person message.');
+    const consume = vi.fn(() => true);
+    expect(h.manager.queueAsyncDelegationWake(h.agentId, { handle: 'first', ref: 'dev', text: 'First waiting result.' },
+      () => !consume.mock.calls.length, consume)).toBe(true);
+    h.child().exitCode = 1;
+    h.child().emit('exit', 1);
+    const first = await h.recoveryPacket();
+    expect(first.message.content).toContain('The next person message.');
+    expect(first.message.content).not.toContain('First waiting result.');
+    expect(consume).not.toHaveBeenCalled();
+    h.child(1).init();
+    h.child(1).receive(terminal);
+    await vi.waitFor(() => expect(h.child(1).packets).toHaveLength(2));
+    expect(h.child(1).packets[1].message.content).toContain('First waiting result.');
+    expect(consume).toHaveBeenCalledOnce();
+    expect(h.launches).toHaveLength(2);
+  });
+
+  it.each(['dead-port', 'reset', 'mid-stream'] as const)('continues the same PM request once after recorded %s', async failure => {
+    const h = fixture({ delayExit: true });
+    const { user, requestId } = await h.start(true, 'act');
+    replayFailure(h.child(), failure);
+    await vi.waitFor(() => expect(h.events).toContainEqual(expect.objectContaining({
+      kind: 'turn_complete', result: expect.objectContaining({ interruption: expect.objectContaining({ kind: 'connection-lost' }) }),
+    })));
+    expect(h.events.filter(event => event.kind === 'assistant')).toEqual([]);
+    expect(h.bus.getThread(user.id).filter(message => message.type === 'task.complete')).toEqual([]);
+    expect(h.launches).toHaveLength(1);
+    h.oldTerminal.resolve();
+    const packet = await h.recovered();
+    expect(h.events).toContainEqual(expect.objectContaining({ kind: 'exit', treeSeenStopped: true }));
+    expect(h.launches[1].argv).toContain('--resume');
+    expect(h.manager.currentRequestId(h.agentId)).toBe(requestId);
+    expect(packet.message.content).toContain('Check what effect it had');
+    expect(packet.message.content).not.toContain(user.payload.instruction);
+
+    replayFailure(h.child(1), failure);
+    await vi.waitFor(() => expect(h.manager.get(h.agentId)?.status).toBe('idle'));
+    expect(h.events.filter(event => event.kind === 'turn_complete' && event.result.interruption?.kind === 'connection-lost')).toHaveLength(2);
+    const replies = h.bus.getThread(user.id).filter(message => message.from === h.agentId
+      && message.payload.metadata?.continuesInTurn !== true
+      && (message.type === 'task.complete' || message.type === 'system.error'));
+    expect(replies).toEqual([expect.objectContaining({
+      type: 'system.error',
+      payload: expect.objectContaining({
+        instruction: expect.stringContaining('The connection to the model provider ended before a complete reply was received.'),
+      }),
+    })]);
+    expect(h.events.filter(event => event.kind === 'assistant')).toEqual([]);
+    expect(h.launches).toHaveLength(2);
+    expect(h.child(1).packets).toHaveLength(1);
+  });
+
+  it.each(["You've hit your usage limit.", 'Please run /login.',
+    'API Error: Connection error.'])('does not continue an untyped Claude provider failure %s', async result => {
+    const h = fixture();
+    await h.start();
+    h.child().receive({ type: 'result', subtype: 'success', is_error: true, session_id: sessionId, result });
+    await vi.waitFor(() => expect(h.manager.get(h.agentId)?.status).toBe('idle'));
+    expect(h.events).toContainEqual(expect.objectContaining({
+      kind: 'turn_complete', result: expect.objectContaining({ interruption: expect.objectContaining({ kind: 'provider-error' }) }),
+    }));
+    expect(h.launches).toHaveLength(1);
+  });
+
+  it('does not continue the recorded 529 and keeps the synthetic assistant frame out of the answer', async () => {
+    const h = fixture();
+    await h.start();
+    replayFailure(h.child(), 'overloaded');
+    await vi.waitFor(() => expect(h.manager.get(h.agentId)?.status).toBe('idle'));
+    expect(h.events).toContainEqual(expect.objectContaining({
+      kind: 'turn_complete', result: expect.objectContaining({ interruption: expect.objectContaining({ kind: 'provider-error' }) }),
+    }));
+    expect(h.events.filter(event => event.kind === 'assistant')).toEqual([]);
+    expect(h.launches).toHaveLength(1);
+  });
+
+  it('does not continue a Claude connection failure when the old tree stop is unconfirmed', async () => {
+    const h = fixture({ unconfirmed: true });
+    await h.start();
+    replayFailure(h.child(), 'reset');
+    await vi.waitFor(() => expect(h.events).toContainEqual({ kind: 'exit', code: 0, stopReason: 'pm-enforcement' }));
+    expect(h.manager.get(h.agentId)?.status).toBe('stopped');
+    expect(h.launches).toHaveLength(1);
+    expect(h.notices).not.toContain(recoveryLine);
+    expect(h.notices.filter(line => line.includes('Automatic recovery ended.'))).toEqual([
+      expect.stringMatching(/^The Project Manager stopped at .+could not confirm that Claude and its commands stopped\./),
+    ]);
+  });
+});
+
 describe('Claude Project Manager enforcement recovery', () => {
   const done = { type: 'result', subtype: 'success', result: 'Done.' };
   const replies = (h: ReturnType<typeof fixture>, message: Message) =>
     h.bus.getThread(message.id).filter(reply => reply.from === h.agentId && (reply.type === 'task.complete' || reply.type === 'system.error'));
+
+  it.each([undefined, 'not-yet-checked'])('offers update handling on the first launch when Claude reports its version after Start (%s)', async programVersion => {
+    const h = fixture({ programVersion });
+    await h.start();
+    expect(h.programStarted).toHaveBeenCalledWith(process.execPath, programVersion);
+    for (let i = 0; i < 2; i++) {
+      h.child().receive({ type: 'system', subtype: 'init', session_id: sessionId, model, claude_code_version: '2.1.359' });
+    }
+    await vi.waitFor(() => expect(h.programStarted.mock.calls)
+      .toEqual([[process.execPath, programVersion], [process.execPath, '2.1.359']]));
+    expect(h.launches).toHaveLength(1);
+  });
 
   async function enforce(h: ReturnType<typeof fixture>, kind = 'unjoined', index = 0) {
     if (kind === 'contradictory') {
@@ -364,14 +629,17 @@ describe('Claude Project Manager enforcement recovery', () => {
     await nextTick();
     expect(h.launches).toHaveLength(1);
     expect(h.child().exitCode).toBeNull();
-    if (action === 'Stop') h.manager.interrupt(h.agentId);
-    else await h.manager.restart(h.agentId);
-    await vi.waitFor(() => expect(replies(h, waiting)).toEqual([expect.objectContaining({ type: 'system.error' })]));
+    if (action === 'Stop') {
+      h.manager.interrupt(h.agentId);
+      await vi.waitFor(() => expect(replies(h, waiting)).toEqual([expect.objectContaining({ type: 'system.error' })]));
+      expect(h.launches).toHaveLength(1);
+      expect(h.manager.get(h.agentId)?.status).toBe('stopped');
+      await finishWaitingMessages(h, 1, [h.send('C new request after Stop.')]);
+    } else {
+      await h.manager.restart(h.agentId);
+      await finishWaitingMessages(h, 1, [waiting, h.send('C new request after Restart.')]);
+    }
     expect(h.child().exitCode).toBe(0);
-    await nextTick();
-    expect(h.launches).toHaveLength(action === 'Stop' ? 1 : 2);
-    expect(h.manager.get(h.agentId)?.status).toBe(action === 'Stop' ? 'stopped' : 'idle');
-    await finishWaitingMessages(h, 1, [h.send('C new request after the explicit action.')]);
   });
 
   it('F1 D drains messages from before the exit, during startup and during recovery in order', async () => {
@@ -474,7 +742,7 @@ describe('Claude Project Manager enforcement recovery', () => {
     ]));
     expect(h.launches).toHaveLength(2);
     expect(h.launches[1].child).toBeUndefined();
-    expect(h.notices.some(line => line.includes('Automatic recovery ended.'))).toBe(true);
+    expect(h.notices.some(line => line.includes('could not resume the interrupted PM request.'))).toBe(true);
   });
 
   it.each(['send', 'steer'] as const)('F1 H starts the waiting message normally after recovery launch is refused before spawn (%s)', async how => {
@@ -615,6 +883,45 @@ describe('Claude Project Manager enforcement recovery', () => {
     expect(h.launches).toHaveLength(when === 'during ordinary start' ? 2 : 1);
     expect(h.launches[1]?.child).toBeUndefined();
     expect(h.manager.get(h.agentId)?.status).toBe('stopped');
+    const waiting = h.bus.query({ from: 'user' }).find(message => message.payload.instruction === 'A waiting request when Stop is pressed.')!;
+    expect(h.bus.query({ from: h.agentId, type: 'system.error' }).filter(message => message.correlationId === waiting.id))
+      .toEqual([expect.objectContaining({ payload: expect.objectContaining({ instruction: 'Stopped by user.' }) })]);
+  });
+
+  it('settles the queued message when Stop wins at the old exit before automatic recovery', async () => {
+    const h = fixture({ delayExit: true });
+    await h.start();
+    await enforce(h, 'unjoined');
+    const waiting = h.send('Do the next part when ready.');
+    const stopAtExit = () => {
+      h.manager.off('session.stopped', stopAtExit);
+      h.manager.interrupt(h.agentId);
+    };
+    h.manager.on('session.stopped', stopAtExit);
+    h.oldTerminal.resolve();
+    await vi.waitFor(() => expect(h.manager.get(h.agentId)?.status).toBe('stopped'));
+    expect(h.launches).toHaveLength(1);
+    expect(replies(h, waiting)).toEqual([expect.objectContaining({
+      type: 'system.error', payload: expect.objectContaining({ instruction: 'Stopped by user.' }),
+    })]);
+  });
+
+  it('names an unread correction once when the person presses Stop during enforcement cleanup', async () => {
+    const h = fixture({ delayExit: true });
+    await h.start();
+    h.child().receive({ type: 'command_lifecycle', state: 'started', session_id: sessionId,
+      command_uuid: h.child().packets[0].uuid });
+    await nextTick();
+    const text = 'Leave the fixture report as it is.';
+    h.steer(text);
+    await vi.waitFor(() => expect(h.child().packets).toHaveLength(2));
+    await enforce(h, 'unjoined');
+    const notice = unreadSteerNotice(text);
+    await vi.waitFor(() => expect(h.notices).toContain(notice));
+    await h.manager.stop(h.agentId);
+    h.oldTerminal.resolve();
+    await vi.waitFor(() => expect(h.child().exitCode).toBe(0));
+    expect(h.notices.filter(line => line === notice)).toEqual([notice]);
   });
   it('closes the process, turn and snapshot before resuming once with the same request, permissions and Plan mode', async () => {
     const h = fixture({ delayExit: true, waitForCloseRecord: true });
@@ -861,16 +1168,57 @@ describe('Claude Project Manager enforcement recovery', () => {
     expect(h.resumeHeld).not.toHaveBeenCalled();
   });
 
-  it.each([false, true])('does not recover a teammate (bridge=%s)', async bridge => {
-    const h = fixture({ pm: false, bridge });
+  it.each([
+    { bridge: false, noExit: false },
+    { bridge: true, noExit: false },
+    { bridge: false, noExit: true },
+  ])('reports a teammate enforcement stop (bridge=$bridge, noExit=$noExit)', async ({ bridge, noExit }) => {
+    const h = fixture({ pm: false, bridge, noExit });
     await h.start();
     h.toolUse();
     h.unjoinedResult();
     await expectLegacy(h, bridge);
-    await vi.waitFor(() => expect(h.manager.get(h.agentId)?.status).toBe('stopped'));
+    expect(h.events.filter(event => event.kind === 'pm_enforcement_stop')).toEqual([
+      expect.objectContaining({ kind: 'pm_enforcement_stop' }),
+    ]);
+    if (noExit) {
+      await vi.waitFor(() => expect(h.events.filter(event => event.kind === 'pm_recovery_unconfirmed'))
+        .toEqual([{ kind: 'pm_recovery_unconfirmed' }]));
+      await vi.waitFor(() => expect(h.manager.get(h.agentId)?.stopEvidence).toEqual({ state: 'unconfirmed' }));
+      expect(h.manager.get(h.agentId)?.status).toBe('running');
+      expect(h.events.some(event => event.kind === 'exit')).toBe(false);
+    } else {
+      await vi.waitFor(() => expect(h.manager.get(h.agentId)?.status).toBe('stopped'));
+      expect(h.events.some(event => event.kind === 'pm_recovery_unconfirmed')).toBe(false);
+    }
     expect(h.launches).toHaveLength(1);
     expect(h.notices).not.toContain(recoveryLine);
     expect(h.bus.query({ type: 'system.error', from: h.agentId })[0]?.payload.metadata?.continuesInTurn).toBeUndefined();
+  });
+
+  it.each([{ pm: true }, { pm: false }])('holds Start until enforcement observes the process tree stop (pm=$pm)', async ({ pm }) => {
+    const h = fixture({ pm, bridge: false, delayExit: true });
+    const start = () => h.manager.start(h.agentId, { pin: 'take' });
+    await h.start();
+    h.toolUse();
+    h.unjoinedResult();
+    await expectLegacy(h, false);
+    expect(h.child().exitCode).toBeNull();
+    await start();
+    expect(h.launches).toHaveLength(1);
+
+    // The launcher can exit while its process tree is still being checked.
+    h.child().kill();
+    h.child().emit('error', new Error('Could not signal the exiting process.'));
+    expect(h.manager.get(h.agentId)?.status).toBe('error');
+    expect(h.events.some(event => event.kind === 'exit')).toBe(false);
+    await start();
+    expect(h.launches).toHaveLength(1);
+
+    h.oldTerminal.resolve();
+    await vi.waitFor(() => expect(h.events).toContainEqual({ kind: 'exit', code: 0, treeSeenStopped: true }));
+    await start();
+    expect(h.launches).toHaveLength(2);
   });
 
   it('does not recover a configured PM without a team bridge', async () => {

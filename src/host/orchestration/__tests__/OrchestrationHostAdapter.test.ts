@@ -271,6 +271,10 @@ describe('OrchestrationHostAdapter', () => {
           } finally {
             release();
           }
+          await vi.waitFor(() => expect(backend.sendUserTurn).toHaveBeenCalledOnce());
+          expect(consumeSecond).not.toHaveBeenCalled();
+          const input = vi.mocked(backend.sendUserTurn).mock.calls[0][1]!;
+          (backend as any).emit({ kind: 'turn_input_delivered', input, userAttachments: [] });
           await vi.waitFor(() => expect(consumeSecond).toHaveBeenCalledTimes(1));
           expect(consumeFirst).not.toHaveBeenCalled();
           const wakes = bus.query({ type: 'ask.question' }).filter((message) => message.from === 'unode');

@@ -5,20 +5,23 @@ network. Use the source at the public release tag to review its security
 controls. The release record links the source commit to the SHA-256 of the
 extension package.
 
-**Latest completed release review (1.0.7, 2026-12-24).** See the [audit log](#audit-log).
+**Latest completed release review (1.0.10, 2026-12-29).** See the [audit log](#audit-log).
 
 ## Supported versions
 
 | Version | Security support |
 | --- | --- |
-| 1.0.7 | Current release |
-| 1.0.6 | Update to 1.0.7 |
-| 1.0.5 | Update to 1.0.7 |
-| 1.0.4 | Update to 1.0.7 |
-| 1.0.3 | Update to 1.0.7 |
-| 1.0.2 | Update to 1.0.7 |
-| 1.0.1 | Update to 1.0.7 |
-| 1.0.0 | Update to 1.0.7 |
+| 1.0.10 | Current release |
+| 1.0.9 | Update to 1.0.10 |
+| 1.0.8 | Update to 1.0.10 |
+| 1.0.7 | Update to 1.0.10 |
+| 1.0.6 | Update to 1.0.10 |
+| 1.0.5 | Update to 1.0.10 |
+| 1.0.4 | Update to 1.0.10 |
+| 1.0.3 | Update to 1.0.10 |
+| 1.0.2 | Update to 1.0.10 |
+| 1.0.1 | Update to 1.0.10 |
+| 1.0.0 | Update to 1.0.10 |
 
 **Command permission fix in 1.0.0.** From 0.9.97 through 0.9.116, foreground commands from OpenAI-compatible
 agents missed a final check before they started. The initial policy and consent checks still ran. If the working
@@ -392,10 +395,15 @@ the same attempt, whose access is derived again from that attempt's own recorded
 wider grant. A task that already ended refuses an answer. A message the person sends while a Claude CLI agent works is
 written into the running CLI as the person's own user message, as on the other routes; it carries no authority. A
 delegated task has no wait timer any more: its grants end when the attempt ends (result, error, lost worker, reload,
-cancellation or Stop), as since v0.9.102. When something a Claude CLI agent started in the background finishes after
-the request ended, the CLI's own turn still cannot run commands or change files; the person's **Continue** sends an
-ordinary message through the chat's own entry, under the usual approvals, Autonomy and limits, and is checked against
-the agent's current launch when clicked. Details: the 2026-11-15 audit log entry.
+cancellation or Stop), as since v0.9.102.
+
+An eligible late Claude Code result can continue its original request, with the same Plan or Act mode and limits.
+Applicable file grants can stay active during the command and its follow-up. Current permissions and revocations still apply.
+**Stop**, cancellation and a restart end automatic continuation for that launch. On an unmatched result, the CLI’s own
+turn is read-only. **Continue**, where offered, starts a new request under the usual permissions and limits.
+
+Claude Code can continue after an unfamiliar approval report only if UnodeAi already allowed the exact tool call in
+that session and turn. A missing, denied or mismatched decision can still stop the turn.
 
 **Codex sandbox crossings.** UnodeAi checks the requests Codex sends to cross its sandbox boundary. Under **Approve for me**, UnodeAi can ask Codex to try inside the sandbox first. An existing approval or the checking AI can answer an eligible request. Under the new **Ask for approval** rules, UnodeAi can also ask Codex to try an eligible project check or verified delete inside its sandbox. A card is used when the request still needs you. A command approved to run outside the sandbox can write outside the project if your operating system account has write access there. Its working folder tells you where it starts.
 
@@ -405,9 +413,11 @@ Commands that Codex runs inside its own sandbox do not reach UnodeAi’s approva
 
 **Automatic approval review.** Under **Approve for me**, a second AI checks eligible actions that still need a decision after UnodeAi applies your permissions and existing approvals. It can allow the action once, send it back to the agent with advice, or ask you. If the agent is asked to revise three times in a row in the same task, the decision comes to you. If the check is unavailable, switched off, or cannot finish, an action that is still pending goes to the ordinary approval card.
 
-UnodeAi still asks you to confirm dangerous deletes that its rules permit, protected settings or credential changes, and requests that your settings reserve for you. It blocks actions its rules forbid. For a push to the main branch, a force push, a deployment, a publication, sending something to others or spending money, the reviewer is instructed to allow only the exact action you asked for. An AI approval does not grant network access or folder access for later actions. An eligible outside-file read can be approved for that one file and runs only if the target and permissions still match.
+Under **Approve for me**, verified quoted text writes and appends can run without a delete prompt. Text passed to a shell for execution is checked as code. The checker can review eligible deletes, using resolved paths and Git status when available. It can ask the agent once for exact paths or ask you to decide. A recognized folder or wildcard delete that would affect known uncommitted work needs your one-time approval. UnodeAi checks resolved targets and permissions again before start. See the [audit log](#audit-log) for the scope of these checks.
 
-**Automatic** tries a tested Claude Code model first, then a tested DeepSeek Flash model you have already allowed on that API connection, then a tested Codex model. If you use only an API key, UnodeAi looks for DeepSeek V4.1 Flash first. It can try another tested model that the connection offers. Before the first check with that model and connection, it asks whether to **Allow AI checks**. A saved answer applies to that model with the same connection and key. If your chosen model is unavailable, you get the ordinary approval card.
+UnodeAi still asks you to confirm protected settings or credential changes and requests that your settings reserve for you. It blocks actions its rules forbid. For a push to the main branch, a force push, a deployment, a publication, sending something to others or spending money, the reviewer is instructed to allow only the exact action you asked for. An AI approval does not grant network access or folder access for later actions. An eligible outside-file read can be approved for that one file and runs only if the target and permissions still match.
+
+**Automatic** tries a tested Claude Code model first if you have already granted Claude Code access. It then tries a tested DeepSeek Flash model you have already allowed on that API connection, then a tested Codex model. If you use only an API key, UnodeAi looks for DeepSeek V4.1 Flash first. It can try another tested model that the connection offers. Before the first check with that model and connection, it asks whether to **Allow AI checks**. A saved answer applies to that model with the same connection and key. If your chosen model is unavailable, you get the ordinary approval card.
 
 The first check on a connection in a project shows its model and what it receives. The check can send your task messages to a different provider from the one running the agent. Claude Code uses your Claude plan quota, Codex uses your ChatGPT plan quota and API checks are billed to your API key. Use **Autonomy** below the message box and choose **AI that checks commands**, or use **Choose reviewer** in **Security**. Select **This project** or **All projects**, then **Automatic**, an available model or **Off**. **Use the global choice** removes a project override.
 
@@ -4156,6 +4166,14 @@ in a security advisory.
 **Paused native command cards.** **Run and continue** resumes the same task. If Codex or Claude Code asks again for a paused command that still matches, UnodeAi closes the older card. An earlier approval that still applies answers that retry once. Without an applicable approval, the new request follows the usual approval rules. Deliberately running the same command again is a new request.
 
 ## Audit log
+
+- **2026-12-29. 1.0.10 release security review.** Reviewed product changes since 1.0.9.
+
+  - **Scoped delete checks.** In **Approve for me**, additional recognized Claude Code and API shell commands can go to the checking AI when Git shows uncommitted work or Git status is unavailable. An eligible delete of a named, new untracked file gets one AI check. If a decision is still needed after the check, UnodeAi asks you. Verified deletes that only name tracked or ignored project files can run without a check. A recognized folder or wildcard delete that would affect known uncommitted work asks you directly. Codex commands reach UnodeAi’s checks only when Codex sends the command for approval.
+  - **Limits of the delete checks.** Where other permissions allow the command, deletes inside Python or Node.js scripts can still run without a delete question. The same applies to file changes from `git checkout -- .`, `git reset --hard`, `git stash -u`, `Clear-Content`, `truncate`, `robocopy /MIR`, `mv` and deletes using a quoted or split command name such as `r"m"`.
+  - **Approval timing.** Ordinary approvals expire after 15 minutes. As in 1.0.9, a direct delete question for an API agent has no time limit. An expired native delete question stays on screen until someone closes it. A late click runs nothing. Expired Claude Code delete questions can now appear in **While you were away**.
+  - **Continuing a request.** An eligible Claude Code background result can continue its original request with the same mode and limits, subject to current permissions. After a Claude Code Project Manager's connection fails or times out, it can resume the same request once, after UnodeAi confirms that the old process and its commands stopped. After the Project Manager's process ends, a waiting result can start a fresh turn even if UnodeAi could not confirm that the old commands stopped. It does so once, until a turn succeeds or you start the Project Manager. A message you already sent can start one after a confirmed stop, or together with that waiting result. A fresh turn uses the agent's configured connection and current permissions. **Stop** ends automatic continuation.
+  - **Local Git checks.** To review a delete, UnodeAi can ask the local Git program for the status and the tracked files of the affected paths. It requests no remote operation. In a partial clone, Git itself can fetch an object that is missing locally.
 
 - **1.0.9 security changes.** CLI update notices use the fixed npm lookups described above. Installing an update takes a user action.
   **Automatic** can use tested DeepSeek V4.1 Flash with permission for that model and API connection.

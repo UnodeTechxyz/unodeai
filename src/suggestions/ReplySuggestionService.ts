@@ -20,6 +20,7 @@
  *--------------------------------------------------------------------------------------------*/
 
 import type { TurnUsage } from '../backend/AgentBackend';
+import { ReviewAttemptError } from '../backend/CodexReview';
 import { sendOneTextRequest, TextRequestCancelledError, type TextRequestFetch } from '../backend/oneRequestTextTransport';
 import { responseRouteKey, responsesProtocolRefusal, textProtocol, textProtocolCompletion, textProtocolFailure, textProtocolRequest } from '../backend/ResponsesTransport';
 import { summaryCompletionUsage } from '../compaction/CompactionUsage';
@@ -67,7 +68,26 @@ export type SuggestionSkip =
   | 'cancelled'
   | 'stale'
   | 'failed'
+  | 'timeout'
+  | 'invalid-reply'
   | 'empty';
+
+export type SuggestionOfferSkip = 'answer-ineligible' | 'no-request' | 'composer-busy';
+
+const OFFER_PROBLEMS: Record<SuggestionOfferSkip, string> = {
+  'answer-ineligible': 'The last turn did not finish with a reply that could be used for a suggestion.',
+  'no-request': 'The last reply could not be tied to a request for a suggestion.',
+  'composer-busy': 'The message box was already in use when the last reply ended.',
+};
+
+const BUDGET_PROBLEMS: Record<`budget-${AuxiliaryRefusal}`, string> = {
+  'budget-stopped': 'The request was stopped.',
+  'budget-awaiting-decision': 'The request is waiting for a decision about its limit.',
+  'budget-limit-reached': 'The request reached its limit.',
+  'budget-usage-unknown': 'The request’s remaining budget could not be confirmed.',
+  'budget-disposed': 'The request is no longer available.',
+  'budget-unavailable': 'The request’s remaining budget could not be confirmed.',
+};
 
 export type SuggestionOutcome =
   | { kind: 'suggestion'; text: string; usageUnitId: string }
@@ -107,6 +127,7 @@ export interface ReplySuggestionServiceDeps {
   catalog?(connection: SuggestionConnection, apiKey?: string): TextModelCatalog;
   runCli?(request: {
     provider: CliRuntimeProvider; modelId: string; transcript: string; signal: AbortSignal; admit(): boolean; onSpawn(): void;
+    onUsage(usage: TurnUsage): void;
   }): Promise<string>;
   /** The existing model-egress decision for this connection; throws when it is declined. Nothing is sent before. */
   approveEgress(url: string, scope: { profileId: string; profileRevision: number }, requester: string): Promise<void>;
@@ -200,6 +221,11 @@ export class ReplySuggestionService {
     return this.deps.readModel() !== undefined;
   }
 
+  noteSkipped(reason: SuggestionOfferSkip): void {
+    const model = this.deps.readModel();
+    if (model) this.setStatus(model, this.deps.settingsRevision(), OFFER_PROBLEMS[reason]);
+  }
+
   /**
    * Pin the parent budget of the answer being offered a suggestion, before anything else waits: the composer's answer,
    * the key, consent. A pin of an unavailable parent is kept too: the suggestion then sends nothing.
@@ -260,9 +286,13 @@ export class ReplySuggestionService {
     if (!provider && !connection.apiKeySecretName) return this.problem(model, settingsRevision, 'no-key', 'API key required');
     const pin = request.budget instanceof SuggestionBudgetPin ? request.budget.pin : undefined;
     // A parent whose budget cannot be shown funds nothing; asked before the key or consent, so nothing waits for it.
-    if (!pin || pin.state === 'unavailable') return { kind: 'none', reason: 'budget-unavailable' };
+    if (!pin || pin.state === 'unavailable') {
+      return this.problem(model, settingsRevision, 'budget-unavailable', BUDGET_PROBLEMS['budget-unavailable']);
+    }
     const input = selectSuggestionInput(request.messages);
-    if (input.length === 0) return { kind: 'none', reason: 'no-input' };
+    if (input.length === 0) {
+      return this.problem(model, settingsRevision, 'no-input', OFFER_PROBLEMS['answer-ineligible']);
+    }
     if (request.signal.aborted) return { kind: 'none', reason: 'cancelled' };
 
     const controller = new AbortController();
@@ -318,7 +348,8 @@ export class ReplySuggestionService {
       return this.problem(model, revision, 'cannot-provide', problem);
     }
     const accounting = this.accounting(request, pin, { ...model, modelId }, connection, 'subscription');
-    let refusal: SuggestionSkip | undefined;
+    let refusal: 'cancelled' | 'stale' | `budget-${AuxiliaryRefusal}` | undefined;
+    let usage: TurnUsage | undefined;
     let text: string;
     try {
       text = await this.deps.runCli!({
@@ -330,18 +361,22 @@ export class ReplySuggestionService {
           return refusal === undefined;
         },
         onSpawn: accounting.noteSent,
+        onUsage: reported => { usage = reported; },
       });
-    } catch {
-      if (signal.aborted || !current() || refusal) return { kind: 'none', reason: refusal ?? (signal.aborted ? 'cancelled' : 'stale') };
+    } catch (error) {
+      if (signal.aborted || !current()) return { kind: 'none', reason: signal.aborted ? 'cancelled' : 'stale' };
+      if (refusal) return this.skippedDispatch(model, revision, refusal);
+      const failure = error instanceof ReviewAttemptError ? error.reason : undefined;
+      if (failure === 'timeout') {
+        return this.problem(model, revision, 'timeout', 'The CLI took too long to return a reply suggestion.', undefined, accounting.sentUnit());
+      }
+      if (failure === 'invalid-reply') return this.invalidReply(model, revision, accounting.sentUnit());
       return this.problem(model, revision, 'failed', cliSuggestionFailure(provider), undefined, accounting.sentUnit());
     } finally {
-      accounting.finish();
+      accounting.finish(usage);
     }
     if (signal.aborted || !current()) return { kind: 'none', reason: signal.aborted ? 'cancelled' : 'stale' };
-    this.clearStatus(model);
-    const suggestion = normalizeSuggestionOutput(text);
-    return suggestion ? { kind: 'suggestion', text: suggestion, usageUnitId: accounting.id }
-      : { kind: 'none', reason: 'empty', usageUnitId: accounting.id };
+    return this.completedSuggestion(model, revision, text, accounting.id);
   }
 
   private accounting(request: SuggestionRequest, pin: AuxiliaryParentPin, model: MediaModel,
@@ -356,7 +391,7 @@ export class ReplySuggestionService {
       id,
       sentUnit: () => sent ? id : undefined,
       reservedUnit: () => reservation ? id : undefined,
-      reserve: (): SuggestionSkip | undefined => {
+      reserve: (): `budget-${AuxiliaryRefusal}` | undefined => {
         const reserved = this.deps.ceiling.tryReserveAuxiliary(pin, id);
         if (!reserved.ok) return `budget-${reserved.reason}`;
         reservation = reserved.reservation;
@@ -404,7 +439,7 @@ export class ReplySuggestionService {
     const protocol = textProtocol(route, this.refusedResponsesEndpoints.get(route.connectionId)?.has(routeKey) ?? false);
     const accounting = this.accounting(request, pin, model, connection, 'gateway');
     const usageUnitId = accounting.id;
-    let refusal: SuggestionSkip | undefined;
+    let refusal: 'cancelled' | 'stale' | `budget-${AuxiliaryRefusal}` | undefined;
     let declined = false;
     let invalidModel: string | undefined;
     let response: { ok: boolean; status: number; text: string } | undefined;
@@ -448,8 +483,8 @@ export class ReplySuggestionService {
       }
       if (error instanceof TextRequestCancelledError && !accounting.sentUnit()) {
         if (invalidModel) return this.problem(model, settingsRevision, 'cannot-provide', invalidModel);
-        const reason: SuggestionSkip = refusal ?? (signal.aborted ? 'cancelled' : 'stale');
-        return { kind: 'none', reason, ...(accounting.reservedUnit() ? { usageUnitId } : {}) };
+        const reason = refusal ?? (signal.aborted ? 'cancelled' : 'stale');
+        return this.skippedDispatch(model, settingsRevision, reason, accounting.reservedUnit());
       }
       // The request left and did not come back: what it used is unknown, recorded as such, never as free.
       if (signal.aborted) return { kind: 'none', reason: 'cancelled', usageUnitId };
@@ -464,7 +499,8 @@ export class ReplySuggestionService {
       if (!failure) {
         const completion = textProtocolCompletion(protocol, response.text);
         usage = summaryCompletionUsage(completion.data);
-        text = completion.text;
+        const content: unknown = protocol === 'chat' ? completion.data?.choices?.[0]?.message?.content : completion.text;
+        text = typeof content === 'string' ? content : undefined;
       }
     } catch {
       text = undefined;
@@ -486,9 +522,30 @@ export class ReplySuggestionService {
       return this.problem(model, settingsRevision, 'failed', `The last suggestion request failed: the provider returned HTTP ${failure.status}`,
         undefined, usageUnitId);
     }
-    this.clearStatus(model);
+    return this.completedSuggestion(model, settingsRevision, text, usageUnitId);
+  }
+
+  private skippedDispatch(model: MediaModel, revision: number,
+    reason: 'cancelled' | 'stale' | `budget-${AuxiliaryRefusal}`, usageUnitId?: string): SuggestionOutcome {
+    if (reason === 'cancelled' || reason === 'stale') {
+      return { kind: 'none', reason, ...(usageUnitId ? { usageUnitId } : {}) };
+    }
+    return this.problem(model, revision, reason, BUDGET_PROBLEMS[reason], undefined, usageUnitId);
+  }
+
+  private completedSuggestion(model: MediaModel, revision: number, text: string | undefined,
+    usageUnitId: string): SuggestionOutcome {
+    if (text !== undefined && !text.trim()) {
+      return this.problem(model, revision, 'empty', 'The model had no useful reply to suggest.', undefined, usageUnitId);
+    }
     const suggestion = normalizeSuggestionOutput(text);
-    return suggestion ? { kind: 'suggestion', text: suggestion, usageUnitId } : { kind: 'none', reason: 'empty', usageUnitId };
+    if (!suggestion) return this.invalidReply(model, revision, usageUnitId);
+    this.clearStatus(model);
+    return { kind: 'suggestion', text: suggestion, usageUnitId };
+  }
+
+  private invalidReply(model: MediaModel, revision: number, usageUnitId?: string): SuggestionOutcome {
+    return this.problem(model, revision, 'invalid-reply', 'The model did not return a single short reply.', undefined, usageUnitId);
   }
 
   private problem(
@@ -499,6 +556,11 @@ export class ReplySuggestionService {
     keyAction?: { secretName: string },
     usageUnitId?: string,
   ): SuggestionOutcome {
+    this.setStatus(model, settingsRevision, problem, keyAction);
+    return { kind: 'none', reason, ...(usageUnitId ? { usageUnitId } : {}) };
+  }
+
+  private setStatus(model: MediaModel, settingsRevision: number, problem: string, keyAction?: { secretName: string }): void {
     // Only for the setting that is still current: a late answer of a previous setting says nothing about this one.
     const now = this.deps.readModel();
     if (now && modelKey(now) === modelKey(model) && this.deps.settingsRevision() === settingsRevision) {
@@ -506,7 +568,6 @@ export class ReplySuggestionService {
       this.status = { modelKey: modelKey(model), settingsRevision, problem, ...(keyAction ? { keyAction } : {}) };
       if (changed) this.notifyStatus();
     }
-    return { kind: 'none', reason, ...(usageUnitId ? { usageUnitId } : {}) };
   }
 
   private clearStatus(model: MediaModel): void {

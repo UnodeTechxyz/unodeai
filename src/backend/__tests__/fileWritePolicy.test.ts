@@ -646,4 +646,20 @@ describe('Git state of exactly one path', () => {
     ]);
     expect(parsePorcelainZ('!! build/\0', top, top)).toEqual([{ path: path.resolve(top, 'build'), folder: true, state: 'ignored' }]);
   });
+
+  it('uses compact status only for project delete review and keeps untracked folders as one entry', async () => {
+    const repo = await folder();
+    git(repo, 'init', '-q');
+    await fileAt(repo, '.git/info/exclude', 'ignored/\n');
+    await fileAt(repo, 'ignored/build.js', 'generated');
+    const draft = await fileAt(repo, 'drafts/nested/one.txt', 'new work');
+    expect(await gitPathStatus(repo, 'directory', false, 'compact')).toEqual({ repository: true,
+      entries: [{ path: path.join(repo, 'drafts'), folder: true, state: 'untracked' }],
+      compactStatus: { top: expect.any(String), porcelain: '?? drafts/\0' },
+    });
+    expect(await gitPathStatus(repo, 'directory')).toEqual({ repository: true, entries: [
+      { path: draft, folder: false, state: 'untracked' },
+      { path: path.join(repo, 'ignored'), folder: true, state: 'ignored' },
+    ] });
+  }, 30_000);
 });

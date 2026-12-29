@@ -51,7 +51,7 @@ import { ChatAgent, ChatViewDeps, ChatViewProvider } from '../ChatViewProvider';
 const dev: ChatAgent = { id: 'agent-1', name: 'Dev', role: 'Developer', backend: 'openai' };
 const qa: ChatAgent = { id: 'agent-2', name: 'QA', role: 'Reviewer', backend: 'openai' };
 
-function provider(): ChatViewProvider {
+function provider(autoOpenWorkbenchFromSidebar?: () => boolean, previouslyVisible = false): ChatViewProvider {
   const store = new Map<string, unknown>();
   const deps = {
     listAgents: () => [dev, qa],
@@ -66,14 +66,83 @@ function provider(): ChatViewProvider {
     getApprovals: () => ({ command: 'ask', write: 'none' }),
     setApproval: vi.fn(),
     getCheckpoints: () => [],
+    autoOpenWorkbenchFromSidebar,
+    sidebarVisibilityMemory: { previous: previouslyVisible, remember: vi.fn() },
   } as unknown as ChatViewDeps;
   return new ChatViewProvider({} as never, deps);
+}
+
+function sidebar(p: ChatViewProvider, initiallyVisible: boolean) {
+  let changed: () => void = () => {};
+  const view = {
+    visible: initiallyVisible,
+    webview: { cspSource: 'test:', onDidReceiveMessage: vi.fn(), postMessage: vi.fn() },
+    onDidChangeVisibility: (listener: () => void) => { changed = listener; },
+  };
+  p.resolveWebviewView(view as never);
+  return (visible: boolean) => { view.visible = visible; changed(); };
 }
 
 const stateOf = (p: ChatViewProvider): { selectedAgentId: string } =>
   (p as unknown as { currentState: () => { selectedAgentId: string } }).currentState();
 
 describe('Workbench focus and selection (UX7 row 2)', () => {
+  it('opens a closed Workbench on sidebar reveal, and leaves an existing tab behind the editor', () => {
+    created.length = 0;
+    const chat = provider(() => true);
+    const changeVisibility = sidebar(chat, false);
+    chat.finishSidebarStartup();
+    expect(created).toHaveLength(0);
+    changeVisibility(true);
+    expect(created).toHaveLength(1);
+    created[0].visible = false;
+    changeVisibility(false);
+    changeVisibility(true);
+    expect(created).toHaveLength(1);
+    expect(created[0].reveal).not.toHaveBeenCalled();
+    (created[0].onDidDispose as ReturnType<typeof vi.fn>).mock.calls[0][0]();
+    changeVisibility(false);
+    changeVisibility(true);
+    expect(created).toHaveLength(2);
+  });
+
+  it('skips startup visibility and reads auto-open again on a later reveal', () => {
+    created.length = 0;
+    let autoOpen = true;
+    const chat = provider(() => autoOpen);
+    const changeVisibility = sidebar(chat, true);
+    chat.finishSidebarStartup();
+    changeVisibility(true);
+    expect(created).toHaveLength(0);
+    autoOpen = false;
+    changeVisibility(false);
+    changeVisibility(true);
+    expect(created).toHaveLength(0);
+    autoOpen = true;
+    changeVisibility(false);
+    changeVisibility(true);
+    expect(created).toHaveLength(1);
+  });
+
+  it('opens the Workbench if the first sidebar resolution is a visible view after startup', () => {
+    created.length = 0;
+    const chat = provider(() => true);
+    chat.finishSidebarStartup();
+    sidebar(chat, true);
+    expect(created).toHaveLength(1);
+  });
+
+  it('ignores the late view of a previously visible sidebar, then opens on the next reveal', () => {
+    created.length = 0;
+    const chat = provider(() => true, true);
+    chat.finishSidebarStartup();
+    const changeVisibility = sidebar(chat, true);
+    expect(created).toHaveLength(0);
+    changeVisibility(false);
+    changeVisibility(true);
+    expect(created).toHaveLength(1);
+  });
+
   it('selects the agent the caller named', () => {
     const p = provider();
     p.selectAgent(qa.id);

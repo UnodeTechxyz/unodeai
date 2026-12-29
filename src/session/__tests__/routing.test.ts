@@ -1,4 +1,4 @@
-import { rmSync, writeFileSync } from 'node:fs';
+import { readFileSync, rmSync, writeFileSync } from 'node:fs';
 import * as os from 'node:os';
 import * as fsp from 'node:fs/promises';
 import { SessionLocalReadScopeConsent } from '../../backend/localReadScope';
@@ -9,6 +9,7 @@ import { RawCheckpointStore } from '../../backend/RawCheckpointStore';
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { delegatedSourceHandoff, runtimeSystemPrompt, SessionManager } from '../SessionManager';
 import { MessageBus } from '../../bus/MessageBus';
+import { captureApprovalWording } from '../../host/ApprovalTaskContext';
 import { TeamTools, TeamView } from '../../backend/TeamTools';
 import {
   AgentBackend,
@@ -40,7 +41,7 @@ class FakeBackend implements AgentBackend {
   private handler?: BackendEventHandler;
   private alive = false;
 
-  constructor(config: AgentConfig) {
+  constructor(readonly config: AgentConfig) {
     this.agentId = config.id;
   }
   onEvent(h: BackendEventHandler): () => void {
@@ -603,6 +604,281 @@ describe('SessionManager <-> MessageBus routing', () => {
     order.length = 0;
     await local.remove('dev');
     expect(order).toEqual(['leave:dev', 'reset:dev']);
+  });
+
+  it.each([false, true])('delivers queued personal messages in order after a role edit (model also changed: %s)', async (modelChanged) => {
+    mgr.create(makeConfig('dev', 'pm'));
+    await mgr.start('dev', { pin: 'take' });
+    const original = backends.get('dev')!;
+    original.emit({ kind: 'ready' });
+    bus.send('user', 'dev', 'ask.question', { instruction: 'Current question' });
+    bus.send('user', 'dev', 'ask.question', { instruction: 'First queued question' });
+    bus.send('user', 'dev', 'ask.question', { instruction: 'Second queued question' });
+    expect(original.turns).toEqual(['Current question']);
+
+    const config = mgr.get('dev')!.config;
+    mgr.publishEditedConfig('dev', { ...config, role: 'senior-dev', model: modelChanged ? 'new-model' : config.model });
+    await mgr.configEdited('dev', { backendKindChanged: false, executionChanged: modelChanged });
+    const replacement = backends.get('dev')!;
+    expect(replacement).not.toBe(original);
+    replacement.emit({ kind: 'ready' });
+    expect(replacement.turns).toEqual(['First queued question']);
+    replacement.emit({ kind: 'turn_complete', result: { text: 'Answered first.', isError: false } });
+    await vi.waitFor(() => expect(replacement.turns).toEqual(['First queued question', 'Second queued question']));
+  });
+
+  it.each([
+    ['stopped', true], ['error', true], ['starting', true],
+    ['stopped', false], ['error', false], ['starting', false],
+  ] as const)('settles a waiting PM’s queued question when %s and PM identity changes: %s', async (status, changesPm) => {
+    mgr.create(makeConfig('pm', 'pm'));
+    mgr.create(makeConfig('other', 'senior-dev'));
+    const notices: string[] = [];
+    bus.onType('system.error', event => {
+      if (event.from === 'pm' && event.to === 'user') notices.push(String(event.payload.metadata?.queuedMessageReturnText ?? ''));
+    });
+    await mgr.start('pm', { pin: 'take' });
+    const original = backends.get('pm')!;
+    original.emit({ kind: 'ready' });
+    original.emit({ kind: 'pm_enforcement_stop' });
+    const question = 'Keep this personal question';
+    bus.send('user', 'pm', 'ask.question', { instruction: question });
+    expect(original.turns).toEqual([]);
+    if (status === 'error') {
+      vi.spyOn(original, 'isAlive').mockReturnValue(false);
+      original.emit({ kind: 'error', message: 'The process is closing.' });
+    } else {
+      original.emit({ kind: 'exit', code: 1, ...(status === 'starting' ? { stopReason: 'pm-enforcement' as const } : {}) });
+    }
+    expect(mgr.get('pm')!.status).toBe(status);
+
+    const roleEdit = (id: string, role: AgentConfig['role']) => mgr.publishEditedConfig(id, { ...mgr.get(id)!.config, role });
+    if (changesPm) roleEdit('pm', 'senior-dev');
+    roleEdit('other', 'pm');
+    expect(mgr.coordinatorId()).toBe(changesPm ? 'other' : 'pm');
+    await mgr.configEdited(changesPm ? 'pm' : 'other', { backendKindChanged: false, executionChanged: false });
+
+    const containsQuestion = () => notices.filter(text => text.includes(question));
+    if (changesPm) {
+      expect(containsQuestion()).toEqual([expect.stringMatching(/was not sent.*\nKeep this personal question$/s)]);
+      if (status === 'error') original.emit({ kind: 'exit', code: 1 });
+      await mgr.start('pm', { pin: 'take' });
+    } else {
+      if (status === 'error') original.emit({ kind: 'exit', code: 1, stopReason: 'pm-enforcement' });
+      expect(containsQuestion()).toEqual([]);
+    }
+    await vi.waitFor(() => expect(backends.get('pm')).not.toBe(original));
+    const replacement = backends.get('pm')!;
+    replacement.emit({ kind: 'ready' });
+    expect(replacement.turns).toEqual(changesPm ? [] : [question]);
+    if (!changesPm) {
+      replacement.emit({ kind: 'turn_complete', result: { text: 'Answered.', isError: false } });
+      await vi.waitFor(() => expect(mgr.get('pm')!.status).toBe('idle'));
+    }
+    expect(replacement.turns).toEqual(changesPm ? [] : [question]);
+    expect(containsQuestion()).toHaveLength(changesPm ? 1 : 0);
+  });
+
+  it.each([
+    ['pm', true, false], ['senior-dev', true, false], ['pm', false, true], ['senior-dev', false, true],
+  ] as const)('keeps queued messages through command revocation for %s (busy: %s, role edit: %s)', async (role, busy, roleEdit) => {
+    mgr.create({ ...makeConfig('dev', role), allowedTools: ['execute'], executePreference: 'allow' });
+    await mgr.start('dev', { pin: 'take' });
+    const original = backends.get('dev')!;
+    if (busy) {
+      original.emit({ kind: 'ready' });
+      bus.send('user', 'dev', 'ask.question', { instruction: 'Running' });
+    }
+    for (const instruction of ['First queued', 'Second queued']) {
+      bus.send('user', 'dev', 'ask.question', { instruction });
+    }
+    await mgr.prepareToolRevocation('dev');
+    expect(original.turns).toEqual(busy ? ['Running'] : []);
+    const nextRole = roleEdit ? 'reviewer' : role;
+    mgr.publishEditedConfig('dev', { ...mgr.get('dev')!.config, role: nextRole, allowedTools: [], executePreference: 'deny' });
+    await mgr.configEdited('dev', { backendKindChanged: false, executionChanged: false });
+    const replacement = backends.get('dev')!;
+    expect(replacement).not.toBe(original);
+    expect(replacement.config.allowedTools).not.toContain('execute');
+    expect(replacement.config.executePreference).toBe('deny');
+    expect(replacement.config.role).toBe(nextRole);
+    replacement.emit({ kind: 'ready' });
+    expect(replacement.turns).toEqual(['First queued']);
+    replacement.emit({ kind: 'turn_complete', result: { text: 'Answered.', isError: false } });
+    await vi.waitFor(() => expect(replacement.turns).toEqual(['First queued', 'Second queued']));
+  });
+
+  const queuedStopActions = [
+    ['Restart', 'deliver'],
+    ['prompt and tools', 'deliver'],
+    ['native subagents', 'deliver'],
+    ['native subagents and role', 'deliver'],
+    ['model only', 'deliver'],
+    ['host stop', 'deliver'],
+    ['confirmed process exit', 'deliver'],
+    ['connection and model', 'return'],
+    ['access withdrawn', 'return'],
+    ['consent withdrawn', 'return'],
+    ['team switch', 'return'],
+    ['start fails', 'return'],
+    ['unconfirmed process exit', 'return'],
+    ['Stop', 'end'],
+    ['Stop during Restart', 'end'],
+    ['remove', 'end'],
+    ['clear', 'end'],
+    ['window closes', 'end'],
+  ] as const;
+  it.each(['pm', 'senior-dev'] as const)('keeps a queued message when the host stops an idle %s during review', async role => {
+    mgr.create(makeConfig('dev', role));
+    await mgr.start('dev', { pin: 'take' });
+    const original = backends.get('dev')!;
+    original.emit({ kind: 'ready' });
+    const review = Promise.withResolvers<void>();
+    const held = mgr.withIdleLaneWork('dev', () => review.promise);
+    bus.send('user', 'dev', 'ask.question', { instruction: 'Wait for review' });
+    expect(mgr.get('dev')?.status).toBe('idle');
+    await mgr.stop('dev', undefined, 'host');
+    expect(backends.get('dev')).toBe(original);
+    expect(original.turns).toEqual([]);
+    review.resolve();
+    await held;
+    await vi.waitFor(() => expect(backends.get('dev')).not.toBe(original));
+    const replacement = backends.get('dev')!;
+    replacement.emit({ kind: 'ready' });
+    expect(replacement.turns).toEqual(['Wait for review']);
+  });
+
+  it('gives queue and slot changes one delivery transition owner', () => {
+    const source = readFileSync(new URL('../SessionManager.ts', import.meta.url), 'utf8');
+    expect(source).not.toMatch(/this\.(?:inbox|pendingMsgTask|pendingMsgRequest)\b/);
+    expect(source).toContain("this.deliveries.transition(sessionId, { kind: 'queue', message, first })");
+    expect(source).toContain("this.deliveries.transition(sessionId, { kind: 'settle', message, outcome })");
+    expect(source).toContain("this.deliveries.transition(sessionId, { kind: 'admit', message: msg })");
+  });
+  it.each(queuedStopActions.flatMap(([action, expected]) => (['pm', 'senior-dev'] as const).map(role => ({ action, expected, role }))))(
+    'queued personal messages after $action for $role go to $expected exactly once', async ({ action, expected, role }) => {
+      const id = 'dev';
+      const config = { ...makeConfig(id, role), backend: 'claude' as const };
+      mgr.create(config);
+      await mgr.start(id, { pin: 'take' });
+      const original = backends.get(id)!;
+      original.emit({ kind: 'ready' });
+      const replies: Message[] = [];
+      bus.onType('system.error', message => { if (message.to === 'user') replies.push(message); });
+      const ask = (instruction: string) => bus.send('user', id, 'ask.question', { instruction });
+      ask('Running'); const first = ask('Queued one'); const second = ask('Queued two');
+      const publish = (change: Partial<AgentConfig>, backendKindChanged = false, modelOnly = false) => {
+        mgr.publishEditedConfig(id, { ...mgr.get(id)!.config, ...change });
+        return mgr.configEdited(id, { backendKindChanged, executionChanged: backendKindChanged || modelOnly, modelOnly });
+      };
+      switch (action) {
+        case 'Restart': await mgr.restart(id); break;
+        case 'prompt and tools': await publish({ systemPrompt: 'Updated prompt', allowedTools: [] }); break;
+        case 'native subagents': case 'native subagents and role':
+          mgr.publishEditedConfig(id, { ...mgr.get(id)!.config,
+            role: action === 'native subagents and role' ? 'reviewer' : role, disableNativeSubagents: true });
+          await mgr.stop(id, undefined, 'host', undefined, { queued: 'hold' });
+          expect(backends.get(id)).toBe(original);
+          await mgr.configEdited(id, { backendKindChanged: false, executionChanged: false });
+          expect(backends.get(id)?.config.disableNativeSubagents).toBe(true);
+          break;
+        case 'model only':
+          await publish({ model: 'updated-model' }, false, true);
+          expect(original.models).toEqual(['updated-model']);
+          original.emit({ kind: 'turn_complete', result: { text: 'Finished.' } });
+          break;
+        case 'host stop': await mgr.stop(id, undefined, 'host'); break;
+        case 'confirmed process exit': original.emit({ kind: 'exit', code: 1, treeSeenStopped: true }); break;
+        case 'connection and model': await publish({ backend: 'codex', model: 'updated-model' }, true); break;
+        case 'access withdrawn': case 'consent withdrawn':
+          await mgr.stop(id, undefined, 'host', undefined, { queued: { return: action } });
+          break;
+        case 'team switch': await mgr.prepareRosterReplacement(); break;
+        case 'start fails':
+          vi.spyOn(FakeBackend.prototype, 'start').mockRejectedValueOnce(new Error('Start unavailable'));
+          await mgr.stop(id, undefined, 'host');
+          vi.restoreAllMocks();
+          break;
+        case 'unconfirmed process exit': original.emit({ kind: 'exit', code: 1, treeSeenStopped: false }); break;
+        case 'Stop': await mgr.stop(id); break;
+        case 'Stop during Restart': {
+          let release!: () => void;
+          vi.spyOn(original, 'stop').mockImplementation(() => new Promise<void>(resolve => { release = resolve; }));
+          const restarting = mgr.restart(id);
+          mgr.interrupt(id);
+          release();
+          await restarting;
+          expect(backends.get(id)).toBe(original);
+          break;
+        }
+        case 'remove': await mgr.remove(id); break;
+        case 'clear': await mgr.newModelConversation(id); break;
+        case 'window closes': mgr.dispose(); break;
+      }
+      if (expected === 'deliver') {
+        if (action !== 'model only') {
+          await vi.waitFor(() => expect(backends.get(id)).not.toBe(original));
+          backends.get(id)!.emit({ kind: 'ready' });
+        }
+        const active = backends.get(id)!;
+        await vi.waitFor(() => expect(active.turns.at(-1)).toBe('Queued one'));
+        active.emit({ kind: 'turn_complete', result: { text: 'Answered one.' } });
+        await vi.waitFor(() => expect(active.turns.at(-1)).toBe('Queued two'));
+        active.emit({ kind: 'turn_complete', result: { text: 'Answered two.' } });
+      } else if (mgr.get(id)) {
+        await mgr.start(id, { pin: 'take' });
+        backends.get(id)!.emit({ kind: 'ready' });
+      }
+      const turns = backends.get(id) === original ? original.turns : [...original.turns, ...backends.get(id)!.turns];
+      expect(turns).toEqual(expected === 'deliver' ? ['Running', 'Queued one', 'Queued two'] : ['Running']);
+      const returned = replies.filter(reply => typeof reply.payload.metadata?.queuedMessageReturnText === 'string');
+      expect(returned.map(reply => reply.correlationId)).toEqual(expected === 'return' ? [first.id, second.id] : []);
+    },
+  );
+
+  it('returns typed wording and attachment names for queued requests without exposing prepared content', async () => {
+    mgr.create(makeConfig('dev', 'senior-dev'));
+    await mgr.start('dev', { pin: 'take' });
+    const returned: string[] = [];
+    bus.onType('system.error', event => { returned.push(String(event.payload.metadata?.queuedMessageReturnText ?? '')); });
+    const attachment = { name: 'diagram.png', kind: 'image' as const, mime: 'image/png', dataBase64: 'attachment-bytes' };
+    const ask = (wording: string) => bus.send('user', 'dev', 'ask.question', {
+      instruction: 'private expanded text', userAttachments: [attachment],
+    }, 'normal', undefined, undefined, undefined, message => captureApprovalWording(message, wording));
+    ask('Read @brief.txt'); ask('');
+    await mgr.stop('dev', undefined, 'host', undefined, { queued: { return: 'Consent was withdrawn.' } });
+    expect(returned).toEqual([
+      'Your queued message was not sent. Consent was withdrawn.\n\nRead @brief.txt\n\nAttachments: diagram.png',
+      'Your queued message was not sent. Consent was withdrawn.\n\nAttachments: diagram.png',
+    ]);
+  });
+
+  it.each(['backend edit', 'Restart'] as const)('settles queued personal text on %s', async (action) => {
+    mgr.create(makeConfig('dev', 'senior-dev'));
+    await mgr.start('dev', { pin: 'take' });
+    const original = backends.get('dev')!;
+    original.emit({ kind: 'ready' });
+    bus.send('user', 'dev', 'ask.question', { instruction: 'First question' });
+    bus.send('user', 'dev', 'ask.question', { instruction: 'The queued question' });
+    expect(original.turns).toEqual(['First question']);
+    const notices: string[] = [];
+    bus.onType('system.error', event => {
+      if (event.from === 'dev' && event.to === 'user') notices.push(String(event.payload.metadata?.queuedMessageReturnText ?? ''));
+    });
+    if (action === 'backend edit') {
+      mgr.publishEditedConfig('dev', { ...mgr.get('dev')!.config, backend: 'codex' });
+      await mgr.configEdited('dev', { backendKindChanged: true, executionChanged: true });
+    } else {
+      await mgr.restart('dev');
+    }
+    const replacement = backends.get('dev')!;
+    expect(replacement).not.toBe(original);
+    replacement.emit({ kind: 'ready' });
+    expect(replacement.turns).toEqual(action === 'Restart' ? ['The queued question'] : []);
+    expect(notices.filter(text => text.includes('The queued question'))).toHaveLength(action === 'Restart' ? 0 : 1);
+    if (action === 'backend edit') {
+      expect(notices).toContain('Your queued message was not sent. This agent now uses a different connection type. Send the message again if you still need it.\n\nThe queued question');
+    }
   });
 
   it('reports a broker approval wait as host-wait progress on a delegated turn', async () => {

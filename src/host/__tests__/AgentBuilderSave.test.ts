@@ -62,8 +62,12 @@ function fixture(current?: AgentConfig, backendKind = 'openai-compat') {
   const agentRosterEdits = new AgentRosterEdits({ members: () => sessions.map(s => s.config), revision: () => revision,
     currentWorkspace: () => true, persist });
   const sessionManager = { get: (id: string) => sessions.find(s => s.id === id), getAll: () => sessions,
+    publishEditedConfig: SessionManager.prototype.publishEditedConfig,
+    coordinatorAgentId: current?.role === 'pm' ? current.id : undefined, schedules: new Map(),
+    resultWork: () => [], retryAsyncDelegationWake: vi.fn(), resumeReviewContinuations: vi.fn(),
     editConversationDestination: vi.fn(async (..._args: unknown[]): Promise<string | { kind: string; reason: string }> => 'ordinary'),
     configEdited: vi.fn(async () => {}), stop: vi.fn(async () => {}), restart: vi.fn(async () => {}), prepareToolRevocation: vi.fn(async () => {}),
+    returnQueuedPersonMessages: vi.fn(),
     create: vi.fn((config: AgentConfig) => { sessions.push({ id: config.id, config, status: 'stopped' }); revision++; }) };
   const capabilities = { skills: true, playbooks: true, mcp: true, modelParams: new Set() };
   const host = {

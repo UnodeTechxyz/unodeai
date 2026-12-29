@@ -176,6 +176,77 @@ describe('composer measurement and transcript resize', () => {
     expect(workbench.type(250, 'A draft\nwith several lines')).toMatchObject({ ...floating, box: '200px', transcriptMin: '' });
     expect(workbench.type(46, '')).toMatchObject({ ...floating, box: '46px' });
   });
+
+  it('follows the floating composer’s padding changes before the resize observer runs', () => {
+    const { typed, booted, input, transcript } = column({ height: 720, floating: true });
+    const dock = booted.elements.get('composerDock') as any;
+    const body = booted.body as any;
+    body.classList.add('container-workbench');
+    let padding = 46;
+    let top = 646;
+    dock.getBoundingClientRect = () => ({ height: parseFloat(input.style.height) || 46 });
+    body.style.setProperty = (name: string, value: string) => {
+      if (name === '--composer-dock-h') padding = parseFloat(value);
+      top = Math.min(top, 600 + padding);
+    };
+    Object.defineProperties(transcript, {
+      clientHeight: { get: () => 400 },
+      scrollHeight: { get: () => 1000 + padding },
+      scrollTop: { get: () => top, set: (value: number) => { top = Math.min(value, 600 + padding); } },
+    });
+    transcript.scrollTo = ({ top: value }: { top: number }) => { transcript.scrollTop = value; };
+    typed(160);
+    expect(top).toBe(760);
+    typed(46, '');
+    expect(top).toBe(646);
+    typed(160);
+    expect(top).toBe(760);
+
+    transcript.scrollTop = 420;
+    booted.dispatchElementEvent(transcript, 'scroll');
+    typed(46, '');
+    expect(top).toBe(420);
+  });
+});
+
+describe('the PM status row in the conversation', () => {
+  afterEach(() => { vi.useRealTimers(); });
+
+  it.each(['sidebar', 'workbench'] as const)('follows the bottom and respects readers in the %s', (container) => {
+    vi.useFakeTimers();
+    const { provider, html } = chat(container);
+    const page = bootWebviewScript(html, { liveRows: true });
+    const transcript = page.elements.get('transcript') as any;
+    const strip = page.elements.get('pmLive') as any;
+    const composer = page.elements.get('composerDock') as any;
+    let top = 600;
+    const contentHeight = () => 1000 + (strip.hidden ? 0 : 80);
+    Object.defineProperties(transcript, {
+      clientHeight: { get: () => 400 },
+      scrollHeight: { get: contentHeight },
+      scrollTop: { get: () => Math.min(top, contentHeight() - 400), set: (value: number) => { top = Math.min(value, contentHeight() - 400); } },
+    });
+    transcript.scrollTo = ({ top: value }: { top: number }) => { transcript.scrollTop = value; };
+    const publish = (running: boolean) => {
+      provider.setPmLive(new Map(running ? [['pm', { lines: [{ kind: 'running', tasks: [{ agent: 'Dev' }] }] }]] : []));
+      page.listeners.message?.[0]?.({ data: projectionFixture(page, (provider as any).currentState(), projectedRows(provider)) });
+      vi.advanceTimersByTime(500);
+    };
+    publish(false);
+    expect(transcript.scrollTop).toBe(600);
+    publish(true);
+    expect(strip.hidden).toBe(false);
+    expect(transcript.lastChild).toBe(strip);
+    expect(composer.contains(strip)).toBe(false);
+    expect(transcript.scrollTop).toBe(680);
+
+    transcript.scrollTop = 190;
+    page.dispatchElementEvent(transcript, 'scroll');
+    publish(false);
+    publish(true);
+    expect(transcript.scrollTop).toBe(190);
+    expect(transcript.lastChild).toBe(strip);
+  });
 });
 
 describe('v0.9.106 the message box keeps Send in view where it is part of the column', () => {
@@ -218,6 +289,21 @@ describe('v0.9.106 the message box keeps Send in view where it is part of the co
 });
 
 describe('v0.9.106 a Workbench dock back in the column keeps no floating reservation', () => {
+  it('gives the narrow header and the sidebar’s jump control separate rows', () => {
+    const { html } = chat('workbench');
+    expect(html).toMatch(/body\.container-workbench \.topbar \{[^}]*flex-shrink: 0/);
+    expect(html).toMatch(/body\.container-workbench \.topbar select \{ min-width: 0;/);
+    expect(html).toMatch(/body\.container-sidebar \.latest-position:has\(#backToLatest:not\(\[hidden\]\)\) \{[^}]*flex: 0 0 auto/);
+    expect(html).toMatch(/body\.container-sidebar #backToLatest \{ position: static;/);
+  });
+
+  it('reserves room for the timing copy icon and styles the PM reminder and command group', () => {
+    const { html } = chat('workbench');
+    expect(html).toMatch(/\.msg\.agent:has\(> \.copy-msg\) > \.turn-footer \{[^}]*padding-inline-end: 22px/);
+    expect(html).toMatch(/\.pm-live-line\[data-kind="continue"\] \{[^}]*background: var\(--vscode-editorWidget-background\)/);
+    expect(html).toContain("show.className = 'fu-button fu-secondary';");
+  });
+
   it('both ways back to the column reset the transcript padding and the decision margin, after the floating rules', () => {
     const { html } = chat('workbench');
     const floatingPadding = html.indexOf('body.container-workbench #transcript { padding-bottom: calc(var(--composer-dock-h, 0px) + 8px); }');

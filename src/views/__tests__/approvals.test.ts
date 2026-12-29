@@ -161,7 +161,8 @@ describe('ApprovalQueue', () => {
       expect(q.pendingCount()).toBe(1);
       await vi.advanceTimersByTimeAsync(60);
       await expect(pending).resolves.toMatchObject({
-        action: 'deny', note: 'The approval window expired.', expired: true, approvalId: expect.stringMatching(/^appr-/),
+        action: 'deny', note: 'Nobody answered. It did not run. Go on with the work that does not need it.',
+        expired: true, approvalId: expect.stringMatching(/^appr-/),
       });
       expect(q.pendingCount()).toBe(0);
       expect(q.list()).toEqual([]);

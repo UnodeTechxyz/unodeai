@@ -505,8 +505,7 @@ describe('v0.9.103 the extension through activate(): a teammate\'s message bound
       }
       if (said.includes('Async delegation result')) {
         if (said.includes('Saved b1.txt.')) {
-          await pmMayReportB1.shut;
-          return { text: 'Writer finished part one.' };
+          return { text: 'Writer finished part one.', hold: pmMayReportB1.shut };
         }
         const [handle, done] = said.includes('Saved b2.txt.') ? [handles.b2, 'Part two is accepted.'] : [handles.a2, 'A2 is accepted.'];
         return tool ? { text: done } : { calls: [{ name: 'record_task_disposition', args: { handle, disposition: 'accepted' } }] };
@@ -628,13 +627,11 @@ describe('v0.9.103 the extension through activate(): a teammate\'s message bound
       if (said.includes('Async delegation result')) {
         if (said.includes('Saved r-b1.txt.')) {
           firstResultTurns.push({ handle: handles.b1, mayReport: pmMayReportB1 });
-          await pmMayReportB1.shut;
-          return { text: 'Writer finished R-B1.' };
+          return { text: 'Writer finished R-B1.', hold: pmMayReportB1.shut };
         }
         if (said.includes('Saved r-a1.txt.')) {
           firstResultTurns.push({ handle: handles.a1, mayReport: pmMayReportA1 });
-          await pmMayReportA1.shut;
-          return { text: 'Dev finished R-A1.' };
+          return { text: 'Dev finished R-A1.', hold: pmMayReportA1.shut };
         }
         const [handle, done] = said.includes('Saved r-b2.txt.') ? [handles.b2, 'R-B2 is accepted.'] : [handles.a2, 'R-A2 is accepted.'];
         return tool ? { text: done } : { calls: [{ name: 'record_task_disposition', args: { handle, disposition: 'accepted' } }] };
@@ -682,9 +679,10 @@ describe('v0.9.103 the extension through activate(): a teammate\'s message bound
     // Disk preparation can make either result ready first and leave a gap between their wakes.
     // Hold standalone review admission through that gap. Restore it before the second result
     // turn closes, so the real scheduler must choose from both owed reviews on the next idle.
-    const reviewAdmission = vi.spyOn(sessionManager as unknown as {
-      sendReviewContinuation(sessionId: string): void | Promise<void>;
-    }, 'sendReviewContinuation').mockImplementation(() => {});
+    const lane = sessionManager as unknown as { reviewInputAllows(id: string, backend: unknown, riding: boolean): boolean };
+    const allowsReview = lane.reviewInputAllows.bind(sessionManager);
+    const reviewAdmission = vi.spyOn(lane, 'reviewInputAllows')
+      .mockImplementation((id, backend, riding) => riding && allowsReview(id, backend, riding));
     try {
       pmMayEndB.open();
       await pumpWhile(() => !firstResultTurns.length, screen.pump);

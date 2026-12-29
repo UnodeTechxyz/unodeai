@@ -276,24 +276,31 @@ export class OpenAIStreamReconstructor {
 
 export async function* parseSseEvents(chunks: AsyncIterable<SseChunk> | Iterable<SseChunk>): AsyncGenerator<unknown> {
   const decoder = new TextDecoder();
-  let buffer = '';
+  const lineBreak = /[\r\n]/g;
+  const partialLine: string[] = [];
   let eventLines: SseFrame = { data: [] };
   let skipSplitLineFeed = false;
 
   for await (const chunk of toAsync(chunks)) {
-    buffer += typeof chunk === 'string' ? chunk : decoder.decode(chunk, { stream: true });
-    if (skipSplitLineFeed && buffer) {
-      if (buffer.startsWith('\n')) buffer = buffer.slice(1);
-      skipSplitLineFeed = false;
-    }
-    let newlineIndex = findLineBreak(buffer);
-    while (newlineIndex >= 0) {
-      const line = buffer.slice(0, newlineIndex);
-      const carriageReturn = buffer[newlineIndex] === '\r';
+    const text = typeof chunk === 'string' ? chunk : decoder.decode(chunk, { stream: true });
+    if (!text) continue;
+    let start = skipSplitLineFeed && text[0] === '\n' ? 1 : 0;
+    skipSplitLineFeed = false;
+    lineBreak.lastIndex = start;
+    for (let match = lineBreak.exec(text); match !== null; match = lineBreak.exec(text)) {
+      const end = match.index;
+      const segment = text.slice(start, end);
+      let line = segment;
+      if (partialLine.length > 0) {
+        partialLine.push(segment);
+        line = partialLine.join('');
+        partialLine.length = 0;
+      }
+      const carriageReturn = match[0] === '\r';
       // A LF arriving in the next chunk can complete this CRLF delimiter.
-      skipSplitLineFeed = carriageReturn && newlineIndex === buffer.length - 1;
-      const breakLength = carriageReturn && buffer[newlineIndex + 1] === '\n' ? 2 : 1;
-      buffer = buffer.slice(newlineIndex + breakLength);
+      skipSplitLineFeed = carriageReturn && end === text.length - 1;
+      start = end + (carriageReturn && text[end + 1] === '\n' ? 2 : 1);
+      lineBreak.lastIndex = start;
       const parsed = parseLine(line, eventLines);
       eventLines = parsed.eventLines;
       if (parsed.done) {
@@ -302,13 +309,14 @@ export async function* parseSseEvents(chunks: AsyncIterable<SseChunk> | Iterable
       if (parsed.event !== undefined) {
         yield parsed.event;
       }
-      newlineIndex = findLineBreak(buffer);
     }
+    if (start < text.length) partialLine.push(text.slice(start));
   }
 
-  buffer += decoder.decode();
-  if (buffer.length > 0) {
-    const parsed = parseLine(buffer, eventLines);
+  const tail = decoder.decode();
+  if (tail) partialLine.push(tail);
+  if (partialLine.length > 0) {
+    const parsed = parseLine(partialLine.join(''), eventLines);
     eventLines = parsed.eventLines;
     if (parsed.done) {
       return;
@@ -339,7 +347,8 @@ function parseLine(
   }
   if (line.startsWith('data:')) {
     const value = line.startsWith('data: ') ? line.slice(6) : line.slice(5);
-    return { eventLines: { ...current, data: [...current.data, value] } };
+    current.data.push(value);
+    return { eventLines: current };
   }
   if (line === 'event' || line.startsWith('event:')) {
     const value = line === 'event' ? '' : line.slice(6).replace(/^ /, '');
@@ -370,18 +379,6 @@ function flushEvent(frame: SseFrame): { value?: unknown; done?: boolean } {
     return { done: true };
   }
   return { value: JSON.parse(data) };
-}
-
-function findLineBreak(value: string): number {
-  const n = value.indexOf('\n');
-  const r = value.indexOf('\r');
-  if (n < 0) {
-    return r;
-  }
-  if (r < 0) {
-    return n;
-  }
-  return Math.min(n, r);
 }
 
 async function* toAsync(chunks: AsyncIterable<SseChunk> | Iterable<SseChunk>): AsyncGenerator<SseChunk> {

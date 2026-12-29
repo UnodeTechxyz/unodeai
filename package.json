@@ -2,7 +2,7 @@
   "name": "unodeai",
   "displayName": "UnodeAi - Accountable AI Teams for Office Work and Coding",
   "description": "Vibe coding gets you a prototype. UnodeAi adds the engineering to ship a product: AI teams in VS Code that write, review and test code, and deliver client-ready Excel, Word, PowerPoint and PDF work. A second AI handles routine approvals, so you're interrupted less. You can turn it off.",
-  "version": "1.0.9",
+  "version": "1.0.10",
   "publisher": "unode",
   "license": "MIT",
   "icon": "images/icon.png",
@@ -1716,7 +1716,7 @@
         "unode.workbench.autoOpen": {
           "type": "boolean",
           "default": true,
-          "description": "Open Workbench for New Task or Open Chat. On by default. Turn it off to use sidebar Chat for those actions."
+          "description": "Open Workbench for New Task or Open Chat, and open a closed Workbench when you return to the UnodeAi sidebar. Turn it off to use sidebar Chat for those actions."
         },
         "unode.priceMultiplier": {
           "anyOf": [
@@ -1756,6 +1756,7 @@
     "pretest": "npm run check:custom-gateway-boundary && npm run check:provider-key-storage-boundary && npm run check:domain-boundary && npm run check:workspace-escape-boundary && npm run check:workspace-write-target && npm run check:refusal-detail-literals && npm run check:typed-outcome-authority && npm run check:orchestration-boundary && npm run check:chat-webview-protocol-boundary && npm run check:webview-theme-tokens && npm run check:modal-safety && npm run check:outcome-notices && npm run check:integration-catalog && npm run check:flow-immediate-reads && node scripts/check-public-gate-baselines.mjs --private-pretest",
     "test": "node scripts/run-release-tests.mjs",
     "test:unit:raw": "vitest run",
+    "test:delivery-orders:full": "vitest run --mode delivery-full --maxWorkers=2 src/session/__tests__/deliveryOrders.test.ts src/session/__tests__/deliveryDisruptiveOrders.test.ts",
     "test:release-stress": "node scripts/run-release-test-stress.mjs",
     "lab": "npm run compile && node out/harness/cli.js",
     "lab:tier2": "npm run compile && node out/harness/tier2Cli.js",

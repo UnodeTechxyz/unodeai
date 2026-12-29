@@ -486,11 +486,13 @@ describe('S1a native continuity', () => {
     const h = sessionFixture(true);
     const notices: string[] = [];
     h.manager.on('session.runtimeNotice', event => notices.push(event.data.text));
+    h.bus.onType('system.error', message => { if (message.payload.metadata?.queuedMessageReturnText) notices.push(String(message.payload.metadata.queuedMessageReturnText)); });
     try {
       await h.first();
       h.manager.setModel(h.config.id, nextModel);
       h.send('next');
       await vi.waitFor(() => expect(notices).toContainEqual(expect.stringContaining('request was not sent')));
+      expect(notices.filter(text => text.includes('request was not sent'))).toEqual([expect.stringContaining('next')]);
       expect(h.launches).toHaveLength(1);
       expect(h.store.get(h.config.id)?.claudeNative).toEqual(restored().claudeNative);
     } finally { await h.manager.shutdown(); }
@@ -500,11 +502,13 @@ describe('S1a native continuity', () => {
     const h = sessionFixture(false, true);
     const notices: string[] = [];
     h.manager.on('session.runtimeNotice', event => notices.push(event.data.text));
+    h.bus.onType('system.error', message => { if (message.payload.metadata?.queuedMessageReturnText) notices.push(String(message.payload.metadata.queuedMessageReturnText)); });
     try {
       await h.first();
       h.manager.setModel(h.config.id, nextModel);
       h.send('next');
       await vi.waitFor(() => expect(notices).toContainEqual(expect.stringContaining('request was not sent')));
+      expect(notices.filter(text => text.includes('request was not sent'))).toEqual([expect.stringContaining('next')]);
       expect(h.launches).toHaveLength(1);
       expect(h.store.get(h.config.id)?.claudeNative).toEqual(restored().claudeNative);
     } finally { await h.manager.shutdown(); }

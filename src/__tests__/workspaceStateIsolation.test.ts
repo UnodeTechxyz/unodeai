@@ -16,7 +16,7 @@ function productionTypeScriptFiles(root: string): string[] {
 }
 
 describe('workspaceState root boundary', () => {
-  it('keeps every raw workspaceState access at the scoped adapter or the one global UI preference', () => {
+  it('keeps every raw workspaceState access at the scoped adapter or the named Workbench layout preferences', () => {
     const src = path.resolve(process.cwd(), 'src');
     const accesses = productionTypeScriptFiles(src).flatMap((file) => {
       const relative = path.relative(process.cwd(), file).replace(/\\/g, '/');
@@ -25,11 +25,16 @@ describe('workspaceState root boundary', () => {
       );
     });
 
-    expect(accesses).toHaveLength(4);
+    expect(accesses).toHaveLength(7);
     expect(accesses.filter((line) => line.includes('RootScopedWorkspaceState'))).toHaveLength(0);
     expect(accesses.some((line) => line.includes('context.workspaceState,'))).toBe(true);
     expect(accesses.some((line) => line.includes('workspaceState ?? context.workspaceState'))).toBe(true);
     expect(accesses.filter((line) => line.includes('WORKBENCH_INSPECTOR_KEY'))).toHaveLength(2);
+    const sidebar = accesses.filter(line => line.includes('WORKBENCH_SIDEBAR_VISIBILITY_KEY'));
+    expect(sidebar).toHaveLength(3);
+    expect(sidebar.every(line => line.startsWith('src/extension.ts:'))).toBe(true);
+    expect(sidebar.filter(line => /context\.workspaceState\.get(?:<boolean>)?\(WORKBENCH_SIDEBAR_VISIBILITY_KEY\)/.test(line))).toHaveLength(2);
+    expect(sidebar.filter(line => line.includes('context.workspaceState.update(WORKBENCH_SIDEBAR_VISIBILITY_KEY, visible)'))).toHaveLength(1);
     expect(accesses.join('\n')).not.toMatch(/roam\.|approvedMcp|checkpoints|executionHooks|teamPolicy|onboarding/i);
   });
 

@@ -211,7 +211,7 @@ import {
 import { boundedText } from './BoundedCommandOutput';
 import { webFetchOutcome } from './webFetch';
 import { checkRecording } from '../media/TranscriptionInput';
-import { resolveWebAccessPolicy, WebAccessPolicyGate } from './WebAccessPolicy';
+import { APPROVAL_EXPIRED_NOTE, resolveWebAccessPolicy, WebAccessPolicyGate } from './WebAccessPolicy';
 import { parseTodos, todoSummary } from './Todos';
 import { buildHistoricalReadFact, type HistoricalReadFact, type ReadReferenceSource } from '../compaction/ReadReferenceProjection';
 import { MessageBus } from '../bus/MessageBus';
@@ -4673,6 +4673,7 @@ export class WorkspaceTools {
       const answer = await this.fileWrites.decide({ purpose: 'pdf-signature', path: job.destination, reason: 'Place your signature on a PDF page.',
         operation: 'write', before: null, after: '', preview, signal: job.signal });
       if (answer === 'once') approved.push({ ...placement, at: new Date().toISOString(), id: randomUUID() });
+      else if (answer === 'expired') receipts.push({ page: placement.page, rect: placement.rect, result: 'expired' });
       else {
         const note = overwriteDecisionUserNote(answer);
         receipts.push({ page: placement.page, rect: placement.rect, result: 'declined', ...(note ? { note } : {}) });
@@ -5879,6 +5880,7 @@ export class WorkspaceTools {
       const decision = await this.requestWriteApproval({ path: relPath, before: diskContent, after: content, signal,
         bindApproval: current => { approvalCurrent = current; } });
       if (decision !== 'once' && decision !== 'always') {
+        if (decision === 'expired') return expiredApprovalToolOutcome();
         const msg = 'Write blocked: the user denied this file write. Do not retry it unchanged; revise the approach or ask what they want instead.';
         this.lastResult = { name: 'write_file', kind: 'write', path: relPath, oldContent: diskContent, newContent: content, output: msg };
         return withHumanDeclineNote(refused(msg, 'consent', hostToolRefusalDetail('The user denied this file write. Nothing was written; do not retry it unchanged, and revise the approach or ask what they want instead.')), overwriteDecisionUserNote(decision));
@@ -5982,6 +5984,7 @@ export class WorkspaceTools {
     const answer = await this.fileWrites.decide({ ...request, reason: overwriteDecisionWarning(evidence.reason),
       ...(evidence.foreignFiles ? { foreignFiles: evidence.foreignFiles } : {}), ...(signal ? { signal } : {}) });
     if (answer === 'once') return undefined;
+    if (answer === 'expired') return expiredApprovalToolOutcome();
     if (evidence.code === 'folder-foreign') return withHumanDeclineNote(refused('The user did not confirm deleting this folder.', 'consent', hostToolRefusalDetail(
       'The user did not confirm deleting this folder.',
     )), overwriteDecisionUserNote(answer));
@@ -5995,6 +5998,7 @@ export class WorkspaceTools {
   }
 
   private securityControlRefusal(reason: Extract<SecurityControlAuthorization, { status: 'refused' }>['reason'], userNote?: string): HostToolOutcome {
+    if (reason === 'expired') return expiredApprovalToolOutcome();
     if (reason === 'ended') return failed('The request ended before the security-control change. Nothing was changed.', { failureKind: 'cancelled' });
     if (reason === 'content-unknown') return refused(
       'Nothing was changed: this tool did not supply the proposed security-setting contents. Use write_file or edit_file with the exact proposed change so it can be reviewed.',
@@ -7052,6 +7056,7 @@ export class WorkspaceTools {
     if (!controls.required && evidence.verdict !== 'decide' && ordinaryReview && this.requestWriteApproval) {
       const answer = await this.requestWriteApproval({ path: relPath, before, after: recordText, preview, signal,
         bindApproval: current => { approvalCurrent = current; } });
+      if (answer === 'expired') return { outcome: done(expiredApprovalToolOutcome(), 'denied') };
       if (answer !== 'once' && answer !== 'always') {
         return { outcome: done(withHumanDeclineNote(refused(options.deniedText, 'consent', hostToolRefusalDetail('The user denied this save. Nothing was saved; do not retry it unchanged, and ask what they want instead.')), overwriteDecisionUserNote(answer)), 'denied') };
       }
@@ -7344,6 +7349,7 @@ export class WorkspaceTools {
     if (!controls.required && evidence.verdict !== 'decide' && ordinaryReview && this.requestWriteApproval) {
       const decision = await this.requestWriteApproval({ path: relPath, before, after: '', signal,
         bindApproval: current => { approvalCurrent = current; } });
+      if (decision === 'expired') return expiredApprovalToolOutcome();
       if (decision !== 'once' && decision !== 'always') {
         const msg = 'Delete blocked: the user denied removing this file. Do not retry it unchanged.';
         this.lastResult = { name: 'delete_file', kind: 'write', path: relPath, output: msg };
@@ -7540,6 +7546,7 @@ export class WorkspaceTools {
     if (!controls.required && evidence.verdict !== 'decide' && ordinaryReview && this.requestWriteApproval) {
       const decision = await this.requestWriteApproval({ path: relPath, before, after: '', signal,
         bindApproval: current => { approvalCurrent = current; } });
+      if (decision === 'expired') return expiredApprovalToolOutcome();
       if (decision !== 'once' && decision !== 'always') {
         const msg = 'Delete blocked: the user denied removing this directory. Do not retry it unchanged.';
         this.lastResult = { name: 'delete_dir', kind: 'write', path: relPath, oldContent: before, newContent: '', output: msg };
@@ -9995,7 +10002,7 @@ function pdfEditHint(code: string, issue?: { location: string; issue: string }):
 
 /** One place_signature outcome in the receipt: who confirmed it locally and when, or why it was not placed. */
 interface PdfSignaturePlacementReceipt {
-  page: number; rect: [number, number, number, number]; result: 'placed' | 'declined' | 'signature-unavailable';
+  page: number; rect: [number, number, number, number]; result: 'placed' | 'declined' | 'expired' | 'signature-unavailable';
   signature_sha256?: string; confirmed_by?: string; confirmed_at?: string; receipt_id?: string; note?: string;
 }
 
@@ -10030,11 +10037,17 @@ function pdfEditReceiptText(result: PdfEditResult, receipt: HostBinaryReceipt, p
     + `\nRead-back: page sizes and rotation checked on ${result.checks.page_boxes} pages; copied text matched on ${result.checks.text_fingerprints} pages; added text found on ${result.checks.overlay_pages} pages; field values checked ${result.checks.field_values}; annotations inside their pages ${result.checks.annotations}; images present ${result.checks.images}.`
     + signing.placements.map(placement => placement.result === 'placed'
       ? `\nSignature placed on page ${placement.page} at [${placement.rect.join(', ')}] pt after confirmation by ${placement.confirmed_by} at ${placement.confirmed_at}; signature SHA-256 ${placement.signature_sha256}. Visible signature only, not a digital (certificate) signature.`
+      : placement.result === 'expired' ? `\nSignature on page ${placement.page} was not placed. ${APPROVAL_EXPIRED_NOTE}`
       : placement.result === 'declined' ? `\nSignature on page ${placement.page} was declined by the user and not placed (signature-declined).${placement.note ? ' User note: ' + placement.note : ''}`
         : `\nSignature on page ${placement.page} not placed: no saved signature (signature-unavailable). The user can add one in UnodeAi Settings > More > My signature (a PNG with a transparent background, up to 2 MB), then ask again.`).join('')
     + (signing.inherited ? `\nEarlier UnodeAi signature placements carried to this file: ${signing.inherited}.` : '')
     + (signing.invalidated ? `\nEarlier UnodeAi signature placements removed with their pages (signature_invalidated): ${signing.invalidated}. Place a signature again if needed; each placement is confirmed.` : '')
     + `\nReceipt: ${JSON.stringify(structured)}`;
+}
+
+function expiredApprovalToolOutcome(): HostToolOutcome {
+  return refused(APPROVAL_EXPIRED_NOTE, 'consent',
+    hostToolRefusalDetail('Nobody answered. It did not run. Go on with the work that does not need it.'));
 }
 
 /** The refusal a write target's boundary error gives, as run() gives it for a tool that does not catch its own. */

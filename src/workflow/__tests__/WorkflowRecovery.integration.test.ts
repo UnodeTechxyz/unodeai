@@ -94,7 +94,10 @@ async function activate(store: ReturnType<typeof storage>, deps: GateDeps = {}, 
       workers.set(config.id, worker); return worker;
     }, resolveEnv: async () => ({}),
   });
+  const setAdmission = vi.spyOn(manager, 'setWorkflowAdmissionGuard');
   const engine = createPersistentWorkflowEngine(manager, bus, persistence, deps, failures);
+  const [admitWorkflow] = setAdmission.mock.calls[0];
+  setAdmission.mockRestore();
   // Same order as activate(): install workflow guard -> restore roster -> restore workflows.
   for (const config of persistence.loadAgents()) { manager.create(config); await manager.start(config.id, { pin: 'take' }); }
   duringRoster?.(bus);
@@ -102,11 +105,24 @@ async function activate(store: ReturnType<typeof storage>, deps: GateDeps = {}, 
   await tick();
   const close = async () => { engine.dispose(); await manager.stopAll(); manager.dispose(); bus.dispose(); };
   cleanups.push(close);
-  return { persistence, bus, manager, engine, workers, failures, logs, close };
+  return { persistence, bus, manager, engine, workers, failures, logs, close, admitWorkflow };
 }
 
 async function withRoster(ids = ['architect', 'senior-dev', 'tester']) {
   const store = storage(); await store.persistence().saveAgents(ids.map(agent)); return store;
+}
+
+function expectCheckpointDenied({ manager, logs }: Awaited<ReturnType<typeof activate>>, attemptId: string, assignment: Message) {
+  const sessionId = assignment.to;
+  const checkpoint = { kind: 'task answer' as const, id: `task-answer:${assignment.id}`, sessionId, attemptId,
+    handle: assignment.correlationId!, since: assignment.timestamp, assignment,
+    withheld: { type: 'task.complete' as const, payload: { instruction: 'Existing result' } } };
+  manager['waitingCheckpoints'].set(attemptId, checkpoint);
+  expect(manager['deliveries'].transition(sessionId, { kind: 'offer-work', id: checkpoint.id, work: checkpoint })).toBe(true);
+  const logStart = logs.mock.calls.length;
+  manager['flushInbox'](sessionId);
+  expect(logs.mock.calls.slice(logStart)).toContainEqual(['[workflow] Dropped task.assign at delivery: workflow admission denied.']);
+  expect(manager.deliverySnapshot(sessionId).liveIds).not.toContain(checkpoint.id);
 }
 
 describe('W5 Continue recovery and admission', () => {
@@ -212,20 +228,25 @@ describe('W5 Continue recovery and admission', () => {
     reloaded.bus.send(continued.to, 'workflow', 'task.complete', latePayload, 'normal', run.id);
     reloaded.bus.send('workflow', continued.to, 'agent.message', { instruction: 'Correlation-only work' }, 'normal', run.id);
     replay(reloaded.bus);
-    const late = reloaded.bus.query({ type: 'task.assign' }).at(-1)!;
-    // Simulate previously queued work reaching the real delivery and continuation admission paths.
-    reloaded.manager['inbox'].set(continued.to, [late]);
-    reloaded.manager['flushInbox'](continued.to);
+    const late = (await reloaded.manager.withIdleLaneWork(continued.to, async () => {
+      // Let this packet enter the queue, then restore the real guard before delivery.
+      reloaded.manager.setWorkflowAdmissionGuard(message => message.payload === latePayload || reloaded.admitWorkflow(message));
+      try {
+        const message = replay(reloaded.bus);
+        expect(reloaded.manager.deliverySnapshot(continued.to).queuedIds).toEqual([message.id]);
+        return message;
+      } finally {
+        reloaded.manager.setWorkflowAdmissionGuard(reloaded.admitWorkflow);
+      }
+    }))!;
+    expect(reloaded.manager.deliverySnapshot(continued.to).queuedIds).toEqual([]);
+    expect(reloaded.logs).toHaveBeenCalledWith('[workflow] Dropped task.assign at delivery: workflow admission denied.');
     const attemptId = 'continued-before-reload';
     const exchanges = reloaded.manager['exchanges'];
     const checkpoint = exchanges.open({ coordinatorId: 'architect', teammateId: continued.to, handle: run.id, attemptId,
       kind: 'question', question: 'What next?', questionEventId: 'question' });
     exchanges.answer(checkpoint, 'Continue', 'answer');
-    reloaded.manager['waitingCheckpoints'].set(attemptId, {
-      sessionId: continued.to, attemptId, handle: run.id, since: late.timestamp, assignment: late,
-      withheld: { type: 'task.complete', payload: { instruction: 'Existing result' } },
-    });
-    expect(reloaded.manager['sendTaskContinuation'](continued.to)).toBe(false);
+    expectCheckpointDenied(reloaded, attemptId, late);
     expect(checkpoint.deliveredBy).toBeUndefined();
     if (reloadAt === 'during gate') finishGate({ ok: true });
     await tick();
@@ -544,12 +565,7 @@ describe('W4 cleanup admission and callback ownership', () => {
         kind: 'question', question: 'What next?', questionEventId: 'question',
       });
       exchanges.answer(exchange, 'Continue', 'answer');
-      host.manager['waitingCheckpoints'].set(attemptId, {
-        sessionId: 'senior-dev', attemptId, handle: run.id, since: assignment.timestamp,
-        assignment: { ...assignment, payload: { instruction: 'Legacy correlation-only assignment' } },
-        withheld: { type: 'task.complete', payload: { instruction: 'Existing result' } },
-      });
-      expect(host.manager['sendTaskContinuation']('senior-dev')).toBe(false);
+      expectCheckpointDenied(host, attemptId, { ...assignment, payload: { instruction: 'Legacy correlation-only assignment' } });
       expect(exchange.deliveredBy).toBeUndefined();
     };
     const lateWork = (host: typeof first) => {

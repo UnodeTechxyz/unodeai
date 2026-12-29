@@ -48,14 +48,6 @@ interface OpenItem extends GrantNoticeItem {
 }
 
 /** The turn owed once a turn has ended: it carries every item of its request that was not told. */
-export interface GrantContinuation {
-  readonly requestId: string;
-  readonly correlationId: string;
-  readonly texts: string[];
-  /** Slot reserved in the request's task, so the turn's own end does not finalize it. */
-  readonly taskId: string;
-}
-
 const say = (item: GrantNoticeItem, report: GrantNoticeReport): void => {
   try { item.report(report); } catch { /* A notice never decides what runs next. */ }
 };
@@ -63,7 +55,6 @@ const say = (item: GrantNoticeItem, report: GrantNoticeReport): void => {
 export class GrantNotices {
   /** Items of a running turn that have no result yet. They cannot outlive it: its end settles all of them. */
   private readonly open = new Map<string, OpenItem[]>();
-  private readonly continuations = new Map<string, GrantContinuation>();
 
   /** Settle an item before it was ever open. */
   static settleAtOnce(item: GrantNoticeItem, report: GrantNoticeReport): void {
@@ -118,36 +109,10 @@ export class GrantNotices {
     for (const item of topLevel) say(item, report);
   }
 
-  /** Stop or the agent's end: nothing is told and no turn follows. Returns the continuation that will now not run. */
-  drop(sessionId: string, reason: GrantNoticeNotTold): GrantContinuation | undefined {
+  /** Stop or the agent's end settles the open notices. */
+  drop(sessionId: string, reason: GrantNoticeNotTold): void {
     const items = this.open.get(sessionId) ?? [];
     this.open.delete(sessionId);
     for (const item of items) { item.settled = true; say(item, { kind: 'not-told', reason }); }
-    const continuation = this.continuations.get(sessionId);
-    this.continuations.delete(sessionId);
-    return continuation;
-  }
-
-  continuationOf(sessionId: string): GrantContinuation | undefined {
-    return this.continuations.get(sessionId);
-  }
-
-  /**
-   * A session owes one turn at a time, and nothing replaces it: the turn owed has a task slot and a mark of its own, and
-   * only that turn or its withdrawal settles them. Returns false, changing nothing, when one is already owed.
-   */
-  setContinuation(sessionId: string, continuation: GrantContinuation): boolean {
-    if (this.continuations.has(sessionId)) return false;
-    this.continuations.set(sessionId, continuation);
-    return true;
-  }
-
-  takeContinuation(sessionId: string): void {
-    this.continuations.delete(sessionId);
-  }
-
-  /** The session whose owed turn belongs to this request. An open item needs no answer here: its turn is live. */
-  sessionsOwingTurnOf(requestId: string): string[] {
-    return [...this.continuations].filter(([, continuation]) => continuation.requestId === requestId).map(([sessionId]) => sessionId);
   }
 }

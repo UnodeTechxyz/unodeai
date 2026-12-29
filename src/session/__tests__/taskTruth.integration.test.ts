@@ -860,10 +860,10 @@ describe('v0.9.102 a delegation still queued when its coordinator wait times out
   });
 
   // Codex's audit of 3b403007 (F2): Stop of a teammate still waiting for a free slot never reached the queue cleanup.
-  it('ends a queued task whose teammate is stopped while it waits for a free slot, and keeps the person\'s own message', async () => {
+  it('ends a queued task and the person\'s queued message when the person stops a teammate waiting for a free slot', async () => {
     const h = await queuedPastTheWait('slot');
     try {
-      // A message of the person's waits in the same queue; Stop leaves it, as before.
+      // The person's own Stop ends both messages even while the teammate waits for a slot.
       h.bus.send('user', 'worker', 'task.assign', { instruction: 'My own request.', delegationContentSources: [] }, 'normal');
       await flushAsyncDelivery();
       await h.manager.stop('worker');
@@ -871,14 +871,14 @@ describe('v0.9.102 a delegation still queued when its coordinator wait times out
       expect(h.resolver.isAttemptLive(h.attemptId, 'worker')).toBe(false);
       expect(await h.team.run('inspect_task_status', { handles: [h.handle] })).toContain('wait state: cancelled-before-timeout');
       expect(h.team.cancelPending('after the stop')).toBe(0);
-      // Started later, the teammate never runs the stopped task; the person's message is still there.
+      // An explicit later Start does not revive either stopped message.
       await h.manager.stop('pm');
       await h.manager.start('worker', { pin: 'take' });
       h.backends.get('worker')!.emit({ kind: 'ready' });
       await flushAsyncDelivery();
       const turns = h.backends.get('worker')!.turns;
       expect(turns.join('\n')).not.toContain('Write the queued report.');
-      expect(turns.join('\n')).toContain('My own request.');
+      expect(turns.join('\n')).not.toContain('My own request.');
     } finally {
       await h.cleanup();
     }

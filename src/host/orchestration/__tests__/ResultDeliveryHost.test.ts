@@ -4,6 +4,7 @@ import { cleanupResultDeliveryCases, setup } from './resultDeliveryHostFixture';
 import { ResultDeliveryHost, resultDeliveryMarkerMatches, resultTextDigest } from '../ResultDeliveryHost';
 import { MessageBus } from '../../../bus/MessageBus';
 import { SessionManager } from '../../../session/SessionManager';
+import { fixture as deliveryFixture } from '../../../session/__tests__/deliveryOrdersFixture';
 import type { AgentBackend } from '../../../backend/AgentBackend';
 import type { AgentConfig } from '../../../types';
 import { TeamTools } from '../../../backend/TeamTools';
@@ -50,6 +51,32 @@ it('saves an enforcement-held result and only offers it after directed Send', as
 
 describe('B3.7 automatic wake recovery', () => {
   const result = { handle: 'h', ref: 'dev', text: 'worker answer' };
+
+  it('releases the real mailbox claim when the coordinator exits without a receipt', async () => {
+    const h = await setup();
+    h.dispatch();
+    await h.settle();
+    const session = deliveryFixture('codex');
+    const released = vi.fn();
+    try {
+      await session.start();
+      session.process().holdReceipts = true;
+      const offered = h.host().recover('pm')[0];
+      expect(session.manager.queueAsyncDelegationWake('pm', offered, () => h.host().canDeliver('pm', 'h', 1),
+        () => true, () => h.host().prepareWake('pm', offered), () => {
+          const handover = h.host().claim('pm', 'h', 'auto-wake', 1)!;
+          return outcome => { released(outcome); return handover(outcome); };
+        })).toBe(true);
+      await vi.waitFor(() => expect(session.process().packets[0]?.text).toContain(result.text));
+      session.process().exit(false);
+      expect(released).toHaveBeenCalledExactlyOnceWith('released');
+      await h.host().drain();
+      expect(h.recordDelivery).not.toHaveBeenCalled();
+      await h.reload();
+      expect(h.host().recover('pm')).toEqual([]);
+      expect(h.ledger().inspectTaskStatus('pm', ['h'])[0]?.result?.recovery).toBe('delivery-unknown');
+    } finally { session.manager.dispose(); session.bus.dispose(); }
+  });
 
   it.each(['before marker', 'before admission', 'wrong acknowledgement', 'after acknowledgement'] as const)(
     'reconciles a retained result %s', async cut => {
@@ -792,12 +819,14 @@ describe('T2b actual host consumer with real body files and PersistenceManager',
     expect(h.ledger().snapshot()[0]).toMatchObject({ status: 'closed' });
   });
 
-  it.each(['shutdown', 'config-edit', 'user-stop'] as const)('%s preserves the right pending-result delivery scope through reload', async cause => {
+  it.each(['shutdown', 'config-edit', 'user-stop', 'refused-person'] as const)('%s preserves the right pending-result delivery scope through reload', async cause => {
     const h = await setup(); h.dispatch(); await h.settle();
     const bus = new MessageBus();
     const turns: string[] = [];
+    let unavailable = false;
     const createManager = () => {
-      const manager = new SessionManager(1, bus, { resolveEnv: async () => ({}), createBackend: config => ({
+      const manager = new SessionManager(1, bus, { resolveEnv: async () => ({}), workspaceAvailable: () => !unavailable,
+        resumePmAfterPerson: id => h.host().resumeDirected(id), createBackend: config => ({
         agentId: config.id, onEvent: () => () => {}, start: async () => {}, stop: async () => {},
         sendUserTurn(instruction: string) { turns.push(instruction); }, isAlive: () => true,
       } as AgentBackend) });
@@ -817,13 +846,22 @@ describe('T2b actual host consumer with real body files and PersistenceManager',
         await manager.configEdited('pm', { backendKindChanged: false, executionChanged: false });
       }
       else await manager.stop('pm');
+      if (cause === 'refused-person') {
+        unavailable = true;
+        h.host().holdForEnforcement('pm');
+        h.host().resumeEnforcement('pm');
+        const refused = bus.send('user', 'pm', 'ask.question', { instruction: 'Continue the stopped work.' });
+        await vi.waitFor(() => expect(bus.query({ type: 'system.error', correlationId: refused.id })).toHaveLength(1));
+        expect(turns).toEqual([]);
+      }
       await h.reload();
       if (cause === 'shutdown') {
         manager.dispose();
         manager = createManager();
       }
-      if (cause === 'user-stop') {
+      if (cause === 'user-stop' || cause === 'refused-person') {
         expect(h.host().canDeliver('pm', 'h')).toBe(false); expect(h.recoveryReady).not.toHaveBeenCalled();
+        expect(h.ledger().inspectTaskStatus('pm', ['h'])[0].result?.scope?.state).toBe('suspended');
       } else {
         expect(h.recoveryReady).toHaveBeenCalledExactlyOnceWith('pm', [expect.objectContaining({ handle: 'h' })]);
         expect(h.host().canDeliver('pm', 'h')).toBe(true);
@@ -993,6 +1031,61 @@ describe('T2b actual host consumer with real body files and PersistenceManager',
     } finally { bus.dispose(); }
   });
 
+  it.each([
+    ['mailbox free', 'assign_task'], ['mailbox free', 'collect_ready_tasks'],
+    ['mailbox full', 'assign_task'], ['mailbox full', 'collect_ready_tasks'], ['mailbox full', 'await_tasks'],
+    ['no revision', 'assign_task'], ['no revision', 'collect_ready_tasks'], ['no revision', 'await_tasks'],
+    ['claimed elsewhere', 'await_tasks'],
+  ] as const)('%s: %s reports the result or its actual availability', async (custody, tool) => {
+    const h = await setup();
+    const bus = new MessageBus();
+    let handle = '';
+    const retained = Promise.withResolvers<void>();
+    if (custody === 'mailbox full') vi.spyOn(DelegationResultMailbox.prototype, 'reserve').mockReturnValue('capacity');
+    const team = new TeamTools('pm', {
+      list: () => [{ id: 'dev', name: 'Dev', role: 'custom', status: 'idle' }],
+      resolve: () => ({ id: 'dev' }),
+    } as never, bus, {
+      evidenceEnabled: true, cwd: process.cwd(), taskInputResolver: new TaskInputResolver(new ContentAssetStore(), process.cwd()),
+      onDelegationDispatched: event => {
+        handle = event.handle;
+        if (custody === 'no revision') return;
+        h.ledger().recordDelegationDispatched({ ...event, originCorrelationId: 'user-task' });
+        h.host().reserve('pm', handle);
+      },
+      onDelegationEvidence: event => h.ledger().recordDelegationEvidence(event),
+      onAsyncResultRetained: result => { h.host().retain('pm', result); retained.resolve(); },
+      resultRevisionFor: value => h.ledger().resultIdentity('pm', value)?.ref.revision,
+      isAsyncResultEligible: (value, revision) => h.host().canCollect('pm', value, revision),
+      prepareAsyncResultDelivery: async (value, revision) => {
+        await h.host().prepare('pm', value, revision);
+        if (custody === 'claimed elsewhere') expect(h.host().claim('pm', value, 'auto-wake', revision)).toBeDefined();
+      },
+      claimAsyncResult: (value, via, revision) => h.host().claimCollection('pm', value, via, revision),
+    });
+    try {
+      const running = team.run(tool === 'assign_task' ? tool : 'dispatch_task', {
+        agent: 'dev', instruction: 'Return the draft.', contract: {
+          version: 1, objective: 'Return the draft.', expected_deliverable: 'The draft.',
+          effects: { read_files: [], expected_file_effect: 'none' }, inputs: [], constraints: [], dependencies: [],
+          required_capabilities: { version: 1, capabilities: [] }, execution_strategy: 'delegate-required',
+        },
+      });
+      if (tool !== 'assign_task') await running;
+      await vi.waitFor(() => expect(handle).not.toBe(''));
+      const awaiting = tool === 'await_tasks' ? team.run(tool, {}) : undefined;
+      bus.send('dev', 'pm', 'task.complete', { instruction: 'The finished draft.' }, 'normal', handle);
+      if (tool === 'collect_ready_tasks') await retained.promise;
+      const result = await (awaiting ?? (tool === 'assign_task' ? running : team.run(tool, {})));
+      if (custody === 'claimed elsewhere') expect(result).toBe('No awaited result is available for collection.');
+      else expect(result).toContain('The finished draft.');
+      if (custody === 'mailbox full' || custody === 'no revision') {
+        expect(h.host().recover('pm')).toEqual([]);
+        expect(h.host().claim('pm', handle, 'auto-wake', h.ledger().resultIdentity('pm', handle)?.ref.revision)).toBeUndefined();
+      }
+    } finally { await h.host().drain(); bus.dispose(); }
+  });
+
   it('two rebuilt tool instances cannot collect the same recovered result, or mistake an old revision for rework', async () => {
     const h = await setup(); h.dispatch(); await h.settle(); await h.reload();
     const bus = new MessageBus();
@@ -1000,6 +1093,7 @@ describe('T2b actual host consumer with real body files and PersistenceManager',
       const make = () => new TeamTools('pm', { list: () => [], resolve: () => undefined }, bus, {
         recoveredAsyncResults: h.host().recover('pm'),
         prepareAsyncResultDelivery: (handle, revision) => h.host().prepare('pm', handle, revision),
+        claimAsyncResult: (handle, via, revision) => h.host().claim('pm', handle, via, revision)?.('sent') ?? false,
         isAsyncResultEligible: (handle, revision) => h.host().canDeliver('pm', handle, revision),
         onAsyncResultDelivered: (handle, via, revision) => { h.host().delivered('pm', handle, via, revision); h.ledger().recordDeliveryDelivered(handle, via); },
         resultCloseoutBlockers: () => h.ledger().resultCloseoutBlockers('pm'),
@@ -1019,6 +1113,34 @@ describe('T2b actual host consumer with real body files and PersistenceManager',
       expect(await stale.run('collect_ready_tasks', {})).not.toContain('worker answer');
       expect(h.host().canDeliver('pm', 'h', 2)).toBe(true);
     } finally { bus.dispose(); }
+  });
+
+  it.each(['wake', 'collection'] as const)('the %s owns the exact handover after collection starts preparing', async winner => {
+    const h = await setup(); h.dispatch(); await h.settle();
+    const bus = new MessageBus();
+    const preparing = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    try {
+      const team = new TeamTools('pm', { list: () => [], resolve: () => undefined }, bus, {
+        recoveredAsyncResults: h.host().recover('pm'),
+        prepareAsyncResultDelivery: async () => { preparing.resolve(); await release.promise; },
+        claimAsyncResult: (handle, via, revision) => h.host().claim('pm', handle, via, revision)?.('sent') ?? false,
+      });
+      const collected = team.run('collect_ready_tasks', {});
+      await preparing.promise;
+      const auto = () => h.host().claim('pm', 'h', 'auto-wake', 1);
+      const claim = winner === 'wake' ? auto() : undefined;
+      if (winner === 'wake') expect(claim).toBeDefined();
+      release.resolve();
+      if (winner === 'wake') {
+        expect(await collected).not.toContain('worker answer');
+        h.host().holdForEnforcement('pm');
+        expect(h.host().canDeliver('pm', 'h', 1)).toBe(false);
+        expect(claim?.('sent')).toBe(true);
+        h.host().resumeEnforcement('pm');
+      } else expect(await collected).toContain('worker answer');
+      expect(auto()).toBeUndefined();
+    } finally { release.resolve(); bus.dispose(); }
   });
 
 
