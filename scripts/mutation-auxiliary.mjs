@@ -15,6 +15,14 @@ export const SHARED_MEMORY = {
   killedLine: 'killed: agent-selected contract cannot regain trust/admission priority',
 };
 
+/** The test setup files vitest.config.ts names. A sandbox that copies the config needs all of them, or no test starts. */
+export function vitestSetupFiles(root) {
+  const list = /setupFiles: \[([^\]]*)\]/.exec(readFileSync(join(root, 'vitest.config.ts'), 'utf8'));
+  const files = [...(list?.[1] ?? '').matchAll(/'([^']+)'/g)].map((match) => match[1]);
+  if (files.length === 0) throw new Error('vitest.config.ts names no setup files.');
+  return files;
+}
+
 /**
  * Every Requirement.met initializer in the sensor source, with the anchor that replaces it by `true`. The syntax
  * tree finds property assignments rather than matching line text: an object whose brace and `met` property sit on

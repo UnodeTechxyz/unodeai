@@ -23,7 +23,7 @@ import {
 import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
-import { SENSOR_SOURCE as SOURCE, SENSOR_SUITE as SUITE, reportAuxiliaryCase, sensorRequirements } from './mutation-auxiliary.mjs';
+import { SENSOR_SOURCE as SOURCE, SENSOR_SUITE as SUITE, reportAuxiliaryCase, sensorRequirements, vitestSetupFiles } from './mutation-auxiliary.mjs';
 import { mutationDiagnostic } from './mutation-focused-runtime.mjs';
 import { mutationResult, replaceExactlyOnce, shouldRetryMutation } from './mutation-runtime.mjs';
 
@@ -57,7 +57,7 @@ function copyFile(relativePath) {
 function prepareSandbox() {
   mkdirSync(join(SANDBOX, 'src'), { recursive: true });
   cpSync(join(ROOT, 'src', 'harness'), join(SANDBOX, 'src', 'harness'), { recursive: true });
-  for (const file of ['package.json', 'tsconfig.json', 'vitest.config.ts', 'src/__tests__/support/adminPolicyFixtureSetup.ts']) {
+  for (const file of ['package.json', 'tsconfig.json', 'vitest.config.ts', ...vitestSetupFiles(ROOT)]) {
     copyFile(file);
   }
   symlinkSync(

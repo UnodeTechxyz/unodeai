@@ -4,7 +4,7 @@ import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, rmdirSync, symlink
 import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
-import { SHARED_MEMORY, reportAuxiliaryCase } from './mutation-auxiliary.mjs';
+import { SHARED_MEMORY, reportAuxiliaryCase, vitestSetupFiles } from './mutation-auxiliary.mjs';
 import { classifyVitestProof, escapeTestName, mutationDiagnostic } from './mutation-focused-runtime.mjs';
 import { mutationResult, replaceExactlyOnce, shouldRetryMutation } from './mutation-runtime.mjs';
 
@@ -13,7 +13,7 @@ const SANDBOX = join(process.env.RUNNER_TEMP?.trim() || tmpdir(), `unodeai-memor
 const SOURCE = SHARED_MEMORY.source;
 const SUITE = 'src/session/__tests__/SharedMemory.test.ts';
 const PROOF_NAME = 'SharedMemory uses exact-row human attestation for admission priority and never semantic kind';
-const FILES = [SOURCE, SUITE, 'src/backend/workspacePath.ts', 'src/backend/pathContainment.ts', 'src/types.ts', 'vitest.config.ts', 'src/__tests__/support/adminPolicyFixtureSetup.ts'];
+const FILES = [SOURCE, SUITE, 'src/backend/workspacePath.ts', 'src/backend/pathContainment.ts', 'src/types.ts', 'vitest.config.ts', ...vitestSetupFiles(ROOT)];
 
 function copy(relativePath) {
   const target = join(SANDBOX, relativePath);
