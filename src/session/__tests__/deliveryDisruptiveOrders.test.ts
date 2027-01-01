@@ -421,7 +421,8 @@ async function scenario(profile: Profile) {
       const receiptCount = h.receipts.filter(receipt => receipt.agent === agent && receipt.thread === id).length;
       const dispositions = packets.length + (returns.get(id) ?? 0) + Number(cancelled.has(id));
       if (dispositions > 1) issue('duplicate message disposition', id);
-      if (packets.length !== receiptCount || packets.some(packet => packet.thread !== id)) issue('message receipt identity', id);
+      if (packets.filter(packet => packet.thread === id).length !== receiptCount || packets.some(packet => !h.packetReceiptMatches(id, packet)))
+        issue('message receipt identity', id);
       if (dispositions) continue;
       const inQueue = snapshots[agent].queuedIds.includes(message.id);
       const sameOrigin = snapshots[agent].originId === message.id;

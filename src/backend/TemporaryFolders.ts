@@ -13,6 +13,31 @@ const MAX_REFERENCE_TEXT = 128 * 1024;
 
 export type FolderTrash = (target: string) => Promise<void>;
 
+export class TeamFileActivity {
+  private turns: { member: string; start: bigint; end?: bigint }[] = [];
+  private readonly editorPaths = new Set<string>();
+  private now() { return BigInt(Date.now()) * 1_000_000n; }
+  begin(member: string): void {
+    this.finish(member);
+    this.turns.push({ member, start: this.now() + 1_000_000n });
+  }
+  finish(member: string): void {
+    const turn = this.turns.find(turn => turn.member === member && turn.end === undefined);
+    if (turn) turn.end = this.now();
+  }
+  clear(member?: string): void {
+    this.turns = member === undefined ? [] : this.turns.filter(turn => turn.member !== member);
+    if (member === undefined) this.editorPaths.clear();
+  }
+  edited(target: string): void { this.editorPaths.add(target); }
+  owns(target: string, birth: bigint, mtime: bigint, ctime: bigint): boolean {
+    const now = this.now();
+    return ![...this.editorPaths].some(edited => isPathInsideOrEqual(edited, target))
+      && [birth, mtime, ctime].every(time => time > 0n && this.turns.some(({ start, end }) =>
+        time >= start && time < (end ?? now)));
+  }
+}
+
 export class WorkspaceFileActivity {
   private readonly active = new Set<{ overlapped: boolean }>();
 
@@ -220,7 +245,7 @@ export class TemporaryFolders {
     const old = candidate.record;
     const files = [...(now?.entries ?? []), ...old.entries].flatMap(([target, entry]) => entry.file ? [target] : []);
     if (!now || now.ancestry !== old.ancestry || this.incomplete
-      || this.namesReferenced(this.instructions, [folder, ...files]) || this.namesReferenced(this.answers, files)
+      || TemporaryFolders.namesReferenced(this.instructions, [folder, ...files]) || TemporaryFolders.namesReferenced(this.answers, files)
       || [...old.entries.keys()].some(target => !now.entries.has(target))) {
       this.forget(folder);
       return undefined;
@@ -233,7 +258,7 @@ export class TemporaryFolders {
     return now;
   }
 
-  private namesReferenced(text: string, paths: readonly string[]): boolean {
+  static namesReferenced(text: string, paths: readonly string[]): boolean {
     const decoded = text.replace(/(?:%[0-9a-f]{2})+/gi, encoded => {
       try { return decodeURIComponent(encoded); } catch { return encoded; }
     }).normalize('NFC');

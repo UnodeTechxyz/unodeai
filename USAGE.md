@@ -4,7 +4,7 @@
 
 # UnodeAi User Manual
 
-Version covered: UnodeAi 1.0.10
+Version covered: UnodeAi 1.0.11
 
 **Accountable AI Teams**
 
@@ -154,7 +154,7 @@ a `unode.*` user setting or a saved key. If it cannot tell, it skips the reveal.
 restore a Workbench you left open.
 
 **Coming back.** A workspace with a team opens with that team. In an empty workspace, Chat can offer
-**Load your team: &lt;name&gt;** for the team you last opened or most recently saved. You may see **Restore your previous team** for an automatic backup. **Other saved teams…** opens the team picker. Loading a team keeps your goal unsent and follows the usual permission review.
+**Load your team: &lt;name&gt;** for the team you last opened or most recently saved. You may see **Restore your previous team** for an automatic backup. **Other saved teams…** opens the team picker. Loading a team keeps your goal unsent.
 
 ### Setup guide
 
@@ -216,6 +216,10 @@ Choose the secret name for your provider:
 **Claude CLI and Codex CLI need no key stored here.** Claude drives the logged-in `claude` CLI. Codex drives the logged-in Codex CLI through `codex app-server --stdio`. To see or change which program UnodeAi starts, use **Choose program…** on the **Claude CLI** or **Codex CLI** card in **Settings > Providers** (or the `unode.claudeCliPath` and `unode.codexCliPath` User settings). See [Which CLI program UnodeAi starts](#which-cli-program-unodeai-starts). UnodeAi never reads or copies `~/.codex/auth.json`, `~/.codex/config.toml`, or `CODEX_HOME`, and never injects an OpenAI API key. You can use Codex CLI 0.155.0 or newer. Windows validation records 0.155.1, and every newer build must still pass the live App Server handshake and the effective-policy checks. Codex consent is bound to that executable: choosing a program is your consent, and switching to another binary records a new grant with a new notice. If a new editor has no cache of account models, choose **Load models from Codex** in the Agent Builder. After the executable and login are verified, a short-lived App Server runs from extension storage—not the workspace. It requests only the list of models your account can see, stops, and caches that list for that program and version. A member start can also supply the account list. After you approve startup, your native Codex hooks, notification command, MCP servers, plugins and configured model provider remain available. MCP grants that UnodeAi manages are separate. The extension host exposes only that agent's approved tools, without adding them to the global CLI configuration. MCP tool calls that Codex routes for approval get a UnodeAi card. But an MCP tool that Codex calls from inside its own `exec` code tool (measured with the bundled `node_repl` plugin) runs with no approval request.
 
 **Temporary files in Codex.** In Act mode, a Codex session with write access can use its own temporary folder for scratch files. Save anything you want to keep in the workspace. UnodeAi tries to remove the temporary folder after it confirms the session has stopped. It can remain if that stop can’t be confirmed or removal fails.
+
+**Temporary folders for tasks.** In a trusted project, a task with write access can use its own temporary folder. Members can clear their own task folders within their current permissions, and this can run without asking you. In eligible cases, UnodeAi skips the AI check as well. UnodeAi leaves task files on disk until a member or you remove them. Save results you want to keep in the project.
+
+If files remain when a task finishes, its result card can show **Temporary folder still has files** with a **Show** button. Open **Temporary folders** in UnodeAi Settings to see what remains. The list also shows the folder of every running task, wherever it stands in the list, marked **Running**. You cannot move that folder to the Recycle Bin from the list while the task runs. Where the Recycle Bin is available, select finished task folders and press Enter to move them there. Otherwise, use **Open folder** to inspect them.
 
 **A slow Codex start is not failed.** Until Codex answers, the agent's row shows `Codex is still starting (N s). Press
 Stop to cancel.` every 10 seconds. A Codex restart under a waiting turn says once: `Codex is restarting and has not
@@ -474,9 +478,8 @@ Agent**, **Build an Agent** or the Marketplace, can read, search, write files, r
 teammates. A connection that cannot write files or run commands leaves those out, and the UnodeAi output names them. Only the
 Project Manager also assigns work. A role's title sets what it focuses on, not which tools it has: an analyst can run a calculation, a designer can build a working prototype, and a Reviewer can run the checks
 its verdict depends on. These are what the agent may ask for, not approvals. Workspace Trust, the command policy,
-your **Autonomy** choice, Plan mode, Folder Access, task limits and an explicit **Off** still decide each call, and
-an action that leaves this computer (a push, a publish, a message sent, a purchase) still needs your go-ahead for
-that exact action.
+your **Autonomy** choice, Plan mode, Folder Access, task limits and an explicit **Off** still decide each call.
+A recognized push or publish that reaches UnodeAi can go to the checking AI or show you a card.
 
 - **Engineering roles and the System Architect** read, write and run commands.
 - **Roles that review or assess** (Reviewer, Application Security Engineer, Privacy & Data Protection Officer,
@@ -560,24 +563,13 @@ save, never on a system default. Automatic snapshots keep their separate delete 
 **Restore a previous team...**. `unode.saveTeam` and `unode.openSavedTeam` are still available for existing
 keybindings, but they are hidden from the Command Palette.
 
-**A saved team file never grants execution authority by itself.** A **This project** save also records a
-fingerprint of the file's exact bytes and path. The fingerprint is kept in UnodeAi's own storage, which the
-repository cannot write to. When you open that exact save, it loads with its saved permissions and no question,
-because UnodeAi recognises the file it saved. An agent saved with **Run commands** set to **Off** stays Off. A Codex
-agent keeps its saved native Codex choice, **Ask for approval** or **Full access** (see [Autonomy](#autonomy)); an
-edited or copied file loads it as **Approve for me**. A project save made by an earlier version recorded no native
-Codex choice, so its Codex agents load with **Approve for me** until you save the team again. If you
-change even one byte, copy the file elsewhere, or open it from a clone, the team first loads read-only. UnodeAi
-then opens an unticked review for each affected agent. Nothing is granted until you tick it. Restored tools stay capped at the saved `allowedTools` ceiling,
-with one explicit exception: a recognised source's saved **Follow role template** or **On** command preference
-can restore **Run commands**, and no other tool. A saved **Off** cannot be overridden by skills. A built-in agent
-that loaded with **Run commands** keeps it when its permissions are restored or reviewed. These preferences
-travel in the host-owned global library or a fingerprint-recognised project save, not ordinary `team.json`.
-Copied/changed files cannot supply this exception. A source changed while switching or restoring permissions
-is refused, with an un-published grant compensated in host storage. Loading read-only does not restore an On
-choice; a trusted Off remains Off. Old archives are not rewritten by loading them.
-After an unticked review, the completion notice reports how many agents regained selected permissions. It calls
-the team read-only only when no agent regained any.
+When you open a saved project team, UnodeAi loads the permissions recorded in the file, including if it was copied or edited. There is no separate permission review. Recorded choices such as **Run commands** Off, **Public search** Off, and media models are used within the limits of the role and connection. You may still see a notice that the team opened or that a setting was ignored.
+
+A choice you make for a member under **Autonomy** in Chat is not saved with a project team or an automatic snapshot. When you open one, the member follows your own **Autonomy** default. That is **Approve for me**, unless you chose **Ask for approval** or confirmed **Full access** as your default. If an older version saved **Ask for approval** with a Codex member, the member keeps it. A saved **Full access** choice is not loaded. To use **Full access** for one member, choose it under **Autonomy** in Chat and confirm it. Teams in your personal library keep each member’s **Autonomy** choice.
+
+While VS Code keeps the folder restricted, members can chat and use permitted read tools. VS Code’s workspace trust still limits commands and writes. You do not have to reopen the team after trusting the folder. A member started in Restricted Mode may need to be stopped and restarted to use the trusted folder.
+
+On startup, an older loaded team can regain saved permissions once. Choices the older version recorded as yours stay in effect. A permission you turned off can return if the older version did not record your choice.
 
 Opening a saved team or automatic snapshot copies that team's raw completion-check policy into this
 workspace's `.unode/team.json` along with its roster. If the save has no explicit policy, the outgoing team's
@@ -588,13 +580,9 @@ During this saved-team switch, new tasks wait outside admission. Running workflo
 agents are stopped, not automatically restarted. If an old process cannot be confirmed stopped, the switch is
 refused and the previous roster remains stopped. Storage failures restore the previous roster and original
 team-file bytes where recovery is provable. If an external edit or failed recovery makes that unsafe, tasks
-remain blocked: repair the configuration and reload the window. Old settings cards and permission-review
-answers do not carry over to the replacement team.
+remain blocked. Repair the configuration and reload the window. Old settings cards do not carry over to the replacement team.
 
-Teams saved before 0.9.87 have no fingerprint or full skill declaration. For these teams, the same unticked review
-offers their surviving primary skill plus the role template's skills. All of them are unticked and capped at the
-old saved ceiling. Save each such team once from 0.9.87 on, so that future exact loads can be recognised. When a
-team replacement is confirmed, **Restore a previous team…** in the combined team picker opens the automatic
+When a team replacement is confirmed, **Restore a previous team…** in the combined team picker opens the automatic
 snapshots of the roster you left.
 
 When you open a saved team, UnodeAi also tells you what it dropped:
@@ -603,14 +591,16 @@ When you open a saved team, UnodeAi also tells you what it dropped:
   path, once resolved with symlinks followed, lands inside the current workspace. Without this rule, a
   grant that named a folder in the project where you configured it would silently give this project's agents access to
   that folder.
-- **MCP grants, tool-protocol choices and process settings are never imported from a file.** Project Skills and
-  Playbooks are only inert declarations, used for the explicit restore and review described above. Select
-  trusted integrations again in **UnodeAi: Build an Agent**.
+- **MCP grants, tool-protocol choices and process settings are never imported from a file.** Select trusted
+  integrations again in **UnodeAi: Build an Agent**.
 - **`env` and the legacy agent `autoApprove` field are never imported or written.** Approval choices live in
   the chat input's **Autonomy** menu for the selected agent. See [Autonomy](#autonomy) for native Codex
   differences.
   UnodeAi has no supported project-file setting for the environment of a provider process. MCP secret
   placeholders belong in SecretStorage.
+
+Skills and Playbooks that UnodeAi knows are loaded when you open a saved project team, within the limits of
+the role and connection.
 
 **Upgrading from 0.9.80:** old saved rosters did not record whether a value came from a project file. Because the
 source of their agents' values is unknown, 0.9.81 removes only `env` and `autoApprove` from those agents. Skills,
@@ -636,9 +626,9 @@ from streaming, or show the consent dialog again. No request is sent.
 To manage saved teams, open **Team Actions…** in the Team panel and choose **Create, Save or Open Team…**.
 
 **To delete a named saved team, use its trash icon in Create, Save or Open Team.** The confirmation names the
-scope and does not touch the running team. **This project** deletes `.unode/teams/<name>.json`. Anyone who gets
-that file through Git loses the save too, and its host-owned fingerprint is removed. **All projects** deletes
-only your personal library entry. There is no undo. System defaults have no delete control.
+scope and does not touch the running team. **This project** deletes `.unode/teams/<name>.json`. If you share
+the project through Git, others lose the save once they receive the deletion. **All projects** deletes
+only that entry from your personal library. There is no undo. System defaults have no delete control.
 
 **You do not have to remember to save.** Whenever you confirm a replacement, UnodeAi writes an automatic snapshot
 of the roster you are leaving before it removes anything. This applies when you switch teams in **Create, Save or Open Team**
@@ -648,15 +638,16 @@ deleting something a person named is not a housekeeping decision. If a snapshot 
 so and asks whether to switch anyway. Being unable to back up a team is not a reason to trap you in it. But it is
 also not something to just leave in a log.
 
-**A saved team is a portable roster description, not an authority bundle.** It holds inert identity, instructions
-and model tuning. It also holds folder, tool and command restrictions, which can only narrow what the current host
-allows. Per-agent MCP grants, executable Skills/Playbooks and the workspace's MCP server definitions are owned by
-the host and are deliberately left out. Opening a team never replaces workflows or integration configuration.
+**A saved team is portable.** It holds agent identities, instructions, model tuning and recorded permissions,
+which apply within the current host's limits. A project team does not bring **Full access** for a
+Codex member. When you open a saved project team, UnodeAi loads the Skills and
+Playbooks it knows within the limits of the role and connection. Per-agent MCP grants and the workspace's MCP
+server definitions remain in the host's integration configuration.
 
 **On what a per-project file contains.** Routes refer to a registered connection and model, so the file holds no
-API key. Keys live in SecretStorage. Since 0.9.81, neither `.unode/team.json` nor `.unode/teams/*.json` stores or
-loads an agent `env`, automatic approval, a backend or base-URL override, an executable playbook or tool
-attachment, or MCP process configuration. A hand-written value is ignored, with one notice. The `.gitignore` that
+API key. Keys live in SecretStorage. Neither `.unode/team.json` nor `.unode/teams/*.json` stores or loads an agent
+`env`, legacy automatic approval, a backend or base-URL override, a tool-protocol choice, or MCP process
+configuration. A hand-written value for any of these settings is ignored, with one notice. The `.gitignore` that
 UnodeAi writes still excludes `.unode/`, but the security boundary does not depend on that exclusion.
 
 ### Knowledge-work presets
@@ -864,6 +855,8 @@ state, so closing a surface never starts a new turn or discards a running one.
 
 Chat keeps following new messages while you type, even if your draft grows or an approval card opens. In sidebar Chat or the Workbench, scroll up to read earlier messages. Chat keeps your place as new messages arrive. Choose **Back to latest** above the message box to jump to the newest message and follow new messages again.
 
+When both Chat views are hidden, the team can keep working in the background. Show Chat in the sidebar or Workbench to see the current conversation and task cards.
+
 The **Chat** sidebar is still available as a compact alternative entry point, and you can use it alongside the
 Workbench. It is not a second transcript. Both containers use the same renderer and selection, and only visible
 containers receive live stream updates. `unode.workbench.autoOpen` defaults to `true`. With that value,
@@ -955,6 +948,8 @@ closes only the menu. In a narrow editor, it
 stops reserving a column and becomes an overlay drawer instead. It never hides while the title action still
 says **Hide Changed Files**. Nothing in the rail is unique to it. The same restore points are in
 **UnodeAi: Restore Saved File Version…**, and an agent's own changed files are still on its Team roster row.
+
+UnodeAi saves pending **Edit history** when the agent’s editing turn ends. It also saves pending history records before UnodeAi’s **Reload Window** action reloads the window.
 
 #### Restoring a file
 
@@ -1404,7 +1399,7 @@ command/write choice, open VS Code **Settings**, select **User**, then search fo
 settings screen grants no permission by itself.
 
 Host and Claude commands start in their working folder and follow command policy, but have no OS filesystem
-sandbox. Approve for me therefore does not confine shell effects to the project. Codex uses its own sandbox.
+sandbox. Approve for me therefore does not confine shell effects to the project. Codex uses its own sandbox. With **Approve for me** and **Commands** set to **Automatic**, Codex uses the same command check as Claude. Everyday commands can run without an AI check or a question. This includes ordinary deletes in a project folder, reads and writes outside the project, and network use. Commands accepted this way run outside the Codex sandbox with your account’s rights. To decide yourself, choose **Ask** under **UnodeAi Settings → Team → Permissions → Commands**.
 Under **Ask for approval**, an eligible Codex request to cross that boundary can use an approval you already gave. UnodeAi may first ask Codex to retry a project check or verified delete inside its sandbox. Requests that still need you show an approval card.
 With **Full access**, native Codex runs without a sandbox, enables network access and has no approval prompts.
 The **Security** panel calls this profile **Full access (unsafe)**. Choose **Enable full access** to confirm it.
@@ -1424,7 +1419,7 @@ is unnecessary. See [SECURITY.md](SECURITY.md) for storage and native-route limi
 
 ### Exact outward and security-setting approvals
 
-When a recognized outward action needs approval, the card shows the command, working folder and shell. It shows the destination and content when UnodeAi can determine them. Otherwise the card explains what is unknown. The same card carries any ordinary command review or dangerous-delete warning. Other work can continue while you decide. A changed proposal, Stop or revoked permission can invalidate an approval.
+When a recognized outward action needs approval, the card shows the command, working folder and shell. It shows the destination and content when UnodeAi can determine them. Otherwise the card explains what is unknown. The same card carries any ordinary command review or delete warning. Other work can continue while you decide. A changed proposal, Stop or revoked permission can invalidate an approval.
 
 For an ordinary push to one known repository and branch, **Allow in this conversation** can cover later ordinary pushes by the same member to that repository and branch in the same conversation, including to `main`. The choice can appear under **Approve for me** and under the new **Ask for approval** rules when settings permit it. **Deny** applies to the current request. For Codex requests that reach UnodeAi, the push target comes from the repository’s Git settings. The settings Codex runs with can differ.
 
@@ -1443,8 +1438,8 @@ replacing ordinary write review. Normal theme/font edits and unchanged contents 
 shows its protected proposal in the existing restore confirmation, independent of agent Stop. Editing the
 Autonomy setting as text does not accept the separate Full access confirmation.
 
-The command list is finite, and some recognized forms cannot yet have their destination/content verified;
-these still ask once, with the uncertainty disclosed. Git pushes (including `-u`/`--set-upstream`), publication
+The command list is finite. When a recognized action needs a decision and its destination or content is uncertain,
+the approval card explains what is unknown. Git pushes (including `-u`/`--set-upstream`), publication
 that builds first, GH actions, deployment commands and command chains retain a way to approve them. Scripts,
 aliases, interpreter wrappers, arbitrary shell writes to settings and native Codex actions have explicit
 coverage gaps. See [the exact command/file lists and preparation limits](SECURITY.md#closed-outward-command-list-and-preparation-limits).
@@ -1455,15 +1450,12 @@ Under the new **Ask for approval** rules, choose **Allow this session** when an 
 
 ### Installs outside the project
 
-An agent's command that installs something for the whole machine or downloads a large tool outside
-the project asks once, in the ordinary command approval card, even when commands otherwise run automatically. The
-card names the command, where it installs and the approximate size where it is known (otherwise "size unknown").
-Choose **Allow once** or **Deny**; no remembered permission is offered, so the next such install asks again. If you
-deny it, or no approval card can be shown, nothing is installed and the agent reports what is missing and the exact
-command, and continues with the work that does not need it. A command that already asks for another reason (Ask
-each, an outward action, a destructive command, a path outside the agent's folders) gets that one card with the
-install named on it. Commands Off, Allowlist, Plan, Folder Access and Workspace Trust work as before: an approval
-here never runs a command they refuse.
+UnodeAi can ask for a decision on a recognized command that installs something for the whole machine or
+downloads a large tool outside the project. In **Approve for me**, an eligible command that needs a decision
+goes to the checking AI first. If you need to decide, the card names the command, where it installs and the
+approximate size when known. Choose **Allow once** or **Deny**. If the install is denied, the agent reports
+what is missing and the command, then continues with the work that can proceed. Commands Off, Allowlist,
+Plan, Folder Access and Workspace Trust still apply.
 
 Permission you already gave is not asked again. When every part of the command matches an entry of
 `unode.allowedCommands` or a command you approved with **Allow for project**, the way Allowlist and Ask each
@@ -1480,21 +1472,22 @@ Recognised forms:
 - `winget install`, `choco install`, `scoop install`;
 - on macOS, `brew install` and `port install`; on Linux (including a WSL extension host), common install forms
   of apt/apt-get, dnf/yum, zypper, pacman, apk, snap and flatpak, including sudo;
-- `pip install`, `pip3 install` and `python -m pip install`. A destination the command names decides first:
-  `--target`/`-t`, `--prefix`, `--root` or `--home` inside the project does not ask and outside it asks, also for a
-  project virtual environment's pip; `--user` always asks. Without a destination, the pip or python of a project
-  virtual environment (for example `.venv/bin/pip`, `venv\Scripts\python`, or one activated earlier in the same
-  command) does not ask, and the system pip asks;
+- `pip install`, `pip3 install` and `python -m pip install`:
+  `--user` needs a decision. Otherwise, `--target`/`-t`, `--prefix`, `--root` or `--home` needs a decision if the
+  destination is outside the project, even with a project virtual environment's pip. Without a destination, a
+  system pip install needs a decision. An install into a project virtual environment (for example `.venv/bin/pip`,
+  `venv\Scripts\python`, or one activated earlier in the same command) needs no install decision;
 - `npx` and `npm exec` of a package the project does not declare in the `dependencies` or `devDependencies` of a
   `package.json` from the command's folder up to the agent's folder, or whose command no installed declared package
   provides. A package named with a version (`npx eslint@8`), a remote specifier, `npx -c`, or a package.json that
-  cannot be read also asks.
+  cannot be read also needs a decision.
 
 These forms are found in chains, pipes and `bash -c` / `cmd /c` / `pwsh -Command` strings too. Installing inside
-the project (`npm install`, `npm install -D …`, a project virtual environment) does not ask. Other forms are not
-guaranteed to ask: package-manager upgrades, other package managers (`pnpm dlx`, `yarn dlx`, `bunx`, `uv`,
-`pipx`, `cargo install`), scripts, aliases and renamed executables. The person's own configured verify command is not checked, and
-Codex's native commands keep Codex's own sandbox, which already asks before writing outside the workspace.
+the project (`npm install`, `npm install -D …`, a project virtual environment) needs no install decision. The check
+can miss package-manager upgrades, other package managers (`pnpm dlx`, `yarn dlx`, `bunx`, `uv`, `pipx`,
+`cargo install`), scripts, aliases and renamed executables. The person's own configured verify command skips this install check.
+
+With **Approve for me** and **Commands** on **Automatic**, eligible Codex requests to run outside its sandbox use the same command check as Claude. Commands inside the Codex sandbox do not reach UnodeAi’s approval check.
 
 A verified command that only writes quoted Markdown can mention installs without triggering the install check.
 Checks still cover the surrounding command, documents it runs and installs requested by tools started through offline npm execution.
@@ -1842,8 +1835,12 @@ restart, it shows **↓**.
 
 - **When a message cannot go into the turn,** the chat says *Your message will run after this turn.* It is queued,
   and runs as your next request when the turn ends.
-- Queued messages can survive a restart or settings change and are sent in order. If delivery stops, Chat can
-  return your wording, attachment names and the reason.
+- **A message with pictures or files always waits for the running turn to end.** It then runs with its files as your
+  next request. This also applies when the Send button shows **⚡**.
+- If you press **Stop** or reload the window while a message waits, send it again.
+- Queued messages can survive a restart of the agent or a settings change and are sent in order. If delivery stops,
+  Chat can return your wording, attachment names and the reason. If you change the agent's connection type, Chat
+  returns the waiting message and asks you to send it again.
 - The agent can take your message into the same turn and reply again. Both replies and their combined cost belong to that turn.
 - On Claude CLI and OpenAI-compatible connections, if the turn ends before the agent takes your message, Chat says **Your message was not delivered** and quotes its beginning.
   The original stays in Chat. Send it again if you still need it.
@@ -1880,8 +1877,10 @@ with a background command still running at the time and says if UnodeAi could no
 
 Waiting results can start a fresh Project Manager turn after its process exits. After a Claude CLI connection
 error, UnodeAi can continue the same request once when it confirms that the previous process and its commands
-stopped. Chat explains when an unconfirmed stop ends recovery. Your queued message goes first. The Project Manager
+stopped. Chat explains when an unconfirmed stop ends recovery. If you sent a message while recovery was in progress, it goes ahead of waiting messages from teammates when the Project Manager is ready for new work. The Project Manager
 checks the effect of the last command before continuing.
+
+When an agent is ready for new work, it takes your queued messages before waiting messages from teammates. The Project Manager can take several waiting messages from the same request in one turn if they fit. If an approved command needs to be retried, the Project Manager handles that continuation first and still sends an answer to each teammate whose message it handled.
 
 A result saved for a stopped request stays on its original task. The Project Manager can get a reference to it on
 the next eligible turn. If you decline a result turn at its request limit, the Project Manager can still take other work.
@@ -1895,7 +1894,7 @@ can proceed, and the project records the expiry.
 
 #### When you come back
 
-Open the Project Manager’s **Chat**. **While you were away** can show finished and open work, replies and decisions.
+Open the Project Manager’s **Chat**. **While you were away** can show finished and open work, replies and decisions. It also shows when UnodeAi stopped the Project Manager and resumed the request. When the summary lists a request on its own, it can use the opening line of your queued message as its title.
 Use **Open approval** for a current decision. An expired approval says **Not answered in time**. If offered,
 **Ask the PM to ask again** requests a fresh approval. Open a saved summary from **Activity**.
 
@@ -3648,9 +3647,10 @@ composer: `NAME was not attached: at X MB it is more than this VS Code window ca
 If an attached image exceeds the 10 MB inline limit, UnodeAi tries to send a reduced copy to an agent that accepts images.
 Chat tells you when it sends a copy. The original attachment stays intact, and the agent can save a supported original
 with Write access. Fine details may be lost in the copy. If UnodeAi cannot prepare a safe copy, Chat says the agent did not see the image itself.
-The original attachment is still available to save to the workspace with Write access. Files you attach to a message for an agent that is already working
-are not sent with it, and the chat says so: attach them to your next message. While a file waits to be sent, its
-copy is kept in a temporary folder on this machine and deleted when the message takes it or you remove the chip.
+The original attachment is still available to save to the workspace with Write access. A file still in the message box
+has a copy in a temporary folder on this machine. The copy is deleted when Chat takes the message, when you remove
+the chip or when you close that Chat. If the agent is already working, a message Chat has taken waits with its files
+in memory until the running turn ends. Closing Chat does not discard it.
 Each file you send is held in this window's memory in one piece, so several large files in one message can be too
 much at once. When the files of a message together are more than the window can safely hold, a warning under the
 chips says so: `These files are X together, more than this VS Code window can safely hold at once (about Y).
@@ -4524,7 +4524,7 @@ configuration.
 In Act mode Codex defaults to **Approve for me**. Codex uses its own sandbox with network off by default. UnodeAi handles the approval requests Codex sends.
 
 - Under **Ask for approval**, a matching approval can answer an eligible request. Codex can be asked to try an eligible project check or verified delete inside the sandbox. Requests that still need your decision show a card.
-- Under **Approve for me**, UnodeAi can ask Codex to try inside its sandbox first. If it still needs approval, an existing rule or the checking AI can answer an eligible request.
+- With **Approve for me** and **Commands** set to **Automatic**, Codex uses the same command check as Claude. Everyday commands can run without an AI check or a question. This includes ordinary deletes in a project folder, reads and writes outside the project, and network use. Commands accepted this way run outside the Codex sandbox with your account’s rights. To decide yourself, choose **Ask** under **UnodeAi Settings → Team → Permissions → Commands**. For a request that still needs a decision, a matching approval or the checking AI can answer if eligible.
 - **The card** shows the exact command. Approving it can run the command once outside the sandbox, where it can also write outside the project if your account has access. A card can offer **Allow in this conversation** for an ordinary push or **Allow this session** for an eligible ordinary install.
 - When offered, **Grant `<folder>` Read + Write to your team for this session, then run once** grants access to one named folder. **Allow network for `<agent>` for this session, then run once** allows network for that agent. These choices apply inside the sandbox from the next turn. To remove the network grant, open **Security** and find **Codex network for this session**.
 
@@ -4583,7 +4583,7 @@ confirmation each time it is enabled. Routine local commands and edits inside th
 without a card. Codex can ask to cross the sandbox boundary, use blocked network access, request extra permissions or
 invoke an MCP action that needs approval. If Codex does not ask, the blocked action fails. On Windows, Codex 0.155.1
 sent a blocked network command and an out-of-workspace write for approval under **Ask for approval**. Codex 0.163.0
-sometimes let the action fail without asking. Under **Approve for me**, a command request follows the steps above.
+sometimes let the action fail without asking. With **Approve for me** and **Commands** set to **Automatic**, the shared command check applies as described above.
 Use the **Autonomy** menu. Open **Security** to see the active native policy and any change for the next turn.
 The three Autonomy choices map to native policies. A separately
 saved native choice remains effective until deliberately edited. Plan mode, Workspace Trust, write-folder and
@@ -5021,9 +5021,11 @@ Modes:
 | `none` | Agents cannot run shell commands |
 | `ask` | Asks before unapproved commands. Select this to restore the previous default |
 | `allowlist` | Only commands matching `unode.allowedCommands` can run |
-| `all` (default) | Runs commands automatically; recognised destructive commands ask once |
+| `all` (default) | Runs everyday commands automatically. Commands that need a decision follow the approval rules below. |
 
-A bounded guard reads each command under its shell. In Automatic, Ask each and Allowlist, a recognised destructive command can require exact, single-use confirmation. Verified deletes in the authorized workspace or session temporary folder follow the ordinary command setting. In **Approve for me**, a folder or wildcard delete that would affect known uncommitted work goes to you. When confirmation is needed, the prompt names the teammate and describes the action. Choose **Show command** to see the exact command. The guard protects targets such as `.`, `..`, a drive or home root, `.git` and `.unode`. **Don't run** is the default. Dismissing the prompt leaves the command unrun. Disabled refuses every command and shows the command, folder and how to enable commands in the chat. For the selected agent, **Ask for approval** in the chat **Autonomy** menu uses the rules described under [Autonomy](#autonomy). To change only User command review:
+With **Approve for me** and **Commands** set to **Automatic**, a recognized delete of the filesystem root, a whole drive, or `.git` can open an approval window immediately. For other local deletes that need review, deleting a folder outside the parent of every project folder can open the window immediately. This includes the system temporary folder itself. When review is needed, files named one by one, missing paths, and items inside the system temporary folder go to the checking AI. A delete that needs review and directly names a target on another computer can open the window right away in Bash or PowerShell, even for a single file. The project’s parent folder itself counts as outside, and folders beside the project are inside that boundary. For these outside deletes, a recognized target after another program in the same command goes to the AI if it needs review. The root, a whole drive, and `.git` can still open the window right away, including `.git` inside the system temporary folder. An ordinary file delete can still run without asking when no approval is needed.
+
+For other commands that need review, the checking AI can allow the command, send it back to the member with advice, or ask you to decide. An approval card can also appear if AI checking is off or unavailable, you decline AI checks, the check fails, you choose **Commands → Ask**, or your organization’s policy requires it. Disabled refuses commands. For a selected agent, see [Autonomy](#autonomy) for **Ask for approval**. To change only User command review:
 
 1. Run **UnodeAi: Open Settings** from the Command Palette.
 2. Open VS Code **Settings** and select **User**.
@@ -5031,7 +5033,7 @@ A bounded guard reads each command under its shell. In Automatic, Ask each and A
 
 If a Claude Code delete prompt expires, **While you were away** can show **Not answered in time**. The native question stays open until you close it. A late click runs nothing. A direct delete question for an API agent has no time limit.
 
-Simple literal commands follow the selected mode. Commands the scanner cannot analyse run automatically in the default `all` mode, ask once in `ask`, and remain refused in explicit `allowlist` or `none`. The check is a limited heuristic, not a sandbox; it does not predict what a program will do. Codex native commands use its own permission profile.
+Simple literal commands follow the selected mode. Commands the scanner cannot analyse run automatically in the default `all` mode, ask once in `ask`, and remain refused in explicit `allowlist` or `none`. The check is a limited heuristic, not a sandbox; it does not predict what a program will do. With **Approve for me** and **Commands** set to **Automatic**, Codex uses the same command check as Claude. Commands that Codex runs inside its own sandbox do not reach this check.
 
 Allowed command prefixes are configured with:
 
@@ -5172,7 +5174,11 @@ PowerShell command. Claude still runs both tools itself. They do not use the age
 The line names only the stage and the time taken, never the call's input, the address or any token. You or the agent
 can try the call again.
 
-**Agent commands that name a path outside your folder always ask.** If an agent's `run_command` refers to an absolute path outside the agent's writable folder, the approval card says so and you are asked. This happens even if you already chose *Allow this session* or *Allow for project* for that command. The approval was granted to the command (`git`), not to the new path. UnodeAi does not refuse such a command on its own. A rule can only spot an escape that is written in the obvious way, so the decision is yours. Real containment comes from this gate plus the folder the agent runs in, not from matching patterns in the command text.
+**Agent commands that name a path outside your folder can need a decision.** If an API-connected agent's
+`run_command` names a path outside its writable folder, the checking AI can decide under **Approve for me**.
+Otherwise, a card asks you. This can happen even if you already chose *Allow this session* or *Allow for project*
+for that command. Those approvals apply to the command (`git`). The check can spot some paths named directly
+in the command, and the agent's execution environment determines what the command can actually reach.
 
 **A runner call is rewritten to the project's own script, chosen by what the script runs.** When an agent
 types `npx vitest`, UnodeAi looks for a package script that invokes the same runner, and runs that script
@@ -5202,13 +5208,25 @@ choose a watching script for you.
 
 ### Choose the AI that checks commands
 
-Under **Approve for me**, a second AI checks eligible actions that still need a decision after UnodeAi applies your permissions and existing approvals. It can allow the action once, send it back to the agent with advice, or ask you. If the agent is asked to revise three times in a row in the same task, the decision comes to you. If the check is unavailable, switched off, or cannot finish, an action that is still pending goes to the ordinary approval card.
+Under **Approve for me**, a second AI checks eligible actions that still need a decision after UnodeAi applies your permissions and existing approvals. It can allow the action once, send it back to the agent with advice, or ask you. If the check is unavailable, switched off, or cannot finish, an action that is still pending goes to the ordinary approval card.
 
-Under **Approve for me**, verified quoted text writes and appends can run without a delete prompt. Text passed to a shell for execution is checked as code. The checker can review eligible deletes, including a named new untracked file or a recognized Claude Code or API command with unclear effects when Git shows uncommitted work or its status is unavailable. The agent gets one chance to name exact paths. If a decision is still needed, UnodeAi asks you.
+The checking AI is told to ask only when the evidence shows a risk of serious, irreversible harm you did not ask for. Otherwise, it is told to allow the command. Missing facts alone do not trigger a question from the checking AI. If a small change would remove the risk, the checking AI can send the command back to the agent with advice. If the checking AI requests three revisions in a row in the same task, UnodeAi asks you to make the third decision.
 
-UnodeAi asks you directly when it identifies uncommitted work in a recognized folder or wildcard delete. The prompt names known targets and warns if the list may be incomplete. Use **Show command** for the full command. Deletes inside scripts and commands outside the checks can still run without a delete prompt.
+As in 1.0.9, some commands can delete uncommitted files without a question when no other approval applies. A script written and run in the same command does not trigger an AI check just because of the script’s text.
 
-UnodeAi still asks you to confirm protected settings or credential changes and requests that your settings reserve for you. It blocks actions its rules forbid. For a push to the main branch, a force push, a deployment, a publication, sending something to others or spending money, the reviewer is instructed to allow only the exact action you asked for.
+With **Approve for me** and **Commands** set to **Automatic**, a recognized delete of the filesystem root, a whole drive, or `.git` can open an approval window immediately. For other local deletes that need review, deleting a folder outside the parent of every project folder can open the window immediately. This includes the system temporary folder itself. When review is needed, files named one by one, missing paths, and items inside the system temporary folder go to the checking AI. A delete that needs review and directly names a target on another computer can open the window right away in Bash or PowerShell, even for a single file. The project’s parent folder itself counts as outside, and folders beside the project are inside that boundary. For these outside deletes, a recognized target after another program in the same command goes to the AI if it needs review. The root, a whole drive, and `.git` can still open the window right away, including `.git` inside the system temporary folder. An ordinary file delete can still run without asking when no approval is needed.
+
+For other commands that need review, the checking AI can allow the command, send it back to the member with advice, or ask you to decide. An approval card can also appear if AI checking is off or unavailable, you decline AI checks, the check fails, you choose **Commands → Ask**, or your organization’s policy requires it.
+
+For a command that is checked, the AI can see your own task messages from this conversation, including follow-ups and corrections. The checking AI can receive screened text from a readable project script the command starts, within the same 16 KB total for file text. When UnodeAi can identify the exact files or folders, it can also send their paths, file counts, and file times. If the checked command contains a password or another secret UnodeAi recognizes, the AI receives it with the value hidden. Before sending a command, file text or task messages, UnodeAi masks recognized secret values, including values under longer names that identify passwords, tokens, or keys. An unclear value can also hide the text after it. Screening can miss secrets, including parts of a password split across lines.
+
+If a delete needs your approval, the card can offer **Allow once**, **Allow for this folder**, and **Deny**. **Allow for this folder** covers eligible deletes of files directly in that folder by the same member until the task ends. A Codex command that still needs review and combines a covered delete with another action can go to the AI with the earlier approval shown.
+
+A recognized delete of a project folder with uncommitted work can go to the AI. It can receive the file count, names, and whether the files were created before the task.
+
+With **Approve for me** and **Commands** set to **Automatic**, Codex uses the same command check as Claude. Everyday commands can run without an AI check or a question. This includes ordinary deletes in a project folder, reads and writes outside the project, and network use. Commands accepted this way run outside the Codex sandbox with your account’s rights. To decide yourself, choose **Ask** under **UnodeAi Settings → Team → Permissions → Commands**.
+
+UnodeAi asks you to decide when your settings reserve an action for you. It blocks actions its rules forbid. When a push to the main branch, a force push, a deployment, a publication, sending something to others or spending money goes to the checking AI, the reviewer is instructed to allow only the exact action you asked for.
 
 1. Open **Autonomy** below the message box and choose **AI that checks commands**, or open **Security** and choose **Choose reviewer**.
 2. Choose **This project** or **All projects**.
@@ -5222,7 +5240,7 @@ The tested models for **Automatic** are Claude Sonnet 5.6, DeepSeek V4.1 Flash a
 
 The first check on a connection in a project shows its model and what it receives. The check can send your task messages to a different provider from the one running the agent. Claude Code uses your Claude plan quota, Codex uses your ChatGPT plan quota and API checks are billed to your API key. See [Privacy](PRIVACY.md#what-can-leave-your-computer-and-when) for details.
 
-While **Checking a command** is shown, **Choose now** opens the decision for you. A failed or timed-out check can retry once. When Codex is rate-limited and the action comes back to you, the card says **Codex is receiving too many requests right now, so this one is yours to decide.** If the current request and its corrections are too large for the check, the card says so. Stop or a loss of permission can end a pending action.
+While **Checking a command** is shown, **Choose now** opens the decision for you. UnodeAi can retry once if the check fails to start, loses its connection, stops with an error, or returns an unreadable answer. It skips the retry if time runs out, the request stops or changes, or the check cannot start because a requirement is missing, such as consent or enough room for the request. If a Codex rate limit brings the decision back to you, the card can say so. The card can also explain when the request and its corrections are too large for the check. Stop or a loss of permission can end a pending action.
 
 ### Claude Code tool checks (1.0.4)
 
@@ -5983,11 +6001,15 @@ Useful commands:
 | `UnodeAi: Export Run Evidence Pack` | Hidden implementation command. Use **UnodeAi: Export… → Run evidence pack** |
 | `UnodeAi: Export Portable Run Evidence` | Hidden implementation command. Use **UnodeAi: Export… → Portable run evidence** |
 | `UnodeAi: Import Messages` | Import message log |
-| `UnodeAi: Reset Workspace State` | Clear roster, chats, message log, saved conversations, workflows, and approved MCP servers for this workspace |
+| `UnodeAi: Reset Workspace State` | Hidden in the Command Palette. Use **Settings → More → Reset workspace state…**. Clears roster, chats, message log, run history, saved conversations, workflows, and approved MCP servers for this workspace |
 
 **Clear vs. Archive.** Both are in the Chat sidebar's title bar and in the Workbench session menu. **Clear** (`$(clear-all)`) permanently deletes the selected agent's transcript. **Archive** (`$(archive)`) saves it first, then hides it from the live view. The conversation disappears from view but isn't deleted. You can restore it at any time with **View Archived Chats** (in the title-bar `…` overflow menu or the Command Palette). Archives survive reloads.
 
-**UnodeAi: Reset Workspace State** deletes `.unode/team.json` and clears the workspace's team, chats, logs, workflows, approved MCP servers and unsent first goal. The window then reloads. Choose **Keep current workspace**, **Reset** or **Reset + clear built-in API keys**.
+Go to UnodeAi’s **Settings → More** and choose **Reset workspace state…**. Reset deletes the active team file and clears the workspace’s team, chats, logs, workflows, approved MCP servers and unsent first goal. The window then reloads. Choose **Keep current workspace**, **Reset** or **Reset + clear built-in API keys**.
+
+To clear run history already moved to 1.0.11, open UnodeAi’s **Settings → More** in 1.0.11 and choose **Reset workspace state…**.
+
+If you go back to 1.0.10, it cannot show run history that 1.0.11 has moved. When you return to 1.0.11 in the same workspace, UnodeAi loads the history still saved there and can import requests saved while you used 1.0.10, subject to the usual history limits.
 Clearing built-in API keys removes the stored keys. Any environment keys are still available after reload.
 
 ## 16. Command Reference
@@ -6015,19 +6037,15 @@ Review Crew Worktrees and Manage Project Command Approvals. The rest are reached
 - **Activity** title bar: Export Messages, Compress, Clear, and under its `...` menu Export Run Evidence Pack, Export
   Worker Progress Distribution and Import Messages. **Export…** lists every export format.
 - **Spend**: the Settings Spend tab and the Dashboard's Spend section hold Change target, Reset counter, Update
-  reference prices, Repair spend tracking and Review proposal. **Settings → More** holds Reset workspace state.
+  reference prices, Repair spend tracking and Review proposal. Open **Settings → More → Reset workspace state…** to reset the workspace.
 - The status bar's `🔐 N waiting` opens a pending approval; the editor title bar's UnodeAi icon opens the Dashboard;
   the Crew Worktrees panel has Finalize.
 
-Deleting a folder containing files UnodeAi did not make asks once, showing the folder and up to ten file names.
-Don't delete is the default; closing the dialog, Stop or no approval window leaves the folder intact.
-The confirmation explains that the folder has no saved file versions. The same confirmation covers mediated write review.
+For shell deletes, see [Choose the AI that checks commands](#choose-the-ai-that-checks-commands).
 
-In a local desktop window, UnodeAi can move a temporary folder that an OpenAI-compatible agent’s own command made during the current request to the system trash without asking. The folder and its contents must still match what UnodeAi recorded. Write review set to **Ask**, a named input or output in the folder, or a folder UnodeAi cannot verify still brings up the usual confirmation. If a trash attempt leaves the outcome uncertain, UnodeAi reports it and makes no second removal attempt.
+In a trusted project, a task with write access can use its own temporary folder. Open **Temporary folders** in UnodeAi Settings to see what remains.
 
-When loading a project team without restoring saved permissions, built-in agents can still run commands.
-Turn Run commands off per agent in Agent Builder. The load notice and permission review list only permissions
-that were actually removed; old records with no tool list retain their original tool defaults.
+Turn **Run commands** off per agent in Agent Builder. It stays off when you open the team again.
 
 | Command | Purpose |
 |---|---|
@@ -6200,7 +6218,7 @@ when the related view or agent is active.
 | `UnodeAi: Add MCP Server` | Add an MCP server |
 | `UnodeAi: Finalize Worktree Merges to Branch` | Finalize integration work |
 | `UnodeAi: Review Crew Worktrees` | Review worktrees |
-| `UnodeAi: Reset Workspace State` | Reset workspace state |
+| `UnodeAi: Reset Workspace State` | Hidden in the Command Palette. Use **Settings → More → Reset workspace state…** |
 | `Enable Safe Commands for This Project` | Enable the reviewed safe-command set only for this project |
 | `UnodeAi: Edit Team Rules` | Open Team Rules |
 | `UnodeAi: Set Dashboard Recent-Task Count` | Set Dashboard task count |
@@ -6521,7 +6539,7 @@ Use the error message to re-read and retry the affected file. For larger paralle
 
 ### Team state feels stale
 
-Use `UnodeAi: Reset Workspace State` only if you want to remove the current roster, histories, workflows, and approvals from the workspace.
+Use **Settings → More → Reset workspace state…** only if you want to remove the current roster, histories, workflows, and approvals from the workspace.
 
 ## 18. Recommended Operating Patterns
 

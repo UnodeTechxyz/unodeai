@@ -10,7 +10,7 @@ import { createTurnContextManifest } from '../TurnContextManifest';
 import { classifyTurnInterruption, processExitInterruption } from '../../backend/TurnInterruption';
 
 export type Agent = 'pm' | 'dev';
-export type Packet = { items: string[]; text: string; input?: TurnAttachments; request?: string; thread?: string };
+export type Packet = { items: string[]; text: string; input?: TurnAttachments; request?: string; thread?: string; members?: readonly string[] };
 export const agents = ['pm', 'dev'] as const;
 const native = { sessionId: '11111111-1111-4111-8111-111111111111', confirmedModel: 'm1' };
 export const marker = (id: string) => `[[${id}]]`;
@@ -139,6 +139,8 @@ export function fixture(kind: AgentConfig['backend'] = 'openai-compat', deps: Pa
       const process = new Process(id, launch, cfg.backend, packet => {
         packet.request = manager.currentRequestId(id);
         packet.thread = manager.currentTurnCorrelationId(id);
+        const origin = manager['deliveries'].origin(id);
+        if (origin) packet.members = manager['deliveries'].row(id, origin)?.details?.pmPacket?.ordinary?.map(member => member.id);
         sends[id].push(packet);
         log.push(`${id}/${launch} sent ${packet.items.join(',') || '(host continuation)'}`);
       });
@@ -197,6 +199,15 @@ export function fixture(kind: AgentConfig['backend'] = 'openai-compat', deps: Pa
     return manager.queueAsyncDelegationWake('pm', { handle, resultRevision: revision, ref: 'dev', text: marker(id), runId: 'run' },
       () => ready() && !consumed.includes(id), () => { consumed.push(id); return true; }, prepare);
   }
+  function packetReceiptMatches(id: string, packet: Packet): boolean {
+    const message = offered.get(id)!;
+    const receiptCount = receipts.filter(receipt => receipt.agent === message.to && receipt.thread === packet.thread).length;
+    if (receiptCount !== 1) return false;
+    if (packet.thread === id) return true;
+    return packet.members?.includes(message.id) === true
+      && (records.row(message.to, message)?.state === 'selected'
+        || ['delivered', 'returned', 'uncertain'].includes(records.outcome(message.to, message.id) ?? ''));
+  }
   function check(expectedStranded: ReturnType<typeof stranded> = []) {
     checkSlots();
     for (const id of agents) expect(stranded(id), `live delivery in ${id}`).toEqual(id === 'pm' ? expectedStranded : []);
@@ -204,8 +215,8 @@ export function fixture(kind: AgentConfig['backend'] = 'openai-compat', deps: Pa
       const packets = sends[message.to as Agent].filter(packet => packet.items.includes(id));
       const accepted = receipts.filter(receipt => receipt.agent === message.to && receipt.thread === id);
       expect(packets.length + returned(id).length, `duplicate disposition for ${id}`).toBeLessThanOrEqual(1);
-      expect(accepted.length, `receipt count for ${id}`).toBe(packets.length);
-      for (const packet of packets) expect(packet.thread, `thread for ${id}`).toBe(id);
+      expect(accepted.length, `receipt count for ${id}`).toBe(packets.filter(packet => packet.thread === id).length);
+      for (const packet of packets) expect(packetReceiptMatches(id, packet), `receipt identity for ${id}`).toBe(true);
     }
     expect(new Set(consumed).size, 'duplicate exact result acknowledgement').toBe(consumed.length);
   }
@@ -238,7 +249,7 @@ export function fixture(kind: AgentConfig['backend'] = 'openai-compat', deps: Pa
   }
   return { bus, manager, start, process, launches, sends, ids, input, bind, result, consumed, returned, notices,
     drain, finish, check, end, terminal, pending, live, slots, checkSlots, offered, receipts, options, log, stranded,
-    illegalTransitions };
+    illegalTransitions, packetReceiptMatches };
 }
 export type Harness = ReturnType<typeof fixture>;
 

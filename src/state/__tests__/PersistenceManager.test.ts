@@ -128,6 +128,16 @@ describe('run maintenance sources', () => {
     return value;
   }
 
+  it('does not rewrite the cleared legacy shard after persistence resumes following Reset', async () => {
+    const { manager } = fixture();
+    const live = new RunLedger(delegation(host, 'cleared-request'), { host });
+    await manager.saveRuns(live.snapshot());
+    await manager.resetWorkspaceState(() => live.clearRunHistory());
+    manager.resumePersistenceAfterResetFailure();
+    await manager.refreshRunLedger(live, at(35_000));
+    expect(await manager.loadRuns(at(35_000))).toEqual([]);
+  });
+
   it('primes frozen sources, skips only stable identities, and forgets removed sources or a replaced ledger', async () => {
     const { manager, get, update } = fixture();
     const peer = freeze(delegation(foreign, 'peer-row'));
@@ -756,6 +766,26 @@ describe('PersistenceManager legacy singleton custom repairs', () => {
 });
 
 describe('S3 message lane integration', () => {
+  it('resumes ordinary message saves after a failed workspace wipe', async () => {
+    vi.useFakeTimers();
+    try {
+      const ctx = context();
+      const manager = new PersistenceManager(ctx);
+      state.values.set('roam.messages', []);
+      const failure = new Error('Could not clear messages');
+      vi.spyOn(ctx.workspaceState, 'update').mockRejectedValueOnce(failure);
+      await manager.flushPersistence();
+      await expect(manager.resetWorkspaceState()).rejects.toBe(failure);
+      manager.resumePersistenceAfterResetFailure();
+      const row: Message = { id: 'new', from: 'pm', to: '*', type: 'broadcast.info', payload: { instruction: 'New work' },
+        priority: 'normal', timestamp: '2026-12-06T00:00:00Z' };
+      manager.recordMessage(row, () => [row]);
+      expect(manager.loadMessages()).toEqual([]);
+      await vi.advanceTimersByTimeAsync(250);
+      expect(manager.loadMessages()).toEqual([row]);
+    } finally { vi.useRealTimers(); }
+  });
+
   it('coalesces only ordinary rolling log entries and writes recovery barriers synchronously', async () => {
     vi.useFakeTimers();
     try {

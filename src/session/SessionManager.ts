@@ -23,7 +23,7 @@ import { claimHandoff, claimIsCurrent, settleHandoff, type HandoffJournal, type 
 import type { HandoffTransportInput, HandoffTransportReceipt } from '../backend/AgentBackend';
 import { CodexForegroundFailure, type CodexForegroundObservation } from '../backend/CodexForegroundObservation';
 import { handoffNeedsChoice } from './HandoffIdentity';
-import { handoffFits } from './HandoffBudget';
+import { fitHandoffSections, handoffFits } from './HandoffBudget';
 import { buildHandoffPreview, type HandoffPreview } from './HandoffPreview';
 import { handoffDigest, type HandoffBody, type HandoffSource } from '../history/HandoffRecords';
 import type { ChatHistoryMessage } from '../views/chatHistory';
@@ -80,7 +80,7 @@ import {
 import { GrantNotices, type GrantNoticeNotTold, type GrantNoticeReport } from './GrantNotices';
 import { TaskTokenTracker } from './TaskTokenTracker';
 import { DeliveryRecords } from './DeliveryRecords';
-import { boundedStartWait, drainAgent, isOrdinaryNativeRequest, queuedReturnText, scheduleFor, schedulingInputs,
+import { boundedStartWait, drainAgent, isOrdinaryMemberNote, isOrdinaryNativeRequest, queuedReturnText, scheduleFor, schedulingInputs,
   type AgentSchedule, type Continuation, type Control, type StartReason } from './AgentScheduler';
 import { parseTodos } from '../backend/Todos';
 import type { BackendStopOutcome, TurnContext, TurnResponseOutcome, TurnResult, TurnVerbatim } from '../backend/AgentBackend';
@@ -114,6 +114,7 @@ import {
 import { attachmentSizeLabel, userAttachmentManifestSource } from '../attachments';
 import { WorkerTaskProgressRecord, WorkerTaskProgressTracker } from './WorkerTaskProgress';
 import { TurnTimingTracker, type TurnPhaseSnapshot, type TurnTiming, type TurnTimingPhases } from './TurnTiming';
+import { TeamFileActivity } from '../backend/TemporaryFolders';
 import {
   TaskCheckpointProgressTracker,
   type ActiveTime,
@@ -200,7 +201,7 @@ export interface SessionEventData {
   /** `programNotChosen`: v0.9.106 (NC-1), the start was refused only because no program is chosen for its CLI. */
   'session.error': { error: string; programNotChosen?: true };
   'session.output': { stream: 'stdout' | 'stderr'; content: string };
-  'session.runtimeNotice': { text: string; liveDetail?: string; pmStopped?: { at: string; reason: string } };
+  'session.runtimeNotice': { text: string; liveDetail?: string; notSent?: true; pmStopped?: { at: string; reason: string } };
   'session.backgroundWork': { id: string; running: boolean };
   /** v0.9.103 (F2): an unrequested CLI turn of this session's launch began or ended. */
   'session.unrequestedTurn': { phase: 'started' | 'ended'; launchId: string; taskId?: string; summary?: string };
@@ -265,7 +266,7 @@ export interface SessionEventData {
    * v0.9.110 (task history): a top-level request of the person began, under its host request id. `historyId` is the
    * task the chat message that carried it began; absent when the message came from no chat (a workflow, a test).
    */
-  'session.requestAdmitted': { requestId: string; historyId?: string; approvalConversationId?: string };
+  'session.requestAdmitted': { requestId: string; historyId?: string; approvalConversationId?: string; messageId?: string };
   'session.approvalSteeringAdmitted': { messageId: string; requestId: string; conversationId: string; textDigest: string };
   /**
    * v0.9.97: the file effects of a request changed: a turn or a delegate of it changed a file, ran something whose
@@ -483,7 +484,7 @@ interface ReviewWork {
 
 type GrantContinuation = { kind: 'grant'; id: string; requestId: string; correlationId: string; texts: string[] };
 type AccessContinuation = Pick<AccessWake, 'requestId' | 'correlationId'> & { kind: 'access'; id: string; source: AccessWake };
-type NativeContinuation = { kind: 'native command'; id: string; requestId: string; metadata: Record<string, unknown> };
+type NativeContinuation = { kind: 'native command'; id: string; requestId: string; metadata: Record<string, unknown>; ordinaryReplies?: readonly Message[] };
 type ContinuationWork = GrantContinuation | AccessContinuation | NativeContinuation | WaitingCheckpoint | BackgroundRequest;
 type DeliveryWork = ResultWork | ReviewWork | ContinuationWork;
 
@@ -491,6 +492,7 @@ export type ResultHandover = (outcome: 'sent' | 'released') => boolean;
 
 interface PmPacket {
   entries: readonly ResultWork[];
+  ordinary?: readonly Message[];
   grant?: GrantContinuation;
   reviews: readonly ReviewWork[];
 }
@@ -761,6 +763,7 @@ export interface SessionManagerDeps {
   showResultNotice?: (message: string) => void;
   /** Existing local host logger only. Not a transcript, ledger, portable record, or telemetry sink. */
   logRequestComposition?: (line: string) => void;
+  prepareQueuedAttachments?: (sessionId: string, payload: Message['payload'], current: () => boolean) => Promise<void>;
   /** Produces a backend for a config (defaults to ClaudeHeadlessBackend in extension wiring). */
   createBackend: (config: AgentConfig, launchId: string, registry: ConnectionResolver) => AgentBackend;
   /** v0.9.110 R2 (F1): the recovery notices a member's next request of the person carries, and their delivery. */
@@ -844,6 +847,8 @@ export interface SessionManagerDeps {
   resolveEffectiveExecutionIdentity?: (config: AgentConfig, reportedModelId: string) => EffectiveExecutionIdentity | undefined;
   /** Final host-policy gate for an exact attempt and its request-scoped execution identity. */
   admitTaskExecution?: (attempt: TaskAttemptCard, identity?: EffectiveExecutionIdentity) => ReviewPolicyPreflightDecision;
+  prepareTaskTemporaryFolder?: (config: AgentConfig, handle: string, turnId: string,
+    writeRoots?: readonly string[], taskName?: string) => string | undefined;
   /** Records content-free review observation facts after an admitted attempt reaches a terminal result. */
   onTaskAttemptTerminal?: (attemptId: string) => void;
   settleBackgroundAttempt?: (attemptId: string) => void;
@@ -1054,6 +1059,7 @@ interface PmRecovery {
   inputSent?: true;
   processCreated?: true;
   stopReported?: true;
+  enforcementStoppedAt?: string;
 }
 
 /** The host context of one more turn of a request: what changed, and that the request goes on. */
@@ -1220,12 +1226,14 @@ export class SessionManager {
    *  and all the delegated sub-work it triggered; attribution is by origin so concurrent user tasks on
    *  different agents never double-count. */
   private taskTokens = new TaskTokenTracker(MAX_TASK_TOKEN_RECORDS);
+  private readonly preparingQueuedAttachments = new WeakSet<Message>();
   private readonly deliveries = new DeliveryRecords<Message, {
     handoffId?: string | null;
     approval?: { task: TaskContext; conversationId: string };
     manifest?: PendingInputDelivery;
     recovery?: { input: TurnAttachments; notice: PreparedRecoveryNotice; requestId: string };
     pmPacket?: PmPacket;
+    ordinaryReplies?: readonly Message[];
     grant?: GrantContinuation;
     access?: readonly AccessContinuation[];
     nativeCommand?: NativeCommandReissue;
@@ -1338,6 +1346,7 @@ export class SessionManager {
   private workerTaskProgress = new WorkerTaskProgressTracker();
   /** Transcript timing is observational: it neither retries nor changes a completed turn. */
   private turnTiming = new TurnTimingTracker();
+  readonly teamFileActivity = new TeamFileActivity();
   /** v0.9.97: how far a task that delivers in batches is from its last saved batch. Observational only. */
   private checkpointProgress = new TaskCheckpointProgressTracker();
   /** One redraw timer per tracked session, for a threshold crossed by time alone. */
@@ -1602,24 +1611,30 @@ export class SessionManager {
    */
   /** All starts and turn dispatches consult the same host-owned admission decision. */
   private handoffBlockReason(info: SessionInfo, message?: Message, backend?: AgentBackend, preflight = false): string | undefined {
-    if (this.handoffEditing.has(info.id)) return 'Review the conversation destination change before starting work.';
+    return this.handoffSendBlock(info, message, backend, preflight)?.reason;
+  }
+
+  private handoffSendBlock(info: SessionInfo, message?: Message, backend?: AgentBackend, preflight = false):
+    { reason: string; awaitingChoice?: true } | undefined {
+    if (this.handoffEditing.has(info.id)) return { reason: 'Review the conversation destination change before starting work.', awaitingChoice: true };
     const state = this.deps.handoffJournal?.state(info.id);
     if (!state || (!state.current && !state.claims.length && !state.hasHandoff)) {
-      if (this.unverifiedHandoffSource.has(info.id)) return 'The previous conversation destination is unverified. Use New Model Conversation (keep chat) before starting work.';
+      if (this.unverifiedHandoffSource.has(info.id)) return { reason: 'The previous conversation destination is unverified. Use New Model Conversation (keep chat) before starting work.' };
       const prior = this.conversationIdentities.get(info.id);
       const selected = prior && this.identityFor(info.config, info.config.backend ?? defaultBackendKind(info.config));
       if (this.deps.captureHandoffProjection && prior && (!selected || handoffNeedsChoice(prior.identity, selected.identity))) {
-        return 'Conversation destination changed. Review it in the agent chat before starting work.';
+        return { reason: 'Conversation destination changed. Review it in the agent chat before starting work.',
+          ...(selected ? { awaitingChoice: true } : {}) };
       }
       return undefined;
     }
     const identity = this.identityFor(info.config, info.config.backend ?? defaultBackendKind(info.config));
     const conversation = backend ? this.backendConversationIdentities.get(backend) : this.conversationIdentities.get(info.id);
     const gate = handoffGate(preflight ? handoffPreflightState(state) : state, identity?.identity, conversation, message);
-    if (gate.kind === 'held') return gate.reason;
+    if (gate.kind === 'held') return gate;
     // Until a transport can positively acknowledge the exact claim, an eligible human Send
     // must not fall through to an ordinary send or receive an optimistic local acknowledgement.
-    if (gate.kind === 'handoff' && backend && !backend.handoffAcceptance) return 'The conversation handoff is awaiting transport confirmation support. Nothing was sent.';
+    if (gate.kind === 'handoff' && backend && !backend.handoffAcceptance) return { reason: 'The conversation handoff is awaiting transport confirmation support. Nothing was sent.' };
     return undefined;
   }
 
@@ -2026,8 +2041,10 @@ export class SessionManager {
       const handoffHold = this.handoffBlockReason(info, undefined, backend);
       if (handoffHold) throw new Error(handoffHold);
       const queue = this.deliveries.queued(sessionId);
-      const firstPerson = this.scheduleOf(sessionId).enforcement ? queue?.find(this.isWaitingPmMessage) : undefined;
-      const taskAttempt = (firstPerson ?? queue?.[0])?.payload.taskAttempt;
+      const schedule = this.scheduleOf(sessionId);
+      const head = queue?.find(message => message.id === schedule.carried) ?? queue?.[0];
+      const next = this.continuingDelivery(sessionId, head) ?? queue?.find(this.isWaitingPmMessage) ?? head;
+      const taskAttempt = next?.payload.taskAttempt;
       if (this.teamFileLimits.get(info) !== teamFileLimits) {
         this.clearConsentStartSignal(sessionId, backend);
         this.detachBackend(sessionId, backend);
@@ -2523,12 +2540,17 @@ export class SessionManager {
   }
 
   handoffStatus(sessionId: string): string | undefined {
+    return this.handoffDisplayStatus(sessionId)?.text;
+  }
+
+  handoffDisplayStatus(sessionId: string): { text: string; blocked: boolean } | undefined {
     const review = this.handoffReviewStatus(sessionId);
     const state = this.deps.handoffJournal?.state(sessionId);
     const earlier = state?.fence && state.claims.some(claim => claim.lineage < state.fence!.revision
       && (!claim.disposition || claim.disposition === 'uncertain'));
-    return [review, earlier ? 'A previous conversation handoff may have been sent to a discarded conversation.' : undefined]
-      .filter(Boolean).join(' ') || undefined;
+    const text = [review?.text, earlier ? 'A previous conversation handoff may have been sent to a discarded conversation.' : undefined]
+      .filter(Boolean).join(' ');
+    return text ? { text, blocked: review?.blocked ?? false } : undefined;
   }
 
   handoffReviewAvailable(sessionId: string): boolean {
@@ -2541,13 +2563,13 @@ export class SessionManager {
       && !this.unverifiedHandoffSource.has(sessionId) && !!this.handoffReviewStatus(sessionId);
   }
 
-  private handoffReviewStatus(sessionId: string): string | undefined {
+  private handoffReviewStatus(sessionId: string): { text: string; blocked: boolean } | undefined {
     const info = this.sessions.get(sessionId);
     if (!info) return undefined;
-    const held = this.handoffBlockReason(info, undefined, undefined, true);
-    if (held) return held;
+    const held = this.handoffSendBlock(info, undefined, undefined, true);
+    if (held) return { text: held.reason, blocked: !held.awaitingChoice };
     const state = this.deps.handoffJournal?.state(sessionId);
-    if (state?.current?.state === 'approved') return 'Prior conversation context is approved for your next new message.';
+    if (state?.current?.state === 'approved') return { text: 'Prior conversation context is approved for your next new message.', blocked: false };
     return undefined;
   }
 
@@ -2561,7 +2583,7 @@ export class SessionManager {
     const capture = this.deps.captureHandoffProjection;
     const secrets = this.deps.handoffSecrets;
     const refuse = (text: string): false => {
-      this.fire('session.runtimeNotice', sessionId, 'message', { text: text + ' No request was sent.' });
+      this.fire('session.runtimeNotice', sessionId, 'message', { text: text + ' No request was sent.', notSent: true });
       return false;
     };
     const unavailable = () => refuse('Task history or the conversation destination is unavailable. Retry when available.');
@@ -2752,6 +2774,7 @@ export class SessionManager {
 
   /** Clear the store for an agent whose conversation was discarded; the agent stays marked until that succeeds. */
   private async clearStoredConversation(sessionId: string): Promise<void> {
+    this.teamFileActivity.clear(sessionId);
     const conversation = this.conversationOf(sessionId);
     await this.storeConversation(sessionId, () => this.deps.clearSnapshot?.(sessionId));
     if (conversation === this.conversationOf(sessionId)) {
@@ -3137,6 +3160,7 @@ export class SessionManager {
   /** A team switch ends existing turns first and joins every old backend's owned Stop, not merely its detach.
    * The host holds admission throughout; an uncertain stop is reported and switching continues. */
   async prepareRosterReplacement(): Promise<void> {
+    this.teamFileActivity.clear();
     this.manualLaneWork.clear(); // Invalidates any pending manual-merge confirmation, not another agent's work.
     const outgoing = [...this.sessions.values()];
     for (const info of outgoing) await this.stop(info.id, 10000, 'host', undefined, { queued: { return: 'The team is being switched.' } });
@@ -3252,6 +3276,7 @@ export class SessionManager {
     this.pendingTurnTier.delete(sessionId);
     this.turnEpochs.delete(sessionId);
     this.activeTurnEpochs.delete(sessionId);
+    this.teamFileActivity.finish(sessionId);
     this.releaseTurnStartHold(sessionId);
     this.clearFirstActionTick(sessionId);
     this.firstActionGuards.delete(sessionId);
@@ -3364,19 +3389,21 @@ export class SessionManager {
     return this.coordinatorAgentId;
   }
 
-  /** Publish the roster ceiling without changing the lifecycle of the backend using its earlier launch. */
+  /** Publish the roster ceiling, or the saved permissions a trust grant adds, without changing the lifecycle of the
+   * backend using its earlier launch. */
   publishTeamFileLimits(sessionId: string, restricted: AgentConfig): void {
     const info = this.sessions.get(sessionId);
     if (!info) return;
     const current = info.config;
-    const changed = (current.allowedTools ?? []).some(tool => !restricted.allowedTools?.includes(tool))
+    const added = (restricted.allowedTools ?? []).some(tool => !current.allowedTools?.includes(tool));
+    const changed = added || (current.allowedTools ?? []).some(tool => !restricted.allowedTools?.includes(tool))
       || !isDeepStrictEqual(current.folderAccess, restricted.folderAccess)
       || current.executePreference !== restricted.executePreference || current.disableNativeSubagents !== restricted.disableNativeSubagents
       || current.toolCeiling !== restricted.toolCeiling;
     Object.assign(current, restricted);
     if (changed) {
       this.teamFileLimits.set(info, {});
-      if (this.activeTurnEpochs.has(sessionId)) info.teamFileLimitsPending = true;
+      if (!added && this.activeTurnEpochs.has(sessionId)) info.teamFileLimitsPending = true;
     }
   }
 
@@ -3480,6 +3507,9 @@ export class SessionManager {
     this.bus.send(sessionId, origin.from, 'task.partial', { instruction: text,
       metadata: { ...wait.held.metadata, completionState: 'partial', unfinishedActivity: text } },
     'normal', origin.correlationId ?? origin.id);
+    this.replyToPacketMembers(sessionId, wait.held.ordinaryReplies, 'task.partial', {
+      instruction: text, metadata: { completionState: 'partial', unfinishedActivity: text },
+    });
   }
 
   private stopNativeCommandApprovals(sessionId: string): void {
@@ -3507,7 +3537,7 @@ export class SessionManager {
       }
       const { origin } = wait;
       this.nativeApprovalWaits.delete(claim);
-      const { instruction: _instruction, userAttachments: _attachments, files: _files, metadata: _metadata,
+      const { instruction: _instruction, message: _message, userAttachments: _attachments, files: _files, metadata: _metadata,
         delegationContentSources: _sources, ...carried } = origin.payload;
       const attemptId = origin.payload.taskAttempt?.attemptId;
       const message = { ...origin, id: randomUUID(), from: origin.from === 'user' ? 'unode' : origin.from,
@@ -3525,7 +3555,8 @@ export class SessionManager {
       if (background) background.turn = message;
       const changes = this.delegatedFileChanges.get(origin);
       if (changes) this.delegatedFileChanges.set(message, changes);
-      this.deliveries.transition(sessionId, { kind: 'materialize-work', id: work.id, work, message, details: { nativeCommand: claim, background } });
+      this.deliveries.transition(sessionId, { kind: 'materialize-work', id: work.id, work, message,
+        details: { nativeCommand: claim, background, ordinaryReplies: work.ordinaryReplies } });
       this.attemptQueuedDelivery(sessionId, message);
       if (this.deliveries.origin(sessionId) === message) return true;
       if (!this.deliveries.queued(sessionId)?.includes(message)) this.releaseQueuedTask(sessionId, message);
@@ -3935,6 +3966,7 @@ export class SessionManager {
 
   /** End the turn's clock and tell the views that no phase is live. */
   private finishTurnTiming(sessionId: string): TurnTiming | undefined {
+    this.teamFileActivity.finish(sessionId);
     this.endCheckpointProgress(sessionId);
     this.clearFirstActionTick(sessionId);
     const timing = this.turnTiming.finish(sessionId);
@@ -4181,6 +4213,7 @@ export class SessionManager {
     if (stoppedAttemptId) this.deps.endTaskAttempt?.(stoppedAttemptId);
     this.bumpTurnEpoch(sessionId);
     this.activeTurnEpochs.delete(sessionId);
+    this.teamFileActivity.finish(sessionId);
     // v0.9.90: a compaction gating this turn is cancelled with it; the turn it gated is never sent.
     this.compactionAborts.get(sessionId)?.abort();
     this.compactionAborts.delete(sessionId);
@@ -4505,13 +4538,14 @@ export class SessionManager {
    * says so once. A queued one runs in `mode`, the mode Chat showed when it was sent, or else in that of the turn it
    * was sent into: a message of a Plan conversation never becomes an Act turn by waiting.
    */
-  interjectAgent(sessionId: string, text: string, entry?: { messageId: string; ts: string }, mode?: ChatMode): void {
+  interjectAgent(sessionId: string, text: string, entry?: { messageId: string; ts: string }, mode?: ChatMode, userAttachments?: UserAttachment[]): void {
     const t = (text ?? '').trim();
-    if (!t) {
+    if (!t && !userAttachments?.length) {
       return;
     }
     // On the bus first. routeInbound decides HOW it is delivered (steer mid-turn / run now / queue).
     this.bus.send('user', sessionId, 'ask.question', { instruction: t, mode: mode ?? this.currentTurnMode(sessionId),
+      ...(userAttachments?.length ? { userAttachments } : {}),
       metadata: { steer: true, ...(entry ? { steeringMessageId: entry.messageId } : {}) } },
       'normal', undefined, undefined, undefined, message => captureApprovalWording(message, text, entry && Date.parse(entry.ts)));
   }
@@ -4784,7 +4818,9 @@ export class SessionManager {
     if (recovery?.backend !== backend || !recovery.inputSent || backend.nativeResumePending?.()) return;
     delete this.scheduleOf(sessionId).recovery;
     this.releasePmEnforcement(sessionId);
-    this.fire('session.runtimeNotice', sessionId, 'message', { text: PM_RECOVERY_NOTICE });
+    this.fire('session.runtimeNotice', sessionId, 'message', { text: PM_RECOVERY_NOTICE,
+      ...(recovery.enforcementStoppedAt ? { pmStopped: { at: recovery.enforcementStoppedAt,
+        reason: 'UnodeAi stopped the process and resumed the request.' } } : {}) });
   }
 
   private releasePmEnforcement(sessionId: string): void {
@@ -4842,6 +4878,25 @@ export class SessionManager {
 
   private enqueueTurn(sessionId: string, message: Message, first = false): void {
     this.deliveries.transition(sessionId, { kind: 'queue', message, first });
+  }
+
+  /** Keep the queue head in place while its files acquire the same readable references as an idle send. */
+  private prepareQueuedAttachments(sessionId: string, message: Message): boolean {
+    const prepare = this.deps.prepareQueuedAttachments;
+    const { payload } = message;
+    if (!prepare || message.from !== 'user' || payload.metadata?.steer !== true
+      || !payload.userAttachments?.length || payload.delegationContentSources !== undefined) return false;
+    if (this.preparingQueuedAttachments.has(message)) return true;
+    this.preparingQueuedAttachments.add(message);
+    const current = () => !this.hostExit && !this.shuttingDown
+      && this.deliveries.row(sessionId, message)?.state === 'waiting';
+    void prepare(sessionId, payload, current).catch(() => {
+      if (current()) this.removeQueuedTurn(sessionId, message, { returned: 'The message could not be sent.' });
+    }).finally(() => {
+      this.preparingQueuedAttachments.delete(message);
+      if (this.sessions.has(sessionId) && !this.hostExit && !this.shuttingDown) this.flushInbox(sessionId);
+    });
+    return true;
   }
 
   private publishWake(sessionId: string, payload: Message<'ask.question'>['payload'], correlationId?: string,
@@ -4995,7 +5050,14 @@ export class SessionManager {
   private settlePmWake(sessionId: string, message: Message, outcome: 'sent' | 'uncertain' | 'unsent' | 'stale'): void {
     const wake = this.pmPacket(sessionId, message);
     if (!wake) return;
-    this.deliveries.transition(sessionId, { kind: 'details', message, patch: { pmPacket: undefined } });
+    this.deliveries.transition(sessionId, { kind: 'details', message, patch: {
+      pmPacket: undefined,
+      ...(wake.ordinary ? { ordinaryReplies: wake.ordinary } : {}),
+    } });
+    for (const member of wake.ordinary ?? []) this.deliveries.transition(sessionId, {
+      kind: 'settle', message: member,
+      outcome: outcome === 'sent' ? 'delivered' : outcome === 'uncertain' ? 'uncertain' : 'returned',
+    });
     for (const entry of wake.entries) {
       if (outcome === 'sent' || outcome === 'uncertain') this.settleWork(sessionId, entry, outcome === 'sent' ? 'delivered' : 'uncertain');
       entry.handover?.(outcome === 'sent' ? 'sent' : 'released');
@@ -5009,7 +5071,7 @@ export class SessionManager {
       if (outcome === 'sent') this.settleWork(sessionId, wake.grant);
       else this.releaseContinuationSlot(sessionId, wake.grant);
     }
-    if (outcome === 'uncertain') this.fire('session.runtimeNotice', sessionId, 'message', {
+    if (outcome === 'uncertain' && wake.entries.length) this.fire('session.runtimeNotice', sessionId, 'message', {
       text: 'The teammate result may have been sent. It is saved on its task and will not be sent again automatically.',
     });
   }
@@ -5023,6 +5085,58 @@ export class SessionManager {
   private endPmWake(sessionId: string, message: Message): void {
     const row = this.deliveries.row(sessionId, message);
     this.settlePmWake(sessionId, message, row?.input ? 'uncertain' : this.scheduleOf(sessionId).stopped ? 'stale' : 'unsent');
+  }
+
+  private waitingPacketNotes(info: SessionInfo, origin: Message, packet?: PmPacket): { note: Message | ResultWork; before: boolean }[] {
+    if (!isCoordinator(info.config, this.coordinatorAgentId) || this.continuingDelivery(info.id, origin)) return [];
+    const ordinaryTurn = isOrdinaryMemberNote(origin);
+    if (!ordinaryTurn && !packet?.entries.some(entry => entry.kind === 'message')) return [];
+    const request = this.deliveries.row(info.id, origin)?.requestId;
+    const rows = this.deliveries.liveRows(info.id);
+    const head = rows.findIndex(row => row.message === origin);
+    return rows.flatMap((row, index): { note: Message | ResultWork; before: boolean }[] => {
+      if (row.state !== 'waiting') return [];
+      if (row.message && row.requestId === request && isOrdinaryMemberNote(row.message)) return [{ note: row.message, before: false }];
+      const work = row.work;
+      if (ordinaryTurn && work?.kind === 'message' && this.wakeRequestOf(work) === request
+        && this.pmWakeAdmissible(info.id, work.result.handle, work) && work.isReady()) return [{ note: work, before: index < head }];
+      return [];
+    });
+  }
+
+  /** Leave each sibling in its own lane through context preparation and any limit hold. */
+  private carryPacketNotes(info: SessionInfo, backend: AgentBackend, origin: Message, packet: PmPacket | undefined,
+    waiting: ReturnType<SessionManager['waitingPacketNotes']>, text: string, attachments: TurnAttachments, preview: string): string {
+    if (!waiting.length || !isCoordinator(info.config, this.coordinatorAgentId)
+      || !handoffFits(backend, info.config, text, attachments, preview)) return text;
+    const request = this.deliveries.request(info.id);
+    const sections = waiting.flatMap(({ note, before }) => {
+      const isTaskNote = 'result' in note;
+      if (isTaskNote ? this.deliveries.workState(info.id, note) !== 'waiting'
+        || !this.pmWakeAdmissible(info.id, note.result.handle, note) || !note.isReady()
+        : this.deliveries.row(info.id, note)?.state !== 'waiting') return [];
+      const section = isTaskNote ? note.result.text : `Message from ${note.from}: ${note.payload.message ?? note.payload.instruction ?? ''}`;
+      return [{ item: note, before, text: section }];
+    });
+    const fitted = fitHandoffSections(text, `[Request ${request ?? 'without a parent request'}]`, sections,
+      candidate => handoffFits(backend, info.config, candidate, attachments, preview));
+    if (fitted.items.length) {
+      const ordinary = fitted.items.filter((note): note is Message => !('result' in note));
+      const moreEntries = fitted.items.filter((note): note is ResultWork => 'result' in note);
+      for (const message of ordinary) this.removeQueuedTurn(info.id, message, 'detach');
+      for (const work of moreEntries) this.deliveries.transition(info.id, { kind: 'work-state', id: work.id, work, state: 'selected' });
+      this.deliveries.transition(info.id, { kind: 'details', message: origin,
+        patch: { pmPacket: { ...packet, entries: [...packet?.entries ?? [], ...moreEntries], reviews: packet?.reviews ?? [], ordinary } } });
+      attachments.wakeDeliveryReceipt = true;
+    }
+    return fitted.text;
+  }
+
+  private replyToPacketMembers(sessionId: string, members: readonly Message[] | undefined,
+    type: 'task.complete' | 'task.partial' | 'system.error', payload: Message['payload']): void {
+    for (const member of members ?? []) this.bus.send(sessionId, member.from, type,
+      { ...payload, metadata: { ...payload.metadata, packetReply: true } },
+      'normal', member.correlationId ?? member.id);
   }
 
   private finishUnsentPmWake(info: SessionInfo, backend: AgentBackend, reason = REQUEST_LIMIT_STOP): void {
@@ -5660,12 +5774,14 @@ export class SessionManager {
     const steeredTask = steeredRequest ? this.approvalTasks.get(steeredRequest) : undefined;
     if (backend && this.isIdle(sessionId)) {
       const schedule = this.scheduleOf(sessionId);
-      if (schedule.draining) {
+      if (schedule.draining || this.isWaitingPmMessage(msg)
+        || isOrdinaryMemberNote(msg) && this.deliveries.queued(sessionId)?.length) {
         this.enqueueTurn(sessionId, msg);
         schedule.flush = true;
       } else schedule.ingress = msg;
       this.drainAgent(sessionId);
-    } else if (steerable && !enforcementStop && backend?.interject?.(String(msg.payload.instruction ?? ''))) {
+    } else if (steerable && !enforcementStop && !msg.payload.userAttachments?.length
+      && backend?.interject?.(String(msg.payload.instruction ?? ''))) {
       this.deliveries.transition(sessionId, { kind: 'settle', message: msg, outcome: 'delivered' });
       if (steeredRequest) {
         const conversation = this.approvalConversation(sessionId, backend);
@@ -6625,6 +6741,7 @@ export class SessionManager {
     // v0.9.102 (the PM live strip): a teammate admitted after Stop shows from its own task record.
     this.startingDispatches.delete(sessionId);
     if (origin) this.endPmWake(sessionId, origin);
+    const ordinaryReplies = origin && this.deliveries.row(sessionId, origin)?.details?.ordinaryReplies;
     this.deliveries.transition(sessionId, { kind: 'close' });
     this.incompletePlanActivity.delete(sessionId);
     // A stopped turn never hands its dispatch receipt to the next turn's reply.
@@ -6645,6 +6762,9 @@ export class SessionManager {
       const turnTrigger = turnTriggerOfOrigin(origin);
       const delegated = !!origin.from && origin.from !== 'user' && origin.from !== 'unode';
       const provenance = delegated && coordinatorStop?.provenance.actorId === origin.from ? coordinatorStop.provenance : undefined;
+      this.replyToPacketMembers(sessionId, ordinaryReplies, 'system.error', {
+        instruction: reason, metadata: { isError: true, cancelled: true },
+      });
       return this.bus.send(
         sessionId,
         origin.from ?? 'user',
@@ -7002,7 +7122,7 @@ export class SessionManager {
     } else if (operation.reason === 'claude-retune') {
       const notice = CLAUDE_RESUME_FAILURE + ' request was not sent.';
       if (!this.deliveries.queued(sessionId)?.some(this.isWaitingPmMessage)) {
-        this.fire('session.runtimeNotice', sessionId, 'message', { text: notice });
+        this.fire('session.runtimeNotice', sessionId, 'message', { text: notice, notSent: true });
       }
       if (operation.phase === 'stopping') reason = notice;
       this.rejectQueuedTurns(sessionId, reason, undefined, queued =>
@@ -7369,6 +7489,8 @@ export class SessionManager {
       console.error(error);
       return 'retry';
     }
+    info.status = 'running';
+    const waitingPacketNotes = this.waitingPacketNotes(info, msg, packet);
     const schedule = this.scheduleOf(sessionId);
     if (schedule.carried === msg.id) delete schedule.carried;
     if (this.isWaitingPmMessage(msg)) {
@@ -7382,6 +7504,7 @@ export class SessionManager {
     // The bus timestamp is captured before a busy/stopped session queues this message. Using it here makes
     // queueing part of the human-visible turn duration while keeping approval waits separately accounted.
     this.turnTiming.begin(sessionId, msg.timestamp);
+    this.teamFileActivity.begin(sessionId);
     this.startTurnStatusTick(sessionId);
     this.publishTurnPhase(sessionId);
     if (msg.type === 'task.assign' && msg.from !== 'user') {
@@ -7397,10 +7520,9 @@ export class SessionManager {
       if (attempt?.contract?.delivery) this.beginCheckpointProgress(sessionId, attempt.attemptId, msg.correlationId);
     }
 
-    // A directed inter-agent message (send_message) carries its text in payload.message, not
-    // payload.instruction; frame it so the recipient knows who it's from. Everything else uses
-    // payload.instruction as before.
-    const rawTurnText = msg.type === 'agent.message'
+    const nativeCommandReissue = this.deliveries.row(sessionId, msg)?.details?.nativeCommand;
+    // Frame directed teammate messages with the sender's name. An approved retry carries a host instruction.
+    const rawTurnText = msg.type === 'agent.message' && !nativeCommandReissue
       ? `Message from ${msg.from}: ${msg.payload.message ?? msg.payload.instruction ?? ''}`
       : (msg.payload.instruction ?? '');
     const workflowBranchLabels = (msg.payload.workflowBranchLabels ?? [])
@@ -7445,12 +7567,14 @@ export class SessionManager {
       requestId = randomUUID();
       this.deliveries.transition(sessionId, { kind: 'root', requestId, title: turnText.slice(0, 160) });
       this.spendCall((spend) => spend.beginRequest(requestId, sessionId));
-      const admittedMetadata = msg.payload.metadata as { historyId?: unknown; approvalHistoryGoal?: unknown } | undefined;
+      const admittedMetadata = msg.payload.metadata;
       const historyId = admittedMetadata?.historyId;
+      const messageId = admittedMetadata?.steeringMessageId;
       const approvalConversationId = admittedMetadata?.approvalHistoryGoal === true && hasApprovalWording(msg)
         ? this.approvalConversationId(backend) : undefined;
       this.fire('session.requestAdmitted', sessionId, 'message', {
         requestId, ...(typeof historyId === 'string' && /^[A-Za-z0-9._:-]{1,200}$/.test(historyId) ? { historyId } : {}),
+        ...(typeof messageId === 'string' ? { messageId } : {}),
         ...(approvalConversationId ? { approvalConversationId } : {}),
       });
     } else {
@@ -7498,7 +7622,6 @@ export class SessionManager {
     // v0.9.99: the composer's ring reads the trigger of the model that served this agent's latest turn.
     this.servedModels.set(sessionId, taskModel ?? info.config.model);
     this.teamFileTurnReads.delete(backend);
-    info.status = 'running';
     info.currentTask = turnText.slice(0, 120);
     info.lastActiveAt = new Date().toISOString();
     this.fire('session.status', sessionId, 'status_change', { status: 'running' });
@@ -7553,7 +7676,6 @@ export class SessionManager {
         reason: 'host settings in a trusted workspace; say where the file tools reach and grant nothing',
       });
     }
-    const nativeCommandReissue = this.deliveries.row(sessionId, msg)?.details?.nativeCommand;
     const backgroundContinuation = this.deliveries.row(sessionId, msg)?.details?.backgroundContinuation;
     const attachments: TurnAttachments = {
       ...(backgroundContinuation ? { claudeBackgroundContinuation: true } : {}),
@@ -7639,6 +7761,20 @@ export class SessionManager {
       // before the backend has it. A store that writes at once keeps this synchronous.
       // v0.9.97: a user's own request names its attachments' ids, which save_attachment takes, in what the model is
       // sent; the turn's displayed task and its token record keep the user's text alone.
+      const rework = msg.type === 'agent.message' && msg.payload.metadata?.delegationRework === true;
+      const delegated = (msg.type === 'task.assign' || rework) && msg.from === this.coordinatorAgentId;
+      const temporaryFolder = normalizeChatMode(msg.payload.mode) === 'act' && (delegated || msg.from === 'user')
+        ? this.deps.prepareTaskTemporaryFolder?.(info.config,
+          delegated ? msg.correlationId ?? msg.id : this.approvalConversationId(backend) ?? requestId, msg.id,
+          msg.payload.taskScope ? taskAccess?.access?.writeRoots ?? [] : undefined,
+          msg.payload.taskAttempt?.contract.objective ?? msg.payload.instruction) : undefined;
+      if (temporaryFolder) {
+        attachments.taskTemporaryFolderNote = temporaryFolder;
+        if (contextManifest) contextManifest = appendContextManifestSource(contextManifest, {
+          kind: 'workspace-orientation', label: 'Task temporary folder', location: 'UnodeAi task scope',
+          text: temporaryFolder, reason: 'temporary file location supplied by the host for this turn',
+        });
+      }
       const sentText = msg.from === 'user' ? `${turnText}${saveableAttachmentNote(msg.payload.delegationContentSources)}` : turnText;
       // v0.9.110 R2 (F1): on a backend that keeps it as its own host entry the note travels beside the person's text;
       // elsewhere it starts the turn. Either way it counts as received only when the backend reports the input taken.
@@ -7770,11 +7906,12 @@ export class SessionManager {
           }
           attachments.wakeDeliveryReceipt = true;
         }
+        carried = this.carryPacketNotes(info, backend, msg, packet, waitingPacketNotes, carried, attachments, verified?.intent.preview ?? '');
         this.deliveries.transition(sessionId, { kind: 'handover', message: msg, input: attachments });
         try {
           backend.sendUserTurn(carried, attachments);
           if (!backend.reportsTurnInputDelivery) this.deliveries.transition(sessionId, { kind: 'receipt', message: msg, input: attachments });
-          if (pmWake && !backend.reportsTurnInputDelivery) this.settlePmWake(sessionId, msg, 'sent');
+          if (!backend.reportsTurnInputDelivery) this.settlePmWake(sessionId, msg, 'sent');
           // A different admitted turn permits a later attempt for a refused wake.
           if (!pmWake) for (const entry of this.resultWork(sessionId)) if (entry.wait === 'refused') delete entry.wait;
           for (const entry of stoppedResults) {
@@ -7785,7 +7922,7 @@ export class SessionManager {
           }
         }
         catch (error) {
-          if (pmWake) {
+          if (this.pmPacket(sessionId, msg)) {
             this.onBackendEvent(info, backend, { kind: 'error', message: String(error) });
             if (this.deliveries.origin(sessionId) === msg) this.interrupt(sessionId, String(error));
             return;
@@ -8199,6 +8336,11 @@ export class SessionManager {
     }
   }
 
+  private continuingDelivery(sessionId: string, message?: Message): Message | undefined {
+    const details = message && this.deliveries.row(sessionId, message)?.details;
+    return details?.nativeCommand || details?.grant || details?.taskAnswers?.length ? message : undefined;
+  }
+
   private drainAgent(sessionId: string, deferredPass?: (pending: void | Promise<void>) => void): boolean {
     const schedule = this.scheduleOf(sessionId);
     const refused = new Set<Continuation>();
@@ -8207,7 +8349,7 @@ export class SessionManager {
         const backend = this.backends.get(sessionId);
         const recovery = schedule.recovery;
         const reason = schedule.startReason;
-        const queue = (flush || reason || schedule.carried || deferredPass) ? this.deliveries.queued(sessionId) : undefined;
+        const queue = (flush || reason || schedule.carried || deferredPass || schedule.ingress) ? this.deliveries.queued(sessionId) : undefined;
         const nativeResume = this.awaitsOrdinaryNativeResume(backend);
         const inputs = schedulingInputs(queue, skipped, schedule.carried, this.isWaitingPmMessage,
           message => !nativeResume || isOrdinaryNativeRequest(message));
@@ -8229,6 +8371,7 @@ export class SessionManager {
             : recovery?.phase === 'starting' ? !recovery.backend ? reason ? 'start' : 'stop'
               : backend === recovery.backend && info?.status === 'idle' ? 'ready' : 'receipt' : undefined,
           ...inputs, carried, ingress: schedule.ingress, enforcement: !!schedule.enforcement, nativeResume,
+          continuing: !nativeResume ? this.continuingDelivery(sessionId, carried ?? schedule.ingress ?? inputs.ordinary) : undefined,
           startReason: reason,
           resultReady: (reason === 'result' || (reason === 'unconfirmed exit' && !!inputs.person)) && schedule.exitedCoordinator === 'eligible'
             && !schedule.stopped && this.liveWakes(sessionId).length > 0,
@@ -8271,6 +8414,12 @@ export class SessionManager {
             return false;
           case 'send': {
             const { message } = action;
+            if (this.prepareQueuedAttachments(sessionId, message)) {
+              // Park new ingress in the queue so the scheduler can wait for preparation to finish.
+              if (schedule.ingress) this.enqueueTurn(sessionId, schedule.ingress);
+              delete schedule.ingress;
+              return false;
+            }
             if (message !== schedule.ingress && schedule.carried !== message.id) this.noticeRestrictedWorkspace(info, this.backends.get(sessionId)!);
             if (schedule.ingress && schedule.ingress !== message) this.enqueueTurn(sessionId, schedule.ingress);
             delete schedule.ingress;
@@ -9014,6 +9163,7 @@ export class SessionManager {
         // Reply to whoever assigned this task, so workflows/askers get a completion.
         const origin = this.deliveries.origin(info.id);
         if (origin) this.endPmWake(info.id, origin);
+        const ordinaryReplies = origin && this.deliveries.row(info.id, origin)?.details?.ordinaryReplies;
         // v0.9.91: the turn's one outcome receipt. The transcript and the run ledger both keep this same value from
         // the terminal message below; neither builds its own.
         const turnOutcome = this.finishTurnOutcome(info.id, origin, evt.result.responseOutcome);
@@ -9151,6 +9301,12 @@ export class SessionManager {
           }
           this.dropBackgroundRequest(background);
         }
+        if (!(waitingForCommand && commandTask)) this.replyToPacketMembers(info.id, ordinaryReplies, work ? 'system.error' : replyType, {
+          instruction: terminalText,
+          metadata: { isError: terminalMetadata.isError, stopped: terminalMetadata.stopped,
+            ...(replyType === 'task.partial' ? { completionState: 'partial',
+              unfinishedActivity: partialPayload().metadata?.unfinishedActivity } : {}) },
+        });
         if (exchangeEnd.waiting && origin && replyType !== 'system.error') {
           // G3: no correlated result for TeamTools to settle; the reply is kept as a progress note on the task.
           this.holdAtCheckpoint(info.id, origin, replyType === 'task.partial'
@@ -9158,7 +9314,7 @@ export class SessionManager {
             : { type: 'task.complete', payload: { instruction: terminalText, metadata: terminalMetadata } }, waitingTaskId, waitingRequestId);
         } else if (waitingForCommand && commandTask && origin) {
           const held: NativeContinuation = { kind: 'native command', id: `native-command:${origin.id}`,
-            requestId: nativeApprovals[0][1].requestId, metadata: terminalMetadata };
+            requestId: nativeApprovals[0][1].requestId, metadata: terminalMetadata, ordinaryReplies };
           this.deliveries.transition(info.id, { kind: 'offer-work', id: held.id, work: held, taskId: commandTask, reserved: true });
           for (const [, wait] of nativeApprovals) wait.held = held;
           for (const [, wait] of nativeApprovals) wait.paused();
@@ -9232,7 +9388,7 @@ export class SessionManager {
         const origin = this.deliveries.origin(info.id);
         const submitted = origin && this.deliveries.row(info.id, origin)?.input;
         if (origin && evt.inputNotSent) this.deliveries.transition(info.id, { kind: 'no-submission', message: origin, input: evt.inputNotSent });
-        if (origin && this.pmPacket(info.id, origin)?.entries.length && submitted && (!evt.inputNotSent || evt.inputNotSent === submitted)) {
+        if (origin && this.pmPacket(info.id, origin) && submitted && (!evt.inputNotSent || evt.inputNotSent === submitted)) {
           this.settlePmWake(info.id, origin, evt.inputNotSent ? 'unsent' : 'uncertain');
           // A known refusal can omit completion.
           if (evt.inputNotSent) queueMicrotask(() => {
@@ -9353,6 +9509,7 @@ export class SessionManager {
           this.closeCoordinatorTurn(info, 'failed', this.coordinatorTurnSpan(info.id));
           if (this.deliveries.row(info.id, interruptedOrigin)?.hold) this.settlePmWake(info.id, interruptedOrigin, 'stale');
           else this.endPmWake(info.id, interruptedOrigin);
+          const ordinaryReplies = this.deliveries.row(info.id, interruptedOrigin)?.details?.ordinaryReplies;
           const turnTrigger = turnTriggerOfOrigin(interruptedOrigin);
           this.deliveries.transition(info.id, { kind: 'close' });
           this.incompletePlanActivity.delete(info.id);
@@ -9370,6 +9527,10 @@ export class SessionManager {
           // A process exit is not a worker result. Publish a distinct terminal receipt so TeamTools,
           // the run ledger and Activity all settle the exact correlation without inventing a failure
           // response or allowing a later backend restart to resume the old task.
+          this.replyToPacketMembers(info.id, ordinaryReplies, 'system.error', {
+            instruction: interruptedTurnSummary(interruption, turnActivity),
+            metadata: { isError: true, interrupted: true, interruption, interruptionReason: 'worker-lost' },
+          });
           exitReceipt = this.bus.send(
             info.id,
             interruptedOrigin.from ?? 'user',
@@ -9442,6 +9603,7 @@ export class SessionManager {
           && evt.treeSeenStopped === true && !this.hostExit && !this.shuttingDown;
         let recoveryReportsStop = false;
         if (resumePm) {
+          if (evt.stopReason === 'pm-enforcement') recovery.enforcementStoppedAt = new Date().toISOString();
           recovery.native = backend.snapshot?.()?.claudeNative;
           recovery.phase = 'starting';
           if (interruptedOrigin) {

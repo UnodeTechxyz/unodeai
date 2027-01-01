@@ -93,15 +93,25 @@ function harness(store: Map<string, unknown>): Harness {
 
 describe('Job outcome card placement', () => {
   it('projects both result types together once per ledger refresh, including a newly placed anchor', () => {
+    vi.useFakeTimers();
     const h = harness(new Map());
-    h.reply('turn-close');
-    h.views.set('run-1', viewOf('run-1'));
-    const projection = vi.spyOn(h.chat as never as { resultCards: (agentId: string) => unknown }, 'resultCards');
-    h.chat.refreshJobOutcomes([anchorOf('run-1')]);
-    expect(projection).toHaveBeenCalledTimes(1);
-    projection.mockClear();
-    h.chat.refreshJobOutcomes([anchorOf('run-1')]);
-    expect(projection).toHaveBeenCalledTimes(1);
+    (h.chat as any).sidebarView = { visible: true };
+    try {
+      h.reply('turn-close');
+      vi.runOnlyPendingTimers();
+      h.views.set('run-1', viewOf('run-1'));
+      const projection = vi.spyOn(h.chat as never as { resultCards: (agentId: string) => unknown }, 'resultCards');
+      h.chat.refreshJobOutcomes([anchorOf('run-1')]);
+      vi.runOnlyPendingTimers();
+      expect(projection).toHaveBeenCalledTimes(1);
+      projection.mockClear();
+      h.chat.refreshJobOutcomes([anchorOf('run-1')]);
+      vi.runOnlyPendingTimers();
+      expect(projection).toHaveBeenCalledTimes(1);
+    } finally {
+      h.chat.dispose();
+      vi.useRealTimers();
+    }
   });
 
   it('shows one card right after the reply that closed the run, and keeps one through repeated closes', () => {

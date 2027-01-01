@@ -20,7 +20,7 @@ import { bootWebviewScript, type WebviewElement } from '../../views/__tests__/su
 import * as vscode from 'vscode';
 import { PersistenceManager } from '../../state/PersistenceManager';
 import type { TeamFileDocument } from '../../state/TeamFileSchema';
-import { enforceImportedTeamScope, importedTeamBlocksTool, narrowImportedTeamMember, seedPortableTeamMembers } from '../../state/TeamRosterRestore';
+import { applySavedPermissions, enforceImportedTeamScope, importedTeamBlocksTool, narrowImportedTeamMember, seedPortableTeamMembers } from '../../state/TeamRosterRestore';
 import { agentExecutionChanged, pureModelEdit } from '../../session/agentExecutionChange';
 import { SessionManager } from '../../session/SessionManager';
 import { MessageBus } from '../../bus/MessageBus';
@@ -113,11 +113,11 @@ function fixture(current?: AgentConfig, backendKind = 'openai-compat') {
   };
   const save = new Function('host', `with (host) { ${declaration('agentBuilderModelSeed')}; ${declaration('handleAgentBuilderSave')}; return handleAgentBuilderSave; }`)(host) as
     (payload: AgentBuilderSavePayload, uri: unknown, isCurrent?: () => boolean, preference?: SavedCommandPreference,
-      sourceCurrent?: () => Promise<boolean>, reviewingImportedCommands?: boolean) => Promise<{ ok: boolean; message: string }>;
+      sourceCurrent?: () => Promise<boolean>) => Promise<{ ok: boolean; message: string }>;
   const payload: AgentBuilderSavePayload = { ...(current ? { id: current.id } : {}), name: 'Edited contract agent', roleKey: 'contract-analyst',
     providerId: 'roam', model: 'test-model', systemPrompt: 'Edited instructions', skillIds: ['documentation'], playbooks: [], mcpServers: [] };
-  return { save: (isCurrent?: () => boolean, preference?: SavedCommandPreference, sourceCurrent?: () => Promise<boolean>, reviewingImportedCommands?: boolean) =>
-    save(payload, {}, isCurrent, preference, sourceCurrent, reviewingImportedCommands), payload, sessions, persist, writes, host };
+  return { save: (isCurrent?: () => boolean, preference?: SavedCommandPreference, sourceCurrent?: () => Promise<boolean>) =>
+    save(payload, {}, isCurrent, preference, sourceCurrent), payload, sessions, persist, writes, host };
 }
 
 describe('actual Agent Builder save boundary', () => {
@@ -195,7 +195,7 @@ describe('actual Agent Builder save boundary', () => {
     const [current] = seedPortableTeamMembers([source], { workspaceRoot: process.cwd(), trusted: true, limits });
     const h = fixture(current, 'codex');
     h.payload.skillIds = current.skills?.map(skill => skill.id) ?? [];
-    h.payload.executePreference = 'deny';
+    h.payload.executePreference = undefined;
     await expect(h.save()).resolves.toMatchObject({ ok: true });
     expect(h.writes[0][0]).toMatchObject({ name: h.payload.name, executePreference: 'deny' });
     expect(h.writes[0][0].importedTeamMember?.commandsReviewed).toBeUndefined();
@@ -216,18 +216,42 @@ describe('actual Agent Builder save boundary', () => {
     expect(h.persist).not.toHaveBeenCalled();
   });
 
-  it.each(['allow', undefined] as const)('saves an imported command review choice %s with the ordinary form edit', async choice => {
+  it.each(['allow', 'deny', undefined] as const)('records an imported command choice only when the person used the switch, Off included (%s)', async choice => {
     const source = new AgentConfigBuilder().fromTemplate('contract-analyst').build();
     const [current] = seedPortableTeamMembers([source], { workspaceRoot: process.cwd(), trusted: true });
     const h = fixture(current);
     h.host.persistence.loadTeamConfigForStartup.mockResolvedValue({ kind: 'ready', imported: true,
       document: { members: [source], mcpServers: [], workflows: [] } });
     h.payload.executePreference = choice;
-    await expect(h.save(undefined, undefined, undefined, true)).resolves.toMatchObject({ ok: true });
+    await expect(h.save()).resolves.toMatchObject({ ok: true });
     expect(h.writes).toHaveLength(1);
     expect(h.writes[0][0]).toMatchObject({ name: h.payload.name, executePreference: choice ?? 'deny',
-      importedTeamMember: { ...current.importedTeamMember, commandsReviewed: true } });
+      importedTeamMember: current.importedTeamMember });
+    expect(h.writes[0][0].importedTeamMember?.commandsReviewed).toBe(choice ? true : undefined);
     expect(h.writes[0][0].allowedTools?.includes('execute')).toBe(choice === 'allow');
+  });
+
+  it('records only the tools the person switched, so trust given later applies the others', async () => {
+    const source = new AgentConfigBuilder().fromTemplate('contract-analyst').build();
+    const limits = new Map([[source.id, ['read', 'search', 'message', 'write', 'execute']]]);
+    const scope = { workspaceRoot: process.cwd(), trusted: false, limits };
+    const [restricted] = seedPortableTeamMembers([{ ...source, skills: undefined, allowedTools: ['read', 'search', 'message'] }], scope);
+    const renamed = fixture(restricted);
+    renamed.payload.skillIds = [];
+    await expect(renamed.save()).resolves.toMatchObject({ ok: true });
+    expect(applySavedPermissions(renamed.writes[0], { ...scope, trusted: true })[0].allowedTools).toEqual(['read', 'search', 'message', 'write', 'execute']);
+    // Data of 1.0.10 has no marker. A switch made there before trust is recorded too.
+    const { savedPermissionsApplied: _marker, ...older } = restricted.importedTeamMember!;
+    const olderSwitched = fixture({ ...restricted, importedTeamMember: older });
+    await expect(olderSwitched.save()).resolves.toMatchObject({ ok: true });
+    expect(olderSwitched.writes[0][0].importedTeamMember?.reviewedTools).toEqual(['write']);
+    const switched = fixture(restricted);
+    await expect(switched.save()).resolves.toMatchObject({ ok: true });
+    expect(switched.writes[0][0].importedTeamMember?.reviewedTools).toEqual(['write']);
+    const off = fixture(switched.writes[0][0]);
+    off.payload.skillIds = [];
+    await expect(off.save()).resolves.toMatchObject({ ok: true });
+    expect(applySavedPermissions(off.writes[0], { ...scope, trusted: true })[0].allowedTools).not.toContain('write');
   });
 
   it.each([0, 60])('refuses an imported command grant when the portable member changes before commit (%i ms)', async latencyMs => {

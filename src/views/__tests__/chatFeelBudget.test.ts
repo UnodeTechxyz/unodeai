@@ -95,7 +95,7 @@ afterEach(() => {
 });
 
 describe('chat feel budget', () => {
-  it('keeps tool event payload and markdown work O(1) in transcript history', () => {
+  it('keeps tool event payload and markdown work O(1) in transcript history', async () => {
     const sizes: number[] = [];
     for (const historySize of [10, 500]) {
       const provider = providerWith();
@@ -108,6 +108,7 @@ describe('chat feel budget', () => {
       let renderCalls = 0;
       setMarkdownRenderHookForTest(() => { renderCalls++; });
       provider.appendToolActivity(agent.id, { phase: 'use', callId: 'call-read_file', name: 'read_file', input: { path: 'ARCHITECTURE.md' } });
+      await vi.waitFor(() => expect(posts.some(p => publishedRows(p).some(row => row.kind === 'tool' && row.phase === 'use'))).toBe(true));
       setMarkdownRenderHookForTest(undefined);
 
       const toolPost = posts.find((p: any) => publishedRows(p).some(row => row.kind === 'tool' && row.phase === 'use'));
@@ -121,6 +122,7 @@ describe('chat feel budget', () => {
       renderCalls = 0;
       setMarkdownRenderHookForTest(() => { renderCalls++; });
       provider.appendToolActivity(agent.id, { phase: 'result', callId: 'call-read_file', name: 'read_file', outcome: { status: 'success', observedBy: 'host' }, summary: 'Read 242 lines' });
+      await vi.waitFor(() => expect(posts.some(p => publishedRows(p).some(row => row.kind === 'tool' && row.phase === 'result'))).toBe(true));
       setMarkdownRenderHookForTest(undefined);
       const updatePost = posts.find((p: any) => publishedRows(p).some(row => row.kind === 'tool' && row.phase === 'result'));
       expect(updatePost).toBeTruthy();

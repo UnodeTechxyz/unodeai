@@ -40,6 +40,7 @@ export const validWebviewMessages: Record<string, Record<string, unknown>> = {
   composerInsertionApplied: { command: 'composerInsertionApplied', revision: 1 },
   transcriptSnapshotRequest: { command: 'transcriptSnapshotRequest', page: 'page-1', selection: 1 },
   accessibilityFocus: { command: 'accessibilityFocus', focused: true },
+  chatPageVisibility: { command: 'chatPageVisibility', page: 'page-1', hidden: true },
   renderedTranscriptItemsMissing: {
     command: 'renderedTranscriptItemsMissing', agentId: 'agent-1', cause: 'unexplained',
     previousItemCount: 2, nextItemCount: 1, missing: [{ id: 'item-1', delivery: 'committed' }], epochChanged: false,
@@ -92,6 +93,7 @@ export const malformedWebviewMessages: Record<string, Record<string, unknown>> =
   handoffToSolo: { ...validWebviewMessages.handoffToSolo, id: tooLong(240) },
   composerInsertionApplied: { ...validWebviewMessages.composerInsertionApplied, revision: 1.5 },
   accessibilityFocus: { ...validWebviewMessages.accessibilityFocus, focused: 'true' },
+  chatPageVisibility: { ...validWebviewMessages.chatPageVisibility, hidden: 'true' },
   renderedTranscriptItemsMissing: { ...validWebviewMessages.renderedTranscriptItemsMissing, agentId: tooLong(160) },
   draftEdit: { ...validWebviewMessages.draftEdit, text: tooLong(1_000_000) },
   draftSync: { ...validWebviewMessages.draftSync, drafts: 'all of them' },

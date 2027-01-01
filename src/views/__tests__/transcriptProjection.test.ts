@@ -36,6 +36,44 @@ const reports = (page: WebviewBootResult) => page.postedMessages.filter((message
 const requests = (page: WebviewBootResult) => page.postedMessages.filter((message: any) => message.command === 'transcriptSnapshotRequest');
 
 describe('S4 revisioned transcript', () => {
+  it('keeps unchanged rows without serialization and compares mutable row parts to a fresh build', () => {
+    const identity = { hostInstanceId: 'host', agentId: agent, conversationId: agent, generation: 0 };
+    const input = { ...row(1, 'Reply'), extra: { seen: true, labels: ['First'], optional: undefined as string | undefined } };
+    const facts = { orderedRows: [input], dock: {}, liveness: {}, window: {}, dispositions: [] };
+    let snapshot = buildTranscriptProjection(identity, facts).snapshot;
+    const stringify = vi.spyOn(JSON, 'stringify');
+    try {
+      expect(buildTranscriptProjection(identity, facts, snapshot).snapshot).toBe(snapshot);
+      expect(stringify.mock.calls.filter(([value]) => value?.kind === 'message')).toEqual([]);
+      const changes = [
+        () => { input.ts = '2026-12-07T00:00:00Z'; },
+        () => { input.text = 'New wording'; },
+        () => { input.blocks = renderMarkdown('New blocks'); },
+        () => { input.extra.labels[0] = 'Changed in place'; },
+        () => { input.extra.optional = 'Now present'; },
+        () => { input.extra.optional = undefined; },
+      ];
+      for (const change of changes) {
+        change();
+        const next = buildTranscriptProjection(identity, facts, snapshot);
+        expect(next.delta?.upserts).toHaveLength(1);
+        expect(next.snapshot.orderedItems[0].row).toEqual(buildTranscriptProjection(identity, facts).snapshot.orderedItems[0].row);
+        snapshot = next.snapshot;
+      }
+    } finally { stringify.mockRestore(); }
+  });
+
+  it('compares custom serialization with the original field key', () => {
+    const identity = { hostInstanceId: 'host', agentId: agent, conversationId: agent, generation: 0 };
+    let label = 'Original';
+    const input = { ...row(1, 'Reply'), detail: { toJSON: (key: string) => key === 'detail' ? label : 'Original' } };
+    const facts = { orderedRows: [input], dock: {}, liveness: {}, window: {}, dispositions: [] };
+    const snapshot = buildTranscriptProjection(identity, facts).snapshot;
+    label = 'Updated';
+    const next = buildTranscriptProjection(identity, facts, snapshot);
+    expect(next.delta?.upserts[0].row).toMatchObject({ detail: 'Updated' });
+  });
+
   it('preserves approval nodes, typed deny note and Allow focus across live frames', () => {
     const h = host();
     const page = h.open('sidebar');
@@ -140,7 +178,7 @@ describe('S4 revisioned transcript', () => {
     }
     (h.provider as any).append(agent, { role: 'agent', text: 'First projected row', ts: '2026-12-06T00:00:01Z' });
     (h.provider as any).append(agent, { role: 'agent', text: 'Second projected row', ts: '2026-12-06T00:00:02Z' });
-    h.provider.refresh();
+    h.provider.refresh('now');
     const payload = (message: any) => message.snapshot ?? message.delta;
     expect(payload(posts[0].at(-1))).toEqual(payload(posts[1].at(-1)));
     expect(transcript(pages[0])).toContain('First projected row');
@@ -154,7 +192,7 @@ describe('S4 revisioned transcript', () => {
     const approved = 'Prior conversation context is approved for your next new message.';
     const uncertain = 'The earlier request may have been sent.';
     const h = host({
-      handoffStatus: id => id === agent ? approved : uncertain,
+      handoffStatus: id => id === agent ? { text: approved, blocked: false } : { text: uncertain, blocked: true },
       handoffReviewAvailable: id => id === agent,
     });
     // The new member already has a running turn, so appendDelta will not send
@@ -176,6 +214,7 @@ describe('S4 revisioned transcript', () => {
     for (const page of pages) {
       expect(page.elements.get('agent')!.value).toBe(agent);
       expect(page.elements.get('handoffText')!.textContent).toBe(approved);
+      expect(page.elements.get('handoffStatus')!.classList.contains('handoff-blocked')).toBe(false);
       expect(page.elements.get('reviewHandoff')!.hidden).toBe(false);
     }
     const beforeRequests = pages.map(page => requests(page).length);
@@ -189,6 +228,7 @@ describe('S4 revisioned transcript', () => {
       expect(posts[0][0]).toMatchObject({ command: 'transcriptSnapshot', state: { selectedAgentId: 'qa', handoffStatus: uncertain, handoffReviewAvailable: false } });
       expect(pages[0].elements.get('handoffText')!.textContent).toBe(approved);
       expect(pages[1].elements.get('handoffText')!.textContent).toBe(uncertain);
+      expect(pages[1].elements.get('handoffStatus')!.classList.contains('handoff-blocked')).toBe(true);
       h.provider.appendDelta('qa', 'Current member live reply.');
       (h.provider as any).flushLiveMarkdownFrame('qa', 'message');
       expect(posts[0]).toHaveLength(2);
@@ -211,6 +251,18 @@ describe('S4 revisioned transcript', () => {
         expect(transcript(page)).toContain('Continued.');
       }
     } finally { warn.mockRestore(); }
+  });
+
+  it('colors a handoff awaiting your choice with the normal foreground token', () => {
+    const choice = 'Choose Send earlier conversation or Start fresh before work can start.';
+    const h = host({ handoffStatus: () => ({ text: choice, blocked: false }) });
+    const html = (h.provider as any).getHtml({ cspSource: 'test:' }, 'sidebar') as string;
+    expect(html).toContain('class="handoff-status" id="handoffStatus"');
+    expect(html).toMatch(/\.handoff-status\s*\{\s*color:\s*var\(--vscode-foreground\)/);
+    expect(html).toMatch(/\.handoff-status\.handoff-blocked\s*\{\s*color:\s*var\(--vscode-errorForeground\)/);
+    const page = bootWebviewScript(html, { liveRows: true });
+    expect(page.elements.get('handoffText')!.textContent).toBe(choice);
+    expect(page.elements.get('handoffStatus')!.classList.contains('handoff-blocked')).toBe(false);
   });
 
   it('keeps the same live identity on finalization and reload', () => {
@@ -294,10 +346,11 @@ describe('S4 revisioned transcript', () => {
   it('sends a current snapshot when a hidden sidebar is shown', () => {
     const h = host(); const posts: any[] = []; let onVisibility = () => {};
     const dispose = { dispose() {} };
-    const view = { visible: false, webview: { html: '', cspSource: 'test:', options: {},
+    const view = { visible: true, webview: { html: '', cspSource: 'test:', options: {},
       postMessage: async (message: unknown) => { posts.push(message); return true; }, onDidReceiveMessage: () => dispose },
       onDidChangeVisibility: (listener: () => void) => { onVisibility = listener; return dispose; }, onDidDispose: () => dispose };
     h.provider.resolveWebviewView(view as never);
+    view.visible = false; onVisibility();
     (h.provider as any).append(agent, { role: 'agent', text: 'While hidden', ts: '2026-12-06T00:00:01Z' });
     h.provider.refresh();
     expect(posts).toEqual([]);

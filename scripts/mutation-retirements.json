@@ -1,4 +1,26 @@
 {
   "schema": "unode-mutation-retirements/v1",
-  "retirements": []
+  "retirements": [
+    {
+      "group": "main",
+      "ids": ["main-v0987-unrecognised-project-review"],
+      "removedBy": "bb58071695dd8a6f1719818d0f855a64fbbdaf72",
+      "reason": "Removed shouldReviewSavedPermissions and the review prompt for unrecognised project saves.",
+      "replacement": "None: opening a saved project team no longer asks for permission review."
+    },
+    {
+      "group": "main",
+      "ids": ["main-v0987-fingerprint-location", "main-v09102-r3-unrecognised-restored-without-review", "main-v09102-r3-entry-copy-restored-as-recognised"],
+      "removedBy": "35e92749acd9deb66eed46d08218c4d0f2f789ed",
+      "reason": "Part A removed the saved-team fingerprint and the distinction between original and copied project saves.",
+      "replacement": "None for fingerprint recognition. main-v1011-copied-team-saved-permissions covers the new copy behavior."
+    },
+    {
+      "group": "main",
+      "ids": ["main-v09102-r3-copied-file-supplies-codex-profile", "main-v09102-r3-entry-copy-gets-saved-codex-profile"],
+      "removedBy": "35e92749acd9deb66eed46d08218c4d0f2f789ed",
+      "reason": "Part A removed the recognition check that withheld the saved Codex profile from a copied project file.",
+      "replacement": "None: copied saved teams now keep their declared profile."
+    }
+  ]
 }

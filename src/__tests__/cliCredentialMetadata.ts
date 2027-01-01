@@ -104,7 +104,7 @@ function reviewedRepositoryConfigMetadata(source: ts.SourceFile): Set<ts.Node> {
   return allowed;
 }
 
-/** These home lookups locate installed programs/fonts or abbreviate a displayed path.
+/** These home lookups locate installed programs/fonts, abbreviate a displayed path, or compare command targets.
  * Pin the full declaration's non-trivia tokens so edits to the lookup or its uses require review.
  * Each pin exempts exactly one homedir call.
  */
@@ -124,6 +124,9 @@ const reviewedHomeLocations: Readonly<Record<string, Readonly<Record<string, str
   'src/backend/posixCliDiscovery.ts': {
     posixNpmRoots: '852af4af0a2ba284bd85c91e728db637876a5682f8964e331fd2b0396009a7b7', // 96b2deba: constructs conventional npm prefixes only.
     posixCliLocations: '5e0671f5031b530f26da355d6182660a55fa3a9135de58178a74041621f9b265', // 96b2deba: binary paths and bounded nvm version-directory inventory only.
+  },
+  'src/backend/ShellCommandGate.ts': {
+    spellOutHome: 'cd2f70e1c0853e51feb44f992b485a29a8afe9c8cebaff7130e56f944146e704', // Writes ~ in a delete target as the home folder; the path is only compared.
   },
   'src/office/platform/PosixOfficeExport.ts': {
     posixLibreOfficeCandidates: 'e635d0a58de0a7d68e452500ae7360d7909400655525037e23a76221a5fd0cd8', // 88cf3664: user Applications; reads only app bundle metadata/native entry.

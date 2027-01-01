@@ -54,7 +54,7 @@ No Microsoft Office needed to create the files. [Turn Excel data into slides](ht
 
 Most AI agents make you choose: approve every command, or give full access and hope. UnodeAi uses AI to find the balance.
 
-- **Routine work keeps going.** Everyday work inside your project runs without asking, so long tasks keep moving while you do something else.
+- **Routine work keeps going.** Everyday commands and network access can run without asking, so long tasks keep moving while you do something else.
 - **Fewer interruptions.** When an agent would stop to ask for approval, a second AI looks at the action and your task messages first, and can approve it for you. If it sees a risk, it sends the action back or asks you, with its reason in front of you. It uses your Claude Code or Codex login, or an API key you allow.
 - **You stay in control.** The second AI is on by default. Turn it off any time in **Security**, or choose to approve everything yourself.
 - **Work goes on while you are away.** When a background command finishes, your team can continue the same request, with the same permissions and limits. **Stop** ends it. Keep the editor open and the computer awake.
@@ -102,7 +102,7 @@ Set spend targets per request, project or agent, and let smart compaction keep e
 
 ### Is it safe to let AI agents run commands?
 
-Routine work runs on its own. A second AI checks commands that would otherwise wait for you, and asks you when it isn't sure. You can turn it off, or approve everything yourself. [Safe and smooth, without stopping you every minute](https://github.com/UnodeTechxyz/unodeai/blob/main/README.md#safe-and-smooth-without-stopping-you-every-minute)
+Routine work runs on its own. A second AI checks commands that would otherwise wait for you, and asks you when it sees a serious risk. You can turn it off, or approve everything yourself. [Safe and smooth, without stopping you every minute](https://github.com/UnodeTechxyz/unodeai/blob/main/README.md#safe-and-smooth-without-stopping-you-every-minute)
 
 ### Does UnodeAi collect telemetry?
 

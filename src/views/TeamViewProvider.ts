@@ -20,7 +20,6 @@ function teamEvidenceLine(line: EvidenceLine): string {
 /** A settled delegate's result label (Done, Coordinator accepted, …) shows this long, then the row returns to its session state. */
 export const RECENT_DELEGATION_STATUS_MS = 120_000;
 import { renderAgentIcon } from './agentIcon';
-import { importedPermissionsNeedingReview } from '../state/TeamRosterRestore';
 import { Checkpoint } from '../backend/Checkpoints';
 import { ChangedFileSummary, groupChangedFilesByAgent } from './checkpointSummary';
 import { promptTemplateStatus } from '../roles/PromptTemplateState';
@@ -140,16 +139,6 @@ export class TeamViewProvider implements vscode.WebviewViewProvider {
       if (msg && typeof msg === 'object' && msg.command === 'reorderAgents') {
         if (Object.keys(msg).some(key => !['command', 'agentIds', 'revision'].includes(key))) { this.refresh(); return; }
         void this.rosterOrder.reorder(msg.agentIds, msg.revision); return;
-      }
-      if (msg?.command === 'reviewImportedPermissions') {
-        const id = typeof msg.agentId === 'string' ? msg.agentId : undefined;
-        const binding = id ? this.sessionManager.getAll().find(session => session.config.id === id)?.config.importedTeamMember : undefined;
-        if (!binding || msg.reviewToken !== binding.generation + ':' + binding.source) {
-          void showResultNotice('warning', 'This agent or its permissions changed. Open the current review from Team.');
-          return;
-        }
-        void vscode.commands.executeCommand('unode.openAgentBuilder', { agentId: id, focus: 'tools', reviewToken: msg.reviewToken });
-        return;
       }
       if (!isTeamMessage(msg, this.sessionManager.getAll().map((s) => s.config.id))) {
         return;
@@ -337,16 +326,6 @@ export class TeamViewProvider implements vscode.WebviewViewProvider {
       : '';
     const managers = sessions.filter(session => session.config.role === 'pm');
     const mainContactId = managers.length === 1 ? managers[0].config.id : undefined;
-    const coordinatorId = this.sessionManager.coordinatorId?.() ?? mainContactId;
-    const reviewLabels = { execute: 'Run commands', write: 'Write files', delegate: 'Delegate tasks' };
-    const permissionReviews = sessions.map(({ config }) => {
-      const rights = importedPermissionsNeedingReview(config, config.id === coordinatorId).map(tool => reviewLabels[tool]);
-      if (!rights.length) return '';
-      const summary = rights.length === 1 ? rights[0] + ' is' : rights.join(', ') + ' are';
-      const binding = config.importedTeamMember!;
-      return `<div class="imported-permissions"><p>${esc(config.name)}: ${esc(summary)} off on this computer.</p>
-        <button type="button" data-command="reviewImportedPermissions" data-agent-id="${escAttr(config.id)}" data-review-token="${escAttr(binding.generation + ':' + binding.source)}">Review permissions</button></div>`;
-    }).join('');
     const agentCards = sessions.length === 0
       ? this._renderEmptyState()
       : sessions.map((s) => compact
@@ -413,8 +392,6 @@ export class TeamViewProvider implements vscode.WebviewViewProvider {
       transition: border-color 0.2s;
     }
     .agent-card:hover { border-color: var(--vscode-focusBorder); }
-    .imported-permissions { padding: 8px 10px; margin: 6px 0; border-left: 2px solid var(--vscode-editorWarning-foreground); }
-    .imported-permissions p { margin: 0 0 6px; }
     .team-file-limits { padding: 4px 8px; color: var(--vscode-descriptionForeground); }
     .roster-moving { outline: 2px solid var(--vscode-focusBorder); opacity: .8; }
     .roster-dragging { user-select: none; cursor: grabbing; }
@@ -761,7 +738,6 @@ export class TeamViewProvider implements vscode.WebviewViewProvider {
   ${sessions.length > 0 ? '<div class="sidebar-section-title">Sessions</div>' : ''}
   <div id="team-container" class="${compact ? 'compact-grid' : ''}">
     ${spendBadge}
-    ${permissionReviews}
     ${agentCards}
   </div>
   ${showStatusKey ? `<details class="status-legend">
@@ -811,8 +787,7 @@ export class TeamViewProvider implements vscode.WebviewViewProvider {
       const button = event.target.closest('[data-command]');
       if (!button) return;
       const checkpointId = button.dataset.checkpointId ? Number(button.dataset.checkpointId) : undefined;
-      vscode.postMessage({ command: button.dataset.command, agentId: button.dataset.agentId, checkpointId,
-        ...(button.dataset.reviewToken ? { reviewToken: button.dataset.reviewToken } : {}) });
+      vscode.postMessage({ command: button.dataset.command, agentId: button.dataset.agentId, checkpointId });
     });
 
     // A double-click is an explicit request to work with this member, so it opens the Workbench even

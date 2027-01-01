@@ -1,4 +1,5 @@
-import { describe, expect, it } from 'vitest';
+import { setTimeout as delay } from 'node:timers/promises';
+import { describe, expect, it, vi } from 'vitest';
 import { startHostGapWatch } from '../HostGapWatch';
 
 function fixture() {
@@ -27,6 +28,31 @@ function fixture() {
 }
 
 describe('HostGapWatch', () => {
+  it('samples a real host stall and stops sampling on disposal', async () => {
+    const lines: string[] = [];
+    const waitCell = new Int32Array(new SharedArrayBuffer(4));
+    const stall = (began: number) => {
+      const until = began + 1100;
+      while (performance.now() < until) {
+        Atomics.wait(waitCell, 0, 0, until - performance.now());
+      }
+    };
+    const began = performance.now();
+    const watch = startHostGapWatch(line => lines.push(line));
+    try {
+      stall(performance.now());
+      watch.observeSynchronousStage('reconcile', began, performance.now());
+      await vi.waitFor(() => expect(lines).toEqual([
+        expect.stringMatching(/^\[host-gap\] elapsedMs=\d+\.\d{2} cpuMs=\d+\.\d{2} stage=reconcile$/),
+      ]), { timeout: 5000 });
+    } finally {
+      watch.dispose();
+    }
+    stall(performance.now());
+    await delay(60);
+    expect(lines).toHaveLength(1);
+  });
+
   it('logs consecutive busy and waiting gaps using CPU deltas', () => {
     const { lines, tick } = fixture();
     tick(1300, 1_220_000, 60_000);

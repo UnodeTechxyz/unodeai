@@ -16,6 +16,9 @@ import { TurnOutcomeAccumulator } from '../../session/turnOutcomeReceipt';
 import { chatToolsKey } from '../chatToolHistory';
 import { agentConfig, navigationHost, settle, tempFolder } from './support/fileNavigationHost';
 import { attemptCard } from '../../observability/AttemptOutcomePresentation';
+import { jobOutcomeAnchor } from '../../observability/JobOutcomeAnchor';
+import * as contextManifest from '../../session/TurnContextManifest';
+import type { DelegationProgressSummary } from '../orchestrationProgress';
 
 const agent: ChatAgent = {
   id: 'agent-1',
@@ -423,6 +426,611 @@ function webviewPanelForTest() {
   };
 }
 
+describe('chat refresh scheduling', () => {
+  function openChat(overrides: Partial<ChatViewDeps> = {}) {
+    const deps = depsFor([agent, { ...agent, id: 'qa', name: 'QA' }]);
+    const visibleApprovals = vi.fn();
+    const provider = providerWith({ ...deps, approvalCardsVisible: visibleApprovals, pmTaskAction: async () => undefined, ...overrides });
+    const sidebar = webviewViewForTest();
+    const workbench = webviewPanelForTest();
+    provider.resolveWebviewView(sidebar.view as never);
+    provider.restoreWorkbench(workbench.panel as never);
+    const states = (post: ReturnType<typeof vi.fn>) => post.mock.calls.map(([message]) => message)
+      .filter(message => isProjectionState(message.command));
+    const sidebarStates = () => states(sidebar.view.webview.postMessage);
+    const workbenchStates = () => states(workbench.panel.webview.postMessage);
+    function progress(working: number) {
+      provider.setDelegationProgress([{ id: 'work', coordinatorId: agent.id, coordinatorName: agent.name,
+        startedAt: '2026-12-30T12:00:00.000Z', total: working, done: 0, blocked: 0, working, items: [] }]);
+    }
+    return { provider, sidebar, workbench, sidebarStates, workbenchStates, progress, visibleApprovals };
+  }
+
+  it('reuses unchanged rows and filters changed task sources before showing them', () => {
+    const ts = '2026-12-30T12:00:00.000Z';
+    let task: DelegationProgressSummary['items'][number] = {
+      id: 'task', coordinatorId: agent.id, coordinatorName: agent.name, agentId: 'qa', agentName: 'QA',
+      instruction: 'Review the fixture.', status: 'working', startedAt: ts, stepCount: 0, scopeMode: 'fixed-session-permissions',
+    };
+    const summary = () => [{ id: 'work', coordinatorId: agent.id, coordinatorName: agent.name,
+      startedAt: ts, total: 1, done: 0, partial: 0, blocked: 0, working: 1, items: [task] }];
+    const receipt = contextManifest.createTurnContextManifest([
+      contextManifest.textContextSource('context-mention', 'Fixture notes', 'fixtures/notes.md', 'Fixture content', 'Explicit reference'),
+    ]);
+    const attempt = { title: 'Attempt', lines: ['Working'], evidence: ['Tool receipt'] };
+    const deps = { delegationAttemptCard: () => attempt };
+    const h = openChat(deps);
+    const project = (provider: ChatViewProvider) => {
+      const row = projectedRows(provider).find(row => row.kind === 'delegation');
+      if (!row) throw new Error('Missing delegation row');
+      return row.items[0];
+    };
+    const context = { handle: task.id, coordinatorId: agent.id, attemptId: 'attempt', turnId: 'turn' };
+    const filter = vi.spyOn(contextManifest, 'delegatedContextSources');
+    const stringify = vi.spyOn(JSON, 'stringify');
+    try {
+      h.provider.setContextManifest('qa', receipt, 1, context);
+      h.provider.setDelegationProgress(summary());
+      h.provider.refresh('now');
+      expect(filter).toHaveBeenCalledTimes(1);
+      filter.mockClear();
+      stringify.mockClear();
+      h.provider.refresh('now');
+      expect(filter).not.toHaveBeenCalled();
+      expect(stringify.mock.calls.filter(([value]) => value?.kind === 'delegation')).toEqual([]);
+
+      const verify = () => {
+        h.provider.setDelegationProgress(summary());
+        h.provider.refresh('now');
+        const fresh = providerWith({ ...depsFor([agent, { ...agent, id: 'qa', name: 'QA' }]), ...deps });
+        try {
+          fresh.setContextManifest('qa', receipt, 1, context);
+          fresh.setDelegationProgress(summary());
+          expect(project(h.provider)).toEqual(project(fresh));
+        } finally { fresh.dispose(); }
+      };
+      task.activity = 'Read the fixture';
+      verify();
+      task.agentName = 'Renamed reviewer';
+      verify();
+      attempt.lines[0] = 'Ready for review';
+      verify();
+      receipt.entries[0].label = 'token=fixture-private-value';
+      verify();
+      expect(project(h.provider).contextSources[0].label).toBe('token=[redacted]');
+      task = { ...structuredClone(task), result: 'A newer record from the other window' };
+      verify();
+      h.provider.setDelegationProgress([]);
+      h.provider.refresh('now');
+      expect(projectedRows(h.provider).some(row => row.kind === 'delegation')).toBe(false);
+      filter.mockClear();
+      h.provider.setDelegationProgress(summary());
+      h.provider.refresh('now');
+      expect(filter).toHaveBeenCalledTimes(1);
+    } finally {
+      stringify.mockRestore();
+      filter.mockRestore();
+      h.provider.dispose();
+    }
+  });
+
+  it('releases cached task parts when the last member is removed while chat is hidden', () => {
+    const roster = [agent];
+    const h = openChat({ listAgents: () => roster });
+    const startedAt = '2026-12-30T12:00:00.000Z';
+    try {
+      h.provider.setDelegationProgress([{ id: 'work', coordinatorId: agent.id, coordinatorName: agent.name,
+        startedAt, total: 1, done: 0, partial: 0, blocked: 0, working: 1, items: [{
+          id: 'task', coordinatorId: agent.id, coordinatorName: agent.name, agentId: 'qa', agentName: 'QA',
+          instruction: 'Review the fixture.', status: 'working', startedAt, stepCount: 0, scopeMode: 'fixed-session-permissions',
+        }] }]);
+      h.provider.refresh('now');
+      expect(h.provider['delegationPartsAgent']).toBe(agent.id);
+      expect(h.provider['delegationParts'].get('work')?.has('task')).toBe(true);
+
+      h.sidebar.fireDispose();
+      h.workbench.panel.visible = false;
+      h.workbench.fireVisibility();
+      roster.pop();
+      h.provider.clearAgent(agent.id);
+
+      expect(h.provider['delegationParts'].size).toBe(0);
+      expect(h.provider['delegationPartsAgent']).toBeUndefined();
+    } finally {
+      h.provider.dispose();
+    }
+  });
+
+  it('shows the first progress update at once and the latest one after a burst', () => {
+    vi.useFakeTimers();
+    const h = openChat();
+    try {
+      vi.advanceTimersByTime(1000);
+      h.progress(1);
+      expect(h.sidebarStates()).toHaveLength(1);
+      expect(h.sidebarStates().at(-1)?.state.selectedAgentId).toBe(agent.id);
+      for (let count = 2; count <= 100; count++) {
+        vi.advanceTimersByTime(9);
+        h.progress(count);
+      }
+      vi.runOnlyPendingTimers();
+      expect(h.sidebarStates().length).toBeLessThanOrEqual(5);
+      expect(h.workbenchStates()).toHaveLength(h.sidebarStates().length);
+      for (const messages of [h.sidebarStates(), h.workbenchStates()]) {
+        const last = messages.at(-1);
+        expect((last.snapshot ?? last.delta).liveness.delegatingCounts[agent.id]).toBe(100);
+      }
+    } finally {
+      h.provider.dispose();
+      vi.useRealTimers();
+    }
+  });
+
+  it('puts an approval and its announcement on both pages immediately and settles it through the click', async () => {
+    vi.useFakeTimers();
+    const h = openChat();
+    try {
+      h.provider.refresh('now');
+      const initial = h.sidebarStates().length;
+      h.progress(7);
+      expect(h.sidebarStates()).toHaveLength(initial);
+      const decision = h.provider.requestApproval({ kind: 'tool', agentName: 'Dev', toolName: 'Web access' });
+      expect(h.sidebarStates()).toHaveLength(initial + 1);
+      expect(h.visibleApprovals).toHaveBeenCalledTimes(1);
+      for (const messages of [h.sidebarStates(), h.workbenchStates()]) {
+        expect(messages.at(-1)?.state.announcement).toMatchObject({ politeness: 'assertive' });
+        const last = messages.at(-1);
+        expect((last.snapshot ?? last.delta).liveness.delegatingCounts[agent.id]).toBe(7);
+      }
+      const id = h.provider.projectionForTests().dock.pendingApprovals[0].id;
+      h.progress(8);
+      h.sidebar.fireMessage({ command: 'approvalDecision', id, action: 'deny' });
+      await expect(decision).resolves.toMatchObject({ action: 'deny' });
+      expect(h.sidebarStates()).toHaveLength(initial + 2);
+      expect(h.workbenchStates()).toHaveLength(initial + 2);
+      expect((h.sidebarStates().at(-1).snapshot ?? h.sidebarStates().at(-1).delta).dock.pendingApprovals).toEqual([]);
+      vi.runOnlyPendingTimers();
+      expect(h.sidebarStates()).toHaveLength(initial + 2);
+    } finally {
+      h.provider.dispose();
+      vi.useRealTimers();
+    }
+  });
+
+  it('withdraws a reported task action immediately while progress is waiting', () => {
+    vi.useFakeTimers();
+    const h = openChat();
+    try {
+      h.provider.setPmLive(new Map([[agent.id, { lines: [{ kind: 'finished', text: 'The PM is reviewing the newer task.',
+        taskControl: { label: 'Newer task', detail: 'Reviewing', prompt: 'Check newer task', action: { ref: 'newer', label: 'Cancel' } },
+      }, { kind: 'reminder', text: 'Older task needs attention.', prompt: 'Check older task' }] }]]));
+      h.provider.refresh('now');
+      const initial = h.sidebarStates().length;
+      h.progress(7);
+      expect(h.sidebarStates()).toHaveLength(initial);
+
+      h.provider.setPmLive(new Map([[agent.id, { lines: [{ kind: 'reminder', text: 'Older task needs attention.', prompt: 'Check older task' }] }]]));
+
+      for (const messages of [h.sidebarStates(), h.workbenchStates()]) {
+        const last = messages.at(-1);
+        expect(messages).toHaveLength(initial + 1);
+        expect(last.state.pmLive.lines.map((line: { prompt?: string }) => line.prompt)).toEqual(['Check older task']);
+        expect((last.snapshot ?? last.delta).liveness.delegatingCounts[agent.id]).toBe(7);
+      }
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      h.provider.dispose();
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps typed sends, Stop, selecting a member and reopening a hidden page immediate', async () => {
+    vi.useFakeTimers();
+    const h = openChat();
+    try {
+      h.provider.refresh('now');
+      const initial = h.sidebarStates().length;
+      h.progress(1);
+      expect(h.sidebarStates()).toHaveLength(initial);
+      h.sidebar.fireMessage({ command: 'send', agentId: agent.id, text: 'A new message', mode: 'act', requestId: 'test-send' });
+      await Promise.resolve();
+      expect(h.sidebarStates(), JSON.stringify(h.sidebar.view.webview.postMessage.mock.calls)).toHaveLength(initial + 1);
+      expect(JSON.stringify(h.sidebarStates().at(-1))).toContain('A new message');
+      h.progress(2);
+      h.sidebar.fireMessage({ command: 'interrupt', agentId: agent.id });
+      expect(h.sidebarStates()).toHaveLength(initial + 2);
+      expect(JSON.stringify(h.sidebarStates().at(-1))).toContain('Stopped by user.');
+      h.progress(3);
+      h.sidebar.fireMessage({ command: 'selectAgent', agentId: 'qa' });
+      expect(h.sidebarStates()).toHaveLength(initial + 3);
+      expect(h.sidebarStates().at(-1)?.state.selectedAgentId).toBe('qa');
+      h.sidebar.fireDispose();
+      h.progress(4);
+      expect(vi.getTimerCount()).toBe(1);
+      h.workbench.panel.visible = false;
+      h.workbench.fireVisibility();
+      expect(vi.getTimerCount()).toBe(0);
+      h.workbench.panel.visible = true;
+      h.workbench.fireVisibility();
+      const last = h.workbenchStates().at(-1);
+      expect(last.state.selectedAgentId).toBe('qa');
+      expect(last.snapshot.liveness.delegatingCounts[agent.id]).toBe(4);
+    } finally {
+      h.provider.dispose();
+      vi.useRealTimers();
+    }
+  });
+
+  it('applies live text while a progress refresh waits and keeps just one live row afterwards', () => {
+    vi.useFakeTimers();
+    const h = openChat();
+    try {
+      h.provider.appendDelta(agent.id, 'First paragraph.\n\n');
+      vi.advanceTimersByTime(16);
+      const initial = h.sidebarStates().length;
+      h.progress(3);
+      h.provider.appendDelta(agent.id, 'Still writing');
+      vi.advanceTimersByTime(16);
+      expect(h.sidebarStates()).toHaveLength(initial);
+      expect(h.sidebar.view.webview.postMessage).toHaveBeenLastCalledWith(expect.objectContaining({ command: 'transcriptFrame' }));
+      vi.advanceTimersByTime(250);
+      expect(h.sidebarStates()).toHaveLength(initial + 1);
+      const rows = h.provider.projectionForTests().orderedItems.filter(item => item.row.kind === 'message' && item.row.live);
+      expect(rows).toHaveLength(1);
+      expect(JSON.stringify(rows)).toContain('Still writing');
+      h.progress(4);
+      expect(vi.getTimerCount()).toBe(1);
+    } finally {
+      h.provider.dispose();
+      expect(vi.getTimerCount()).toBe(0);
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps a failed delayed full refresh until the next card update without retrying on its own', () => {
+    vi.useFakeTimers();
+    const list = vi.fn(() => [agent]);
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const h = openChat({ listAgents: list });
+    const full = vi.spyOn(h.provider as any, 'publishState');
+    try {
+      h.provider.refresh('now');
+      const initial = h.sidebarStates().length;
+      full.mockClear();
+      h.progress(7);
+      h.provider.refreshJobOutcomes();
+      list.mockImplementationOnce(() => { throw new Error('Temporary refresh failure'); });
+      vi.advanceTimersByTime(250);
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining('Delayed chat refresh failed'), expect.any(Error));
+      vi.advanceTimersByTime(1000);
+      expect(h.sidebarStates()).toHaveLength(initial);
+      expect(vi.getTimerCount()).toBe(0);
+      expect(full).toHaveBeenCalledTimes(1);
+      h.provider.refreshJobOutcomes();
+      expect(full).toHaveBeenCalledTimes(2);
+      expect(h.sidebarStates()).toHaveLength(initial + 1);
+      const message = h.sidebarStates().at(-1);
+      expect((message.snapshot ?? message.delta).liveness.delegatingCounts[agent.id]).toBe(7);
+    } finally {
+      h.provider.dispose();
+      warn.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it('builds no chat for 100 hidden updates and builds the latest text, result and task once on reveal', () => {
+    vi.useFakeTimers();
+    let reply!: Parameters<ChatViewDeps['onReply']>[0];
+    const h = openChat({
+      onReply: listener => { reply = listener; return () => {}; },
+      jobOutcomeView: runId => ({ schemaVersion: 1, id: `outcome:${runId}`, runId, available: true,
+        headline: [{ text: 'The latest result', tone: 'positive' }], sections: [], actions: [] }),
+    });
+    const build = vi.spyOn(h.provider as any, 'currentState');
+    try {
+      h.sidebar.fireDispose();
+      h.workbench.panel.visible = false;
+      h.workbench.fireVisibility();
+      h.provider.refresh('now');
+      build.mockClear();
+      for (let count = 1; count <= 100; count++) {
+        h.progress(count);
+        vi.advanceTimersByTime(9);
+      }
+      reply({ from: agent.id, fromName: agent.name, text: 'The closing reply.', isError: false,
+        completionState: 'complete', turnId: 'closed-turn' });
+      h.provider.refreshJobOutcomes([jobOutcomeAnchor({
+        runId: 'closed-run', coordinatorId: agent.id, closingTurnId: 'closed-turn', endedAt: new Date().toISOString(),
+      })!]);
+      h.provider.appendDelta(agent.id, 'The latest reply.');
+      h.provider.setPmLive(new Map([[agent.id, { lines: [{ kind: 'reminder', text: 'The latest task', prompt: 'Check the task' }] }]]));
+      vi.advanceTimersByTime(1000);
+      expect(build).not.toHaveBeenCalled();
+      expect(vi.getTimerCount()).toBe(0);
+      h.workbench.panel.visible = true;
+      h.workbench.fireVisibility();
+      expect(build).toHaveBeenCalledTimes(1);
+      const latest = h.workbenchStates().at(-1).snapshot;
+      expect(latest.liveness.delegatingCounts[agent.id]).toBe(100);
+      expect(JSON.stringify(latest.orderedItems)).toContain('The latest reply.');
+      expect(latest.orderedItems.map((item: { row: unknown }) => item.row)).toContainEqual(expect.objectContaining({
+        kind: 'jobOutcome', view: expect.objectContaining({ headline: [{ text: 'The latest result', tone: 'positive' }] }),
+      }));
+      expect(h.workbenchStates().at(-1).state.pmLive.lines[0].text).toBe('The latest task');
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      h.provider.dispose();
+      vi.useRealTimers();
+    }
+  });
+
+  it('observes a hidden approval and repair immediately, independently of the chat build', async () => {
+    vi.useFakeTimers();
+    const repair = vi.fn<NonNullable<ChatViewDeps['getRepairState']>>().mockResolvedValue(undefined);
+    const h = openChat({ getRepairState: repair });
+    const build = vi.spyOn(h.provider as any, 'currentState');
+    const announce = vi.spyOn(h.provider as any, 'queueAnnouncement');
+    const approval = vi.fn();
+    const subscription = h.provider.onApprovalEvent(approval);
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      h.sidebar.fireDispose();
+      h.workbench.panel.visible = false;
+      h.workbench.fireVisibility();
+      const decision = h.provider.requestApproval({ kind: 'tool', agentName: 'Dev', toolName: 'Web access' });
+      expect(approval).toHaveBeenCalledWith(expect.objectContaining({ type: 'pending' }));
+      expect(announce).toHaveBeenCalledWith(expect.stringContaining('needs your approval'), 'assertive');
+      repair.mockResolvedValue('missing-credential');
+      h.provider.refresh();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(announce).toHaveBeenCalledWith(expect.any(String), 'polite');
+      expect(build).not.toHaveBeenCalled();
+      h.workbench.panel.visible = true;
+      h.workbench.fireVisibility();
+      const last = h.workbenchStates().at(-1);
+      expect(last.state.repair).toBe('missing-credential');
+      expect(last.snapshot.dock.pendingApprovals).toHaveLength(1);
+      h.workbench.fireMessage({ command: 'approvalDecision', id: last.snapshot.dock.pendingApprovals[0].id, action: 'deny' });
+      await expect(decision).resolves.toMatchObject({ action: 'deny' });
+    } finally {
+      subscription.dispose();
+      h.provider.dispose();
+      vi.useRealTimers();
+    }
+  });
+
+  it('waits to build a Workbench restored in a hidden tab', () => {
+    const provider = providerWith();
+    const workbench = webviewPanelForTest();
+    const build = vi.spyOn(provider as any, 'currentState');
+    try {
+      workbench.panel.visible = false;
+      provider.restoreWorkbench(workbench.panel);
+      expect(workbench.panel.webview.html).toBe('');
+      expect(build).not.toHaveBeenCalled();
+      workbench.panel.visible = true;
+      workbench.fireVisibility();
+      expect(workbench.panel.webview.html).toContain('<title>UnodeAi Workbench</title>');
+      expect(build).toHaveBeenCalledTimes(1);
+    } finally {
+      provider.dispose();
+    }
+  });
+
+  it('uses visibility reports only from the current page, with unknown visibility treated as visible', () => {
+    const h = openChat();
+    const build = vi.spyOn(h.provider as any, 'currentState');
+    const page = (h.provider as any).projectionPages.get('workbench').page;
+    try {
+      h.sidebar.fireDispose();
+      h.workbench.fireMessage({ command: 'chatPageVisibility', page: 'old-page', hidden: true });
+      h.provider.refresh('now');
+      expect(build).toHaveBeenCalledTimes(1);
+      h.workbench.fireMessage({ command: 'chatPageVisibility', page, hidden: true });
+      h.provider.refresh('now');
+      expect(build).toHaveBeenCalledTimes(1);
+      h.workbench.fireMessage({ command: 'chatPageVisibility', page, hidden: false });
+      expect(build).toHaveBeenCalledTimes(2);
+      h.workbench.fireMessage({ command: 'chatPageVisibility', page, hidden: true });
+      h.workbench.fireDispose();
+      const replacement = webviewPanelForTest();
+      h.provider.restoreWorkbench(replacement.panel);
+      expect(build).toHaveBeenCalledTimes(3);
+    } finally {
+      h.provider.dispose();
+    }
+  });
+
+  it('still sends the attention chime to the usual container while minimised', () => {
+    const h = openChat();
+    try {
+      const page = (h.provider as any).projectionPages.get('workbench').page;
+      h.workbench.fireMessage({ command: 'chatPageVisibility', page, hidden: true });
+      expect(h.provider.isShowing()).toBe(true);
+      expect(h.provider.importChatContainer()).toBe('workbench');
+      expect(h.provider.playAttention('approval')).toBe('workbench');
+      expect(h.workbench.panel.webview.postMessage).toHaveBeenCalledWith({ command: 'attention', id: 'approval' });
+      expect(h.sidebar.view.webview.postMessage).not.toHaveBeenCalledWith({ command: 'attention', id: 'approval' });
+    } finally {
+      h.provider.dispose();
+    }
+  });
+
+  it.each(['sidebar', 'workbench'] as const)('keeps delivering to the other pane while %s is minimised', (container) => {
+    const h = openChat();
+    try {
+      const page = (h.provider as any).projectionPages.get(container).page;
+      h[container].fireMessage({ command: 'accessibilityFocus', focused: true });
+      h[container].fireMessage({ command: 'chatPageVisibility', page, hidden: true });
+      const hidden = container === 'sidebar' ? h.sidebarStates : h.workbenchStates;
+      const visible = container === 'sidebar' ? h.workbenchStates : h.sidebarStates;
+      const hiddenCount = hidden().length;
+      const visibleCount = visible().length;
+      h[container].fireMessage({ command: 'transcriptSnapshotRequest', page, selection: 0 });
+      expect(visible()).toHaveLength(visibleCount);
+      void h.provider.requestApproval({ kind: 'tool', agentName: 'Dev', toolName: 'Web access' });
+      expect(hidden()).toHaveLength(hiddenCount);
+      expect(visible()).toHaveLength(visibleCount + 1);
+      expect(visible().at(-1)).toMatchObject({ announce: true, state: { announcement: { politeness: 'assertive' } } });
+    } finally {
+      h.provider.dispose();
+    }
+  });
+
+  it('builds no chat for 100 minimised updates and builds the latest state once on restore', async () => {
+    vi.useFakeTimers();
+    const repair = vi.fn<NonNullable<ChatViewDeps['getRepairState']>>().mockResolvedValue(undefined);
+    const h = openChat({ getRepairState: repair });
+    const build = vi.spyOn(h.provider as any, 'currentState');
+    const announce = vi.spyOn(h.provider as any, 'queueAnnouncement');
+    const approval = vi.fn();
+    const subscription = h.provider.onApprovalEvent(approval);
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      h.sidebar.fireDispose();
+      h.provider.refresh('now');
+      const initial = h.workbenchStates().length;
+      build.mockClear();
+      const page = (h.provider as any).projectionPages.get('workbench').page;
+      h.workbench.fireMessage({ command: 'chatPageVisibility', page, hidden: true });
+      for (let count = 1; count <= 100; count++) {
+        h.progress(count);
+        vi.advanceTimersByTime(9);
+      }
+      const decision = h.provider.requestApproval({ kind: 'tool', agentName: 'Dev', toolName: 'Web access' });
+      expect(approval).toHaveBeenCalledWith(expect.objectContaining({ type: 'pending' }));
+      expect(announce).toHaveBeenCalledWith(expect.stringContaining('needs your approval'), 'assertive');
+      repair.mockResolvedValue('missing-credential');
+      h.provider.refresh();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(announce).toHaveBeenCalledWith(expect.any(String), 'polite');
+      expect(build).not.toHaveBeenCalled();
+      expect(h.workbenchStates()).toHaveLength(initial);
+
+      h.workbench.fireMessage({ command: 'chatPageVisibility', page, hidden: false });
+      h.workbench.fireMessage({ command: 'chatPageVisibility', page, hidden: false });
+      expect(build).toHaveBeenCalledTimes(1);
+      expect(h.workbenchStates()).toHaveLength(initial + 1);
+      const latest = h.workbenchStates().at(-1);
+      expect(latest.state.repair).toBe('missing-credential');
+      expect(latest.snapshot.liveness.delegatingCounts[agent.id]).toBe(100);
+      expect(latest.snapshot.dock.pendingApprovals).toHaveLength(1);
+      h.workbench.fireMessage({ command: 'approvalDecision', id: latest.snapshot.dock.pendingApprovals[0].id, action: 'deny' });
+      await expect(decision).resolves.toMatchObject({ action: 'deny' });
+    } finally {
+      subscription.dispose();
+      h.provider.dispose();
+      vi.useRealTimers();
+    }
+  });
+
+  it('yields after a slow state build and still sends the pending full state before a card-only refresh', () => {
+    vi.useFakeTimers();
+    let clock = 0;
+    const now = vi.spyOn(performance, 'now').mockImplementation(() => clock);
+    const list = vi.fn(() => [agent]);
+    const h = openChat({ listAgents: list });
+    const full = vi.spyOn(h.provider as any, 'publishState');
+    try {
+      list.mockImplementationOnce(() => { clock += 500; return [agent]; });
+      (h.provider as any).postState('now');
+      const initial = h.sidebarStates().length;
+      full.mockClear();
+      h.progress(8);
+      h.provider.refreshJobOutcomes();
+      clock += 499;
+      vi.advanceTimersByTime(499);
+      expect(h.sidebarStates()).toHaveLength(initial);
+      clock += 1;
+      vi.advanceTimersByTime(1);
+      expect(h.sidebarStates()).toHaveLength(initial + 1);
+      expect(full).toHaveBeenCalledTimes(1);
+      const message = h.sidebarStates().at(-1);
+      expect((message.snapshot ?? message.delta).liveness.delegatingCounts[agent.id]).toBe(8);
+    } finally {
+      h.provider.dispose();
+      now.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it('shows repair, Stop and access updates during the progress wait', async () => {
+    vi.useFakeTimers();
+    const repair = vi.fn<NonNullable<ChatViewDeps['getRepairState']>>().mockResolvedValue(undefined);
+    const h = openChat({ getRepairState: repair });
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      const phase: NonNullable<Parameters<ChatViewProvider['setTurnPhase']>[1]> = {
+        phase: 'provider-wait', phaseStartedAt: '2026-12-30T12:00:00.000Z', turnStartedAt: '2026-12-30T12:00:00.000Z',
+        openTools: 0, activeMs: 0, phaseActiveMs: 0, phaseToolCalls: 0, observedAt: '2026-12-30T12:00:00.000Z', approvalPending: false,
+      };
+      h.provider.setTurnPhase(agent.id, phase);
+      h.provider.refresh('now');
+      const initial = h.sidebarStates().length;
+      h.progress(1);
+      repair.mockResolvedValue('missing-credential');
+      h.provider.refresh();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(h.sidebarStates()).toHaveLength(initial + 1);
+      expect(h.sidebarStates().at(-1).state.repair).toBe('missing-credential');
+      h.provider.setTurnPhase(agent.id, { ...phase, providerStopping: true });
+      expect(h.sidebarStates()).toHaveLength(initial + 2);
+      h.provider.setTurnPhase(agent.id, { ...phase, accessPending: true, providerStopping: true });
+      expect(h.sidebarStates()).toHaveLength(initial + 3);
+    } finally {
+      h.provider.dispose();
+      vi.useRealTimers();
+    }
+  });
+
+  it('shows a member error, a returned message and a PM decision without waiting for progress', () => {
+    vi.useFakeTimers();
+    let reply!: Parameters<ChatViewDeps['onReply']>[0];
+    const h = openChat({ onReply: callback => { reply = callback; return () => undefined; } });
+    try {
+      h.provider.refresh('now');
+      const initial = h.sidebarStates().length;
+      h.progress(1);
+      reply({ from: agent.id, text: 'The member could not connect.', isError: true });
+      expect(h.sidebarStates()).toHaveLength(initial + 1);
+      expect(JSON.stringify(h.sidebarStates().at(-1))).toContain('The member could not connect.');
+      h.provider.postRuntimeNoticeOnce(agent.id, 'returned', 'Your message was not sent.', undefined, 'now');
+      expect(h.sidebarStates()).toHaveLength(initial + 2);
+      expect(JSON.stringify(h.sidebarStates().at(-1))).toContain('Your message was not sent.');
+      h.provider.setPmLive(new Map([[agent.id, { lines: [{ kind: 'decision', text: 'Needs your decision.', review: true }] }]]));
+      expect(h.sidebarStates()).toHaveLength(initial + 3);
+      expect(h.sidebarStates().at(-1).state.pmLive.lines[0].kind).toBe('decision');
+    } finally {
+      h.provider.dispose();
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps text after a tool behind its card while the full refresh waits', () => {
+    vi.useFakeTimers();
+    const h = openChat();
+    try {
+      h.provider.appendDelta(agent.id, 'Before the tool.');
+      vi.advanceTimersByTime(16);
+      const post = h.sidebar.view.webview.postMessage;
+      post.mockClear();
+      h.provider.appendDelta(agent.id, ' Last words before the tool.');
+      h.provider.appendToolActivity(agent.id, { phase: 'use', name: 'read_file', callId: 'read', input: { path: 'fixture.txt' } });
+      h.provider.appendDelta(agent.id, 'After the tool.');
+      vi.advanceTimersByTime(16);
+      expect(post).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(250);
+      const rows = h.provider.projectionForTests().orderedItems.map(item => item.row);
+      expect(rows.map(row => row.kind)).toEqual(['message', 'tool', 'message']);
+      expect(JSON.stringify(rows[0])).toContain('Last words before the tool.');
+      expect(JSON.stringify(rows[2])).toContain('After the tool.');
+    } finally {
+      h.provider.dispose();
+      vi.useRealTimers();
+    }
+  });
+});
+
 describe('ChatViewProvider interject UI', () => {
   it('renders a visible opt-in action when a reviewed safe command is awaiting approval', () => {
     const provider = providerWith();
@@ -482,10 +1090,10 @@ describe('ChatViewProvider interject UI', () => {
     expect(insertion).toMatchObject({ agentId: agent.id, text: 'Imported handoff' });
     const ack = { command: 'composerInsertionApplied', revision: insertion.revision };
     sidebar.fireMessage(ack);
-    provider.refresh();
+    provider.refresh('now');
     expect(lastInsertion(workbench.panel.webview)).toEqual(insertion);
     workbench.fireMessage(ack);
-    provider.refresh();
+    provider.refresh('now');
     expect(lastInsertion(workbench.panel.webview)).toBeUndefined();
     expect(deps.send).not.toHaveBeenCalled();
   });
@@ -562,12 +1170,12 @@ describe('ChatViewProvider interject UI', () => {
     expect(workbench.panel.webview.html).toContain('container-workbench');
     expect(workbench.panel.webview.html).toContain('function renderTranscript()');
 
-    provider.refresh();
+    provider.refresh('now');
     expect(sidebar.view.webview.postMessage).toHaveBeenCalledTimes(1);
     expect(workbench.panel.webview.postMessage).toHaveBeenCalledTimes(1);
 
     workbench.panel.visible = false;
-    provider.refresh();
+    provider.refresh('now');
     expect(sidebar.view.webview.postMessage).toHaveBeenCalledTimes(2);
     expect(workbench.panel.webview.postMessage).toHaveBeenCalledTimes(1);
 
@@ -873,12 +1481,15 @@ describe('ChatViewProvider interject UI', () => {
     }
   });
 
-  it('announces a repair card only when it replaces an already-rendered conversation', () => {
-    const provider = providerWith();
+  it('announces a repair card only when it replaces an already-rendered conversation', async () => {
+    const getRepairState = vi.fn<NonNullable<ChatViewDeps['getRepairState']>>().mockResolvedValue(undefined);
+    const provider = providerWith({ ...depsFor(), getRepairState });
+    await settle();
     expect((provider as any).currentState().announcement).toBeUndefined();
 
-    (provider as any).repairState = 'missing-connection';
-    (provider as any).postState();
+    getRepairState.mockResolvedValue('missing-connection');
+    provider.refresh();
+    await settle();
     expect((provider as any).currentState().announcement).toMatchObject({
       politeness: 'polite',
       text: 'No runnable connection is configured. This team has no available connection. Choose one in Settings before sending a task.',
@@ -2777,7 +3388,7 @@ describe('ChatViewProvider streamed turn segmentation', () => {
     const sidebar = webviewViewForTest(); provider.resolveWebviewView(sidebar.view as never);
     sidebar.view.webview.postMessage.mockResolvedValue(false);
 
-    (provider as any).postState();
+    provider.refresh('now');
     await new Promise((resolve) => setTimeout(resolve, 0));
 
     expect((provider as any).undeliveredPushCount()).toBeGreaterThan(0);
@@ -3255,7 +3866,7 @@ describe('persistent liveness evidence', () => {
     });
   });
 
-  it('does not let the end of an earlier turn clear the phase of the running one', () => {
+  it('does not let the end of an earlier turn clear the phase of the running one', async () => {
     const posted: any[] = [];
     const provider = providerWith(depsFor([{ ...agent, backend: 'claude' }]));
     const sidebar = webviewViewForTest(); provider.resolveWebviewView(sidebar.view as never);
@@ -3273,11 +3884,12 @@ describe('persistent liveness evidence', () => {
 
     // The end of the running turn itself does clear it.
     provider.setTurnPhase(agent.id, undefined, 5);
+    await vi.waitFor(() => expect(posted).toHaveLength(1));
     expect(posted).toEqual([expect.objectContaining({ delta: expect.objectContaining({ liveness: expect.objectContaining({ turnPhases: {} }) }) })]);
     expect(provider.projectionForTests().liveness.turnPhases).toEqual({});
   });
 
-  it('keeps the host phase per agent, drops a stale one and shows a host-started turn as running', () => {
+  it('keeps the host phase per agent, drops a stale one and shows a host-started turn as running', async () => {
     const posted: any[] = [];
     const provider = providerWith(depsFor([{ ...agent, backend: 'claude' }]));
     const sidebar = webviewViewForTest(); provider.resolveWebviewView(sidebar.view as never);
@@ -3301,6 +3913,7 @@ describe('persistent liveness evidence', () => {
 
     posted.length = 0;
     provider.setTurnPhase(agent.id, { ...snapshot, phase: 'reasoning' }, 3);
+    await vi.waitFor(() => expect(posted).toHaveLength(1));
     expect(posted).toEqual([expect.objectContaining({ delta: expect.objectContaining({ liveness: expect.objectContaining({ turnPhases: { [agent.id]: { ...snapshot, phase: 'reasoning', provider: 'Claude' } } }) }) })]);
 
     // A phase of an earlier turn epoch is not this turn's.
@@ -3309,6 +3922,7 @@ describe('persistent liveness evidence', () => {
 
     posted.length = 0;
     provider.setTurnPhase(agent.id, undefined);
+    await vi.waitFor(() => expect(posted).toHaveLength(1));
     expect(posted).toEqual([expect.objectContaining({ delta: expect.objectContaining({ liveness: expect.objectContaining({ turnPhases: {} }) }) })]);
     expect(provider.projectionForTests().liveness.turnPhases).toEqual({});
     // Ending twice, or a phase for an agent this chat does not hold, posts nothing.

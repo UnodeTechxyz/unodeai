@@ -82,7 +82,6 @@ const USER_INITIATED_MODALS = process.env.UNODE_MODAL_GATE_ALLOWLIST && FIXTURE_
     { file: 'extension.ts', prompt: 'Overwrite it?', reason: 'The user saves a team.' },
     { file: 'extension.ts', prompt: 'savedTeamDeleteConfirmation(item.ref, label)', reason: 'The user deletes a saved team.' },
     { file: 'extension.ts', prompt: 'Permanently delete the saved team copy', reason: 'The user deletes a snapshot.' },
-    { file: 'extension.ts', fn: 'offerAgentBuilderForUnrestorablePermissions', reason: 'Part of a team load the user started.' },
     { file: 'extension.ts', prompt: 'Disable command execution for this project', reason: USER_OPENED },
     { file: 'extension.ts', prompt: 'Revoke the project command approval', reason: USER_OPENED },
     { file: 'extension.ts', prompt: 'customized instructions with the current', reason: 'The user applies a prompt template.' },

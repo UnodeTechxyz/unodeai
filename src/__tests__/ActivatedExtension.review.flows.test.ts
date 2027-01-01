@@ -17,16 +17,14 @@ const host = await vi.hoisted(async () => (await import('./support/activatedVsco
 vi.mock('vscode', async () => (await import('./support/activatedVscode')).activatedVscodeModule(host));
 vi.mock('../host/postWriteDiagnosticsSettle', () => ({ POST_WRITE_DIAGNOSTICS_SETTLE_MS: 0 }));
 
-import { RunLedger } from '../observability/RunLedger';
-import { PersistenceManager } from '../state/PersistenceManager';
-import { RootScopedWorkspaceState } from '../state/RootScopedWorkspaceState';
+import type { RunLedger } from '../observability/RunLedger';
 import { buildPortableRunEvidence } from '../observability/PortableRunEvidence';
 import { isReviewSetV1, type ReviewSetV1 } from '../backend/ReviewFindings';
 import { projectReviewLoop } from '../observability/ReviewLoopProjection';
 import { OrchestrationProgressTracker } from '../views/orchestrationProgress';
 import type { WebviewElement } from '../views/__tests__/support/webviewBoot';
 import {
-  scripts, requests, latestUser, lastToolResult, replies, installActivatedExtension, pumpWhile, workspace, context,
+  scripts, requests, latestUser, lastToolResult, replies, installActivatedExtension, pumpWhile, workspace, context, readStoredRunLedger,
   storedStateQuiet, type chatScreen, type ModelRequest, type ModelAnswer,
 } from './support/activatedHarness';
 
@@ -137,9 +135,12 @@ it('shows review findings, participation and required inputs for a read-only rev
   expect(result).toContain('verification plan result: no-applicable-sensor.');
   expect(result).toContain('[required input receipts] declared 3; read receipt not observed 1.');
   expect(result).toContain('6 findings: 5 observed (5 cited)');
-  await screen.pump();
-  expect(screen.transcript()).toContain('Review \u00b7 6 findings, 5 with citations');
-  expect(screen.transcript()).toContain('Required inputs read: 2 of 3');
+  const reviewSummary = 'Review \u00b7 6 findings, 5 with citations';
+  const requiredInputSummary = 'Required inputs read: 2 of 3';
+  await pumpWhile(() => !screen.transcript().includes(reviewSummary) || !screen.transcript().includes(requiredInputSummary),
+    screen.pump, { deadlineMs: 4_000 });
+  expect(screen.transcript()).toContain(reviewSummary);
+  expect(screen.transcript()).toContain(requiredInputSummary);
 
   const mount = (key: string) => {
     const provider = host.views.get(key) as { resolveWebviewView(view: unknown): void };
@@ -219,9 +220,8 @@ const toolResultsOf = (request: ModelRequest) => {
 /** The run ledger as this window stored it, read back by the production persistence path into a new ledger. */
 async function reloadedLedger(deadlineMs?: number): Promise<RunLedger> {
   await storedStateQuiet(undefined, deadlineMs);
-  const state = new RootScopedWorkspaceState(context.workspaceState as never, workspace);
   const host = { hostInstanceId: 'activated-flows-window', epoch: `reloaded-${Date.now()}` };
-  return new RunLedger(await new PersistenceManager(context as never, undefined, () => workspace, host, undefined, state).loadRuns(), { host });
+  return readStoredRunLedger(host);
 }
 
 /** Every file below `dir`, as text. */

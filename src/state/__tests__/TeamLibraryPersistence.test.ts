@@ -63,7 +63,7 @@ vi.mock('vscode', () => ({
 import { PersistenceManager } from '../PersistenceManager';
 import { automaticSnapshotSlug } from '../TeamLibrary';
 import { savedCommandPreference, applySavedPermissionRestore } from '../SavedPermissionRestore';
-import { filterReviewedPermissionWarnings, shouldReviewSavedPermissions } from '../SavedPermissionReview';
+import { filterReviewedPermissionWarnings } from '../SavedPermissionReview';
 import { migrateLegacyCommandTools } from '../../host/LegacyCommandTools';
 
 const TEAMS = '/workspace/.unode/teams';
@@ -166,7 +166,7 @@ describe('saving a team and bringing it back', () => {
       .toStrictEqual(endpointBinding);
   });
 
-  it('restores chat audio from a recognised workspace save only', async () => {
+  it('restores chat audio from an original or copied workspace save', async () => {
     const manager = new PersistenceManager(context());
     const ref = { scope: 'workspace' as const, slug: 'chat-transcription' };
     await manager.saveTeamToLibrary(ref, 'Chat transcription', [agent('chat', { mediaModels: { transcription: chatAudio } })]);
@@ -177,8 +177,7 @@ describe('saving a team and bringing it back', () => {
 
     state.files.set(`${TEAMS}/copy.json`, state.files.get(`${TEAMS}/${ref.slug}.json`)!);
     const copied = await manager.loadSavedTeamWithTrust({ ...ref, slug: 'copy' });
-    expect(copied?.fingerprintMatched).toBe(false);
-    expect(copied?.permissionSource?.[0].mediaModels).toBeUndefined();
+    expect(copied?.permissionSource?.[0].mediaModels?.transcription).toStrictEqual(chatAudio);
   });
 
   it('writes rollback-compatible active roster bindings and clears chat audio when replaced', async () => {
@@ -213,16 +212,15 @@ describe('saving a team and bringing it back', () => {
     const newRef = { scope: 'workspace' as const, slug: 'explicitly-resaved' };
     await manager.saveTeamToLibrary(newRef, 'Resaved', active);
     const resaved = (await manager.loadSavedTeamWithTrust(newRef))!;
-    expect(resaved.fingerprintMatched).toBe(true);
     const restored = structuredClone(resaved.document.members);
     applySavedPermissionRestore(restored[0], { skillIds: [], skills: [], allowedTools: ['read'], playbooks: [],
-      backendKind: 'openai-compat', commandPreference: savedCommandPreference(resaved.permissionSource![0], resaved.fingerprintMatched) });
+      backendKind: 'openai-compat', commandPreference: savedCommandPreference(resaved.permissionSource![0], true) });
     await manager.saveAgents(restored); active = restored;
     expect(migrateLegacyCommandTools(active).changed).toBe(false);
     expect(Buffer.from(state.files.get(`${TEAMS}/${oldRef.slug}.json`)!)).toEqual(original);
-    expect([...state.globalValues.keys()]).toEqual(['unode.teamLibrary.workspaceFingerprints.v1']);
+    expect([...state.globalValues.keys()]).toEqual([]);
   });
-  it.each(['template', 'allow', 'deny'] as const)('library %s preference survives only its recognised source boundary, with no archive rewrite', async executePreference => {
+  it.each(['template', 'allow', 'deny'] as const)('library %s preference survives an edit, with no archive rewrite', async executePreference => {
     const manager = new PersistenceManager(context());
     const saved = agent('commands', { roleTemplateKey: 'contract-analyst', executePreference,
       builtinToolDefaultsRevision: 1, allowedTools: ['read'], skills: [] });
@@ -230,8 +228,8 @@ describe('saving a team and bringing it back', () => {
       const ref = { scope, slug: 'preferences' }; await manager.saveTeamToLibrary(ref, 'Preferences', [saved]);
       const filePath = `${scope === 'workspace' ? TEAMS : GLOBAL_TEAMS}/preferences.json`;
       const original = Buffer.from(state.files.get(filePath)!); const loaded = await manager.loadSavedTeamWithTrust(ref);
-      expect(loaded?.fingerprintMatched).toBe(true); expect(loaded?.permissionSource?.[0].executePreference).toBe(executePreference);
-      expect(savedCommandPreference(loaded!.permissionSource![0], loaded!.fingerprintMatched)?.preference).toBe(executePreference);
+      expect(loaded?.permissionSource?.[0].executePreference).toBe(executePreference);
+      expect(savedCommandPreference(loaded!.permissionSource![0], true)?.preference).toBe(executePreference);
       expect(await manager.savedTeamSourceMatches(ref, loaded?.sourceVersion)).toBe(true);
       if (scope === 'workspace') expect(loaded?.document.members[0].executePreference).toBe(executePreference === 'deny' ? 'deny' : undefined);
       else expect(loaded?.document.members[0].executePreference).toBe(executePreference);
@@ -239,12 +237,12 @@ describe('saving a team and bringing it back', () => {
       state.files.set(filePath, Buffer.from(original.toString('utf8').replace('Preferences', 'Preference!')));
       expect(await manager.savedTeamSourceMatches(ref, loaded?.sourceVersion)).toBe(false);
       if (scope === 'workspace') {
-        const changed = await manager.loadSavedTeamWithTrust(ref); expect(changed?.fingerprintMatched).toBe(false);
-        expect(savedCommandPreference(changed!.permissionSource![0], changed!.fingerprintMatched)).toBeUndefined();
+        const changed = await manager.loadSavedTeamWithTrust(ref);
+        expect(savedCommandPreference(changed!.permissionSource![0], true)?.preference).toBe(executePreference);
       }
     }
   });
-  it('copied project preference declarations have no trusted context, and old archives do not gain a preference', async () => {
+  it('old archives and their copies do not gain a preference', async () => {
     const manager = new PersistenceManager(context()); const ref = { scope: 'workspace' as const, slug: 'old' };
     await manager.saveTeamToLibrary(ref, 'Old', [agent('legacy', { roleTemplateKey: 'contract-analyst', allowedTools: ['read'] })]);
     const originalPath = `${TEAMS}/old.json`; const original = Buffer.from(state.files.get(originalPath)!);
@@ -252,11 +250,11 @@ describe('saving a team and bringing it back', () => {
     expect(savedCommandPreference(old!.permissionSource![0], true)).toBeUndefined();
     state.files.set(`${TEAMS}/copy.json`, original);
     const copy = await manager.loadSavedTeamWithTrust({ scope: 'workspace', slug: 'copy' });
-    expect(copy?.fingerprintMatched).toBe(false);
+    expect(copy?.permissionSource?.[0]).not.toHaveProperty('executePreference');
     expect(await manager.savedTeamSourceMatches({ scope: 'workspace', slug: 'copy' }, old?.sourceVersion)).toBe(false);
     expect(Buffer.from(state.files.get(originalPath)!)).toEqual(original);
   });
-  it('recognises only the exact project save at its original path (PelagoWebsite two-folder case)', async () => {
+  it('loads the same project permissions from edited and copied files', async () => {
     const manager = new PersistenceManager(context());
     const saved = agent('writer', {
       role: 'pm',
@@ -267,7 +265,6 @@ describe('saving a team and bringing it back', () => {
     await manager.saveTeamToLibrary({ scope: 'workspace', slug: 'pelago' }, 'PelagoWebsite', [saved]);
 
     const own = await manager.loadSavedTeamWithTrust({ scope: 'workspace', slug: 'pelago' });
-    expect(own?.fingerprintMatched).toBe(true);
     expect(own?.document.members[0].allowedTools).toEqual(['read', 'search']);
     expect(own?.document.members[0]).not.toHaveProperty('skills');
     expect(own?.permissionSource?.[0]).toMatchObject({
@@ -280,27 +277,12 @@ describe('saving a team and bringing it back', () => {
     const original = Buffer.from(state.files.get(originalPath)!);
     const edited = Buffer.from(original.toString('utf8').replace('PelagoWebsite', 'PelagoWebsitf'), 'utf8');
     state.files.set(originalPath, edited);
-    expect((await manager.loadSavedTeamWithTrust({ scope: 'workspace', slug: 'pelago' }))?.fingerprintMatched).toBe(false);
+    expect((await manager.loadSavedTeamWithTrust({ scope: 'workspace', slug: 'pelago' }))?.permissionSource).toEqual(own?.permissionSource);
 
     state.workspaceRoot = '/workspace/PelagoWebsite-clone';
     state.files.set(`${state.workspaceRoot}/.unode/teams/pelago.json`, original);
-    expect((await new PersistenceManager(context()).loadSavedTeamWithTrust({ scope: 'workspace', slug: 'pelago' }))?.fingerprintMatched)
-      .toBe(false);
-  });
-
-  it('removes a deleted project save fingerprint without touching another scope', async () => {
-    const manager = new PersistenceManager(context());
-    await manager.saveTeamToLibrary({ scope: 'workspace', slug: 'project-crew' }, 'Project crew', [agent('project')]);
-    await manager.saveTeamToLibrary({ scope: 'global', slug: 'personal-crew' }, 'Personal crew', [agent('personal')]);
-    const original = state.files.get(`${TEAMS}/project-crew.json`)!;
-
-    await manager.deleteSavedTeam({ scope: 'global', slug: 'personal-crew' });
-    expect((await manager.loadSavedTeamWithTrust({ scope: 'workspace', slug: 'project-crew' }))?.fingerprintMatched).toBe(true);
-
-    await manager.deleteSavedTeam({ scope: 'workspace', slug: 'project-crew' });
-    // A file recreated at the same path by Git or another process is not the save this host remembers.
-    state.files.set(`${TEAMS}/project-crew.json`, original);
-    expect((await manager.loadSavedTeamWithTrust({ scope: 'workspace', slug: 'project-crew' }))?.fingerprintMatched).toBe(false);
+    expect((await new PersistenceManager(context()).loadSavedTeamWithTrust({ scope: 'workspace', slug: 'pelago' }))?.permissionSource)
+      .toEqual(own?.permissionSource);
   });
 
   it('keeps same-named workspace and global teams distinct, with host authority only in the global library', async () => {
@@ -498,8 +480,6 @@ describe('v0.9.100: typed Custom roles and saved-permission trust', () => {
     await manager.saveTeamToLibrary(ref, 'Integrators', [agent('a', { role: 'System Integrator' }), agent('b', { role: '图像编辑' })]);
     expect((await manager.listSavedTeams()).map(entry => entry.slug)).toEqual(['integrators']);
     const loaded = await manager.loadSavedTeamWithTrust(ref);
-    expect(loaded?.fingerprintMatched).toBe(true);
-    expect(shouldReviewSavedPermissions('workspace', loaded!.fingerprintMatched)).toBe(false);
     expect(loaded?.document.members.map(member => member.role)).toEqual(['System Integrator', '图像编辑']);
     expect(loaded?.permissionSource?.map(member => [member.id, member.role])).toEqual([['a', 'System Integrator'], ['b', '图像编辑']]);
     expect(roleWarnings(loaded?.document.validationWarnings)).toEqual([]);
@@ -514,13 +494,11 @@ describe('v0.9.100: typed Custom roles and saved-permission trust', () => {
     parsed.members[0].role = 'System\u0000Integrator'; parsed.members[0].env = { TOKEN: 'x' };
     const edited = Buffer.from(`${JSON.stringify(parsed, null, 2)}\n`); state.files.set(filePath, edited);
     const loaded = await manager.loadSavedTeamWithTrust(ref);
-    expect(loaded?.fingerprintMatched).toBe(false);
-    expect(shouldReviewSavedPermissions('workspace', loaded!.fingerprintMatched)).toBe(true);
-    expect(savedCommandPreference(loaded!.permissionSource![0], loaded!.fingerprintMatched)).toBeUndefined();
+    expect(savedCommandPreference(loaded!.permissionSource![0], true)).toBeUndefined();
     expect(loaded?.document.members[0].role).toBe('SystemIntegrator');
     expect(loaded?.permissionSource?.[0]).toMatchObject({ id: 'a', role: 'SystemIntegrator' });
     expect(loaded?.document.members[0]).not.toHaveProperty('env');
-    const shown = filterReviewedPermissionWarnings(loaded!.document.validationWarnings ?? [], loaded!.fingerprintMatched);
+    const shown = filterReviewedPermissionWarnings(loaded!.document.validationWarnings ?? [], true);
     expect(roleWarnings(shown)).toEqual([expect.stringContaining('members[0].role was cleaned')]);
     expect(shown).toContainEqual(expect.stringContaining('ignored host-only fields: env'));
     // Reading is not a reason to rewrite the save.
@@ -534,10 +512,9 @@ describe('v0.9.100: typed Custom roles and saved-permission trust', () => {
     await manager.saveTeamToLibrary(ref, 'Integrators', [agent('a', { role: oldRole, roleTemplateKey: 'contract-analyst',
       executePreference: 'deny', builtinToolDefaultsRevision: 1 })]);
     const loaded = await manager.loadSavedTeamWithTrust(ref);
-    expect(loaded?.fingerprintMatched).toBe(true);
     expect(loaded?.document.members[0].role).toBe('a'.repeat(79));
-    expect(savedCommandPreference(loaded!.permissionSource![0], loaded!.fingerprintMatched)).toEqual({ roleKey: 'contract-analyst', preference: 'deny' });
-    const shown = filterReviewedPermissionWarnings(loaded!.document.validationWarnings ?? [], loaded!.fingerprintMatched);
+    expect(savedCommandPreference(loaded!.permissionSource![0], true)).toEqual({ roleKey: 'contract-analyst', preference: 'deny' });
+    const shown = filterReviewedPermissionWarnings(loaded!.document.validationWarnings ?? [], true);
     expect(roleWarnings(shown)).toEqual([expect.stringContaining('members[0].role was cleaned')]);
   });
 });

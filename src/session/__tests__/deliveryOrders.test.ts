@@ -11,6 +11,294 @@ const stopWait = 30_000;
 const retuneFailure = CLAUDE_RESUME_FAILURE + ' request was not sent.';
 type Step = readonly [description: string, action: () => unknown];
 
+async function checkMessageOrder(body: (h: Harness) => Promise<void>, kind?: Parameters<typeof fixture>[0],
+  deps?: Partial<SessionManagerDeps>) {
+  vi.useFakeTimers();
+  const h = fixture(kind, deps);
+  try {
+    await body(h);
+  } finally {
+    h.manager.dispose();
+    h.bus.dispose();
+    vi.clearAllTimers();
+    vi.useRealTimers();
+  }
+}
+
+it.each(['pm', 'dev'] as const)('admits personal messages in order ahead of five waiting notes on %s', to =>
+  checkMessageOrder(async h => {
+    await h.start(to);
+    h.input('running', to);
+    const sender = to === 'pm' ? 'dev' : 'pm';
+    const notes = ['one', 'two', 'three', 'four', 'five'];
+    for (const note of notes) h.input(note, to, sender);
+    h.input('person-one', to);
+    h.input('person-two', to);
+    expect(h.sends[to].map(packet => packet.items)).toEqual([['running']]);
+    for (let i = 0; i < 3; i++) {
+      h.process(to).done();
+      await h.drain();
+    }
+    const personal = [['running'], ['person-one'], ['person-two']];
+    if (to === 'pm') {
+      expect(h.sends.pm.map(packet => packet.items)).toEqual([...personal, notes]);
+      h.process().done();
+      await h.drain();
+      const replies = h.bus.query({ from: 'pm', to: 'dev', type: 'task.complete' });
+      for (const id of notes) {
+        expect(replies.filter(reply => reply.correlationId === id).map(reply => reply.payload.instruction)).toEqual(['Done.']);
+        expect(h.manager['deliveries'].outcome('pm', h.offered.get(id)!.id)).toBe('delivered');
+      }
+    } else {
+      for (let i = 1; i < notes.length; i++) {
+        h.process(to).done();
+        await h.drain();
+      }
+      expect(h.sends[to].map(packet => packet.items)).toEqual([...personal, ...notes.map(note => [note])]);
+    }
+  }));
+
+it.each(['before turn end', 'after turn end'] as const)(
+  'reissues an approved PM command alone and replies to all three senders with approval %s', approval =>
+    checkMessageOrder(async h => {
+      await h.start();
+      h.input('running');
+      const requestId = h.manager.currentRequestId('pm')!;
+      const sendNote = (sender: string) => {
+        h.manager['correlationRequests'].set(sender, requestId);
+        h.bus.send(sender, 'pm', 'agent.message', { message: marker(sender) }, 'normal', sender);
+      };
+      sendNote('member-a');
+      sendNote('member-b');
+      const backend = h.process();
+      backend.done();
+      await h.drain();
+      expect(backend.packets[1]?.items).toEqual(['member-a', 'member-b']);
+
+      let live = true;
+      const request = backend.packets[1]!.input!.nativeCommandRequest!;
+      const claim = (await NativeCommandReissue.capture({ owner: backend, turn: {}, itemId: 'command',
+        command: 'echo fixture', shell: 'bash', cwd: process.cwd(), authority: () => 'fixture',
+        live: () => live, request }, Date.now() + 60_000))!;
+      expect(claim).toBeDefined();
+      const paused = vi.fn();
+      expect(h.manager.trackNativeCommandApproval('pm', claim, paused)).toBe(true);
+      if (approval === 'after turn end') h.input('intervening-person');
+      sendNote('member-c');
+      if (approval === 'before turn end') expect(h.manager.answerNativeCommandApproval(claim, true)).toBe(true);
+      live = false;
+      backend.done();
+      await h.drain();
+      expect(paused).toHaveBeenCalledOnce();
+
+      const reissueIndex = approval === 'after turn end' ? 3 : 2;
+      if (approval === 'after turn end') {
+        expect(backend.packets[2]?.items).toEqual(['intervening-person']);
+        expect(h.manager.answerNativeCommandApproval(claim, true)).toBe(false);
+        backend.done();
+        await h.drain();
+      }
+      const reissue = backend.packets[reissueIndex];
+      expect(reissue?.input?.nativeCommandReissue).toBe(claim);
+      expect(reissue?.text).toContain('Reissue the exact native shell command');
+      expect(reissue?.text).not.toContain('Message from member-a:');
+      expect(reissue?.items).toEqual([]);
+      expect(backend.packets).toHaveLength(reissueIndex + 1);
+
+      backend.done();
+      await h.drain();
+      expect(backend.packets[reissueIndex + 1]?.items).toEqual(['member-c']);
+      expect(backend.packets[reissueIndex + 1]?.text).toContain(`Message from member-c: ${marker('member-c')}`);
+      backend.done();
+      await h.drain();
+      expect(backend.packets).toHaveLength(reissueIndex + 2);
+      for (const sender of ['member-a', 'member-b', 'member-c']) {
+        const replies = h.bus.query({ from: 'pm', to: sender }).filter(reply =>
+          reply.correlationId === sender && (reply.type === 'task.complete' || reply.type === 'task.partial' || reply.type === 'system.error'));
+        expect(replies.map(reply => [reply.type, reply.payload.instruction])).toEqual([['task.complete', 'Done.']]);
+      }
+    }, 'claude'));
+
+it('keeps the original Restart outcome for five waiting ordinary PM notes', () =>
+  checkMessageOrder(async h => {
+    await h.start();
+    h.input('running');
+    const notes = ['one', 'two', 'three', 'four', 'five'];
+    for (const note of notes) h.input(note, 'pm', 'dev');
+    expect(h.manager.deliverySnapshot('pm').queuedIds).toHaveLength(5);
+    await h.manager.restart('pm');
+    await h.drain();
+    expect(h.sends.pm.map(packet => packet.items)).toEqual([['running']]);
+    expect(h.manager.deliverySnapshot('pm').queuedIds).toEqual([]);
+    for (const id of notes) {
+      expect(h.manager['deliveries'].outcome('pm', h.offered.get(id)!.id)).toBe('cancelled');
+      expect(h.bus.query({ from: 'pm', to: 'dev' }).some(reply => reply.correlationId === id)).toBe(false);
+    }
+  }));
+
+it('groups A, B, A by request and keeps ordinary notes through a waiting request stop', () =>
+  checkMessageOrder(async h => {
+    await h.start();
+    h.input('running');
+    const requests = h.manager['correlationRequests'];
+    requests.set('a-one', 'request-A');
+    requests.set('b-one', 'request-B');
+    requests.set('a-two', 'request-A');
+    for (const note of ['a-one', 'b-one', 'a-two']) h.input(note, 'pm', 'dev');
+    expect(h.manager.stopRequest('request-A')).toBe(0);
+    h.process().done();
+    await h.drain();
+    expect(h.sends.pm.map(packet => [packet.items, packet.request]).slice(1)).toEqual([[['a-one', 'a-two'], 'request-A']]);
+    h.process().done();
+    await h.drain();
+    expect(h.sends.pm.map(packet => [packet.items, packet.request]).slice(1))
+      .toEqual([[['a-one', 'a-two'], 'request-A'], [['b-one'], 'request-B']]);
+  }));
+
+it('starts a stopped PM on an ordinary teammate note', () =>
+  checkMessageOrder(async h => {
+    h.input('note', 'pm', 'dev');
+    await h.drain();
+    expect(h.launches.pm).toHaveLength(1);
+    expect(h.sends.pm.map(packet => packet.items)).toEqual([['note']]);
+  }));
+
+it('leaves a carried note in its old place when a person arrives during replacement', () =>
+  checkMessageOrder(async h => {
+    await h.start();
+    h.manager.publishEditedConfig('pm', { ...h.manager.get('pm')!.config, model: 'm2' });
+    await h.manager.configEdited('pm', { backendKindChanged: false, executionChanged: true, modelOnly: true });
+    const stopping = deferred<boolean>();
+    h.process().stopGate = stopping.promise;
+    h.input('carried', 'pm', 'dev');
+    expect(h.manager.deliverySnapshot('pm').replacing).toBe(true);
+    h.input('waiting', 'pm', 'dev');
+    h.input('person');
+    stopping.resolve(true);
+    await h.drain();
+    expect(h.sends.pm.map(packet => packet.items)).toEqual([['person']]);
+    h.process().done();
+    await h.drain();
+    expect(h.sends.pm.map(packet => packet.items)).toEqual([['person'], ['carried', 'waiting']]);
+  }, 'claude'));
+
+it('sends an oversized head alone and batches the remainder', () =>
+  checkMessageOrder(async h => {
+    await h.start();
+    Object.defineProperty(h.process(), 'contextControl', { value: {
+      projectNextTurn: (text: string) => ({ tokens: text.includes(marker('oversized')) ? 101 : 1, window: 100, basis: 'host-estimated' }),
+    } });
+    h.input('running');
+    for (const note of ['oversized', 'small-one', 'small-two']) h.input(note, 'pm', 'dev');
+    h.process().done();
+    await h.drain();
+    expect(h.sends.pm.map(packet => packet.items)).toEqual([['running'], ['oversized']]);
+    h.process().done();
+    await h.drain();
+    expect(h.sends.pm.map(packet => packet.items)).toEqual([['running'], ['oversized'], ['small-one', 'small-two']]);
+  }));
+
+it('does not replay a packet after importing the same chat history in a new host', () =>
+  checkMessageOrder(async h => {
+    await h.start();
+    h.input('running');
+    for (const note of ['one', 'two', 'three']) h.input(note, 'pm', 'dev');
+    h.process().holdReceipts = true;
+    h.process().done();
+    await h.drain();
+    expect(h.sends.pm.map(packet => packet.items)).toEqual([['running'], ['one', 'two', 'three']]);
+    const restarted = fixture();
+    try {
+      restarted.bus.importMessages(h.bus.query());
+      await restarted.start();
+      await restarted.drain();
+      expect(restarted.sends.pm).toEqual([]);
+    } finally {
+      restarted.manager.dispose();
+      restarted.bus.dispose();
+    }
+  }));
+
+it('settles each handed-over note once when Stop overtakes its receipt', () =>
+  checkMessageOrder(async h => {
+    await h.start();
+    h.input('running');
+    const notes = ['one', 'two', 'three'];
+    for (const note of notes) h.input(note, 'pm', 'dev');
+    const backend = h.process();
+    backend.holdReceipts = true;
+    backend.done();
+    await h.drain();
+    expect(h.sends.pm.map(packet => packet.items)).toEqual([['running'], notes]);
+    h.manager.interrupt('pm');
+    backend.receipt();
+    await h.drain();
+    for (const note of notes) {
+      expect(h.manager['deliveries'].outcome('pm', h.offered.get(note)!.id)).toBe('uncertain');
+      expect(h.bus.query({ from: 'pm', to: 'dev', type: 'system.error' })
+        .filter(reply => reply.correlationId === note)).toHaveLength(1);
+    }
+    await h.start();
+    await h.drain();
+    expect(h.sends.pm.map(packet => packet.items)).toEqual([['running'], notes]);
+  }));
+
+it('keeps the admitted turn through context preparation and leaves later arrivals for the next turn', async () => {
+  let gathering: ReturnType<typeof deferred<string>> | undefined;
+  await checkMessageOrder(async h => {
+    await h.start();
+    h.input('running');
+    await h.drain();
+    h.input('one', 'pm', 'dev');
+    h.input('two', 'pm', 'dev');
+    gathering = deferred<string>();
+    h.process().done();
+    await h.drain();
+    h.input('person');
+    h.input('late', 'pm', 'dev');
+    expect(h.manager.get('pm')?.status).toBe('running');
+    expect(h.sends.pm).toHaveLength(1);
+    gathering.resolve('');
+    gathering = undefined;
+    await h.drain();
+    expect(h.sends.pm.map(packet => packet.items)).toEqual([['running'], ['one', 'two']]);
+    h.process().done();
+    await h.drain();
+    expect(h.sends.pm.map(packet => packet.items)).toEqual([['running'], ['one', 'two'], ['person']]);
+    h.process().done();
+    await h.drain();
+    expect(h.sends.pm.map(packet => packet.items)).toEqual([['running'], ['one', 'two'], ['person'], ['late']]);
+  }, undefined, { getWorkspaceContext: () => gathering?.promise ?? '' });
+});
+
+it('keeps a task question with its own exchange when it rides with an ordinary note', () =>
+  checkMessageOrder(async h => {
+    await h.start();
+    await h.start('dev');
+    h.input('running');
+    const contract = compileTaskContract({ version: 1, objective: 'Format the draft', inputs: [],
+      effects: { read_files: [], expected_file_effect: 'none' }, required_capabilities: { version: 1, capabilities: ['read'] },
+      execution_strategy: 'delegate-required' }, 'pm').contract!;
+    const taskAttempt = { attemptId: 'attempt-note', contractId: contract.contractId, agentId: 'dev', contract, grants: [],
+      baselineWorkspaceAuthority: 'independent-agent-authority' as const };
+    h.bind('draft');
+    h.bus.send('pm', 'dev', 'task.assign', { instruction: 'Format it.', taskAttempt }, 'normal', 'draft');
+    h.bus.send('dev', 'pm', 'agent.message', { message: marker('question'), metadata: { taskMessage: {
+      attemptId: taskAttempt.attemptId, handle: 'draft', kind: 'question', eventId: 'task-note' } } }, 'normal', 'draft');
+    h.input('note', 'pm', 'dev');
+    h.process().done();
+    await h.drain();
+    expect(h.sends.pm.map(packet => packet.items)).toEqual([['running'], ['question', 'note']]);
+    h.process().done();
+    await h.drain();
+    const exchange = h.manager.taskExchangeFacts('draft')!.owed[0].exchangeId;
+    expect(h.manager.replyToTask('pm', 'draft', exchange, 'Use Markdown.').status).toBe('queued');
+    h.process('dev').done();
+    await h.drain();
+    expect(h.sends.dev.at(-1)?.text).toContain('Use Markdown.');
+    expect(h.sends.dev.at(-1)?.input?.taskAttempt?.attemptId).toBe(taskAttempt.attemptId);
+  }));
+
 async function run(label: string, h: Harness, body: (event: (...steps: Step[]) => Promise<void>) => Promise<void>,
   countClaims = () => 0, expectedStranded?: () => ReturnType<Harness['stranded']>) {
   const lane = h.manager as unknown as { deliveryWorkReady: (id: string) => void | Promise<void> };
@@ -305,7 +593,7 @@ it.each(['false', 'throw'])('keeps a selected non-person message when admission 
       h.input('root');
       h.input('busy', 'dev');
       h.input('retry', 'dev', 'pm');
-      h.input('sibling', 'dev');
+      h.input('sibling', 'dev', 'pm');
       let refused = false;
       vi.spyOn(lane, 'transition').mockImplementation((id, change) => {
         if (!refused && change.kind === 'admit' && change.message === h.offered.get('retry')) {
@@ -383,9 +671,8 @@ async function arrivals(label: string, order: Arrival[], variant: number, steeri
       expect(report).toHaveBeenLastCalledWith({ kind: 'not-told', reason: 'queued-message' });
     }
     await h.finish();
-    expect(h.ids()).toEqual(['root', ...order.filter(name => name === 'person' || name === 'assign'), 'R.1']);
-    expect(h.ids('dev')).toEqual(variant !== 1 ? ['work', 'direct']
-      : steering ? ['work', 'steer', 'direct'] : ['work', 'direct', 'steer']);
+    expect(h.ids()).toEqual(['root', 'person', 'assign', 'R.1']);
+    expect(h.ids('dev')).toEqual(variant !== 1 ? ['work', 'direct'] : ['work', 'steer', 'direct']);
     expect(h.sends.pm.find(p => p.items.includes('assign'))?.request).toBe(devRoot);
     expect(h.sends.dev.find(p => p.items.includes('direct'))?.request).toBe(root);
     expect(h.sends.pm.find(p => p.items.includes('R.1'))).toMatchObject({ request: root, thread: 'run' });

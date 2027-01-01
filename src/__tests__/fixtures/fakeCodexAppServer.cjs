@@ -115,7 +115,7 @@ if (args[0] === '--version') {
       ...(scenario.commandReview ? {
         availableDecisions: ['accept', 'decline'],
         reason: 'Inspect fixture file metadata.',
-        commandActions: [{ type: 'unknown', command: scenario.commandReview.inner }],
+        commandActions: [{ type: 'unknown', command: scenario.commandReview.inners?.[escapeIndex] ?? scenario.commandReview.inner }],
       } : {}),
       // A blocked-network escape carries the host it would reach (App Server 0.165 `networkApprovalContext`).
       ...(scenario.networkContext ? { networkApprovalContext: { host: 'example.com', protocol: 'https' } } : {}),

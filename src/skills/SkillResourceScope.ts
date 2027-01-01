@@ -1,7 +1,8 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { isPathInsideOrEqual } from '../backend/pathContainment';
-export const SKILL_RESOURCE_CHANGED_MESSAGE = 'Command not run: its skill resource grant or installed path changed while waiting. Load the skill again for its current resources; other work can continue.';
+import { hostToolRefusalDetail } from '../backend/toolSummary';
+export const SKILL_RESOURCE_CHANGED_MESSAGE = hostToolRefusalDetail('Command not run: its skill resource grant or installed path changed while waiting. Load the skill again for its current resources; other work can continue.');
 
 /** Readable installed resources, not a document write root or an execution grant. */
 export interface SkillResourceScope {

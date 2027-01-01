@@ -8,6 +8,11 @@
 
 import * as path from 'node:path';
 
+/** Key for an already-resolved path or a single path component. */
+export function pathComparisonKey(value: string): string {
+  return process.platform === 'win32' ? value.toLowerCase() : value;
+}
+
 function escapesRoot(relative: string, pathApi: path.PlatformPath): boolean {
   return relative === '..' || relative.startsWith(`..${pathApi.sep}`) || pathApi.isAbsolute(relative);
 }

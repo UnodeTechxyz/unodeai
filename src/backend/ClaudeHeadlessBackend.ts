@@ -1,6 +1,7 @@
 import { adminPolicyIdentity, adminPolicyInstalled, refreshAdminPolicy, watchNativeAdminRestrictions, effectiveAdminPermission } from '../settings/AuthoritySettings';
 import { commandApprovalWithReview, type HostCommandReviewPorts, type OutsideReadReviewPorts } from '../security/ApprovalRouting';
 import { NativeCommandReissue, NATIVE_COMMAND_OUTCOME_UNKNOWN, type NativeCommandInvocation } from './NativeCommandReissue';
+import { REVIEWED_FILES_CHANGED_CARD } from './commandStartCheck';
 import { taskTiming } from '../observability/TaskTiming';
 import { hostToolSucceeded } from './toolSummary';
 import { formatClaudeToolCheck, parseClaudeToolCheck, type ClaudeToolCheck } from '../observability/ClaudeToolCheck';
@@ -25,7 +26,7 @@ import { isImageInputRefusal } from '../media/MediaCapability';
 import type { OfficeVisualPacket } from '../office/OfficeVisualDelivery';
 import type { UserAttachment } from '../types';
 import type { PmTaskClosure, PmTaskTarget } from '../observability/PmTaskClosure';
-import { toolInputProgress } from './ToolInputProgress';
+import { appendedArgumentBytes, toolInputProgress } from './ToolInputProgress';
 import type { SecurityControlArtifactLocation } from '../security/SecurityControlArtifacts';
 import { claudeGateWrapperPaths, writeClaudeGateWrappers, SESSION_START_TIMEOUT_SECONDS, TOOL_GATE_HEARTBEAT_MS } from './claudeGateWrapper';
 import { prepareNeutralFolder } from './cliRuntime';
@@ -1135,7 +1136,7 @@ export class ClaudeHeadlessBackend implements AgentBackend {
    */
   private skillPluginArgument: string | undefined;
   /** v0.9.99: the tool call the model is writing now, for the live line. Display only. */
-  private streamingToolInput: { tool: string; arguments: string } | undefined;
+  private streamingToolInput: { tool: string; arguments: string; bytes: number } | undefined;
   private toolUseNames = new Map<string, string>();
   /** Native Read intents are receipts only after the matching successful tool_result arrives. */
   private toolUseReadPaths = new Map<string, string>();
@@ -3730,6 +3731,7 @@ export class ClaudeHeadlessBackend implements AgentBackend {
       const turn = this.turnBoundaryAbort?.signal;
       let commitApproval: (() => boolean) | undefined;
       let resumedApproval = false;
+      let resumedEffect: (() => Promise<boolean>) | undefined;
       const bindReply = (claim: NativeCommandReissue, consume: () => boolean) => () => {
         if (!consume()) return false;
         this.sentCommandReissues.add(claim);
@@ -3741,6 +3743,7 @@ export class ClaudeHeadlessBackend implements AgentBackend {
         if (!consume) return false;
         commitApproval = bindReply(claim, consume);
         resumedApproval = true;
+        resumedEffect = async () => consume.current() && await claim.effectCurrent() && consume.current();
         return true;
       };
       if (invocation && !skipReissue && this.nativeCommandReissue) await prepareReissue(this.nativeCommandReissue);
@@ -3761,10 +3764,14 @@ export class ClaudeHeadlessBackend implements AgentBackend {
         requestApproval: approve && Object.assign(async (...[command, context]: Parameters<CommandApprover>) => {
           // Native Bash outward effects already stop in the shell gate when the environment cannot be verified.
           // The destructive native modal is separate from the command cards that carry a paused decision.
-          if (resumedApproval && !context.dangerous) return { allow: true };
+          if (resumedApproval && !context.dangerous && !context.approvalChanged && await resumedEffect?.()) {
+            return { allow: true, deleteEffectCurrent: resumedEffect };
+          }
           if (resumedApproval) {
             commitApproval = undefined;
             resumedApproval = false;
+            if (!context.dangerous) context = { ...context, approvalChanged: REVIEWED_FILES_CHANGED_CARD,
+              forcePrompt: true, singleUse: true };
           }
           const pending = invocation && !context.dangerous
             ? await NativeCommandReissue.capture(invocation, deadline) : undefined;
@@ -3772,7 +3779,9 @@ export class ClaudeHeadlessBackend implements AgentBackend {
           if (pending && answer.allow && answer.nativeOnce) commitApproval = bindReply(pending, pending.prepareOriginal());
           else pending?.finishWait();
           return answer;
-        }, { canReviewUnusualDelete: approve.canReviewUnusualDelete }),
+        }, { canReviewUncommittedDelete: approve.canReviewUncommittedDelete,
+          taskTemporaryFolder: hookCwd ? approve.taskTemporaryFolder : undefined,
+          teamFileActivity: hookCwd ? approve.teamFileActivity : undefined }),
         isTrusted: gate?.isTrusted ? gate.isTrusted() : undefined,
         readOnly: this.isNoWriteScope(),
         readOnlyRefusal: this.noWriteScopeRefusal(),
@@ -4507,6 +4516,7 @@ export class ClaudeHeadlessBackend implements AgentBackend {
     add("If a failed tool's effects are unclear, check the current state before repeating it.");
     if (attachments?.inlineHandoffRecovery) add(attachments.inlineHandoffRecovery);
     if (attachments?.handoff) add(attachments.handoff.preview, 'history_text');
+    if (attachments?.taskTemporaryFolderNote) add(attachments.taskTemporaryFolderNote, 'system');
     add(instruction, 'turn_input');
 
     if (attachments?.files?.length) {
@@ -5236,7 +5246,7 @@ export class ClaudeHeadlessBackend implements AgentBackend {
       || (block.type === 'text' && typeof block.text === 'string' && block.text.length > 0)
     )) {
       // v0.9.99: the tool call now being written, so the live line can name it and count its arguments.
-      if (block.type === 'tool_use') this.streamingToolInput = { tool: block.name, arguments: '' };
+      if (block.type === 'tool_use') this.streamingToolInput = { tool: block.name, arguments: '', bytes: 0 };
       this.emit({ kind: 'provider_activity', activity: block.type === 'tool_use' ? 'tool-input'
         : block.type === 'thinking' || block.type === 'redacted_thinking' ? 'thinking' : 'output',
         ...(block.type === 'tool_use' ? { toolInput: toolInputProgress(block.name, '') } : {}) });
@@ -5256,11 +5266,14 @@ export class ClaudeHeadlessBackend implements AgentBackend {
           : delta.type === 'signature_delta' ? delta.signature : undefined;
     if (typeof output === 'string' && output.length > 0) {
       const streaming = delta.type === 'input_json_delta' ? this.streamingToolInput : undefined;
-      if (streaming) streaming.arguments += output;
+      if (streaming) {
+        streaming.bytes = appendedArgumentBytes(streaming.bytes, streaming.arguments, output);
+        streaming.arguments += output;
+      }
       this.emit({ kind: 'provider_activity',
         activity: delta.type === 'input_json_delta' ? 'tool-input'
           : delta.type === 'thinking_delta' || delta.type === 'signature_delta' ? 'thinking' : 'output',
-        ...(streaming ? { toolInput: toolInputProgress(streaming.tool, streaming.arguments) } : {}) });
+        ...(streaming ? { toolInput: toolInputProgress(streaming.tool, streaming.arguments, streaming.bytes) } : {}) });
     }
     if (delta.type === 'text_delta' && typeof delta.text === 'string' && delta.text.length > 0) {
       this.noteMaterialOutput();

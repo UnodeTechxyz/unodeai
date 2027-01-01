@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { SessionManager } from '../SessionManager';
 import { MessageBus } from '../../bus/MessageBus';
 import type { AgentBackend, BackendEvent, BackendEventHandler, TurnAttachments } from '../../backend/AgentBackend';
@@ -52,6 +52,7 @@ describe('v0.9.103 a teammate\'s message bound to its task', () => {
   let refusePmStart: boolean;
   let notices: string[];
   let resolver: TaskInputResolver;
+  const prepareTaskTemporaryFolder = vi.fn<NonNullable<ConstructorParameters<typeof SessionManager>[2]['prepareTaskTemporaryFolder']>>();
 
   beforeEach(async () => {
     bus = new MessageBus();
@@ -59,11 +60,13 @@ describe('v0.9.103 a teammate\'s message bound to its task', () => {
     held = false;
     refusePmStart = false;
     notices = [];
+    prepareTaskTemporaryFolder.mockReset();
     resolver = new TaskInputResolver(new ContentAssetStore(), process.cwd());
     mgr = new SessionManager(5, bus, {
       createBackend: (agent) => { const backend = new FakeBackend(agent); backends.set(agent.id, backend); return backend; },
       resolveEnv: async () => ({}),
       coordinatorHeld: () => held,
+      prepareTaskTemporaryFolder,
       workspaceAvailable: agent => agent.id !== 'pm' || !refusePmStart,
     });
     mgr.on('session.runtimeNotice', (event) => { if (event.sessionId === 'pm') notices.push(event.data.text); });
@@ -115,6 +118,38 @@ describe('v0.9.103 a teammate\'s message bound to its task', () => {
   }
 
   const wakes = (): Message[] => bus.query({ type: 'ask.question' }).filter((message) => message.from === 'unode');
+
+  it('prepares a folder for a PM Act request and the named assignment, and skips Plan', async () => {
+    prepareTaskTemporaryFolder.mockReturnValue('Use .unode/tmp/fixture for temporary files.');
+    bus.send('user', 'pm', 'ask.question', { instruction: 'Plan the work.', mode: 'plan' });
+    expect(backends.get('pm')!.attachments.at(-1)?.taskTemporaryFolderNote).toBeUndefined();
+    expect(prepareTaskTemporaryFolder).not.toHaveBeenCalled();
+    endTurn('pm', 'Plan ready.');
+    personAsks('Do the work.');
+    expect(backends.get('pm')!.attachments.at(-1)?.taskTemporaryFolderNote).toContain('.unode/tmp/fixture');
+    expect(backends.get('pm')!.turns.at(-1)).toBe('Do the work.');
+    expect(backends.get('pm')!.attachments.at(-1)?.projectContext ?? '').not.toContain('.unode/tmp/fixture');
+    expect(prepareTaskTemporaryFolder).toHaveBeenCalledWith(expect.objectContaining({ id: 'pm' }),
+      mgr.approvalConversationIdentity('pm'), expect.any(String), undefined, 'Do the work.');
+    await tick();
+    bus.send('pm', 'dev', 'task.assign', { instruction: 'Review it.', mode: 'act' }, 'high', 'folder-task');
+    expect(backends.get('dev')!.attachments.at(-1)?.taskTemporaryFolderNote).toContain('.unode/tmp/fixture');
+    expect(prepareTaskTemporaryFolder).toHaveBeenCalledWith(expect.objectContaining({ id: 'dev' }), 'folder-task', expect.any(String), undefined, 'Review it.');
+  });
+
+  it('reuses a teammate’s folder for direct Act requests in one conversation', () => {
+    prepareTaskTemporaryFolder.mockReturnValue('Use .unode/tmp/direct for temporary files.');
+    const conversation = mgr.approvalConversationIdentity('dev');
+    expect(conversation).toBeDefined();
+    bus.send('user', 'dev', 'ask.question', { instruction: 'Check the draft.', mode: 'act' });
+    expect(backends.get('dev')!.attachments.at(-1)?.taskTemporaryFolderNote).toContain('.unode/tmp/direct');
+    expect(prepareTaskTemporaryFolder).toHaveBeenLastCalledWith(expect.objectContaining({ id: 'dev' }),
+      conversation, expect.any(String), undefined, 'Check the draft.');
+    endTurn('dev', 'Checked.');
+    bus.send('user', 'dev', 'ask.question', { instruction: 'Check the revision.', mode: 'act' });
+    expect(prepareTaskTemporaryFolder).toHaveBeenLastCalledWith(expect.objectContaining({ id: 'dev' }),
+      conversation, expect.any(String), undefined, 'Check the revision.');
+  });
 
   it('a note about request A wakes the PM in a turn of request A, though the PM was serving request B when it came', async () => {
     const requestA = personAsks('Request A');

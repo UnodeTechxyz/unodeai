@@ -10,6 +10,11 @@ import { CliRuntimeResolver, CliStartRefused, managedChoice, NO_PROGRAM_TEXT, ty
 import { parseSessionRuntimePin, runtimeIdentityKey, type SessionRuntimePin } from '../cliRuntimePin';
 import type { ManagedCodexStatus } from '../managedCli/managedCodexStore';
 import type { ControlRecord } from '../managedCli/contracts';
+import { SessionManager } from '../../session/SessionManager';
+import { MessageBus } from '../../bus/MessageBus';
+import type { AgentBackend, BackendEventHandler } from '../../backend/AgentBackend';
+import type { AgentConfig } from '../../types';
+import { providerRefForConnectionId, routeForConnectionId } from '../../routes/ConnectionRegistry';
 
 // The design these tests realise: the order at every CLI start (the closure hashed at every start, the policy
 // looked up, and an unqualified program asked about before anything of it runs), the session pin (taken by the
@@ -352,6 +357,108 @@ describe('CliRuntimeResolver, no program set', () => {
 });
 
 describe('CliRuntimeResolver, pinned starts', () => {
+  it.each([
+    ['codex', 'claude', false],
+    ['claude', 'codex', false],
+    ['codex', 'claude', true],
+    ['claude', 'codex', true],
+  ] as const)('runs the first message after changing %s to %s (via API: %s)', async (before, after, viaApi) => {
+    const previous = program('prior provider program');
+    const current = program('selected provider program');
+    const h = harness(current, {
+      externalProgram: provider => ({ executable: provider === `${before}-cli` ? previous : current, shell: false }),
+    });
+    const bus = new MessageBus();
+    const sent = vi.fn();
+    const beforeStart = vi.fn(async () => { h.order.push('consent'); });
+    const starts = vi.fn();
+    const sessions = new SessionManager(5, bus, {
+      resolveEnv: async () => ({}),
+      createBackend: (config): AgentBackend => {
+        let handler: BackendEventHandler | undefined;
+        let alive = false;
+        return {
+          agentId: config.id,
+          onEvent: listener => { handler = listener; return () => { handler = undefined; }; },
+          async start(_env, launch) {
+            starts(config.backend, launch.pin);
+            if (config.backend === 'codex') {
+              await h.resolver.start({ provider: 'codex-cli', sessionId: config.id, pin: launch.pin, beforeStart }, spawnInto(h));
+            } else if (config.backend === 'claude') {
+              const request = { provider: 'claude-cli' as const, sessionId: config.id, pin: launch.pin, beforeStart };
+              const program = await h.resolver.resolveExternal(request);
+              spawnInto(h)(program);
+            }
+            alive = true;
+            handler?.({ kind: 'ready' });
+          },
+          sendUserTurn: instruction => sent(config.backend, instruction),
+          isAlive: () => alive,
+          abort() {},
+          async stop() { alive = false; return { stopped: true }; },
+        };
+      },
+    });
+    const configFor = (backend: 'codex' | 'claude' | 'openai-compat'): AgentConfig => {
+      const connection = backend === 'openai-compat' ? 'unode' : `${backend}-cli`;
+      return {
+      id: 'dev', name: 'Dev', role: 'custom', skill: '', backend,
+      provider: providerRefForConnectionId(connection)!,
+      route: routeForConnectionId(connection, 'test-model'),
+      model: 'test-model', systemPrompt: '', autoApprove: true, allowedTools: [],
+      };
+    };
+    const dev = configFor(before);
+    async function changeTo(backend: 'codex' | 'claude' | 'openai-compat') {
+      sessions.publishEditedConfig(dev.id, configFor(backend));
+      await sessions.configEdited(dev.id, { backendKindChanged: true, executionChanged: true });
+    }
+    try {
+      sessions.create(dev);
+      await sessions.start(dev.id, { pin: 'take' });
+      expect(h.pins.get(dev.id)).toMatchObject({ provider: `${before}-cli`, executable: previous });
+      await sessions.stop(dev.id);
+      if (viaApi) {
+        await changeTo('openai-compat');
+        bus.send('user', dev.id, 'ask.question', { instruction: 'Use the interim API route' }, 'normal', undefined, undefined, 'typed-send');
+        await vi.waitFor(() => expect(sent).toHaveBeenCalledTimes(1));
+        expect(h.pins.get(dev.id)).toMatchObject({ provider: `${before}-cli` });
+        await sessions.stop(dev.id);
+      }
+      await changeTo(after);
+      h.order.length = 0;
+      const priorMessages = sent.mock.calls.length;
+      bus.send('user', dev.id, 'ask.question', { instruction: 'First message on the new route' }, 'normal', undefined, undefined, 'typed-send');
+      await vi.waitFor(() => expect(sent).toHaveBeenCalledTimes(priorMessages + 1));
+      expect(sent.mock.calls.at(-1)?.[0]).toBe(after);
+      expect(sent.mock.calls.at(-1)?.[1]).toContain('First message on the new route');
+      expect(starts.mock.calls.at(-1)).toEqual([after, 'reuse']);
+      expect(h.pins.get(dev.id)).toMatchObject({ provider: `${after}-cli`, executable: current });
+      expect(h.order).toEqual(['consent', 'save pin', 'spawn']);
+    } finally {
+      sessions.dispose();
+    }
+  });
+
+  it('keeps a different-provider pin when consent is declined and when the selected program is blocked', async () => {
+    const exe = program('blocked test program');
+    const pin: SessionRuntimePin = { pinVersion: 1, mode: 'external', provider: 'codex-cli', executable: 'prior', closureDigest: 'a'.repeat(64) };
+    const request = { provider: 'claude-cli' as const, sessionId: 'dev', pin: 'reuse' as const };
+    const declined = harness(exe);
+    declined.pins.set('dev', pin);
+    const refusal = new Error('Consent declined');
+    await expect(declined.resolver.resolveExternal({ ...request, beforeStart: async () => { throw refusal; } })).rejects.toBe(refusal);
+    expect(declined.pins.get('dev')).toBe(pin);
+    expect(declined.saves).toEqual([]);
+    expect(declined.spawns).toEqual([]);
+
+    const blocked = harness(exe, { policy: policyWithBad(sha('blocked test program')) });
+    blocked.pins.set('dev', pin);
+    await expect(blocked.resolver.start(request, spawnInto(blocked))).rejects.toMatchObject({ reason: 'blocked-bad' });
+    expect(blocked.pins.get('dev')).toBe(pin);
+    expect(blocked.spawns).toEqual([]);
+  });
+
   it('rechecks the deny list for an unchanged pinned identity and requires its exact Run anyway choice', async () => {
     const exe = program();
     const initial = harness(exe);

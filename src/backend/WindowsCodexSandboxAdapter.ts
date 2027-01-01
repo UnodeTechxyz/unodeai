@@ -43,6 +43,20 @@ export function windowsScopedCodexBody(command: string, actionCommands: readonly
   return wrapper && actionCommands.length === 1 && wrapper.body === actionCommands[0] ? wrapper.body : undefined;
 }
 
+export function windowsCodexWriteBody(command: string, actionCommands: readonly string[]): string | undefined {
+  const prefix = /^"[^"]+" -NoProfile -Command /i.exec(command)?.[0];
+  const body = actionCommands[0];
+  if (!prefix || actionCommands.length !== 1 || !body || !windowsScopedCodexWrapper(prefix + "'true'")) return undefined;
+  return command === prefix + "'" + body.replaceAll("'", "''") + "'" ? body : undefined;
+}
+
+/** A literal system-shell invocation may itself be the body of the provider shell. */
+export function windowsNestedCommandBody(command: string): string | undefined {
+  const invocation = command.startsWith('& ') ? command.slice(2) : command;
+  const quoted = /^"[^"]+" -NoProfile -Command ('(?:[^'\r\n]|'')*')$/i.exec(invocation)?.[1];
+  return quoted && windowsCodexWriteBody(invocation, [quoted.slice(1, -1).replaceAll("''", "'")]);
+}
+
 /** Only the no-profile system shell is qualified to resolve these filesystem cmdlets. */
 export function windowsScopedCodexInvocation(command: string, make: (body: string) => readonly string[] | undefined) {
   const wrapper = windowsScopedCodexWrapper(command);

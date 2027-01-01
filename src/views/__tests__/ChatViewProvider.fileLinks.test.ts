@@ -129,7 +129,11 @@ function chat(host: NavigationHost, agents: ChatAgent[] = [dev], store = new Map
   return {
     provider,
     deps,
-    reply: (agentId, text) => deliver?.({ from: agentId, fromName: agentId, text, isError: false }),
+    reply: (agentId, text) => {
+      deliver?.({ from: agentId, fromName: agentId, text, isError: false });
+      // These tests inspect a mounted snapshot before using a link from it.
+      provider.refresh('now');
+    },
     sidebar: { fire: (message) => sidebarListener?.(message), posted: () => sidebarView.webview.postMessage.mock.calls.map(([m]) => m) },
     workbench: { fire: (message) => panel.fire(message), posted: () => panel.webview.postMessage.mock.calls.map(([m]: [unknown]) => m) },
     results: () => [...sidebarView.webview.postMessage.mock.calls.map(([m]) => m),
@@ -216,7 +220,7 @@ describe('a reply file link opens through the real host, webview and host wiring
     await settle();
 
     // A full re-render of the page.
-    first.provider.refresh();
+    first.provider.refresh('now');
     const again = page(first.provider, dev.id);
     fileLinks(again.renderBlocks(stateBlocks(first.sidebar.posted(), FIELD_FILE)))[0].dispatch('click');
     first.sidebar.fire(again.posted[0]);
@@ -224,7 +228,7 @@ describe('a reply file link opens through the real host, webview and host wiring
 
     // Reload: a new host over the same stored conversation rebuilds the same id from the kept reply.
     const reloaded = chat(host, [dev], store, { [dev.id]: ws });
-    reloaded.provider.refresh();
+    reloaded.provider.refresh('now');
     const after = page(reloaded.provider, dev.id);
     const [afterLink] = fileLinks(after.renderBlocks(stateBlocks(reloaded.workbench.posted(), FIELD_FILE)));
     expect(afterLink.dataset.fileRef).toBe(liveLink.dataset.fileRef);
@@ -241,7 +245,7 @@ describe('a reply file link opens through the real host, webview and host wiring
     const host = navigationHost([ws], [agentConfig(dev.id)]);
     const view = chat(host, [dev], new Map(), { [dev.id]: ws });
     view.provider.appendDelta(dev.id, '[a](a.md)');
-    view.provider.refresh();
+    view.provider.refresh('now');
     view.reply(dev.id, '[a](a.md)');
     const sent = JSON.stringify([...view.sidebar.posted(), ...view.workbench.posted()]);
     expect(sent).not.toContain('fileLinkRoots');
@@ -295,7 +299,7 @@ describe('a reply file link opens through the real host, webview and host wiring
     expect(JSON.stringify([...first.sidebar.posted(), ...first.workbench.posted()])).not.toContain('unode-full-file-access');
 
     const reloaded = chat(host, [dev], store, { [dev.id]: ws });
-    reloaded.provider.refresh();
+    reloaded.provider.refresh('now');
     const before = page(reloaded.provider, dev.id);
     fileLinks(before.renderBlocks(stateBlocks(reloaded.sidebar.posted(), 'outside report')))[0].dispatch('click');
     reloaded.sidebar.fire(before.posted[0]);
@@ -336,7 +340,7 @@ describe('a reply file link opens through the real host, webview and host wiring
     expect(JSON.stringify([...first.sidebar.posted(), ...first.workbench.posted()])).not.toContain('unode-exact-file');
     active = false;
     const reloaded = chat(host, [dev], store, { [dev.id]: ws });
-    reloaded.provider.refresh();
+    reloaded.provider.refresh('now');
     const shown = page(reloaded.provider, dev.id);
     for (const item of fileLinks(shown.renderBlocks(stateBlocks(reloaded.sidebar.posted(), 'task file')))) item.dispatch('click');
     for (const request of shown.posted) reloaded.sidebar.fire(request);
@@ -389,7 +393,7 @@ describe('a reply file link opens through the real host, webview and host wiring
     // Reload over the same stored conversation (the message-time ceiling is restored from history), then widen the
     // agent to the whole workspace. The old reply must not gain the new scope.
     const reloaded = chat(host, [dev], store, { [dev.id]: ws });
-    reloaded.provider.refresh();
+    reloaded.provider.refresh('now');
     host.configs.set(dev.id, agentConfig(dev.id));
 
     const shown = page(reloaded.provider, dev.id);
@@ -453,7 +457,7 @@ describe('a reply file link opens through the real host, webview and host wiring
     // The other agent's real link, while this conversation is shown.
     view.provider.selectAgent(qa.id);
     const qaShown = page(view.provider, qa.id);
-    view.provider.refresh();
+    view.provider.refresh('now');
     fileLinks(qaShown.renderBlocks(stateBlocks(view.sidebar.posted(), 'QA:')))[0].dispatch('click');
     view.provider.selectAgent(dev.id);
     view.sidebar.fire(qaShown.posted[0]);
@@ -801,7 +805,7 @@ describe('links the page shows but never follows', () => {
     const view = chat(host, [dev], new Map(), { [dev.id]: ws });
     view.provider.appendReasoning(dev.id, 'Look at [the file](a.md) first.');
     (view.provider as any).finalizeReasoning(dev.id);
-    view.provider.refresh();
+    view.provider.refresh('now');
     const reasoning = [...view.sidebar.posted()].reverse().flatMap(publishedRows).find((item: any) => item.kind === 'reasoning');
 
     const root = page(view.provider, dev.id).renderBlocks(reasoning.blocks);
@@ -925,7 +929,7 @@ describe('v0.9.108 L1: a document link offers Open, Reveal and Export PDF throug
     expect(buttonTexts(nextOf(moreOf(link)!))).toEqual(['Export PDF', '\u00d7']);
     first.reply(dev.id, text);
     const restored = chat(host, [dev], store, { [dev.id]: ws });
-    restored.provider.refresh();
+    restored.provider.refresh('now');
     for (const surface of [restored.sidebar, restored.workbench]) {
       const rendered = page(restored.provider, dev.id);
       const [kept] = fileLinks(rendered.renderBlocks(stateBlocks(surface.posted(), 'Saved')));

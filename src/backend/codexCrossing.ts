@@ -9,6 +9,7 @@
 
 import { realpathSync, statSync } from 'node:fs';
 import * as path from 'node:path';
+import { reachesAnotherComputer } from '../host/namedOutsidePaths';
 import { isPathInsideOrEqual } from './pathContainment';
 
 type JsonObject = Record<string, unknown>;
@@ -104,8 +105,7 @@ export interface CodexCardFolderInput {
 
 /** An absolute local path written out in full: no wildcard, share, device or relative spelling. */
 function plainAbsolute(word: string): boolean {
-  if (!path.isAbsolute(word) || /[*?[\]]/.test(word)) return false;
-  return !/^[\/]{2}/.test(word);
+  return path.isAbsolute(word) && !/[*?[\]]/.test(word) && !reachesAnotherComputer(word) && !reachesAnotherComputer(path.resolve(word));
 }
 
 /** The folder a candidate names on the disk, or undefined when the disk cannot say. */

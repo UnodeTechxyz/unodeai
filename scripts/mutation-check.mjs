@@ -57,7 +57,6 @@ const TOOL_SUMMARY = 'src/backend/toolSummary.ts';
 const MCP_HUB = 'src/mcp/MCPHub.ts';
 const CLAUDE_MCP_CONFIG = 'src/mcp/ClaudeMcpConfig.ts';
 const PERSISTENCE_MANAGER = 'src/state/PersistenceManager.ts';
-const SAVED_PERMISSION_REVIEW = 'src/state/SavedPermissionReview.ts';
 const CHAT_VIEW = 'src/views/ChatViewProvider.ts';
 const APPROVALS = 'src/views/approvals.ts';
 const ORCHESTRATION_PROGRESS = 'src/views/orchestrationProgress.ts';
@@ -503,7 +502,7 @@ export const MUTATIONS = [
   "id": "main-v09114-s4-same-length",
   "name": "Equal length content is treated as equal",
   "file": "src/views/transcriptProjection.ts",
-  "from": "if (before && equal(before.row, row)) return before;",
+  "from": "if (before && sameProjectionValue(before.row, row)) return before;",
   "to": "if (before && JSON.stringify(before.row).length === JSON.stringify(row).length) return before;",
   "testFile": "src/views/__tests__/transcriptProjection.test.ts",
   "testName": "S4 revisioned transcript does not lose a same-length content revision",
@@ -515,8 +514,8 @@ export const MUTATIONS = [
   "id": "main-v09114-s4-show-snapshot",
   "name": "Showing Sidebar does not send current snapshot",
   "file": "src/views/ChatViewProvider.ts",
-  "from": "if (page) page.revision = -1;\n        this.refresh();\n        this.refreshVoiceAvailability(undefined, 'sidebar');\n      } else if (this.focusedContainer === 'sidebar')",
-  "to": "if (page) page.revision = -1;\n        this.refreshVoiceAvailability(undefined, 'sidebar');\n      } else if (this.focusedContainer === 'sidebar')",
+  "from": "if (page) {\n          page.revision = -1;\n          this.refresh('now');\n        } else {\n          boot();\n          void this.refreshRepairState();\n        }\n        this.refreshVoiceAvailability(undefined, 'sidebar');",
+  "to": "if (page) {\n          page.revision = -1;\n        } else {\n          boot();\n          void this.refreshRepairState();\n        }\n        this.refreshVoiceAvailability(undefined, 'sidebar');",
   "testFile": "src/views/__tests__/transcriptProjection.test.ts",
   "testName": "S4 revisioned transcript sends a current snapshot when a hidden sidebar is shown",
   "proof": {
@@ -2387,8 +2386,8 @@ export const MUTATIONS = [
     "id": "main-temp-folder-task-reference",
     "name": "a folder named by the task is treated as intermediate data",
     "file": "src/backend/TemporaryFolders.ts",
-    "from": "this.namesReferenced(this.instructions, [folder, ...files]) || this.namesReferenced(this.answers, files)",
-    "to": "this.namesReferenced(this.answers, files)",
+    "from": "TemporaryFolders.namesReferenced(this.instructions, [folder, ...files]) || TemporaryFolders.namesReferenced(this.answers, files)",
+    "to": "TemporaryFolders.namesReferenced(this.answers, files)",
     "testFile": "src/backend/__tests__/WorkspaceToolsTemporaryFolder.test.ts",
     "testName": "asks about a folder named in the task instruction",
     "proof": {
@@ -4576,24 +4575,40 @@ export const MUTATIONS = [
     to: '        if (!expectedClaudeIntegrationsBridgeId) {',
   },
   {
-    id: 'main-v0987-fingerprint-location',
-    name: 'fingerprint match ignores location',
-    file: PERSISTENCE_MANAGER,
-    from: '        && value.locationSha256 === fingerprint.locationSha256);',
-    to: '        && true);',
-    testFile: 'src/state/__tests__/TeamLibraryPersistence.test.ts',
-    testName: 'saving a team and bringing it back recognises only the exact project save at its original path (PelagoWebsite two-folder case)',
-    proof: { kind: 'vitest' },
+    "id": "main-v1011-saved-team-commands-off",
+    "name": "reading a saved member drops its explicit Run commands Off",
+    "from": "  const hostOwned = context.authority === 'host-owned';\n  // An unsupported field is stripped below and never reaches runtime, so rejecting the whole file on top of",
+    "to": "  if (raw.executePreference === 'deny') delete raw.executePreference;\n  const hostOwned = context.authority === 'host-owned';\n  // An unsupported field is stripped below and never reaches runtime, so rejecting the whole file on top of",
+    "file": "src/state/TeamFileSchema.ts",
+    "testFile": "src/state/__tests__/SavedTeamLoad.activation.test.ts",
+    "testName": "v0.9.102 R3: a saved team through the real Create/Save/Load a Team command (audit F1, F2) a copy opens without restoring Full access or asking a question, even in Restricted Mode",
+    "proof": {
+      "kind": "vitest"
+    }
   },
   {
-    id: 'main-v0987-unrecognised-project-review',
-    name: 'an unrecognised project file restores without review',
-    file: SAVED_PERMISSION_REVIEW,
-    from: "  return scope === 'workspace' && !fingerprintMatched;",
-    to: '  return false;',
-    testFile: 'src/state/__tests__/SavedPermissionReview.test.ts',
-    testName: 'pre-0.9.87 saved permission review requires an unticked review for every unrecognised project save, never for the personal library',
-    proof: { kind: 'vitest' },
+    "id": "main-v1011-saved-team-public-search-off",
+    "name": "opening a saved copy drops its Public search selection",
+    "from": "          ...(saved?.publicSearch ? { publicSearch: saved.publicSearch } : {}),",
+    "to": "          ...(saved?.publicSearch && saved.publicSearch !== 'off' ? { publicSearch: saved.publicSearch } : {}),",
+    "file": "src/extension.ts",
+    "testFile": "src/state/__tests__/SavedTeamLoad.activation.test.ts",
+    "testName": "v0.9.102 R3: a saved team through the real Create/Save/Load a Team command (audit F1, F2) a copy opens without restoring Full access or asking a question, even in Restricted Mode",
+    "proof": {
+      "kind": "vitest"
+    }
+  },
+  {
+    "id": "main-v1011-copied-team-saved-permissions",
+    "name": "opening a copied project team skips restoration of its saved tools",
+    "from": "      const { failures } = await restoreAllSavedPermissions(loaded.permissionSource ?? [], stillLoaded, sourceCurrent);",
+    "to": "      const { failures } = await restoreAllSavedPermissions([], stillLoaded, sourceCurrent);",
+    "file": "src/extension.ts",
+    "testFile": "src/state/__tests__/SavedTeamLoad.activation.test.ts",
+    "testName": "v0.9.102 R3: a saved team through the real Create/Save/Load a Team command (audit F1, F2) a copy opens without restoring Full access or asking a question, even in Restricted Mode",
+    "proof": {
+      "kind": "vitest"
+    }
   },
   {
     id: 'main-v0987-rework-cap',
@@ -4749,8 +4764,8 @@ export const MUTATIONS = [
     id: 'main-v0988-replaced-run-stays-open',
     name: "a run whose interrupted task was replaced from another run stays open",
     file: RUN_LEDGER,
-    from: "    for (const run of this.records) {\n      // Even a display-only event may trigger a host close; that close is an immediate safety fact.\n      if (this.maybeCloseResolvedInterruptedRun(run, at)) progressOnly = false;\n    }\n    if (!progressOnly) this.attemptPresentationRevision++;",
-    to: "    if (!progressOnly) this.attemptPresentationRevision++;",
+    from: "    for (const run of this.records) {\n      // Even a display-only event may trigger a host close; that close is an immediate safety fact.\n      if (this.maybeCloseResolvedInterruptedRun(run, at)) {\n        ids.add(run.id);\n        progressOnly = false;\n      }\n    }\n    this.publishChange(progressOnly, ids);",
+    to: "    this.publishChange(progressOnly, ids);",
     testFile: 'src/observability/__tests__/RunLedger.test.ts',
     testName: "RunLedger resolved interrupted runs closes the original run once as partial when its task is replaced from the next request (the field shape)",
     proof: { kind: 'vitest' },
@@ -8298,8 +8313,8 @@ export const MUTATIONS = [
     id: "main-v0992-stale-phase-accepted",
     name: "a phase of an earlier turn replaces the phase of the running one",
     file: "src/views/ChatViewProvider.ts",
-    from: "    if (this.acceptEventEpoch(agentId, epoch) === undefined) {\n      return;\n    }\n    if (!phase) {",
-    to: "    if (!phase) {",
+    from: "    if (this.acceptEventEpoch(agentId, epoch) === undefined) {\n      return;\n    }\n    const previous = this.turnPhases.get(agentId);",
+    to: "    const previous = this.turnPhases.get(agentId);",
     testFile: "src/views/__tests__/ChatViewProvider.test.ts",
     testName: "persistent liveness evidence keeps the host phase per agent, drops a stale one and shows a host-started turn as running",
     proof: { kind: 'vitest' },
@@ -8328,8 +8343,8 @@ export const MUTATIONS = [
     id: "main-v0992-stale-clear-accepted",
     name: "the end of an earlier turn clears the live phase of the running one",
     file: "src/views/ChatViewProvider.ts",
-    from: "    if (this.acceptEventEpoch(agentId, epoch) === undefined) {\n      return;\n    }\n    if (!phase) {",
-    to: "    if (phase && this.acceptEventEpoch(agentId, epoch) === undefined) {\n      return;\n    }\n    if (!phase) {",
+    from: "    if (this.acceptEventEpoch(agentId, epoch) === undefined) {\n      return;\n    }\n    const previous = this.turnPhases.get(agentId);",
+    to: "    if (phase && this.acceptEventEpoch(agentId, epoch) === undefined) {\n      return;\n    }\n    const previous = this.turnPhases.get(agentId);",
     testFile: "src/views/__tests__/ChatViewProvider.test.ts",
     testName: "persistent liveness evidence does not let the end of an earlier turn clear the phase of the running one",
     proof: { kind: 'vitest' },
@@ -10038,8 +10053,8 @@ export const MUTATIONS = [
     id: "main-v0993-retry-raw-field-chooses-run",
     name: "an unvalidated retry field chooses the run a dispatch is recorded in",
     file: "src/observability/RunLedger.ts",
-    from: "    const parentRun = retry.state === 'valid' && retry.link.retryOfHandle !== event.handle\n      ? this.openRunHoldingAttempt(event.coordinatorId, retry.link.retryOfHandle)\n      : undefined;\n    const linkInParentRun = parentRun ? this.admittedRetryLink(parentRun, event.handle, dispatchedAt, retry) : undefined;\n    const pending = this.findCoordinatorDelegation(event.coordinatorId, event.handle);\n    const preparation = event.resumesPreparationHandle && event.resumesPreparationHandle !== event.handle\n      ? this.findCoordinatorDelegation(event.coordinatorId, event.resumesPreparationHandle)\n      : undefined;\n    const resumed = preparation?.delegation.pmPending === 'access' && preparation.delegation.state === 'active'\n      ? preparation : undefined;\n    const pendingRun = pending?.delegation.pmPending ? pending.run : resumed?.run;\n    const run = pendingRun ?? (parentRun && linkInParentRun && !linkInParentRun.retryLinkGap\n      ? parentRun : this.openRunFor(event.coordinatorId, event.originCorrelationId, dispatchedAt, event.originTurnId));",
-    to: "    const parentRun = typeof event.retryOfHandle === 'string' && event.retryOfHandle !== event.handle\n      ? this.openRunHoldingAttempt(event.coordinatorId, event.retryOfHandle)\n      : undefined;\n    const linkInParentRun = parentRun ? this.admittedRetryLink(parentRun, event.handle, dispatchedAt, retry) : undefined;\n    const pending = this.findCoordinatorDelegation(event.coordinatorId, event.handle);\n    const preparation = event.resumesPreparationHandle && event.resumesPreparationHandle !== event.handle\n      ? this.findCoordinatorDelegation(event.coordinatorId, event.resumesPreparationHandle)\n      : undefined;\n    const resumed = preparation?.delegation.pmPending === 'access' && preparation.delegation.state === 'active'\n      ? preparation : undefined;\n    const pendingRun = pending?.delegation.pmPending ? pending.run : resumed?.run;\n    const run = pendingRun ?? parentRun ?? this.openRunFor(event.coordinatorId, event.originCorrelationId, dispatchedAt, event.originTurnId);",
+    from: "    const parentRun = retry.state === 'valid' && retry.link.retryOfHandle !== event.handle\n      ? this.openRunHoldingAttempt(event.coordinatorId, retry.link.retryOfHandle)\n      : undefined;\n    const linkInParentRun = parentRun ? this.admittedRetryLink(parentRun, event.handle, dispatchedAt, retry) : undefined;\n    const pending = this.findCoordinatorDelegation(event.coordinatorId, event.handle);\n    const preparation = event.resumesPreparationHandle && event.resumesPreparationHandle !== event.handle\n      ? this.findCoordinatorDelegation(event.coordinatorId, event.resumesPreparationHandle)\n      : undefined;\n    const resumed = preparation?.delegation.pmPending === 'access' && preparation.delegation.state === 'active'\n      ? preparation : undefined;\n    const pendingRun = pending?.delegation.pmPending ? pending.run : resumed?.run;\n    const changed = new Set<string>();\n    const run = pendingRun ?? (parentRun && linkInParentRun && !linkInParentRun.retryLinkGap\n      ? parentRun : this.openRunFor(changed, event.coordinatorId, event.originCorrelationId, dispatchedAt, event.originTurnId));",
+    to: "    const parentRun = typeof event.retryOfHandle === 'string' && event.retryOfHandle !== event.handle\n      ? this.openRunHoldingAttempt(event.coordinatorId, event.retryOfHandle)\n      : undefined;\n    const linkInParentRun = parentRun ? this.admittedRetryLink(parentRun, event.handle, dispatchedAt, retry) : undefined;\n    const pending = this.findCoordinatorDelegation(event.coordinatorId, event.handle);\n    const preparation = event.resumesPreparationHandle && event.resumesPreparationHandle !== event.handle\n      ? this.findCoordinatorDelegation(event.coordinatorId, event.resumesPreparationHandle)\n      : undefined;\n    const resumed = preparation?.delegation.pmPending === 'access' && preparation.delegation.state === 'active'\n      ? preparation : undefined;\n    const pendingRun = pending?.delegation.pmPending ? pending.run : resumed?.run;\n    const changed = new Set<string>();\n    const run = pendingRun ?? parentRun ?? this.openRunFor(changed, event.coordinatorId, event.originCorrelationId, dispatchedAt, event.originTurnId);",
     testFile: "src/observability/__tests__/RetryTopology.test.ts",
     testName: "RunLedger retry links does not let a malformed retry field choose the run: the dispatch stays in its own request",
     proof: { kind: 'vitest' },
@@ -14504,8 +14519,8 @@ export const MUTATIONS = [
     "id": "main-v09115-s3-shell-current-Off",
     "name": "persistent Off at the final effect boundary is not rechecked",
     "file": "src/backend/ShellCommandGate.ts",
-    "from": "  if (opts.commandPolicy?.revocationRevision !== revocation) return { ok: false, reason: 'policy-changed',\n    message: 'Command not run: command execution was revoked while this action was waiting. A later enable cannot reuse this approval.' };\n  const current = opts.commandPolicy?.check(opts.command, { shell: opts.shell, ordinaryDelete }) ?? noPolicyVerdict(opts.command, opts.shell);\n  if (current.organizationDenied || current.disabled || !current.allowed && !current.ask && !dangerous) return",
-    "to": "  const current = opts.commandPolicy?.check(opts.command, { shell: opts.shell, ordinaryDelete }) ?? noPolicyVerdict(opts.command, opts.shell);\n  const ignoreCurrentOff = requireReview && current.disabled;\n  if (!ignoreCurrentOff && opts.commandPolicy?.revocationRevision !== revocation) return { ok: false, reason: 'policy-changed',\n    message: 'Command not run: command execution was revoked while this action was waiting. A later enable cannot reuse this approval.' };\n  if (current.organizationDenied || !ignoreCurrentOff && (current.disabled || !current.allowed && !current.ask && !dangerous)) return",
+    "from": "  if (opts.commandPolicy?.revocationRevision !== revocation) return policyChanged(\n    hostToolRefusalDetail('Command not run: command execution was revoked while this action was waiting. A later enable cannot reuse this approval.'));\n  const current = opts.commandPolicy?.check(opts.command, { shell: opts.shell, ordinaryDelete }) ?? noPolicyVerdict(opts.command, opts.shell);\n  if (current.organizationDenied || current.disabled || !current.allowed && !current.ask && !dangerous) return",
+    "to": "  const current = opts.commandPolicy?.check(opts.command, { shell: opts.shell, ordinaryDelete }) ?? noPolicyVerdict(opts.command, opts.shell);\n  const ignoreCurrentOff = requireReview && current.disabled;\n  if (!ignoreCurrentOff && opts.commandPolicy?.revocationRevision !== revocation) return policyChanged(\n    hostToolRefusalDetail('Command not run: command execution was revoked while this action was waiting. A later enable cannot reuse this approval.'));\n  if (current.organizationDenied || !ignoreCurrentOff && (current.disabled || !current.allowed && !current.ask && !dangerous)) return",
     "testFile": "src/backend/__tests__/ShellCommandGate.outward.test.ts",
     "testName": "the shared shell gate binds outward decisions to exact effects rechecks current Off and new Review choices at the final command effect boundary",
     "proof": {
@@ -16292,7 +16307,7 @@ export const MUTATIONS = [
     "id": "main-v09100-s3-delta-native-effect-guidance",
     "name": "a changed shown native proposal is described as unprepared instead of changed",
     "file": "src/backend/commandPermission.ts",
-    "from": "if (gate.reason === 'effect-changed') return nativeEffectRefusal({ ok: false, reason: 'effect-changed', message: '' });",
+    "from": "if (gate.reason === 'effect-changed') return nativeEffectRefusal({ ok: false, reason: 'effect-changed', message: gate.message });",
     "to": "",
     "testFile": "src/backend/__tests__/S3NativeControls.test.ts",
     "testName": "S3 actual native file-control boundaries a native shown proposal changed during approval explains the change and new review instead of unresolved preparation",
@@ -17456,8 +17471,8 @@ export const MUTATIONS = [
     "id": "main-v09100-field2-team-own-file-warns",
     "name": "UnodeAi warns about the tools it saved itself",
     "file": "src/state/PersistenceManager.ts",
-    "from": "const warnings = ownFile ? filterReviewedPermissionWarnings(document.validationWarnings ?? [], true, true) : document.validationWarnings ?? [];",
-    "to": "const warnings = document.validationWarnings ?? [];",
+    "from": "      const usableWarnings = ownFile ? filterReviewedPermissionWarnings(warnings, true, true, loadSavedSelections)\n        : loadSavedSelections ? warnings.flatMap(warning => warning.includes('ignored host-only fields:')\n          ? filterReviewedPermissionWarnings([warning], false, false, true) : [warning]) : warnings;",
+    "to": "      const usableWarnings = ownFile ? warnings\n        : loadSavedSelections ? warnings.flatMap(warning => warning.includes('ignored host-only fields:')\n          ? filterReviewedPermissionWarnings([warning], false, false, true) : [warning]) : warnings;",
     "testFile": "src/state/__tests__/TeamConfigurationEdits.test.ts",
     "testName": "warnings about a team file (v0.9.100 field, K6) the bytes UnodeAi saved itself do not warn about their own tools",
     "proof": {
@@ -17468,8 +17483,8 @@ export const MUTATIONS = [
     "id": "main-v09100-field2-team-changed-file-silent",
     "name": "a team file someone else changed no longer warns",
     "file": "src/state/PersistenceManager.ts",
-    "from": "const warnings = ownFile ? filterReviewedPermissionWarnings(document.validationWarnings ?? [], true, true) : document.validationWarnings ?? [];",
-    "to": "const warnings = filterReviewedPermissionWarnings(document.validationWarnings ?? [], true, true);",
+    "from": "      const usableWarnings = ownFile ? filterReviewedPermissionWarnings(warnings, true, true, loadSavedSelections)\n        : loadSavedSelections ? warnings.flatMap(warning => warning.includes('ignored host-only fields:')\n          ? filterReviewedPermissionWarnings([warning], false, false, true) : [warning]) : warnings;",
+    "to": "      const usableWarnings = ownFile ? filterReviewedPermissionWarnings(warnings, true, true, loadSavedSelections)\n        : loadSavedSelections ? warnings.flatMap(warning => warning.includes('ignored host-only fields:')\n          ? filterReviewedPermissionWarnings([warning], false, false, true) : [warning]) : filterReviewedPermissionWarnings(warnings, true, true);",
     "testFile": "src/state/__tests__/TeamConfigurationEdits.test.ts",
     "testName": "warnings about a team file (v0.9.100 field, K6) a file anyone else changed still warns",
     "proof": {
@@ -19052,8 +19067,8 @@ export const MUTATIONS = [
     "id": "main-v09100-redesign-grant-other-runs-extended",
     "name": "every open run of the coordinator is extended",
     "file": "src/observability/RunLedger.ts",
-    "from": "      if (run.status !== 'open' || run.coordinatorId !== coordinatorId || !this.ownsCorrelation(run, correlationId)) continue;\n      run.continuationPending = {",
-    "to": "      if (run.status !== 'open' || run.coordinatorId !== coordinatorId) continue;\n      run.continuationPending = {",
+    "from": "      if (run.status !== 'open' || run.coordinatorId !== coordinatorId || !this.ownsCorrelation(run, correlationId)) continue;\n      const next = {",
+    "to": "      if (run.status !== 'open' || run.coordinatorId !== coordinatorId) continue;\n      const next = {",
     "testFile": "src/session/__tests__/grantNotices.flows.test.ts",
     "testName": "who a continuation belongs to a second open task of the same coordinator is not touched",
     "proof": {
@@ -19352,8 +19367,8 @@ export const MUTATIONS = [
     "id": "main-v09100-redesign-result-stop-keeps-open",
     "name": "Stop does not end the task when nothing else is left",
     "file": "src/observability/RunLedger.ts",
-    "from": "      if (changed) this.closeStoppedRunOfIdleCoordinator(run, at);\n",
-    "to": "",
+    "from": "      if (changed) {\n        ids.add(run.id);\n        this.closeStoppedRunOfIdleCoordinator(run, at);\n      }\n",
+    "to": "      if (changed) ids.add(run.id);\n",
     "testFile": "src/host/orchestration/__tests__/ResultDeliveryHost.test.ts",
     "testName": "T2b actual host consumer with real body files and PersistenceManager a saved result that could not be read at a reload Stop of a running turn closes it for good: the task ends now, as partial, and a later reload does not bring it back",
     "proof": {
@@ -19724,7 +19739,7 @@ export const MUTATIONS = [
     "id": "main-v09100-redesign-lease-not-renewed",
     "name": "the heartbeat does not renew the mark",
     "file": "src/observability/RunLedger.ts",
-    "from": "        pending.owner = { ...this.host, heartbeatAt };\n",
+    "from": "      work.owner = { ...this.host, heartbeatAt };\n",
     "to": "",
     "testFile": "src/state/__tests__/continuationShards.test.ts",
     "testName": "a continuation and its lease a living window's heartbeat keeps it, past the time the first heartbeat alone would last",
@@ -19988,7 +20003,7 @@ export const MUTATIONS = [
     "id": "main-v09101-changed-folder-gate-detail-generic",
     "name": "a command whose folder changed while its approval waited loses the changed-folder explanation",
     "file": "src/backend/WorkspaceTools.ts",
-    "from": "              ? changedEffectDetail(gate.changed)",
+    "from": "              ? gate.detail ?? changedEffectDetail(gate.changed)",
     "to": "              ? hostToolRefusalDetail('The approved destination or proposed content changed while waiting. Nothing was run.')",
     "testFile": "src/backend/__tests__/commandStartCheck.test.ts",
     "testName": "S4.2 an ordinary run_command is bound to its physical folder (real WorkspaceTools, real executor) a folder deleted and recreated while the approval waits is refused with no process",
@@ -20000,7 +20015,7 @@ export const MUTATIONS = [
     "id": "main-v09101-changed-folder-start-detail-generic",
     "name": "a command whose folder changed before its start loses the changed-folder explanation",
     "file": "src/backend/WorkspaceTools.ts",
-    "from": "    : failure.reason === 'effect-changed' ? refused(failure.message, 'safety-limit', changedEffectDetail(failure.changed))",
+    "from": "    : failure.reason === 'effect-changed' ? refused(failure.message, 'safety-limit', failure.detail ?? changedEffectDetail(failure.changed))",
     "to": "    : failure.reason === 'effect-changed' ? refused(failure.message, 'safety-limit', hostToolRefusalDetail('The approved destination or proposed content could not be revalidated. Nothing was run.'))",
     "testFile": "src/backend/__tests__/commandStartCheck.test.ts",
     "testName": "S4.2 an ordinary run_command is bound to its physical folder (real WorkspaceTools, real executor) a folder deleted and recreated after the gate, at the start, is refused by the executor check with no process",
@@ -20204,8 +20219,8 @@ export const MUTATIONS = [
     "id": "main-v09101-g3-closeout-not-recomputed",
     "name": "a decision recorded after the close leaves the closeout as it was",
     "file": "src/observability/RunLedger.ts",
-    "from": "    // v0.9.101 (G3, G0 repro D): a decision recorded after the close, about this task or about its replacement.\n    this.recomputeClosedCloseouts(event.handle);\n",
-    "to": "",
+    "from": "    // v0.9.101 (G3, G0 repro D): a decision recorded after the close, about this task or about its replacement.\n    const changed = new Set([located.run.id]);\n    this.recomputeClosedCloseouts(event.handle, changed);\n",
+    "to": "    const changed = new Set([located.run.id]);\n",
     "testFile": "src/host/__tests__/TaskResumeRefs.flows.test.ts",
     "testName": "v0.9.101 G3: a replacement recorded after the run closed turns Partial into Complete when the replacement finished its required work",
     "proof": {
@@ -21538,8 +21553,8 @@ export const MUTATIONS = [
     "file": "src/state/SavedPermissionRestore.ts",
     "from": "    : keepsCommands ? current.executePreference : undefined;\n",
     "to": "    : undefined;\n",
-    "testFile": "src/state/__tests__/RoleEntryRoundTrip.test.ts",
-    "testName": "v0.9.102 R3 T102-4: a project file cannot widen an agent; recognised and global saves keep their own source ticking a capability in the unticked review adds only what was ticked and keeps the Run commands the agent loaded with",
+    "testFile": "src/state/__tests__/SavedPermissionRestore.test.ts",
+    "testName": "v0.9.102 R3: a restore keeps the Run commands a loaded built-in holds (design 3.2) keeps On and template only where the agent holds execute, never for a custom role, and Off still wins",
     "proof": {
       "kind": "vitest"
     }
@@ -21586,32 +21601,8 @@ export const MUTATIONS = [
     "file": "src/state/TeamFileSchema.ts",
     "from": "    : hostOwned ? requestedTools : requestedTools.filter((tool) => TEAM_FILE_NARROW_TOOL_CEILING.has(tool));\n",
     "to": "    : requestedTools;\n",
-    "testFile": "src/state/__tests__/RoleEntryRoundTrip.test.ts",
-    "testName": "v0.9.102 R3 T102-4: a project file cannot widen an agent; recognised and global saves keep their own source an unrecognised project save with forged fields loads read, search and message, and Run commands only by the built-in rule, for all 53 templates",
-    "proof": {
-      "kind": "vitest"
-    }
-  },
-  {
-    "id": "main-v09102-r3-unrecognised-restored-without-review",
-    "name": "an unrecognised project save restores its declared permissions without the unticked review",
-    "file": "src/extension.ts",
-    "from": "    if (ref.scope === 'workspace' && loaded.fingerprintMatched) {\n",
-    "to": "    if (ref.scope === 'workspace') {\n",
-    "testFile": "src/state/__tests__/RoleEntryRoundTrip.test.ts",
-    "testName": "v0.9.102 R3 T102-4: a project file cannot widen an agent; recognised and global saves keep their own source an unrecognised project save with forged fields loads read, search and message, and Run commands only by the built-in rule, for all 53 templates",
-    "proof": {
-      "kind": "vitest"
-    }
-  },
-  {
-    "id": "main-v09102-r3-copied-file-supplies-codex-profile",
-    "name": "a copied project save supplies its own Codex permission profile",
-    "file": "src/extension.ts",
-    "from": "      ref.scope === 'global' || restoreSavedPermissions ? loaded.permissionSource : undefined)) return [];\n",
-    "to": "      loaded.permissionSource)) return [];\n",
-    "testFile": "src/state/__tests__/RoleEntryRoundTrip.test.ts",
-    "testName": "v0.9.102 R3 T102-4: a project file cannot widen an agent; recognised and global saves keep their own source an unrecognised project save with forged fields loads read, search and message, and Run commands only by the built-in rule, for all 53 templates",
+    "testFile": "src/state/__tests__/TeamFileSchema.test.ts",
+    "testName": "validateTeamFile removes every host-only field and only accepts proven permission narrowing",
     "proof": {
       "kind": "vitest"
     }
@@ -21654,12 +21645,12 @@ export const MUTATIONS = [
   },
   {
     "id": "main-v09102-r3-restore-resets-codex-profile",
-    "name": "restoring a recognised save resets its Codex Full access to Approve for me",
+    "name": "restoring saved tools resets the Codex approval profile to Approve for me",
     "file": "src/extension.ts",
     "from": "      config.codexPermissionProfile ??= 'approve-for-me';\n",
     "to": "      config.codexPermissionProfile = 'approve-for-me';\n",
     "testFile": "src/state/__tests__/SavedTeamLoad.activation.test.ts",
-    "testName": "v0.9.102 R3: a saved team through the real Create/Save/Load a Team command (audit F1, F2) a recognised project save keeps Codex Full access, Run commands Off and an old agent's Run commands, live and stored, and again after Save",
+    "testName": "v0.9.102 R3: a saved team through the real Create/Save/Load a Team command (audit F1, F2) opens and resaves project settings with Codex Full access reset, Ask for approval kept, and Run commands choices kept",
     "proof": {
       "kind": "vitest"
     }
@@ -21671,7 +21662,7 @@ export const MUTATIONS = [
     "from": "        ...(source.codexPermissionProfile ? { codexPermissionProfile: source.codexPermissionProfile } : {}),\n",
     "to": "",
     "testFile": "src/state/__tests__/SavedTeamLoad.activation.test.ts",
-    "testName": "v0.9.102 R3: a saved team through the real Create/Save/Load a Team command (audit F1, F2) a recognised project save keeps Codex Full access, Run commands Off and an old agent's Run commands, live and stored, and again after Save",
+    "testName": "v0.9.102 R3: a saved team through the real Create/Save/Load a Team command (audit F1, F2) opens and resaves project settings with Codex Full access reset, Ask for approval kept, and Run commands choices kept",
     "proof": {
       "kind": "vitest"
     }
@@ -21683,31 +21674,7 @@ export const MUTATIONS = [
     "from": "  if (trustedPreferences) { handled.add('executePreference'); handled.add('builtinToolDefaultsRevision'); handled.add('codexPermissionProfile'); }\n",
     "to": "  if (trustedPreferences) { handled.add('executePreference'); handled.add('builtinToolDefaultsRevision'); }\n",
     "testFile": "src/state/__tests__/SavedTeamLoad.activation.test.ts",
-    "testName": "v0.9.102 R3: a saved team through the real Create/Save/Load a Team command (audit F1, F2) a recognised project save keeps Codex Full access, Run commands Off and an old agent's Run commands, live and stored, and again after Save",
-    "proof": {
-      "kind": "vitest"
-    }
-  },
-  {
-    "id": "main-v09102-r3-entry-copy-gets-saved-codex-profile",
-    "name": "an unrecognised copy loaded through the real command supplies its saved Codex Full access",
-    "file": "src/extension.ts",
-    "from": "      ref.scope === 'global' || restoreSavedPermissions ? loaded.permissionSource : undefined)) return [];\n",
-    "to": "      true ? loaded.permissionSource : undefined)) return [];\n",
-    "testFile": "src/state/__tests__/SavedTeamLoad.activation.test.ts",
-    "testName": "v0.9.102 R3: a saved team through the real Create/Save/Load a Team command (audit F1, F2) an unrecognised copy never supplies Full access; ticking every offered capability keeps Off and keeps the Run commands an agent loaded with",
-    "proof": {
-      "kind": "vitest"
-    }
-  },
-  {
-    "id": "main-v09102-r3-entry-copy-restored-as-recognised",
-    "name": "an unrecognised copy loaded through the real command is restored as if recognised",
-    "file": "src/extension.ts",
-    "from": "    if (ref.scope === 'workspace' && loaded.fingerprintMatched) {\n",
-    "to": "    if (ref.scope === 'workspace' && (loaded.fingerprintMatched || true)) {\n",
-    "testFile": "src/state/__tests__/SavedTeamLoad.activation.test.ts",
-    "testName": "v0.9.102 R3: a saved team through the real Create/Save/Load a Team command (audit F1, F2) an unrecognised copy never supplies Full access; ticking every offered capability keeps Off and keeps the Run commands an agent loaded with",
+    "testName": "v0.9.102 R3: a saved team through the real Create/Save/Load a Team command (audit F1, F2) opens and resaves project settings with Codex Full access reset, Ask for approval kept, and Run commands choices kept",
     "proof": {
       "kind": "vitest"
     }
@@ -21719,19 +21686,19 @@ export const MUTATIONS = [
     "from": "    : keepsCommands ? current.executePreference : undefined;\n",
     "to": "    : keepsCommands ? undefined : undefined;\n",
     "testFile": "src/state/__tests__/SavedTeamLoad.activation.test.ts",
-    "testName": "v0.9.102 R3: a saved team through the real Create/Save/Load a Team command (audit F1, F2) a recognised project save keeps Codex Full access, Run commands Off and an old agent's Run commands, live and stored, and again after Save",
+    "testName": "v0.9.102 R3: a saved team through the real Create/Save/Load a Team command (audit F1, F2) opens and resaves project settings with Codex Full access reset, Ask for approval kept, and Run commands choices kept",
     "proof": {
       "kind": "vitest"
     }
   },
   {
     "id": "main-v09102-r3-entry-review-drops-held-commands",
-    "name": "ticking a capability in the real review removes the Run commands the agent loaded with",
+    "name": "opening a copied save removes the Run commands the agent loaded with",
     "file": "src/state/SavedPermissionRestore.ts",
     "from": "  const keepsCommands = !!current.roleTemplateKey && Object.hasOwn(ROLE_TEMPLATES, current.roleTemplateKey)\n",
     "to": "  const keepsCommands = false && Object.hasOwn(ROLE_TEMPLATES, current.roleTemplateKey ?? '')\n",
     "testFile": "src/state/__tests__/SavedTeamLoad.activation.test.ts",
-    "testName": "v0.9.102 R3: a saved team through the real Create/Save/Load a Team command (audit F1, F2) an unrecognised copy never supplies Full access; ticking every offered capability keeps Off and keeps the Run commands an agent loaded with",
+    "testName": "v0.9.102 R3: a saved team through the real Create/Save/Load a Team command (audit F1, F2) a copy opens without restoring Full access or asking a question, even in Restricted Mode",
     "proof": {
       "kind": "vitest"
     }
@@ -21743,7 +21710,7 @@ export const MUTATIONS = [
     "from": "        ...(source.executePreference ? { executePreference: source.executePreference } : {}),\n",
     "to": "        ...(false ? { executePreference: source.executePreference } : {}),\n",
     "testFile": "src/state/__tests__/SavedTeamLoad.activation.test.ts",
-    "testName": "v0.9.102 R3: a saved team through the real Create/Save/Load a Team command (audit F1, F2) a recognised project save keeps Codex Full access, Run commands Off and an old agent's Run commands, live and stored, and again after Save",
+    "testName": "v0.9.102 R3: a saved team through the real Create/Save/Load a Team command (audit F1, F2) opens and resaves project settings with Codex Full access reset, Ask for approval kept, and Run commands choices kept",
     "proof": {
       "kind": "vitest"
     }
@@ -22952,8 +22919,8 @@ export const MUTATIONS = [
     "id": "main-v09102-strip-change-not-drawn",
     "name": "a new strip of the selected PM is never sent to the page",
     "file": "src/views/ChatViewProvider.ts",
-    "from": "    if (!samePmLiveStrip(before, after)) this.postState();",
-    "to": "    void samePmLiveStrip;",
+    "from": "    this.pmLive = new Map(strips);\n    const after = this.selectedAgentId ? this.pmLive.get(this.selectedAgentId) : undefined;",
+    "to": "    this.pmLive = new Map(strips);\n    const after = before;",
     "testFile": "src/views/__tests__/ChatViewProvider.test.ts",
     "testName": "ChatViewProvider streamed turn segmentation sends the selected PM its live strip, redraws only when that strip changes, and shows each agent its own",
     "proof": {
@@ -23282,8 +23249,8 @@ export const MUTATIONS = [
     "id": "main-v09102-esc-policy-accepts",
     "name": "an allowed policy result never accepts an escape by itself",
     "file": "src/backend/CodexBackend.ts",
-    "from": "      let verdict = policy.check(command, { shell });",
-    "to": "      let verdict = policy.check(command, { shell });\n      if (verdict.allowed) return commandDecision(true, legacy);",
+    "from": "      let verdict = policy.check(policyCommand, { shell });",
+    "to": "      let verdict = policy.check(policyCommand, { shell });\n      if (verdict.allowed) return commandDecision(true, legacy);",
     "testFile": "src/backend/__tests__/CodexBackend.test.ts",
     "testName": "Codex sandbox crossings: sandbox first, then the person (v0.9.102) an embedding policy that allows a command still sends its escape through the redirect and the card",
     "proof": {
@@ -23846,8 +23813,8 @@ export const MUTATIONS = [
     "id": "main-v09102-adoption-started-here",
     "name": "adopting a settled result owner is not starting an attempt here",
     "file": "src/observability/RunLedger.ts",
-    "from": "    located.delegation.owner = { ...this.host, heartbeatAt: observedAt }; this.emit(); return true;",
-    "to": "    located.delegation.owner = { ...this.host, heartbeatAt: observedAt }; this.attemptsStartedHere.add(attemptKey(handle, located.delegation.resultReservation?.ref.revision)); this.emit(); return true;",
+    "from": "    located.delegation.owner = { ...this.host, heartbeatAt: observedAt }; this.emit(new Set([located.run.id])); return true;",
+    "to": "    located.delegation.owner = { ...this.host, heartbeatAt: observedAt }; this.attemptsStartedHere.add(attemptKey(handle, located.delegation.resultReservation?.ref.revision)); this.emit(new Set([located.run.id])); return true;",
     "testFile": "src/backend/__tests__/PmStripObligations.flows.test.ts",
     "testName": "what the strip knows about where a task runs (R1): this window's own attempts only a dispatch and a rework started here are; restored, merged and adopted records are not",
     "proof": {
@@ -24482,8 +24449,8 @@ export const MUTATIONS = [
     "id": "main-v09103-posts-not-held",
     "name": "Chat posts each change of one host event on its own, so a card says what the next state takes back",
     "file": "src/views/ChatViewProvider.ts",
-    "from": "    if (this.postsHeld > 0) {\n      this.postHeldBack = true;\n      return;\n    }\n",
-    "to": "",
+    "from": "    if (this.postsHeld > 0) {\n      this.heldImmediatePost ||= now;\n      return;\n    }\n",
+    "to": "    if (this.postsHeld > 0) {\n      this.flushStatePost();\n      return;\n    }\n",
     "testFile": "src/__tests__/ActivatedExtension.history.flows.test.ts",
     "testName": "v0.9.103 6.1 the extension through activate(): one request, one result A delegates to a slow Dev, B is answered directly, A's result lands after B: one card each, its result current and its earlier report in details, one main button, the file opens, and A stays reachable after its reply leaves the chat",
     "proof": {
@@ -26510,7 +26477,7 @@ export const MUTATIONS = [
   {
     "id": "main-v09114-s3-journal-progress",
     "name": "progress-only journal changes become immediate barriers",
-    "file": "src/state/PersistenceManager.ts",
+    "file": "src/state/RunPersistence.ts",
     "from": "if (progressOnly === true) this.runLane.ordinary(capture);",
     "to": "if (false) this.runLane.ordinary(capture);",
     "testFile": "src/state/__tests__/PersistenceManager.test.ts",
@@ -28775,8 +28742,8 @@ export const MUTATIONS = [
     "id": "main-v100-activation-policy-eager",
     "name": "read administrator policy before any decision or user interaction",
     "file": "src/extension.ts",
-    "from": "    return await activateWithAdminPolicy(context, workspaceTrustNotice, adminPolicyLoader, stopPolicyLoader, injectedApprovalReviewer);",
-    "to": "    await refreshAdminPolicy();\n    return await activateWithAdminPolicy(context, workspaceTrustNotice, adminPolicyLoader, stopPolicyLoader, injectedApprovalReviewer);",
+    "from": "    return await activateWithAdminPolicy(context, workspaceTrustNotice, adminPolicyLoader, stopPolicyLoader,\n      startStage, measureWait, injectedApprovalReviewer);",
+    "to": "    await refreshAdminPolicy();\n    return await activateWithAdminPolicy(context, workspaceTrustNotice, adminPolicyLoader, stopPolicyLoader,\n      startStage, measureWait, injectedApprovalReviewer);",
     "testFile": "src/__tests__/ActivatedDeferredHelpers.test.ts",
     "testName": "activates an empty profile and boots Workbench without reading policy or clock",
     "proof": { "kind": "vitest" }

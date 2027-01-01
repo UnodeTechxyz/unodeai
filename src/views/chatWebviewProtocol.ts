@@ -139,6 +139,7 @@ export type ChatWebviewInboundMessage =
   | { command: 'chatCommand'; target: string }
   | { command: 'recoverDelegationAttempt'; handle: string; action: 'continue' | 'retry' }
   | { command: 'openDelegationFile'; handle: string; reference: string }
+  | { command: 'openTaskTemporaryFolders'; handle: string }
   | { command: 'handoffToSolo'; id: string }
   /** v0.9.93: one explicit action on a Job outcome card. The card is named by its id; the host resolves the run. */
   | { command: 'jobOutcomeAction'; outcomeId: string; action: JobOutcomeCardAction }
@@ -169,6 +170,7 @@ export type ChatWebviewInboundMessage =
   /** v0.9.106 (setup guide, the Owner's Q1): the one-line link under the first-task screen. It only opens the guide. */
   | { command: 'transcriptSnapshotRequest'; page: string; selection: number }
   | { command: 'accessibilityFocus'; focused: boolean }
+  | { command: 'chatPageVisibility'; page: string; hidden: boolean }
   /** The webview's receipt for one attention chime: whether Web Audio actually started playing it. */
   | { command: 'attentionResult'; id: string; audioState: AttentionAudioState; started: boolean }
   | {
@@ -396,6 +398,7 @@ const INBOUND_FIELDS: Record<string, readonly string[]> = {
   restoreCheckpoint: ['command', 'checkpointId'],
   openToolFile: ['command', 'agentId', 'toolId'],
   openDelegationFile: ['command', 'handle', 'reference'],
+  openTaskTemporaryFolders: ['command', 'handle'],
   recoverDelegationAttempt: ['command', 'handle', 'action'],
   requestCardOpen: ['command', 'agentId', 'recordId', 'entry'],
   revertToRequest: ['command', 'agentId', 'historyId'],
@@ -421,6 +424,7 @@ const INBOUND_FIELDS: Record<string, readonly string[]> = {
   firstUseHandover: ['command', 'revision', 'applied'],
   firstUseSetupGuide: ['command', 'page'],
   accessibilityFocus: ['command', 'focused'],
+  chatPageVisibility: ['command', 'page', 'hidden'],
   attentionResult: ['command', 'id', 'audioState', 'started'],
   transcriptSnapshotRequest: ['command', 'page', 'selection'],
   renderedTranscriptItemsMissing: ['command', 'agentId', 'cause', 'previousItemCount', 'nextItemCount', 'missing', 'previousTurnEpoch', 'nextTurnEpoch', 'epochChanged'],
@@ -697,6 +701,10 @@ export function parseChatWebviewInboundMessage(value: unknown): ChatWebviewInbou
       const target = stringField(value.target, CHAT_WEBVIEW_PROTOCOL_LIMITS.opaqueId, 'target');
       return target.ok ? accept({ command, target: target.value }) : target;
     }
+    case 'openTaskTemporaryFolders': {
+      const handle = stringField(value.handle, CHAT_WEBVIEW_PROTOCOL_LIMITS.opaqueId, 'handle');
+      return handle.ok ? accept({ command, handle: handle.value }) : handle;
+    }
     case 'openDelegationFile': {
       const handle = stringField(value.handle, CHAT_WEBVIEW_PROTOCOL_LIMITS.opaqueId, 'handle');
       if (!handle.ok) return handle;
@@ -801,6 +809,11 @@ export function parseChatWebviewInboundMessage(value: unknown): ChatWebviewInbou
     }
     case 'accessibilityFocus':
       return typeof value.focused === 'boolean' ? accept({ command, focused: value.focused }) : reject('focused must be boolean');
+    case 'chatPageVisibility': {
+      const page = stringField(value.page, 512, 'page');
+      if (!page.ok) return page;
+      return typeof value.hidden === 'boolean' ? accept({ command, page: page.value, hidden: value.hidden }) : reject('hidden must be boolean');
+    }
     case 'attentionResult': {
       const id = stringField(value.id, ATTENTION_ID_MAX, 'id');
       if (!id.ok) return id;

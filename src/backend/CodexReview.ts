@@ -11,6 +11,7 @@ export interface CodexReviewRequest {
   cwd: string;
   reason: string;
   scope?: CommandReviewScope;
+  fileText?: unknown;
   current(): boolean;
   signal: AbortSignal;
   chooseManually(): void;
@@ -102,15 +103,30 @@ type ReviewLifetime = Pick<CodexReviewRequest, 'signal' | 'chooseManually'>;
 
 export type ReviewFailureReason = 'preparation-timeout' | 'timeout' | 'rate-limited' | 'invalid-reply' | 'exit-code' | 'refused-before-start' | 'transport-failed';
 
+export type ReviewStartReason = 'program-changed' | 'connection-changed' | 'request-changed' | 'limit-reached'
+  | 'start-failed' | 'off' | 'human-only' | 'unavailable' | 'context-too-large' | 'manual'
+  | 'cli-declined' | 'api-declined';
+
 export class ReviewAttemptError extends Error {
-  constructor(readonly reason: ReviewFailureReason, readonly exitCode?: number) {
+  constructor(readonly reason: ReviewFailureReason, readonly exitCode?: number, readonly timedOut = false) {
     super(reason === 'invalid-reply' ? 'Invalid approval reviewer reply' : reason);
+  }
+}
+
+export class ReviewStartError extends ReviewAttemptError {
+  constructor(readonly startReason: ReviewStartReason, readonly retryBinding?: string) {
+    super('refused-before-start');
   }
 }
 
 export const COMMAND_REVIEW_PROCESS_MS = 45_000;
 const COMMAND_REVIEW_ATTEMPT_MS = 50_000;
 const rateLimitedAttempts = new WeakSet<AbortSignal>();
+const dispatchedAttempts = new WeakSet<AbortSignal>();
+
+export function markReviewDispatched(signal: AbortSignal): void {
+  dispatchedAttempts.add(signal);
+}
 
 export function markReviewRateLimit(signal: AbortSignal): void {
   rateLimitedAttempts.add(signal);
@@ -120,28 +136,43 @@ export function reviewRateLimitSeen(signal: AbortSignal): boolean {
   return rateLimitedAttempts.has(signal);
 }
 
-export function approvalReviewFailureMessage(reason: ReviewFailureReason): string {
+export function approvalReviewFailureMessage(reason: ReviewFailureReason | ReviewStartReason): string {
   switch (reason) {
     case 'preparation-timeout': return 'The AI check timed out before it could start, so this one is yours to decide.';
     case 'timeout': return 'The AI check timed out, so this one is yours to decide.';
     case 'rate-limited': return 'Codex is receiving too many requests right now, so this one is yours to decide.';
     case 'invalid-reply': return 'The AI check returned an answer UnodeAi could not read, so this one is yours to decide.';
     case 'exit-code': return 'The AI check stopped before answering, so this one is yours to decide. If this keeps happening, check that Claude Code or Codex is signed in.';
+    case 'start-failed':
     case 'refused-before-start': return 'The AI check could not start, so this one is yours to decide.';
+    case 'program-changed': return 'The program for AI command checks changed, so this one is yours to decide.';
+    case 'connection-changed': return 'The connection or permission for AI command checks is no longer current.';
+    case 'cli-declined': return 'You declined AI checks with this CLI, so this one is yours to decide.';
+    case 'api-declined': return 'AI checks for this model are not allowed, but you can ask again by choosing it under “AI that checks commands”.';
+    case 'request-changed': return 'The request changed during the AI check.';
+    case 'limit-reached': return 'The AI check would exceed this request’s limit.';
+    case 'off': return 'AI command checking is off.';
+    case 'human-only': return 'This command needs your approval under the current settings.';
+    case 'unavailable': return 'No AI checker is available for this command.';
+    case 'context-too-large': return 'This request and its corrections exceed the AI check’s context window. This one is yours to decide.';
+    case 'manual': return 'You chose to decide this command yourself.';
     case 'transport-failed': return 'UnodeAi could not reach the AI that checks commands, so this one is yours to decide.';
   }
 }
 
 export async function attemptReview<Request extends Pick<CodexReviewRequest, 'current'>, Decision>(
   request: Request, review: (request: Request & ReviewLifetime, previousError?: ReviewAttemptError) => Promise<Decision | undefined>,
-  deadline: number, signal: AbortSignal | undefined, onFailure: (reason: ReviewFailureReason) => Decision,
-  allowBusyHost = false,
+  deadline: number, signal: AbortSignal | undefined, onFailure: (reason: ReviewFailureReason | ReviewStartReason) => Decision,
+  allowBusyHost = false, command = false,
 ): Promise<Decision | undefined> {
   const manual = new AbortController();
   const lifetime = signal ? AbortSignal.any([signal, manual.signal]) : manual.signal;
   const current = () => !lifetime.aborted && Date.now() < deadline && request.current();
-  let failure: ReviewFailureReason = 'timeout';
+  let failure: ReviewFailureReason | ReviewStartReason = 'timeout';
   let previousError: ReviewAttemptError | undefined;
+  const stopped = () => signal?.aborted || !request.current();
+  const interruptedDecision = () => command && !stopped()
+    ? onFailure(manual.signal.aborted ? 'manual' : failure) : undefined;
   for (let attempt = 0; attempt < 2 && current(); attempt++) {
     const window = new AbortController();
     const remaining = deadline - Date.now();
@@ -166,20 +197,24 @@ export async function attemptReview<Request extends Pick<CodexReviewRequest, 'cu
       const attemptRequest = { ...request, signal: attemptSignal,
         current: () => current() && !attemptSignal.aborted, chooseManually: () => manual.abort() };
       const result = await Promise.race([abort, previousError ? review(attemptRequest, previousError) : review(attemptRequest)]);
-      if (!current()) return undefined;
+      if (!current()) return interruptedDecision();
       if (result !== interrupted && !window.signal.aborted) return result;
-      failure = reviewRateLimitSeen(attemptSignal) ? 'rate-limited' : 'timeout';
+      failure = reviewRateLimitSeen(attemptSignal) ? 'rate-limited'
+        : command && !dispatchedAttempts.has(attemptSignal) ? 'preparation-timeout' : 'timeout';
+      if (command) break;
     } catch (error) {
-      if (!current()) return undefined;
+      if (!current()) return interruptedDecision();
       previousError = error instanceof ReviewAttemptError ? error : undefined;
-      failure = previousError?.reason ?? 'transport-failed';
+      failure = error instanceof ReviewStartError ? error.startReason : previousError?.reason ?? 'transport-failed';
+      if (error instanceof ReviewStartError && error.startReason !== 'start-failed'
+        || command && (failure === 'timeout' || failure === 'preparation-timeout' || previousError?.timedOut)) break;
     } finally {
       clearTimeout(timer);
       if (drain) clearImmediate(drain);
       attemptSignal.removeEventListener('abort', stop);
     }
   }
-  return current() ? onFailure(failure) : undefined;
+  return current() ? onFailure(failure) : interruptedDecision();
 }
 
 export interface CodexReviewActivity {

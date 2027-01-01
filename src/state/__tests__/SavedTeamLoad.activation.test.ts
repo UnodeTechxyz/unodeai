@@ -1,4 +1,6 @@
-import { beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { mkdir, mkdtemp, realpath, rm } from 'node:fs/promises';
+import { join } from 'node:path';
 
 /**
  * v0.9.102 R3 (audit F1, F2): a saved team loaded through the extension's real entry. The extension module is imported
@@ -6,7 +8,7 @@ import { beforeAll, describe, expect, it, vi } from 'vitest';
  * `unode.openSavedTeam` (the "Create/Save/Load a Team" picker), and reads the result the command returns (the live
  * roster) and the roster the extension persisted. Only the VS Code API is stood in: a generic stand-in that answers
  * every call, an in-memory file system, and scripted answers for the pickers and dialogs a person would answer.
- * Not a native VS Code host: no window, webview or real file system is involved.
+ * No window or webview opens. A real empty folder backs the workspace path checked on member start.
  */
 const host = vi.hoisted(() => {
   const commands = new Map<string, (...args: unknown[]) => unknown>();
@@ -62,7 +64,6 @@ vi.mock('vscode', () => {
     'vscode.commands.registerCommand': (name: string, handler: (...args: unknown[]) => unknown) => {
       host.commands.set(name, handler); return new Disposable();
     },
-    'vscode.workspace.workspaceFolders': [{ uri: Uri.file('/workspace'), name: 'workspace', index: 0 }],
     'vscode.workspace.isTrusted': true,
     'vscode.env.appName': 'Visual Studio Code',
     'vscode.env.remoteName': undefined,
@@ -83,6 +84,12 @@ vi.mock('vscode', () => {
   return new Proxy({}, { has: () => true, get: (_target, prop) => (prop === 'then' ? undefined : root[prop]) });
 });
 
+vi.mock('../../views/TeamRulesPanel', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../../views/TeamRulesPanel')>(),
+  // This fixture uses the real folder for path checks only. Roster changes can schedule a rules write past shutdown.
+  syncTeamRulesWithRoster: (current: string) => current,
+}));
+
 import * as vscode from 'vscode';
 import type { AgentConfig } from '../../types';
 import { PersistenceManager } from '../PersistenceManager';
@@ -91,6 +98,7 @@ import { AgentConfigBuilder } from '../../roles/RoleConfig';
 import { defaultBackendKind } from '../../backend/backendKind';
 import { BUILTIN_CONNECTION_REGISTRY } from '../../routes/ConnectionRegistry';
 import { secretStorageKey } from '../../secrets/secretStorageKey';
+import type { SessionManager } from '../../session/SessionManager';
 
 // These flow tests run real persistence, sessions, backends and commands, taking about 0.5-3 s each here and
 // several times that on CI. The warm mutation worker keeps Vitest's 5 s default, so the suite's own 30 s budget
@@ -116,12 +124,13 @@ const context = {
 
 /** The persisted roster the next window starts from, read the way the extension stores it (activation-root scope). */
 function persistedRoster(): AgentConfig[] {
-  return new PersistenceManager(context as never, undefined, () => '/workspace', undefined, undefined,
-    new RootScopedWorkspaceState(context.workspaceState as never, '/workspace')).loadAgents();
+  return new PersistenceManager(context as never, undefined, () => workspaceRoot, undefined, undefined,
+    new RootScopedWorkspaceState(context.workspaceState as never, workspaceRoot)).loadAgents();
 }
 
+let workspaceRoot: string;
 const notices: { kind: string; text: string }[] = [];
-let reviewTicks: (title: string, items: readonly { detail?: string }[]) => readonly unknown[] | undefined = () => undefined;
+let teamSessions: SessionManager | undefined;
 let chooseTeam: (items: readonly { action?: string; ref?: { scope: string; slug: string } }[]) => unknown = () => undefined;
 
 function quickPick() {
@@ -161,6 +170,9 @@ function member(key: string, id: string, providerId = 'anthropic', patch: (confi
 const byId = (configs: readonly AgentConfig[]) => new Map(configs.map(config => [config.id, config]));
 
 beforeAll(async () => {
+  await mkdir('tmp', { recursive: true });
+  workspaceRoot = await realpath(await mkdtemp(join('tmp', 'saved-team-workspace-')));
+  host.overrides['vscode.workspace.workspaceFolders'] = [{ uri: vscode.Uri.file(workspaceRoot), name: 'workspace', index: 0 }];
   for (const [method, kind] of [['showInformationMessage', 'information'], ['showWarningMessage', 'warning'], ['showErrorMessage', 'error']] as const) {
     host.overrides[`vscode.window.${method}`] = vi.fn(async (text: string, ...rest: unknown[]) => {
       notices.push({ kind, text });
@@ -169,37 +181,67 @@ beforeAll(async () => {
     });
   }
   host.overrides['vscode.window.createQuickPick'] = quickPick;
-  host.overrides['vscode.window.showQuickPick'] = vi.fn(async (items: readonly { detail?: string }[], options?: { title?: string }) =>
-    reviewTicks(options?.title ?? '', await items));
+  host.overrides['vscode.window.showQuickPick'] = vi.fn(async () => undefined);
   host.overrides['vscode.window.showInputBox'] = vi.fn(async () => 'Round trip');
+  host.overrides['vscode.window.registerWebviewViewProvider'] = (id: string, provider: { sessionManager?: SessionManager }) => {
+    if (id === 'unode.teamPanel') teamSessions = provider.sessionManager;
+    return { dispose() {} };
+  };
 
-  // A team an earlier session saved to This project through the extension's own writer, which records the
-  // fingerprint. One Codex agent with Full access, one with Run commands Off, and one saved before command
-  // choices were saved (its list has Write files but no Run commands).
-  const seed = new PersistenceManager(context as never, undefined, () => '/workspace');
+  // Simulate activation after a reload with an existing local roster.
+  const localCodex = member('senior-dev', 'local-codex', 'codex', config => { config.codexPermissionProfile = 'full-access'; });
+  const local = new PersistenceManager(context as never, undefined, () => workspaceRoot, undefined, undefined,
+    new RootScopedWorkspaceState(context.workspaceState as never, workspaceRoot));
+  await local.saveAgents([localCodex]);
+
+  // A team saved to This project with explicit Codex profiles, Run commands Off,
+  // and an agent saved before command choices existed.
+  const seed = new PersistenceManager(context as never, undefined, () => workspaceRoot);
+  await seed.saveTeamToLibrary({ scope: 'global', slug: 'personal' }, 'Personal', [localCodex]);
   await seed.saveTeamToLibrary({ scope: 'workspace', slug: 'crew' }, 'Crew', [
     member('senior-dev', 'codex', 'codex', config => { config.codexPermissionProfile = 'full-access'; }),
+    member('senior-dev', 'codex-ask', 'codex', config => { config.codexPermissionProfile = 'ask-for-approval'; }),
     member('tester', 'off', 'anthropic', config => {
       config.executePreference = 'deny'; config.allowedTools = config.allowedTools!.filter(tool => tool !== 'execute');
+      config.publicSearch = 'off'; config.mediaModels = { transcription: 'off' };
     }),
     member('business-analyst', 'old', 'anthropic', config => {
       delete config.executePreference; delete config.builtinToolDefaultsRevision; config.allowedTools = ['message', 'read', 'search', 'write'];
     }),
   ]);
-  // The same bytes copied to another name: UnodeAi did not save this file there, so it is not recognised.
-  host.files.set('/workspace/.unode/teams/copied.json', host.files.get('/workspace/.unode/teams/crew.json')!);
+  // The same bytes copied to another name.
+  const projectTeam = (name: string) => vscode.Uri.joinPath(vscode.Uri.file(workspaceRoot), '.unode', 'teams', `${name}.json`).fsPath;
+  const crew = host.files.get(projectTeam('crew'))!;
+  host.files.set(projectTeam('copied'), crew);
+  const edited = JSON.parse(Buffer.from(crew).toString('utf8'));
+  edited.members[0].name = 'Edited Codex';
+  host.files.set(projectTeam('edited'), Buffer.from(JSON.stringify(edited)));
+  await seed.saveTeamToLibrary({ scope: 'workspace', slug: 'codex-profiles' }, 'Codex profiles', [
+    member('senior-dev', 'codex-default', 'codex', config => { config.codexPermissionProfile = 'approve-for-me'; }),
+    member('senior-dev', 'codex-full', 'codex', config => { config.codexPermissionProfile = 'full-access'; }),
+    member('senior-dev', 'codex-off', 'codex', config => {
+      config.codexPermissionProfile = 'full-access'; config.executePreference = 'deny';
+      config.allowedTools = config.allowedTools!.filter(tool => tool !== 'execute');
+    }),
+  ]);
 
   const extension = await import('../../extension');
   const info = vi.fn();
   host.overrides['vscode.window.createOutputChannel().info'] = info;
   await extension.activate(context as never);
+  expect(teamSessions?.get('local-codex')?.config.codexPermissionProfile).toBe('full-access');
   expect(info).toHaveBeenCalledWith(expect.stringContaining('location=local-desktop windowRemote=none wslRemoteHost=false'));
   expect(host.commands.has('unode.openSavedTeam')).toBe(true);
   expect(host.commands.has('unode.saveTeam')).toBe(true);
 }, 60_000);
 
+afterAll(async () => {
+  await (await import('../../extension')).deactivate();
+  await rm(workspaceRoot, { recursive: true, force: true });
+});
+
 describe('v0.9.102 R3: a saved team through the real Create/Save/Load a Team command (audit F1, F2)', () => {
-  it('a recognised project save keeps Codex Full access, Run commands Off and an old agent\'s Run commands, live and stored, and again after Save', async () => {
+  it('opens and resaves project settings with Codex Full access reset, Ask for approval kept, and Run commands choices kept', async () => {
     for (const slug of ['crew', 'round-trip']) {
       if (slug === 'round-trip') {
         // Save the loaded team again through the real Save command, to This project, and load that save.
@@ -208,40 +250,73 @@ describe('v0.9.102 R3: a saved team through the real Create/Save/Load a Team com
       }
       notices.length = 0;
       const live = byId(await openSavedTeam('workspace', slug));
-      // Recognised: no unticked review opened.
       expect(vscode.window.showQuickPick).not.toHaveBeenCalled();
       for (const [label, roster] of [['live', live], ['stored', byId(persistedRoster())]] as const) {
-        expect([...roster.keys()].sort(), `${slug} ${label}`).toEqual(['codex', 'off', 'old']);
-        expect(roster.get('codex'), `${slug} ${label}`).toMatchObject({ backend: 'codex', codexPermissionProfile: 'full-access', toolCeiling: 'bounded' });
+        expect([...roster.keys()].sort(), `${slug} ${label}`).toEqual(['codex', 'codex-ask', 'off', 'old']);
+        expect(roster.get('codex'), `${slug} ${label}`).toMatchObject({ backend: 'codex', codexPermissionProfile: 'approve-for-me', toolCeiling: 'bounded' });
+        expect(roster.get('codex-ask')?.codexPermissionProfile, `${slug} ${label}`).toBe('ask-for-approval');
         expect(roster.get('off')!.executePreference, `${slug} ${label}`).toBe('deny');
         expect(roster.get('off')!.allowedTools, `${slug} ${label}`).not.toContain('execute');
+        expect(roster.get('off')).toMatchObject({ publicSearch: 'off', mediaModels: { transcription: 'off' } });
         // Saved before command choices existed: it follows its role's command default; a missing execute is not Off.
         expect(roster.get('old')!.executePreference, `${slug} ${label}`).toBe('template');
         expect([...roster.get('old')!.allowedTools!].sort(), `${slug} ${label}`).toEqual(['execute', 'message', 'read', 'search', 'write']);
       }
       expect(notices.some(notice => notice.text.includes('agent(s) restored'))).toBe(true);
-      // The saved Codex choice is a declaration UnodeAi wrote itself, not an unknown setting to warn about.
+      // Codex choices in a project save should not cause an unknown-setting warning.
       expect(notices.filter(notice => notice.text.includes('does not recognise'))).toEqual([]);
     }
   });
 
-  it('an unrecognised copy never supplies Full access; ticking every offered capability keeps Off and keeps the Run commands an agent loaded with', async () => {
+  it('a copy opens without restoring Full access or asking a question, even in Restricted Mode', async () => {
     notices.length = 0;
-    const titles: string[] = [];
-    // The unticked review opens for each agent; the person ticks everything it offers.
-    reviewTicks = (title, items) => { titles.push(title); return items; };
     const live = byId(await openSavedTeam('workspace', 'copied'));
-    expect(titles.length).toBeGreaterThan(0);
+    expect(vscode.window.showQuickPick).not.toHaveBeenCalled();
+    expect(notices.some(notice => /without restoring|Review permissions/.test(notice.text))).toBe(false);
     for (const [label, roster] of [['live', live], ['stored', byId(persistedRoster())]] as const) {
-      expect([...roster.keys()].sort(), label).toEqual(['codex', 'off', 'old']);
+      expect([...roster.keys()].sort(), label).toEqual(['codex', 'codex-ask', 'off', 'old']);
       expect(roster.get('codex'), label).toMatchObject({ backend: 'codex', codexPermissionProfile: 'approve-for-me', toolCeiling: 'bounded' });
       expect(roster.get('off')!.executePreference, label).toBe('deny');
       expect(roster.get('off')!.allowedTools, label).not.toContain('execute');
+      expect(roster.get('off')).toMatchObject({ publicSearch: 'off', mediaModels: { transcription: 'off' } });
       expect(roster.get('old')!.executePreference, label).toBe('template');
       expect([...roster.get('old')!.allowedTools!].sort(), label).toEqual(['execute', 'message', 'read', 'search', 'write']);
     }
-    expect(titles).toContain('Review permissions for codex');
-    expect(titles).toContain('Review permissions for old');
+    expect(live.get('codex')!.allowedTools).toEqual(expect.arrayContaining(['write', 'execute']));
+    // The same Full access reset applies in Restricted Mode.
+    host.overrides['vscode.workspace.isTrusted'] = false;
+    try {
+      for (const slug of ['copied', 'crew', 'edited']) {
+        const restricted = byId(await openSavedTeam('workspace', slug));
+        expect(restricted.get('codex')!.allowedTools, slug).toEqual(expect.arrayContaining(['write', 'execute']));
+        expect(restricted.get('codex')!.codexPermissionProfile, slug).toBe('approve-for-me');
+        expect(restricted.get('off')!.executePreference, slug).toBe('deny');
+        expect(restricted.get('off')!.publicSearch, slug).toBe('off');
+      }
+      expect(vscode.window.showQuickPick).not.toHaveBeenCalled();
+    } finally { host.overrides['vscode.workspace.isTrusted'] = true; }
+  });
+
+  it('refuses to start saved Codex members in Restricted Mode', async () => {
+    host.overrides['vscode.workspace.isTrusted'] = false;
+    notices.length = 0;
+    try {
+      const loaded = await openSavedTeam('workspace', 'codex-profiles');
+      expect(loaded.map(config => config.codexPermissionProfile)).toEqual(['approve-for-me', 'approve-for-me', 'approve-for-me']);
+      expect(teamSessions).toBeDefined();
+      for (const config of loaded) {
+        await host.commands.get('unode.agentStart')!(config.id);
+        const current = teamSessions!.get(config.id);
+        expect(current?.errorMessage).toMatch(config.id === 'codex-off'
+          ? /Run commands is Off/i : /untrusted workspace|trust the workspace/i);
+        expect(current?.pid).toBeUndefined();
+      }
+    } finally { host.overrides['vscode.workspace.isTrusted'] = true; notices.length = 0; }
+  });
+  it('keeps Codex Full access from the personal library, live and stored', async () => {
+    notices.length = 0;
+    expect(await openSavedTeam('global', 'personal')).toMatchObject([{ id: 'local-codex', codexPermissionProfile: 'full-access' }]);
+    expect(persistedRoster()).toMatchObject([{ id: 'local-codex', codexPermissionProfile: 'full-access' }]);
   });
 });
 

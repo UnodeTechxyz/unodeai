@@ -57,11 +57,11 @@ describe('warnings about a team file (v0.9.100 field, K6)', () => {
       provider: { providerId: 'openrouter', apiKeySecretName: 'OPENROUTER_API_KEY' }, model: 'deepseek/deepseek-v4.1-flash', systemPrompt: 'Work.',
       autoApprove: false, allowedTools: ['read', 'write', 'execute'] } as never] };
   };
-  const remembering = () => {
+  const remembering = (roster: unknown = widening().members) => {
     const values = new Map<string, unknown>();
     const global = { get: (key: string, fallback: unknown) => values.has(key) ? values.get(key) : fallback,
       update: async (key: string, value: unknown) => { values.set(key, value); } };
-    const context = { workspaceState: { get: (_key: string, fallback: unknown) => fallback }, globalState: global } as any;
+    const context = { workspaceState: { get: (key: string, fallback: unknown) => key === 'roam.agents' ? roster : fallback }, globalState: global } as any;
     return new PersistenceManager(context, undefined, () => '/workspace');
   };
   const warned = () => vi.mocked(vscode.window.showWarningMessage).mock.calls.map((call) => String(call[0]));
@@ -79,6 +79,19 @@ describe('warnings about a team file (v0.9.100 field, K6)', () => {
     state.files.set(TEAM, Buffer.from(`${Buffer.from(state.files.get(TEAM)!).toString('utf8')}\n`));
     await persistence.loadTeamConfig();
     expect(warned().join(' ')).toContain('allowedTools ignored widening values');
+  });
+
+  const bound = (toolLimit: string[]) => widening().members.map(member => ({ ...member, importedTeamMember: { source: 'fixture', generation: 'one', toolLimit } }));
+  it.each([
+    { label: 'a team read from the file for the first time', roster: undefined, warns: false },
+    { label: 'a member loaded from a file with these tools', roster: bound(['read', 'write', 'execute']), warns: false },
+    { label: 'a member loaded from a narrower file', roster: bound(['read', 'write']), warns: true },
+  ])('warns about ignored tools only when they are ignored: $label', async ({ roster, warns }) => {
+    const persistence = remembering(roster ?? null);
+    if (!roster) vi.spyOn(persistence, 'hasSavedRoster').mockReturnValue(false);
+    state.files.set(TEAM, Buffer.from(JSON.stringify(widening())));
+    await persistence.loadTeamConfig();
+    expect(warned().join(' ').includes('allowedTools ignored widening values')).toBe(warns);
   });
 });
 

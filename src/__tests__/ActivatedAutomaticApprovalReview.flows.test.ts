@@ -3,9 +3,9 @@ import fs from 'node:fs';
 import { createServer } from 'node:http';
 import path from 'node:path';
 import * as vscode from 'vscode';
-import { afterAll, beforeAll, expect, it, vi } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { cliProgramStamp } from '../backend/cliRuntime';
-import { ReviewAttemptError } from '../backend/CodexReview';
+import { ReviewAttemptError, ReviewStartError } from '../backend/CodexReview';
 import { CODEX_MODEL_CACHE_KEY_V2 } from '../backend/codexModelCache';
 import { CLAUDE_MODEL_INVENTORY_KEY } from '../models/ClaudeModelInventory';
 import { ModelCatalog } from '../models/ModelCatalog';
@@ -13,14 +13,20 @@ import { connectionProfile } from '../routes/ConnectionRegistry';
 import { secretStorageKey } from '../secrets/secretStorageKey';
 import { canonicalDestination } from '../security/ModelEgressAuthority';
 import { ConsentGrantRegistry } from '../security/ConsentGrants';
+import * as approvalReviewerSelection from '../security/ApprovalReviewerSelection';
 import { RootScopedWorkspaceState } from '../state/RootScopedWorkspaceState';
 import { runReplySuggestionCli } from '../suggestions/ReplySuggestionCli';
-import { configureActivatedCli } from './support/activatedCliIsolation';
+import { allowActivatedFixtureCommand, configureActivatedCli } from './support/activatedCliIsolation';
 import { agent, base, context, elsewhere, fakeFetch, installActivatedExtension, lastToolResult, pumpWhile, replies, requests,
   scripts, workspace } from './support/activatedHarness';
 
 const host = await vi.hoisted(async () => (await import('./support/activatedVscode')).createActivatedHost());
 vi.mock('vscode', async () => (await import('./support/activatedVscode')).activatedVscodeModule(host));
+const reviewLog: string[] = [];
+host.overrides['vscode.window.createOutputChannel'] = () => ({
+  append() {}, appendLine() {}, trace() {}, debug() {}, warn() {}, error() {}, show() {}, dispose() {},
+  info(message: string) { if (message.startsWith('[approval-review]')) reviewLog.push(message); },
+});
 vi.mock('../security/ApprovalReviewerModels', async original => ({
   ...await original<typeof import('../security/ApprovalReviewerModels')>(),
   QUALIFIED_APPROVAL_REVIEWER_MODELS: ['deepseek-v4.1-flash', 'deepseek-v4.2-flash', 'gpt-5.4', 'gpt-6.1-terra', 'claude-sonnet-5-5'],
@@ -74,6 +80,7 @@ const warnings = vi.fn(async (message: string) => message.startsWith('Allow this
 const consentPrompts = () => warnings.mock.calls.filter(([message]) => message.startsWith('Allow this AI to check commands?'));
 const setKey = (next: string) => { key = next; for (const fire of keyChanged) fire({ key: secretName }); };
 let screen: Parameters<Parameters<typeof installActivatedExtension>[1]>[0]['screen'];
+let chat: Parameters<Parameters<typeof installActivatedExtension>[1]>[0]['chatProvider'];
 let openReviewerPicker: () => Promise<void>;
 
 beforeAll(async () => {
@@ -118,6 +125,7 @@ beforeAll(async () => {
     return { host: 'api.openai.com', executablePath: process.platform === 'win32' ? physical.toLowerCase() : physical };
   }));
   const state = new RootScopedWorkspaceState(context.workspaceState as never, workspace);
+  await state.update('unode.codexReview.taskMessagesNoticeShown', ['claude-cli']);
   await state.update('unode.approvalReview.apiConsent.v1', [[allowedKey, flash], [standbyKey, apiTerra]].map(([apiKey, model]) => {
     const binding = createHash('sha256').update(JSON.stringify([connection.id, connection.revision, endpoint, apiKey])).digest('hex');
     return [JSON.stringify([binding, model]), true];
@@ -127,6 +135,7 @@ afterAll(() => { localProvider.close(); });
 
 installActivatedExtension(host, ready => {
   screen = ready.screen;
+  chat = ready.chatProvider;
   openReviewerPicker = () => ready.chatProvider.deps.pickApprovalReviewer();
 }, { agents: [agent('senior-dev', 'dev', 'Dev', worker), agent('senior-dev', 'dev2', 'Dev Two', worker)], fetch: async (input, init) => {
   if (['https://api.openai.com/v1/models', 'https://openrouter.ai/api/v1/models'].includes(String(input))) {
@@ -179,6 +188,163 @@ it('uses consented Flash from a cold start with Codex signed in', async () => {
   } finally {
     await vscode.workspace.getConfiguration('unode').update('codexCliPath', undefined);
     cli.mockReset();
+  }
+});
+
+const deleteReviewCases = [
+  { name: 'returns the checker advice', answer: '{"decision":"return-to-agent","advice":"Use an existing local fixture."}', outcome: 'advice' },
+  { name: 'allows a command with unknown Git facts', answer: '{"decision":"allow"}', outcome: 'run' },
+  { name: 'rejects an obsolete path answer', answer: '{"decision":"name-delete-paths"}',
+    invalidKind: 'delete-answer', deleteFacts: 'unknown' },
+  { name: 'rejects a delete answer for a non-delete command', answer: '{"decision":"allow-no-project-delete"}',
+    nonDelete: true, invalidKind: 'delete-answer', deleteFacts: 'none' },
+  { name: 'rejects a fenced delete answer', answer: '```json\n{"decision":"allow-no-project-delete","reason":"fixture-private-reply"}\n```',
+    invalidKind: 'code-fence', deleteFacts: 'unknown' },
+  { name: 'rejects an allow with a reason', answer: '{"decision":"allow","reason":"fixture-private-reply"}',
+    invalidKind: 'wrong-field', deleteFacts: 'unknown' },
+] as const;
+
+const cliStartCases = [
+  { name: 'recovers when the checker starts on its second try', start: 'start-failed', answer: '{"decision":"allow"}', outcome: 'run', attempts: 2 },
+  { name: 'asks once when both starts fail', start: 'start-failed', answer: '', outcome: 'card', attempts: 2, sentence: 'The AI check could not start' },
+  { name: 'asks without retrying a changed program', start: 'program-changed', answer: '', outcome: 'card', attempts: 1, sentence: 'The program for AI command checks changed' },
+  { name: 'asks without retrying a changed connection', start: 'connection-changed', answer: '', outcome: 'card', attempts: 1, sentence: 'The connection or permission for AI command checks is no longer current' },
+  { name: 'asks without retrying a reached limit', start: 'limit-reached', answer: '', outcome: 'card', attempts: 1, sentence: 'The AI check would exceed this request’s limit' },
+  { name: 'asks without retrying a changed request', start: 'request-changed', answer: '', outcome: 'card', attempts: 1, sentence: 'The request changed during the AI check' },
+] as const;
+
+describe.each(['cli', 'api'] as const)('%s delete replies through activation', route => {
+  const cases = route === 'cli' ? [...deleteReviewCases, ...cliStartCases] : deleteReviewCases;
+  it.each(cases.map(fixture => [fixture.name, fixture] as const))('%s', async (_name, fixture) => {
+    const programPath = program('codex');
+    const cli = vi.mocked(runReplySuggestionCli).mockImplementation(async input => {
+      if ('start' in fixture && (fixture.outcome === 'card' || cli.mock.calls.length === 1)) throw new ReviewStartError(fixture.start);
+      expect(input.admit(programPath)).toBe(true);
+      input.onSpawn?.();
+      return fixture.answer;
+    });
+    const beforeKey = key;
+    setKey(route === 'cli' ? 'fixture-initial' : allowedKey);
+    const config = vscode.workspace.getConfiguration('unode');
+    await config.update('codexCliPath', route === 'cli' ? programPath : undefined);
+    const nonDelete = 'nonDelete' in fixture;
+    // POSIX starts with the delete so this exercises the unknown-delete evidence path there too.
+    const fixtureCommand = process.platform === 'win32'
+      ? 'node delete-review-fixture.cjs ; rm -rf delete-review-missing'
+      : 'rm -rf delete-review-missing && node delete-review-fixture.cjs';
+    const command = nonDelete ? 'npm install -g --offline --dry-run --ignore-scripts --no-audit unode-review-fixture' : fixtureCommand;
+    const marker = path.join(workspace, 'delete-review-marker.txt');
+    const complete = `Finished ${route}: ${fixture.name}.`;
+    const warning = host.overrides['vscode.window.showWarningMessage'];
+    const prompted: string[] = [];
+    host.overrides['vscode.window.showWarningMessage'] = async (message: string, _options: unknown, ...choices: string[]) => {
+      if (choices.includes("Don't run")) {
+        prompted.push(message);
+        return "Don't run";
+      }
+      if (choices.includes('Deny') && message.includes(command)) {
+        prompted.push(message);
+        return 'Deny';
+      }
+      return warnings(message);
+    };
+    try {
+      fs.writeFileSync(path.join(workspace, 'package.json'), JSON.stringify({
+        name: 'approval-fixture', scripts: { 'delete-review-fixture': 'node delete-review-fixture.cjs' },
+      }));
+      fs.writeFileSync(path.join(workspace, 'delete-review-fixture.cjs'),
+        "require('node:fs').writeFileSync('delete-review-marker.txt', 'fixture command ran');\n");
+      // Replace the previous row's marker before testing whether this command starts.
+      fs.writeFileSync(marker, '');
+      allowActivatedFixtureCommand(fixtureCommand, workspace);
+      scripts.set(flash, () => ({ text: fixture.answer }));
+      scripts.set(worker, request => lastToolResult(request) ? { text: complete } : {
+        calls: [{ name: 'run_command', args: { command } }],
+      });
+      const start = requests.length;
+      const logStart = reviewLog.length;
+      await screen.select('dev');
+      await screen.send(`Run the harmless fixture: ${fixture.name}.`);
+      await pumpWhile(() => {
+        for (const card of chat.approvals.list()) {
+          if (card.command === command) prompted.push(card.warning ?? card.command);
+          chat.approvals.resolve(card.id, { action: 'deny' }, 'fixture-user');
+        }
+        return !replies('dev').includes(complete);
+      }, screen.pump);
+      const sent = requests.slice(start);
+      const api = sent.filter(row => row.model === flash);
+      const payloads = route === 'cli' ? cli.mock.calls.map(([input]) => input.transcript) : api.map(row => String(row.messages.at(-1)?.content));
+      const logs = reviewLog.slice(logStart);
+      const invalid = 'invalidKind' in fixture;
+      expect(route === 'cli' ? api : cli.mock.calls).toHaveLength(0);
+      const facts = payloads.map(payload => JSON.parse(payload).facts?.deleteReview);
+      for (const fact of facts) {
+        if (nonDelete) expect(fact).toBeUndefined();
+        else expect(fact).toMatchObject({ kind: 'unknown' });
+      }
+      expect(payloads).toHaveLength('attempts' in fixture ? fixture.attempts : invalid ? 2 : 1);
+      const result = sent.filter(row => row.model === worker).map(lastToolResult).find(Boolean);
+      expect(result).toBeDefined();
+      expect(prompted).toHaveLength(invalid || 'sentence' in fixture ? 1 : 0);
+      if ('sentence' in fixture) expect(prompted[0]).toContain(fixture.sentence);
+      if ('start' in fixture) {
+        const refusals = logs.filter(log => log.includes('outcome=refused-before-start'));
+        expect(refusals).toEqual(Array.from({ length: fixture.outcome === 'card' ? fixture.attempts : 1 },
+          () => `[approval-review] outcome=refused-before-start reason=${fixture.start}`));
+      }
+      expect(fs.readFileSync(marker, 'utf8')).toBe('outcome' in fixture && fixture.outcome === 'run' ? 'fixture command ran' : '');
+      if ('outcome' in fixture && fixture.outcome === 'advice') expect(result).toContain('Use an existing local fixture.');
+      if (nonDelete) expect(result).toContain('It installs outside the project, so it was not run.');
+      if (invalid) {
+        expect(logs).toHaveLength(2);
+        for (const log of logs) {
+          expect(log).toContain('outcome=invalid-reply');
+          expect(log).toContain(`invalidKind=${fixture.invalidKind} deleteFacts=${fixture.deleteFacts}`);
+          expect(log).not.toMatch(/fixture-private-reply|delete-review-fixture|unode-review-fixture|allow-no-project-delete|name-delete-paths/);
+          expect(log).not.toContain(workspace);
+        }
+      }
+    } finally {
+      cli.mockReset();
+      host.overrides['vscode.window.showWarningMessage'] = warning;
+      await config.update('codexCliPath', undefined);
+      setKey(beforeKey);
+    }
+  });
+});
+
+it('explains that no AI checker is available when the automatic candidates were declined', async () => {
+  const select = approvalReviewerSelection.selectApprovalReviewer;
+  const selection = vi.spyOn(approvalReviewerSelection, 'selectApprovalReviewer').mockImplementation(facts =>
+    facts.savedChoice === 'automatic' ? { kind: 'ordinary-card', reason: 'declined' } : select(facts));
+  const command = 'npm install -g --offline --dry-run --ignore-scripts --no-audit unode-review-fixture';
+  const prompted: string[] = [];
+  const warning = host.overrides['vscode.window.showWarningMessage'];
+  host.overrides['vscode.window.showWarningMessage'] = async (message: string, _options: unknown, ...choices: string[]) => {
+    if (choices.includes("Don't run")) {
+      prompted.push(message);
+      return "Don't run";
+    }
+    return warnings(message);
+  };
+  const complete = 'Finished declined automatic check.';
+  scripts.set(worker, request => lastToolResult(request) ? { text: complete } : { calls: [{ name: 'run_command', args: { command } }] });
+  try {
+    await screen.select('dev');
+    await screen.send('Check the harmless fixture with Automatic.');
+    await pumpWhile(() => {
+      for (const card of chat.approvals.list()) {
+        if (card.command === command) prompted.push(card.warning ?? card.command);
+        chat.approvals.resolve(card.id, { action: 'deny' }, 'fixture-user');
+      }
+      return !replies('dev').includes(complete);
+    }, screen.pump);
+    expect(selection).toHaveBeenCalledWith(expect.objectContaining({ savedChoice: 'automatic' }));
+    expect(prompted).toEqual([expect.stringContaining('No AI checker is available for this command.')]);
+  } finally {
+    selection.mockRestore();
+    host.overrides['vscode.window.showWarningMessage'] = warning;
   }
 });
 
@@ -275,6 +441,11 @@ it('cancels the GET when its only caller reaches the attempt deadline and permit
 });
 
 it('uses qualified Claude without looking up any API review credential or inventory', async () => {
+  const state = new RootScopedWorkspaceState(context.workspaceState as never, workspace);
+  const promptsBefore = consentPrompts().length;
+  const noticeKey = 'codex-review:file-text:claude-cli';
+  const notice = `Claude CLI (${claude}) receives the proposed action, facts about it, text from files it uses, and your task messages. This provider can be different from the one running the agent. This uses your Claude plan quota.`;
+  expect(chat.postRuntimeNoticeOnce('dev', 'codex-review:task-messages:claude-cli', 'Earlier command-check notice.')).toBe(true);
   setKey('fixture-claude');
   await vscode.workspace.getConfiguration('unode').update('claudeCliPath', program('claude'));
   const gets = modelGets.length;
@@ -296,6 +467,12 @@ it('uses qualified Claude without looking up any API review credential or invent
     const request = cli.mock.calls[0][0];
     expect(request.provider).toBe('claude-cli');
     expect(request.commandReview?.modelId).toBe(claude);
+    expect(await read('Claude next command')).toContainEqual(expect.stringContaining('fixture outside read'));
+    expect(cli).toHaveBeenCalledTimes(2);
+    expect(chat.loadHistory('dev').filter((entry: { noticeKey?: string }) => entry.noticeKey === noticeKey))
+      .toEqual([expect.objectContaining({ text: notice })]);
+    expect(state.get('unode.codexReview.fileTextNoticeShown')).toContain('claude-cli');
+    expect(consentPrompts()).toHaveLength(promptsBefore);
     expect(modelGets).toHaveLength(gets);
     expect(modelPosts).toHaveLength(posts);
     expect(reviewReads).toEqual([]);
@@ -354,7 +531,7 @@ it('remembers that old Claude cannot list models and uses the normal API route',
     expect(await read('old Claude next')).toContainEqual(expect.stringContaining('fixture outside read'));
     expect(modelPosts.slice(posts)).toEqual([flash, flash]);
     expect(consentPrompts()).toHaveLength(prompts + 1);
-    expect(spawned.mock.calls.map(([, , args]) => args)).toEqual([['--version']]);
+    expect(spawned.mock.calls.filter(([, file]) => file === executable).map(([, , args]) => args)).toEqual([['--version']]);
   } finally {
     configureActivatedCli();
     await vscode.workspace.getConfiguration('unode').update('claudeCliPath', undefined);

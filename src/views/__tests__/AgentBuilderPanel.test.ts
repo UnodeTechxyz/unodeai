@@ -2109,6 +2109,68 @@ describe('the webview script must actually RUN (not just be present)', () => {
   });
 });
 
+describe('Build an Agent connection and role choices', () => {
+  function open() {
+    const extra = { ...view.providers[0], id: 'other', connectionId: 'other' };
+    const html = renderAgentBuilderHtml({ cspSource: 'test:' } as never, {
+      ...view, providers: [...view.providers, extra],
+    });
+    const page = bootWebviewScript(html, { initialValues: { provider: 'roam' } });
+    const field = (id: string) => page.elements.get(id)!;
+    const select = (id: string, value: string) => {
+      const target = field(id);
+      target.id = id;
+      target.value = value;
+      for (const listener of page.listeners.change) listener({ target });
+    };
+    const recommend = (providerId: string, roleKey: string, recommended: string) => {
+      for (const listener of page.listeners.message) {
+        listener({ data: { command: 'models', providerId, roleKey, recommended, models: [{ id: recommended }] } });
+      }
+    };
+    const selection = () => [field('provider').value, field('model').value];
+    return { field, page, select, recommend, selection };
+  }
+
+  it('keeps a connection chosen before either of two role choices', () => {
+    const { select, recommend, selection, page } = open();
+    select('provider', 'other');
+    for (const role of ['senior-dev', 'reviewer']) {
+      select('role', role);
+      expect(page.postedMessages.filter(message => (message as { command?: string }).command === 'listModels').at(-1))
+        .toMatchObject({ providerId: 'other', roleKey: role });
+      recommend('roam', role, 'deepseek-v4-pro');
+      recommend('other', role, 'other-' + role);
+      expect(selection()).toEqual(['other', 'other-' + role]);
+    }
+  });
+
+  it('applies untouched role defaults, then uses a connection chosen after the role', () => {
+    const { select, recommend, selection } = open();
+    select('role', 'senior-dev');
+    expect(selection()).toEqual(['roam', 'deepseek-v4-pro']);
+    select('provider', 'other');
+    expect(selection()).toEqual(['other', '']);
+    recommend('other', 'senior-dev', 'other-default');
+    expect(selection()).toEqual(['other', 'other-default']);
+    select('role', 'reviewer');
+    recommend('other', 'reviewer', 'other-reviewer');
+    expect(selection()).toEqual(['other', 'other-reviewer']);
+  });
+
+  it('keeps a hand-entered model through a later role recommendation', () => {
+    const { field, page, select, recommend, selection } = open();
+    select('provider', 'other');
+    const model = field('model');
+    model.id = 'model';
+    model.value = 'other-manual';
+    page.dispatchElementEvent(model, 'input', { target: model });
+    select('role', 'reviewer');
+    recommend('other', 'reviewer', 'other-reviewer');
+    expect(selection()).toEqual(['other', 'other-manual']);
+  });
+});
+
 describe('changing the Role actually changes the role (field bug: it snapped back to the first role)', () => {
   // Root cause of the snap-back: the handler gated the switch on window.confirm(), which a VS Code webview
   // stubs out. It returned undefined, the handler read that as "the user cancelled", and reset the dropdown

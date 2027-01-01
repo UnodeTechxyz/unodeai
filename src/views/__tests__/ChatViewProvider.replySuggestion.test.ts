@@ -114,6 +114,29 @@ describe('reply suggestion: host offer to composer and back', () => {
     expect(h.sentToPage('send')).toEqual([]);
   });
 
+  it('offers a reply suggestion after the minimised composer receives the latest chat on restore', async () => {
+    const h = harness();
+    try {
+      h.relay();
+      const page = (h.provider as any).projectionPages.get('sidebar').page;
+      (h.provider as any).onMessage({ command: 'chatPageVisibility', page, hidden: true }, 'sidebar');
+      h.answer();
+      expect(h.asked).toHaveLength(0);
+      expect(h.pins[0]).toMatchObject({ requestId: 'r1', released: false });
+      const beforeRestore = h.hostPosts.length;
+      (h.provider as any).onMessage({ command: 'chatPageVisibility', page, hidden: false }, 'sidebar');
+      expect(h.hostPosts.slice(beforeRestore).map(message => message.command))
+        .toEqual(['transcriptSnapshot', 'replySuggestionOffer']);
+      h.relay();
+      expect(h.asked).toHaveLength(1);
+      h.asked[0].resolve({ kind: 'suggestion', text: 'Add a regression test.', usageUnitId: 'u1' });
+      await settle();
+      expect(h.shown()).toBe('Add a regression test.');
+    } finally {
+      h.provider.dispose();
+    }
+  });
+
   it('None offers nothing and asks nothing', () => {
     const h = harness({ enabled: false });
     h.answer();
@@ -285,7 +308,7 @@ describe('reply suggestion: host offer to composer and back', () => {
   it('a reply delivered with its posts held is offered only after the state that ends the turn', async () => {
     const h = harness();
     (h.provider as any).runningAgentIds.add('pm');
-    (h.provider as any).postState();
+    h.provider.refresh('now');
     const order: string[] = [];
     const before = h.hostPosts.length;
     h.provider.holdPosts(() => {

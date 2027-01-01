@@ -9,7 +9,7 @@ const disk = vi.hoisted(() => ({ files: new Map<string, Uint8Array>(), root: '/w
 vi.mock('vscode', () => ({
   QuickPickItemKind: { Separator: -1 },
   Uri: { file: (fsPath: string) => ({ fsPath, scheme: 'file' }), joinPath: (uri: { fsPath: string; scheme?: string }, ...parts: string[]) => ({ fsPath: [uri.fsPath, ...parts].join('/'), scheme: 'file' }) },
-  workspace: { get workspaceFolders() { return [{ uri: { fsPath: disk.root, scheme: 'file' } }]; }, fs: {
+  workspace: { isTrusted: true, get workspaceFolders() { return [{ uri: { fsPath: disk.root, scheme: 'file' } }]; }, fs: {
     readFile: vi.fn(async (uri: { fsPath: string }) => {
       const bytes = disk.files.get(uri.fsPath); if (!bytes) throw Object.assign(new Error('missing'), { code: 'ENOENT' }); return bytes;
     }),
@@ -659,18 +659,19 @@ describe('saved-team policy and roster replacement through real persistence/sess
       delete incoming.members[0].executePreference; delete incoming.members[0].builtinToolDefaultsRevision; incoming.members[0].allowedTools = ['read'];
     }
     vi.spyOn(h.persistence, 'listSavedTeams').mockResolvedValue([{ ...ref, label: 'Saved', savedAt: '', memberCount: 1 }]);
-    vi.spyOn(h.persistence, 'loadSavedTeamWithTrust').mockResolvedValue({ document: incoming, permissionSource, fingerprintMatched: true });
+    vi.spyOn(h.persistence, 'loadSavedTeamWithTrust').mockResolvedValue({ document: incoming, permissionSource });
     const sourceMatches = vi.spyOn(h.persistence, 'savedTeamSourceMatches').mockResolvedValue(route !== 'source-changed');
     if (route === 'source-changed-during-switch') sourceMatches.mockResolvedValue(false).mockResolvedValueOnce(true);
     const host = { agentRosterEdits: h.editor, sessionManager: h.sessions, persistence: h.persistence, hostShutdown: { started: false }, recordTeamUse: vi.fn(async () => {}),
+      outputChannel: { warn: vi.fn() },
       get teamRosterRevision() { return h.revision(); }, set teamRosterRevision(value) { h.setRevision(value); },
       defaultBackendKind: () => 'openai-compat', effectiveConnectionRegistry: {}, TeamReplacementRecoveryError,
       workflowEngine: { getActiveWorkflows: () => [], cancel: vi.fn() }, snapshotRosterBeforeReplace: async () => true,
       worktreeCoordinator: undefined,
       SettingsPanel: { refreshTeamCurrent: vi.fn() }, teamViewProvider: { refresh: vi.fn() }, chatViewProvider: { refresh: vi.fn() },
-      vscode, showResultNotice: vi.fn(), filterReviewedPermissionWarnings: () => [], savedPermissionSummary: () => 'Saved grants',
+      vscode, showResultNotice: vi.fn(), filterReviewedPermissionWarnings: () => [],
       savedCommandPreference, restoredCommandTools,
-      shouldReviewSavedPermissions: () => false, savedPermissionLoadResult: () => 'Loaded.',
+      savedPermissionLoadResult: () => 'Loaded.',
       restoreAllSavedPermissions: vi.fn(async (_members: AgentConfig[], isCurrent: () => boolean) => {
         expect(isCurrent()).toBe(true);
         if (route !== 'recognised-deny') { await h.replace(document('another-team', 'auto')); expect(isCurrent()).toBe(false); }
@@ -704,14 +705,14 @@ describe('saved-team policy and roster replacement through real persistence/sess
       expect(host.restoreAllSavedPermissions).not.toHaveBeenCalled();
     }
   });
-  it.each([false, true])('actual restore-all mints command context only for verified source=%s, never from permissionSource alone', async trusted => {
+  it('actual restore-all passes the command setting from a saved team', async () => {
     const member = document('new').members[0]; member.executePreference = 'allow';
     const apply = vi.fn(async () => ({ ok: true, message: '', granted: false }));
     const host = { restoreSavedPermissionsIndividually, savedCommandPreference, savedPermissionSkillIds: () => [], applySavedAgentPermissions: apply };
     const sourceCurrent = async () => true; const isCurrent = () => true;
-    await actualExtensionFunction('restoreAllSavedPermissions', host)([member], isCurrent, trusted, sourceCurrent);
+    await actualExtensionFunction('restoreAllSavedPermissions', host)([member], isCurrent, sourceCurrent);
     expect(apply).toHaveBeenCalledExactlyOnceWith(member, [], member.playbooks, isCurrent,
-      trusted ? { roleKey: member.roleTemplateKey, preference: 'allow' } : undefined, sourceCurrent);
+      { roleKey: member.roleTemplateKey, preference: 'allow' }, sourceCurrent);
   });
 });
 

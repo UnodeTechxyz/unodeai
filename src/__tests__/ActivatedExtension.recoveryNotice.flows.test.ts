@@ -19,6 +19,7 @@ vi.mock('../host/postWriteDiagnosticsSettle', () => ({ POST_WRITE_DIAGNOSTICS_SE
 import { SessionManager, type TypedSessionEvent } from '../session/SessionManager';
 import { HistoryService } from '../history/HistoryService';
 import { HistoryStore } from '../history/HistoryStore';
+import { TaskRecovery } from '../history/TaskRecovery';
 import {
   scripts, requests, latestUser, lastToolResult, workspace, replies, installActivatedExtension, pumpWhile, textOf,
   type ModelRequest,
@@ -51,10 +52,10 @@ const pending = async () => {
   return liveHistory.pendingRecoveryNotices('pm');
 };
 
-async function throughPmTurn(action: () => Promise<void>): Promise<void> {
+async function throughTurn(action: () => Promise<void>, agentId = 'pm'): Promise<void> {
   let onEnd!: (event: TypedSessionEvent<'session.turnEnded'>) => void;
   const ended = new Promise<void>((resolve) => {
-    onEnd = (event) => { if (event.sessionId === 'pm') resolve(); };
+    onEnd = (event) => { if (event.sessionId === agentId) resolve(); };
   });
   sessions.on('session.turnEnded', onEnd);
   try {
@@ -74,7 +75,7 @@ async function nativeChat(prompt: string): Promise<ModelRequest> {
 }
 
 async function sidebar(text: string): Promise<ModelRequest> {
-  await throughPmTurn(() => screen.send(text));
+  await throughTurn(() => screen.send(text));
   const request = lastRequestEndingWith(text);
   expect(request, text).toBeDefined();
   expect(replies('pm')).toContainEqual(expect.stringContaining(`done ${text}`.slice(0, 40)));
@@ -251,7 +252,7 @@ describe('R2 recovery notices reach the next request of the person, from every e
     const waiting = await pending();
     expect(waiting).toHaveLength(1);
     const [notice] = waiting;
-    await throughPmTurn(() => screen.send('failing request'));
+    await throughTurn(() => screen.send('failing request'));
     expect(lastRequestEndingWith('failing request')).toBeDefined();
     await idle();
     await liveHistory.flush();
@@ -359,6 +360,10 @@ describe('v0.9.110: Revert from the chat, and results after a restore', () => {
   const onPage = () => nodes(screen.page().elements.get('transcript'));
   const buttons = (label: string) => onPage().filter((node) => node.type === 'button' && node.textContent === label);
   const restoredLabels = () => onPage().filter((node) => node.className === 'job-outcome-restored');
+  const revertHere = () => buttons('Revert to here…');
+  const revertBefore = () => buttons('Revert to before this request…');
+  const waitForRevertButtonsToGo = () => pumpWhile(() => revertHere().length > 0 || revertBefore().length > 0,
+    () => screen.pump(), { deadlineMs: 4_000 });
 
   it('a request offers Revert to here and its result Revert to before this request; after it, the result is not verified', async () => {
     await idle();
@@ -393,6 +398,7 @@ describe('v0.9.110: Revert from the chat, and results after a restore', () => {
     }
     expect(fs.readFileSync(path.join(workspace, 'from-chat.txt'), 'utf8')).toBe('made from chat');
     // The turn already drew without the controls. The durable journal settlement must publish them on its own.
+    await pumpWhile(() => !buttons('Revert to here…').length || !buttons('Revert to before this request…').length, () => screen.pump(), { deadlineMs: 4_000 });
     expect(buttons('Revert to here…')).toHaveLength(1);
     expect(buttons('Revert to before this request…')).toHaveLength(1);
     // Results reported before the restores earlier in this window say so already; this request's does not.
@@ -423,6 +429,7 @@ describe('v0.9.110: Revert from the chat, and results after a restore', () => {
     expect(fs.existsSync(path.join(workspace, 'from-chat.txt'))).toBe(false);
     // Requests now continue on the revert's branch: the reverted request offers nothing more; its result says it is
     // not verified after the restore.
+    await waitForRevertButtonsToGo();
     expect(buttons('Revert to here…')).toHaveLength(0);
     expect(buttons('Revert to before this request…')).toHaveLength(0);
     expect(restoredLabels()).toHaveLength(before + 1);
@@ -490,5 +497,153 @@ describe('v0.9.110: Revert from the chat, and results after a restore', () => {
     await pumpWhile(() => badgesInGroup().length !== markedCount(), () => screen.pump());
     expect(badgesInGroup()).toHaveLength(before + 1);
     expect(badgesInGroup().every((node) => node.textContent === 'Not verified after restore')).toBe(true);
+  });
+
+  async function writeRevertFixture(agentId: 'pm' | 'dev', name: string) {
+    const goal = `create ${name}`;
+    const file = path.join(workspace, name);
+    scripts.set(`${agentId}-model`, (request) => latestUser(request) === goal && !lastToolResult(request)
+      ? { calls: [{ name: 'write_file', args: { path: name, content: 'fixture bytes' } }] }
+      : { text: `done ${latestUser(request)}` });
+    await screen.select(agentId);
+    await throughTurn(() => screen.send(goal), agentId);
+    await liveHistory.flush();
+    const store = (await liveHistory.store())!;
+    const task = (await store.tasksOf(agentId)).find((entry) => entry.goal === goal)!;
+    expect(fs.readFileSync(file, 'utf8')).toBe('fixture bytes');
+    await pumpWhile(() => !revertHere().length || !revertBefore().length || !!chatProvider.pendingStatePost,
+      () => screen.pump(), { deadlineMs: 4_000 });
+    return { file, store, task };
+  }
+
+  it('clears old Revert buttons in the member chat opened while the Revert is being recorded', async () => {
+    const dev = await writeRevertFixture('dev', 'other-member-revert.txt');
+    const pm = await writeRevertFixture('pm', 'switch-during-revert.txt');
+    let release!: () => void;
+    const hold = new Promise<void>((resolve) => { release = resolve; });
+    let closing = false;
+    const append = HistoryStore.prototype.append;
+    const held = vi.spyOn(HistoryStore.prototype, 'append').mockImplementation(async function (this: HistoryStore, body, options) {
+      if (body.kind === 'recovery-closed') {
+        closing = true;
+        await hold;
+      }
+      return append.call(this, body, options);
+    });
+    host.overrides['vscode.window.showWarningMessage'] = async () => 'Revert';
+    const reverting = host.commands.get('unode.revertToRequest')!({ agentId: 'pm', historyId: pm.task.historyId });
+    try {
+      await pumpWhile(() => !closing, () => screen.pump(), { deadlineMs: 4_000 });
+      await screen.select('dev');
+      await pumpWhile(() => !screen.transcript().includes(dev.task.goal) ||
+        !revertHere().length || !revertBefore().length || !!chatProvider.pendingStatePost,
+        () => screen.pump(), { deadlineMs: 4_000, detail: () => JSON.stringify({
+          selected: chatProvider.getSelectedAgentId(),
+          showsDevRequest: screen.transcript().includes(dev.task.goal),
+          here: revertHere().length, before: revertBefore().length, pending: chatProvider.pendingStatePost,
+        }) });
+    } finally {
+      release();
+      try { await reverting; } finally { held.mockRestore(); }
+    }
+    expect(fs.existsSync(pm.file)).toBe(false);
+    expect(fs.readFileSync(dev.file, 'utf8')).toBe('fixture bytes');
+    expect(chatProvider.getSelectedAgentId()).toBe('dev');
+    await waitForRevertButtonsToGo();
+  });
+
+  async function leaveRevertUnfinished(historyId: string) {
+    host.overrides['vscode.window.showWarningMessage'] = async () => 'Revert';
+    const append = HistoryStore.prototype.append;
+    const failing = vi.spyOn(HistoryStore.prototype, 'append').mockImplementation(function (this: HistoryStore, body, options) {
+      if (body.kind === 'recovery-closed') return Promise.resolve({ status: 'failed', reason: 'disk full' } as never);
+      return append.call(this, body, options);
+    });
+    try {
+      await host.commands.get('unode.revertToRequest')!({ agentId: 'pm', historyId });
+      // Deliver the first attempt's redraw while the close record is still unsaved.
+      await pumpWhile(() => !!chatProvider.pendingStatePost, () => screen.pump(), { deadlineMs: 4_000 });
+      await screen.pump();
+    } finally {
+      failing.mockRestore();
+    }
+  }
+
+  it('clears the old Revert buttons when opening Undo completes the unfinished Revert, even if Undo is cancelled', async () => {
+    const { file, store, task } = await writeRevertFixture('pm', 'close-before-undo.txt');
+    await leaveRevertUnfinished(task.historyId);
+    const operation = store.recoveryOperations().find((entry) => entry.fromHistoryId === task.historyId)!;
+    expect(operation.closed).toBeUndefined();
+    expect(revertHere()).toHaveLength(1);
+    expect(revertBefore()).toHaveLength(1);
+    const pick = vi.fn(async () => undefined);
+    host.overrides['vscode.window.showQuickPick'] = pick;
+    await host.commands.get('unode.undoRevert')!();
+    expect(pick).toHaveBeenCalledOnce();
+    expect(store.recoveryOperation(operation.operationId)?.closed?.applied).toBe(1);
+    expect(fs.existsSync(file)).toBe(false);
+    await waitForRevertButtonsToGo();
+  });
+
+  it('clears the open member chat when another member’s next request completes an unfinished Revert', async () => {
+    const dev = await writeRevertFixture('dev', 'open-during-settle.txt');
+    const pm = await writeRevertFixture('pm', 'close-before-request.txt');
+    await leaveRevertUnfinished(pm.task.historyId);
+    const operation = pm.store.recoveryOperations().find((entry) => entry.fromHistoryId === pm.task.historyId)!;
+    expect(operation.closed).toBeUndefined();
+    await screen.select('dev');
+    await pumpWhile(() => !screen.transcript().includes(dev.task.goal) ||
+      !revertHere().length || !revertBefore().length || !!chatProvider.pendingStatePost,
+      () => screen.pump(), { deadlineMs: 4_000 });
+
+    // Count the grouped refresh before the request reads notices. Later turn updates can redraw on their own.
+    const refresh = vi.spyOn(chatProvider, 'refresh');
+    const settle = TaskRecovery.prototype.settle;
+    let refreshesBeforeSettle = 0;
+    const settling = vi.spyOn(TaskRecovery.prototype, 'settle').mockImplementation(function (this: TaskRecovery) {
+      refreshesBeforeSettle = refresh.mock.calls.length;
+      return settle.call(this);
+    });
+    const pendingNotices = liveHistory.pendingRecoveryNoticesFresh.bind(liveHistory);
+    const refreshCounts: number[] = [];
+    const readNotices = vi.spyOn(liveHistory, 'pendingRecoveryNoticesFresh').mockImplementation((agentId) => {
+      refreshCounts.push(refresh.mock.calls.length - refreshesBeforeSettle);
+      return pendingNotices(agentId);
+    });
+    try {
+      await nativeChat('continue after the unfinished revert');
+      await nativeChat('continue after the revert was already recorded');
+    } finally {
+      readNotices.mockRestore();
+      settling.mockRestore();
+      refresh.mockRestore();
+    }
+    expect(refreshCounts).toEqual([1, 0]);
+    expect(chatProvider.getSelectedAgentId()).toBe('dev');
+    expect(pm.store.recoveryOperation(operation.operationId)?.closed?.applied).toBe(1);
+    expect(fs.existsSync(pm.file)).toBe(false);
+    expect(fs.readFileSync(dev.file, 'utf8')).toBe('fixture bytes');
+    await waitForRevertButtonsToGo();
+  });
+
+  it('clears stale Revert buttons after the next click records the unfinished revert without applying it again', async () => {
+    const { file, store, task } = await writeRevertFixture('pm', 'close-write-fault.txt');
+    await leaveRevertUnfinished(task.historyId);
+    expect(fs.existsSync(file)).toBe(false);
+    const operation = store.recoveryOperations().find((entry) => entry.fromHistoryId === task.historyId)!;
+    expect(operation.closed).toBeUndefined();
+    const operationCount = store.recoveryOperations().length;
+    expect(revertHere()).toHaveLength(1);
+    expect(revertBefore()).toHaveLength(1);
+    fs.writeFileSync(file, 'fixture bytes');
+    const confirm = vi.fn(async (_message: string) => 'Revert');
+    host.overrides['vscode.window.showWarningMessage'] = confirm;
+    screen.page().dispatchElementEvent(revertHere()[0], 'click');
+    await screen.pump();
+    await waitForRevertButtonsToGo();
+    expect(store.recoveryOperation(operation.operationId)?.closed?.applied).toBe(1);
+    expect(store.recoveryOperations()).toHaveLength(operationCount);
+    expect(confirm.mock.calls.filter(([message]) => /^Revert \d/.test(String(message)))).toHaveLength(0);
+    expect(fs.readFileSync(file, 'utf8')).toBe('fixture bytes');
   });
 });

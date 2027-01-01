@@ -8,7 +8,7 @@ import type { PolicyRead } from '../settings/AdminPolicyAdapter';
 import { adminPolicyStatus, ensureAdminPolicyRead } from '../settings/AuthoritySettings';
 import { PersistenceManager } from '../state/PersistenceManager';
 import { RootScopedWorkspaceState } from '../state/RootScopedWorkspaceState';
-import { agent, type chatScreen, context, installActivatedExtension, workspace } from './support/activatedHarness';
+import { agent, type chatScreen, context, installActivatedExtension, pumpWhile, workspace } from './support/activatedHarness';
 
 const host = await vi.hoisted(async () => (await import('./support/activatedVscode')).createActivatedHost());
 vi.mock('vscode', async () => (await import('./support/activatedVscode')).activatedVscodeModule(host));
@@ -64,7 +64,7 @@ it('restores delivered work with the file action deferred until organization pol
     policy.resolve({ kind: 'absent', verified: true });
     await policyRead;
   }
-  await screen.pump();
+  await pumpWhile(() => !screen.transcript().includes('Open file'), screen.pump, { deadlineMs: 4_000 });
   expect(adminPolicyStatus()?.kind).toBe('unmanaged');
   expect(screen.transcript()).toContain('Delivered');
   expect(screen.transcript()).toContain('Open file');

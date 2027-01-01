@@ -8,7 +8,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { CliRuntimeProvider } from '../../backend/cliRuntime';
 import type { CliSpawn, ResolvedCliStart } from '../../host/cliRuntimeResolver';
 import { codexSuggestionModel, replySuggestionInvocation, reviewerEffort, runReplySuggestionCli, type CliReviewModel } from '../ReplySuggestionCli';
-import { approvalReviewFailureMessage, attemptReview, COMMAND_REVIEW_PROCESS_MS, markReviewRateLimit } from '../../backend/CodexReview';
+import { approvalReviewFailureMessage, attemptReview, COMMAND_REVIEW_PROCESS_MS, markReviewRateLimit, ReviewStartError } from '../../backend/CodexReview';
 
 vi.mock('node:fs', async original => {
   const actual = await original<typeof import('node:fs')>();
@@ -39,7 +39,7 @@ afterEach(() => {
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
 
-function fixture(provider: CliRuntimeProvider = 'claude-cli', waitForStart?: Promise<void>, commandReview?: CliReviewModel) {
+function fixture(provider: CliRuntimeProvider = 'claude-cli', waitForStart?: Promise<void>, commandReview?: CliReviewModel, wrapRefusal = false) {
   const root = mkdtempSync(path.join(tmpdir(), 'unode b6 验证-'));
   roots.push(root);
   const controller = new AbortController();
@@ -64,7 +64,10 @@ function fixture(provider: CliRuntimeProvider = 'claude-cli', waitForStart?: Pro
   });
   const start = async (startChild: CliSpawn) => {
     if (waitForStart) await waitForStart;
-    const launched = await startChild({ executable: program, shell: false });
+    const launched = await Promise.resolve(startChild({ executable: program, shell: false })).catch(error => {
+      if (wrapRefusal) throw new Error('Managed CLI spawn was refused.');
+      throw error;
+    });
     return { child: launched, executable: program, release } as ResolvedCliStart;
   };
   const send = (codexVersion?: string) => runReplySuggestionCli({ provider, transcript, signal: controller.signal, admit, onSpawn, commandReview, log, codexVersion }, {
@@ -310,6 +313,13 @@ describe('one-shot reply suggestion CLI', () => {
     await expect(h.send()).rejects.toMatchObject({ reason: 'refused-before-start' });
     expect(h.launch).not.toHaveBeenCalled();
     expect(h.onSpawn).not.toHaveBeenCalled();
+  });
+
+  it('keeps a refusal wrapped by the managed launcher', async () => {
+    const h = fixture('codex-cli', undefined, { modelId: 'fixture', effort: 'low' }, true);
+    h.admit.mockImplementation(() => { throw new ReviewStartError('limit-reached'); });
+    await expect(h.send()).rejects.toMatchObject({ reason: 'refused-before-start', startReason: 'limit-reached' });
+    expect(h.launch).not.toHaveBeenCalled();
   });
 
   it('drops output when cancelled while the CLI is running', async () => {

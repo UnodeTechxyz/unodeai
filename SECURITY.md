@@ -5,23 +5,24 @@ network. Use the source at the public release tag to review its security
 controls. The release record links the source commit to the SHA-256 of the
 extension package.
 
-**Latest completed release review (1.0.10, 2026-12-29).** See the [audit log](#audit-log).
+**Latest completed release review (1.0.11, 2027-01-01).** See the [audit log](#audit-log).
 
 ## Supported versions
 
 | Version | Security support |
 | --- | --- |
-| 1.0.10 | Current release |
-| 1.0.9 | Update to 1.0.10 |
-| 1.0.8 | Update to 1.0.10 |
-| 1.0.7 | Update to 1.0.10 |
-| 1.0.6 | Update to 1.0.10 |
-| 1.0.5 | Update to 1.0.10 |
-| 1.0.4 | Update to 1.0.10 |
-| 1.0.3 | Update to 1.0.10 |
-| 1.0.2 | Update to 1.0.10 |
-| 1.0.1 | Update to 1.0.10 |
-| 1.0.0 | Update to 1.0.10 |
+| 1.0.11 | Current release |
+| 1.0.10 | Update to 1.0.11 |
+| 1.0.9 | Update to 1.0.11 |
+| 1.0.8 | Update to 1.0.11 |
+| 1.0.7 | Update to 1.0.11 |
+| 1.0.6 | Update to 1.0.11 |
+| 1.0.5 | Update to 1.0.11 |
+| 1.0.4 | Update to 1.0.11 |
+| 1.0.3 | Update to 1.0.11 |
+| 1.0.2 | Update to 1.0.11 |
+| 1.0.1 | Update to 1.0.11 |
+| 1.0.0 | Update to 1.0.11 |
 
 **Command permission fix in 1.0.0.** From 0.9.97 through 0.9.116, foreground commands from OpenAI-compatible
 agents missed a final check before they started. The initial policy and consent checks still ran. If the working
@@ -205,6 +206,8 @@ every window of the workspace shares, with one writer per file across windows. S
 Claude's file tools (through UnodeAi's hook) and Codex file changes that Codex asks UnodeAi to approve. Task history
 keeps each member's conversation, results and checks. For each changed file, it keeps the path, size and SHA-256.
 Both stores are in the extension's global storage, unencrypted, and are never sent anywhere (§5). **Delete all history and saved file versions…** also removes the workspace's Edit history, with its text copies, and its archived chats (§5).
+
+When the editor provides workspace storage as files, UnodeAi stores run history by request there. On startup it copies earlier history when needed and verifies the saved records and a safety copy before clearing the older records from editor state. The safety copy stays in the same storage folder. It expires after 30 days and is removed during startup cleanup, or sooner if you reset in 1.0.11. Saving or copying history sends neither those files nor the safety copy to an AI.
 
 **Code navigation.** `go_to_definition` and `find_references` ask the editor's language service. They need Read and
 check the queried file as `read_file` does. They return positions only, no code. A location outside the member's read
@@ -405,17 +408,33 @@ turn is read-only. **Continue**, where offered, starts a new request under the u
 Claude Code can continue after an unfamiliar approval report only if UnodeAi already allowed the exact tool call in
 that session and turn. A missing, denied or mismatched decision can still stop the turn.
 
-**Codex sandbox crossings.** UnodeAi checks the requests Codex sends to cross its sandbox boundary. Under **Approve for me**, UnodeAi can ask Codex to try inside the sandbox first. An existing approval or the checking AI can answer an eligible request. Under the new **Ask for approval** rules, UnodeAi can also ask Codex to try an eligible project check or verified delete inside its sandbox. A card is used when the request still needs you. A command approved to run outside the sandbox can write outside the project if your operating system account has write access there. Its working folder tells you where it starts.
+**Codex sandbox crossings.** With **Approve for me** and **Commands** set to **Automatic**, Codex uses the same command check as Claude. Everyday commands can run without an AI check or a question. This includes ordinary deletes in a project folder, reads and writes outside the project, and network use. Commands accepted this way run outside the Codex sandbox with your account’s rights. When a request still needs a decision, an existing approval or the checking AI can answer it if eligible. A card appears when you still need to decide. Under **Ask for approval**, UnodeAi can ask Codex to try an eligible project check or verified delete inside its sandbox.
 
 Commands that Codex runs inside its own sandbox do not reach UnodeAi’s approval check. If you give a Codex agent network access for the session, a later push that runs inside its sandbox can run without an approval card. Sandbox network is off by default. You can remove a member’s session grant under **Codex network for this session** in **Security**. A running turn keeps the network settings it started with.
 
 **Codex command approvals.** Under **Approve for me**, the card can offer **Allow for this conversation** or **Always allow commands like this** for a verified command that reads file information, writes one file or deletes one file in the agent’s approved folders. In **Security**, find **Codex command approvals** and use **Remove** to remove a rule. Matching commands can run outside the sandbox. **Allow reading from this site for this conversation** declines the command and permits public HTTPS page reads on that host with no query or fragment. Web access settings, Workspace Trust and the agent’s read permission still apply.
 
-**Automatic approval review.** Under **Approve for me**, a second AI checks eligible actions that still need a decision after UnodeAi applies your permissions and existing approvals. It can allow the action once, send it back to the agent with advice, or ask you. If the agent is asked to revise three times in a row in the same task, the decision comes to you. If the check is unavailable, switched off, or cannot finish, an action that is still pending goes to the ordinary approval card.
+**Automatic approval review.** Under **Approve for me**, a second AI checks eligible actions that still need a decision after UnodeAi applies your permissions and existing approvals. It can allow the action once, send it back to the agent with advice, or ask you. If the check is unavailable, switched off, or cannot finish, an action that is still pending goes to the ordinary approval card. The card can explain why you need to decide. The checking AI is told to ask only when the evidence shows a risk of serious, irreversible harm you did not ask for. Otherwise, it is told to allow the command. Missing facts alone do not trigger a question from the checking AI. If a small change would remove the risk, the checking AI can send the command back to the agent with advice. If the checking AI requests three revisions in a row in the same task, UnodeAi asks you to make the third decision.
 
-Under **Approve for me**, verified quoted text writes and appends can run without a delete prompt. Text passed to a shell for execution is checked as code. The checker can review eligible deletes, using resolved paths and Git status when available. It can ask the agent once for exact paths or ask you to decide. A recognized folder or wildcard delete that would affect known uncommitted work needs your one-time approval. UnodeAi checks resolved targets and permissions again before start. See the [audit log](#audit-log) for the scope of these checks.
+As in 1.0.9, some commands can delete uncommitted files without a question when no other approval applies. A script written and run in the same command does not trigger an AI check just because of the script’s text.
 
-UnodeAi still asks you to confirm protected settings or credential changes and requests that your settings reserve for you. It blocks actions its rules forbid. For a push to the main branch, a force push, a deployment, a publication, sending something to others or spending money, the reviewer is instructed to allow only the exact action you asked for. An AI approval does not grant network access or folder access for later actions. An eligible outside-file read can be approved for that one file and runs only if the target and permissions still match.
+With **Approve for me** and **Commands** set to **Automatic**, a recognized delete of the filesystem root, a whole drive, or `.git` can open an approval window immediately. For other local deletes that need review, deleting a folder outside the parent of every project folder can open the window immediately. This includes the system temporary folder itself. When review is needed, files named one by one, missing paths, and items inside the system temporary folder go to the checking AI. The project’s parent folder itself counts as outside, and folders beside the project are inside that boundary. For these outside deletes, a recognized target after another program in the same command goes to the AI if it needs review. The root, a whole drive, and `.git` can still open the window right away, including `.git` inside the system temporary folder. An ordinary file delete can still run without asking when no approval is needed.
+
+A delete that needs review and directly names a target on another computer can open the window right away in Bash or PowerShell, even for a single file. UnodeAi does not look up the target on that computer. For Codex, the outside-delete rule also exempts items inside the session’s own temporary folder.
+
+For other commands that need review, the checking AI can allow the command, send it back to the member with advice, or ask you to decide. An approval card can also appear if AI checking is off or unavailable, you decline AI checks, the check fails, you choose **Commands → Ask**, or your organization’s policy requires it.
+
+For a delete with uncommitted work, the AI can receive the file count, a list of names, and whether those files were created before the task.
+
+If a delete needs your approval, the card can offer **Allow once**, **Allow for this folder**, and **Deny**. **Allow for this folder** covers eligible deletes of files directly in that folder by the same member until the task ends. A Codex command that still needs review and combines a covered delete with another action can go to the AI with the earlier approval shown.
+
+With **Approve for me** and **Commands** set to **Automatic**, Codex uses the same command check as Claude. Everyday commands can run without an AI check or a question. This includes ordinary deletes in a project folder, reads and writes outside the project, and network use. Commands accepted this way run outside the Codex sandbox with your account’s rights. An everyday command can read a key file outside your project or send a project file to a web address. A command that needs review can go to the AI if it names a CLI sign-in folder or contains a recognized secret. Some deletes outside the project can also run without a question or an AI check when UnodeAi cannot identify the target. Commands UnodeAi cannot analyze can run automatically when other checks and permissions allow them. The command check uses limited heuristics. It provides no sandboxing. Choose **Ask** under **Commands** to decide yourself.
+
+When Codex requests network access for a command that goes to AI review, the AI can approve that command. Only you can grant lasting network access.
+
+UnodeAi checks known targets and permissions again before the command runs. A detected change to the files covered by an earlier decision stops the command from running under that decision. If a known target changes while you decide, UnodeAi can ask for a fresh decision about the changed action. See the [audit log](#audit-log) for the scope of these checks.
+
+UnodeAi asks you to decide when your settings reserve an action for you. It blocks actions its rules forbid. For a command it checks, the reviewer is told to allow a push to the main branch, a force push, a deployment, a publication, sending something to others or spending money only if you asked for that exact action. An AI approval does not grant network access or folder access for later actions. An eligible outside-file read can be approved for that one file and runs only if the target and permissions still match.
 
 **Automatic** tries a tested Claude Code model first if you have already granted Claude Code access. It then tries a tested DeepSeek Flash model you have already allowed on that API connection, then a tested Codex model. If you use only an API key, UnodeAi looks for DeepSeek V4.1 Flash first. It can try another tested model that the connection offers. Before the first check with that model and connection, it asks whether to **Allow AI checks**. A saved answer applies to that model with the same connection and key. If your chosen model is unavailable, you get the ordinary approval card.
 
@@ -428,11 +447,15 @@ UnodeAi sends the reviewer instructions and these details for the action being c
 - Earlier successful outward actions known to UnodeAi, when available. The details can include the earlier request ID, action type, program, position in the command, destination, what the action would send or change, and the branch for an ordinary push.
 - The current request ID and your retained task messages from the conversation, in time order. Each message includes its request ID, time and text. The request identifies messages marked as corrections and says when older messages were omitted to fit. The current request’s messages and marked corrections are kept or the check goes to the approval card.
 
-UnodeAi leaves a proposal with a detected secret for you to decide locally. It redacts recognized secrets in the accompanying details and messages. The request does not attach project files or send their contents or tool output as separate input. Your message text can include anything you pasted into it. On supported Codex versions, UnodeAi disables Codex’s skill, permission, environment and app instructions for the check. Older or unverified Codex versions can add their standard instructions.
+When a command that needs a check contains a password or another secret UnodeAi recognizes, the command goes to the checking AI with the value hidden. For a command that is checked, the AI can see your own task messages from this conversation, including follow-ups and corrections. UnodeAi can screen up to 16 KB of text in total from readable project files the command names or uses, including a script it starts, and send the screened text. When UnodeAi can identify the exact files or folders, it can also send their paths, file counts, and file times. If a command goes to the checking AI for another reason, the review can still include text the command writes after UnodeAi screens it for secrets. Before sending a command, file text or task messages, UnodeAi masks recognized secret values, including values under longer names that identify passwords, tokens, or keys. UnodeAi tells the checking AI when parts of an included file were hidden. It can omit a file if it cannot safely screen it, if the path uses a link, or if the file is unreadable or too large. The review includes this text as part of its details without file attachments or separate tool output. Text you paste into a task message can be included. Screening can miss secrets. On supported Codex versions, UnodeAi disables Codex’s skill, permission, environment and app instructions for the check. Older or unverified Codex versions can add their standard instructions.
+
+UnodeAi can hide a recognized secret in a quoted JSON field and keep the later fields visible. In your task messages, screening tries to keep your words after the hidden value. In command or file text, an unclear value can also hide text that follows it. Screening can miss parts of a password split across lines. It can also miss a password that the command writes with escapes, doubled quotes or percent codes and that appears in plain form elsewhere, or one that looks like a variable such as `%NAME%` or like the `[redacted]` mark.
+
+In 1.0.10, AI command checks did not send text read from files named in the command, and a command with a recognized secret came to you and was not sent. From 1.0.11 file text can be sent, and such a command can be sent with the value hidden. If you chose **Allow AI checks** in 1.0.10, your answer still applies in the same project for the same model, connection and key. After the update, Chat shows the notice about what is sent once more for each connection in each project. To turn checks off, choose **Off** under **AI that checks commands**.
 
 UnodeAi can read saved API keys locally when it looks for a reviewer, before you allow checks. A separate API model-list request uses the existing metadata permission and sends the key to its own connection. It carries no information about the action or your task. For an API-only setup, UnodeAi can load the list when a check needs it and reuse a successful list until the window reloads or the connection, endpoint or key changes. Automatic use of a previously allowed DeepSeek Flash model can use that permission without a new list request. Your answer to **Allow AI checks** is saved for the project with the model name and a one-way fingerprint of the connection and its key.
 
-When a check is in progress, choose **Choose now** to decide yourself. An error or timeout can lead to one retry. If a check cannot fit the current request and corrections, or Codex reports a rate limit and the action comes back to you, the card explains the reason. A late answer is used only while the task, permissions and review choice still permit it.
+When a check is in progress, choose **Choose now** to decide yourself. UnodeAi can retry once if the check fails to start, loses its connection, stops with an error, or returns an unreadable answer. It skips the retry if time runs out, the request stops or changes, or the check cannot start because a requirement is missing, such as consent or enough room for the request. An unclear, expired or stopped check cannot approve the command. If a check cannot fit the current request and corrections, or Codex reports a rate limit and the action comes back to you, the card explains the reason. A late answer is used only while the task, permissions and review choice still permit it.
 
 **A delegated task keeps its grants until it ends (v0.9.102, the Owner's decision of 2026-11-12).** Before, a task's
 grants ended ten minutes after its coordinator's wait for it ended, although the task could still be running, and a
@@ -462,8 +485,15 @@ their previous behavior.
 **0.9.100 Autonomy.** The chat input's menu edits the selected agent; `unode.autonomy` in User settings is the
 default. Approve for me, Ask for approval and Full access use the same host projection of existing command, write, native-profile and folder choices.
 Independent Off, Ask, Folder Access, tool ceilings, Plan, Workspace Trust and task restrictions remain binding;
-each menu option has a fixed description on hover or keyboard focus. The selected option shows a **Limited by:** line when limits apply. Hover over its info icon or focus the selected option for details. **Security** shows the full policy, including which settings apply to the running Codex turn and the next one. Plan can read an outside source already permitted by Full access. Repository/team input cannot provide the new
-host-only per-agent override or restore it through a saved-team permission choice.
+each menu option has a fixed description on hover or keyboard focus. The selected option shows a **Limited by:** line when limits apply. Hover over its info icon or focus the selected option for details. **Security** shows the full policy, including which settings apply to the running Codex turn and the next one. Plan can read an outside source already permitted by Full access.
+
+**Saved project teams.** When you open a saved project team, UnodeAi loads the permissions recorded in the file, including if it was copied or edited. There is no separate permission review. Recorded choices such as **Run commands** Off, **Public search** Off, and media models are used within the limits of the role and connection. You may still see a notice that the team opened or that a setting was ignored.
+
+While VS Code keeps the folder restricted, members can chat and use permitted read tools. VS Code’s workspace trust still limits commands and writes. You do not have to reopen the team after trusting the folder. A member started in Restricted Mode may need to be stopped and restarted to use the trusted folder. Check the team file before trusting a project from someone else.
+
+On startup, an older loaded team can regain saved permissions once. Choices the older version recorded as yours stay in effect. A permission you turned off can return if the older version did not record your choice.
+
+A choice you make for a member under **Autonomy** in Chat is not saved with a project team or an automatic snapshot. When you open one, the member follows your own **Autonomy** default. That is **Approve for me**, unless you chose **Ask for approval** or confirmed **Full access** as your default. If an older version saved **Ask for approval** with a Codex member, the member keeps it. A saved **Full access** choice is not loaded. To use **Full access** for one member, choose it under **Autonomy** in Chat and confirm it. Teams in your personal library keep each member’s **Autonomy** choice. A project team file cannot add MCP servers, set process environment values, or set automatic approval. Folder limits still apply.
 
 Full access removes the ordinary host-file workspace boundary and reaches Claude's mediated writes through the
 same live resolver and native hook. A target's physical volume/share is derived only when that target is used;
@@ -484,7 +514,7 @@ dangerous-delete, outward-action or checkpoint checks, and its native reads are 
 The native policy of an already-running Codex turn cannot be replaced retroactively: the UI shows a pending change,
 and Stop ends the turn; the next request uses the new policy. Scope changes do not start or restart a program.
 
-**Exact approvals.** The host command gate and Claude’s native command check use the finite outward-command list below. When an action needs your decision, the card shows its destination and proposed content when known. If UnodeAi cannot determine them before running, the card explains the uncertainty and shows the command, working folder and shell. The card also carries ordinary command review or a recognized dangerous-delete warning when applicable.
+**Exact approvals.** The shared command policy uses the finite outward-command list below. When an action needs your decision, the card shows its destination and proposed content when known. If UnodeAi cannot determine them before running, the card explains the uncertainty and shows the command, working folder and shell. The card also carries ordinary command review or a recognized dangerous-delete warning when applicable.
 
 For an ordinary push to one known repository and branch, **Allow in this conversation** can cover later ordinary pushes by the same member to that repository and branch in the same conversation, including to `main`. The choice can appear under **Approve for me** and under the new **Ask for approval** rules when settings permit it. **Deny** applies to the current request. For Codex requests that reach UnodeAi, the push target comes from the repository’s Git settings. The settings Codex runs with can differ.
 
@@ -755,7 +785,7 @@ security:
   forgets them. Write and external-effect tools keep their per-process answer.
 - **A team file UnodeAi saved loads its saved permissions without a question.** An agent saved with Run commands
   Off stays Off. A copied or edited team file still loads read-only with the unticked per-agent review. The
-  v0.9.87 rule that restoring permissions always needs a person's decision no longer holds for a recognised save.
+  v0.9.87 rule that restoring permissions always needs a person's decision no longer holds for a recognised save. Changed in 1.0.11: a saved team has the permissions of its file when opened, except that a project team does not bring **Full access** for a Codex member.
 - **The retired single Custom gateway migrates without a confirmation when it only recreates the person's own
   binding** (trusted workspace only): the legacy `CUSTOM_API_KEY` to the User-level legacy endpoint. One notice
   afterwards names the new gateways. A legacy record that names any other stored key or endpoint still needs the
@@ -812,7 +842,7 @@ security:
   and Plan mode; the dangerous-delete and folder-delete confirmations; approval cards for Claude's native
   external-effect tools; Stop; an approval left unanswered for 15 minutes counts as a denial; at most two automatic
   rework requests per task after the user's last message, with a one-click **Continue rework**; and user-set request
-  limits.
+  limits. Changed in 1.0.11: the direct approval rules for deletes changed.
 - **Dependencies:** a lockfile-only update of `qs` to 6.16.1 (§8).
 
 Statements in earlier summaries and audit-log entries below that these changes replace no longer hold: the v0.9.98
@@ -831,7 +861,7 @@ the Owner's direction ("remind, do not block"), and adds a document writer. What
   The floors that remain: a recognised dangerous delete asks once in Automatic, Ask each and Allowlist, with
   Don't run as the default, and is refused under Disabled; a folder delete that holds files UnodeAi did not make
   asks once, with Don't delete as the default; closing either dialog, Stop, or no approval UI means not run. Ask
-  each, Allowlist and Disabled remain one menu away (the Commands menu at the bottom of the chat panel).
+  each, Allowlist and Disabled remain one menu away (the Commands menu at the bottom of the chat panel). Changed in 1.0.11: the direct approval rules for deletes changed.
 - **Codex defaults to Approve for me** in Act mode. UnodeAi can ask Codex to retry inside its sandbox. Matching rules
   and automatic review can answer eligible actions. Requests that still need your decision show a card.
   Plan, Workspace Trust, writable-folder and tool limits still apply.
@@ -1461,7 +1491,7 @@ load, caps tools to the file's own declaration, and keeps Codex agents bounded w
 re-validate unrelated settings, so a legacy `temperature` on a Claude CLI agent no longer blocks it. Route capability
 compatibility is still enforced when each agent's backend starts (`assertAgentCapabilityCompatibility`), so a
 restore cannot run a tool its connection does not support. One failing agent stays read-only and is named; the
-others keep their restored permissions. The repository file itself never grants authority.
+others keep their restored permissions. The repository file itself never grants authority. Changed in 1.0.11: a saved team has the permissions of its file when opened, except that a project team does not bring **Full access** for a Codex member. UnodeAi no longer records the file's SHA-256 or identity when you save.
 
 Delegated progress is host-observed: provider requests count steps, streaming refreshes activity, and elapsed,
 waiting and stalled labels are derived locally. A stalled label grants no cancellation, retry or other authority.
@@ -1582,6 +1612,11 @@ prefixes, so deliberately similar native MCP names could inherit an allowance. T
 that limit with unpredictable per-session bridge ids and an immutable set of exact registered qualified tool names;
 old fixed names and similar prefixes receive the ordinary approval decision.
 
+**Changed in 1.0.11:** opening a saved project team loads its Playbooks and an **Ask for approval** choice recorded for
+a Codex member, also from a copied or edited file. A recorded **Full access** choice is not loaded. The member then
+follows your own **Autonomy** default. That is **Approve for me**, unless you chose **Ask for approval** or confirmed
+**Full access** as your default.
+
 **v0.9.84 CLI, repository-configuration, and gateway security re-audit.** This release adds a user-requested
 OpenAI Codex CLI process route and a CLI-controlled network path, so it would be inaccurate to describe it as
 adding no execution or network surface. UnodeAi first runs bounded local `--version` and `login status` checks;
@@ -1589,10 +1624,8 @@ before Codex App Server starts or a model request is made, it asks for a separat
 bound to the canonical executable path; changing to another binary asks again. Legacy host-only grants remain
 revocable but authorize no executable. Closing or declining the dialog starts no App Server or model request,
 and revocation stops the running process tree. Each Codex
-agent defaults to **Approve for me** in Act mode (workspace-write, on-request, sandbox network off). UnodeAi can
-first ask Codex to retry inside the sandbox. If the request still needs approval, UnodeAi may use a matching approval
-rule or automatic review for an eligible file command. Requests that still need your decision show the command on a
-card. Under **Ask for approval**, requests to run outside the sandbox go to a card after permission checks. The
+agent defaults to **Approve for me** in Act mode (workspace-write, on-request, sandbox network off). With **Approve for me** and **Commands** set to **Automatic**, Codex uses the same command check as Claude. Everyday commands can run without an AI check or a question. This includes ordinary deletes in a project folder, reads and writes outside the project, and network use. Commands accepted this way run outside the Codex sandbox with your account’s rights. When a request still needs a decision, an existing approval or the checking AI can answer it if eligible. A card appears when you still need to decide.
+Under **Ask for approval**, requests to run outside the sandbox go to a card after permission checks. The
 sandbox still uses workspace-write and keeps network off by default. **Full access (unsafe)** needs confirmation,
 removes the sandbox, enables network and has no prompts or UnodeAi checkpoints. Plan mode, untrusted workspaces,
 read-only Folder Access and write-disabled roles resolve to read-only. An agent with explicit Folder Access grants
@@ -1647,7 +1680,7 @@ command approvals, MCP approvals/configuration, and migration guards. The sole g
 is Workbench Inspector panel visibility, which carries no project content or authority. A root change invalidates
 the scoped adapter and clears live selection/presentation state before further work. Existing unscoped VS Code and
 Cursor state is imported once only when the editor application identity supplies the same-root storage guarantee;
-it is never imported in Devin or an unknown host. **UnodeAi: Reset Workspace State** clears only the current root's namespace and deletes its `.unode/team.json`. **Reset + clear built-in API keys** also clears the built-in provider keys. Checkpoint restore additionally resolves its target against the currently bound physical root before
+it is never imported in Devin or an unknown host. **Reset workspace state…** under UnodeAi’s **Settings → More** clears the current project’s stored state and removes its active team file. **Reset + clear built-in API keys** also clears the built-in provider keys. Checkpoint restore additionally resolves its target against the currently bound physical root before
 any delete or write.
 
 **v0.9.82 consent-decline boundary.** A user decline is a typed terminal condition, not a transport error. The
@@ -3029,12 +3062,12 @@ command/write approval, MCP, and which providers have a key.
 
 | Capability | Default | Control |
 |---|---|---|
-| **Shell commands** | *Automatic (since v0.9.98)* | `unode.commandApproval` defaults to `all` (Automatic); `ask` prompts per command, `allowlist` uses a fixed prefix list, and `none` disables commands. A bounded guard classifies each command under the shell that runs it (audit log, 2026-10-19; changed 2026-10-26): a recognised dangerous delete **asks once** in `all`, `ask` and `allowlist`, with Don't run as the default (no answer means not run), and is refused in `none` — a recursive delete of the working folder, the folder above it, a drive or home root, or a `.git`/`.unode` segment, read as written and, for a command UnodeAi runs itself, resolved on disk so a short name, a link or an absolute path to one of them is caught too; a simple literal command it can read is **supported**; and anything it will not decode (a wrapper or inline script, an escape, an expansion, an unidentified shell, over budget) is **opaque** — never allowlisted and never remembered: run in `all` (the default), where it is labelled not analysed; a single-use prompt in `ask`; refused in `allowlist` and `none`. A folder delete that holds files UnodeAi did not make asks once, with Don't delete as the default. In a local desktop window, this exception moves a verified temporary folder created by a local OpenAI-compatible agent during the current request to the system trash. The usual confirmation still applies when write review is set to **Ask**, when the checks identify an older file moved into the folder, or when UnodeAi cannot verify what the folder contains. An uncertain or partial trash result is reported and does not start another removal. This is a limited heuristic, not a sandbox: it does not check every equivalent spelling, says nothing about what an allowed program does internally, and an approval is your authorisation, not a proof the command is safe. OpenAI-compatible `run_command` and every Claude `Bash`/`PowerShell` call, including a native subagent's, use the same [`CommandPolicy`](src/backend/CommandPolicy.ts). Since v0.9.107 UnodeAi's `build_office` and `render_office` tools take the same ordinary command decision on every route, a Codex CLI member included (see "Managed Office JavaScript and native Office rendering" below); since v0.9.108 so do `recalculate_workbook`, `export_pdf`, `convert_pdf_to_docx` and `view_pdf_pages` (see "Office editing, PDF tools and workbook recalculation (v0.9.108)" below). **In `all` (the default), a supported command or chain runs without a prompt (except a recognized outward action, which asks once on its own card, and under Review Autonomy, which turns `all` into `ask`); the rest of this paragraph is the rule for `ask` and `allowlist`.** There, a chain runs without a prompt only if every one of its segments is independently allowlisted (otherwise `ask` prompts and `allowlist` refuses). Since v0.9.96 the separators split on depend on the shell grammar of the command: `&&` in `cmd.exe`, `;` in Windows PowerShell, `;` and `&&` in PowerShell 7 and POSIX shells, and none for an unidentified shell. Empty segments (`npm test &&`) are rejected rather than ignored, and everything else that changes what executes — `\|`, `>`, `<`, a lone `&`, newlines, and the grammar's own expansions (`%`, `^`, `;` and parentheses in `cmd.exe`; `$`, `@`, braces, parentheses and backticks in PowerShell; `$(…)`, `${…}`, `!`, parentheses and backticks in a POSIX shell) — makes the command opaque, inside quotes too (the opaque rule above). So in `ask` or `allowlist`, with `npm test` and `npm run lint` allowlisted, a POSIX shell's `npm test && npm run lint` is silent and `npm test && npm publish` is not; in `all` both run. Session and project approvals are kept per grammar (see the v0.9.96 summary). The optional, user-only `unode.debug.promptedCommandLog` is off by default; when enabled it retains only local `CommandPolicy` template frequencies for prompts actually shown. Templates are redacted before they are stored — **filesystem paths become `<path>` and any value attached to a flag becomes `<redacted>`**, so no raw command line, absolute path, or inline credential is retained. It has no network path and is never transmitted. |
+| **Shell commands** | *Automatic (since v0.9.98)* | `unode.commandApproval` defaults to `all` (Automatic); `ask` prompts per command, `allowlist` uses a fixed prefix list, and `none` disables commands. With **Approve for me** and **Commands** set to **Automatic**, a recognized delete of the filesystem root, a whole drive, or `.git` can prompt immediately. A folder outside every project folder’s parent, or a directly named remote target in Bash or PowerShell, can also prompt immediately when review is needed. Other deletes that need review can go to the checking AI. Some deletes outside the project can also run without a question or an AI check when UnodeAi cannot identify the target. Commands UnodeAi cannot analyze can run automatically when other checks and permissions allow them. The command check uses limited heuristics. It provides no sandboxing. In a trusted project, a task with write access can use its own temporary folder. Members can clear their own task folders within their current permissions, and this can run without asking you. In eligible cases, UnodeAi skips the AI check as well. UnodeAi leaves task files on disk until a member or you remove them. If files remain when a task finishes, its result card can show **Temporary folder still has files** with a **Show** button. Open **Temporary folders** in UnodeAi Settings to see what remains. The list also shows the folder of every running task, wherever it stands in the list, marked **Running**. You cannot move that folder to the Recycle Bin from the list while the task runs. OpenAI-compatible `run_command` and every Claude `Bash`/`PowerShell` call, including a native subagent's, use the same [`CommandPolicy`](src/backend/CommandPolicy.ts). Since v0.9.107 UnodeAi's `build_office` and `render_office` tools take the same ordinary command decision on every route, a Codex CLI member included (see "Managed Office JavaScript and native Office rendering" below); since v0.9.108 so do `recalculate_workbook`, `export_pdf`, `convert_pdf_to_docx` and `view_pdf_pages` (see "Office editing, PDF tools and workbook recalculation (v0.9.108)" below). The optional, user-only `unode.debug.promptedCommandLog` is off by default; when enabled it retains only local `CommandPolicy` template frequencies for prompts actually shown. Templates are redacted before they are stored — **filesystem paths become `<path>` and any value attached to a flag becomes `<redacted>`**, so no raw command line, absolute path, or inline credential is retained. It has no network path and is never transmitted. |
 | **File writes / edits / deletes** | Checkpointed where storage allows | Workspace write/edit/delete operations create restorable checkpoints, and UnodeAi's own file tools keep the exact bytes of an existing file before they replace or delete it (audit log, 2026-10-19). Since v0.9.99, when that copy cannot be kept (storage full or read-only, no room), the change still happens and the tool result and one transcript line say it has no restore point and why; before, the file was not changed. A file over 32 MiB is copied to its restore point on disk as a stream, within the workspace's restore-point room. Since v0.9.99 a file with unsaved editor changes is written or deleted on disk; the editor's unsaved text is not saved, reloaded or discarded, and one transcript line says so. `unode.writeApproval` can require per-write diff approval; guarded file tools cannot escape their effective scope: workspace and Folder Access roots, live file grants, or under Full access what the OS account allows (realpath, traversal, and symlink checks). A restore is checked as a new write when it is asked for: it acts only on the file the change was recorded for and needs Workspace Trust and an open workspace folder (audit log, 2026-10-19). A file with unsaved editor changes, or one that no longer holds what UnodeAi last recorded, is restored only when the person chooses **Restore anyway** on the confirmation (since v0.9.99; refused before); the current bytes are kept as a restore point first where they can be, and the editor's unsaved text is not touched. `save_attachment` writes a file the user attached only through the same path, byte for byte (audit log, 2026-10-19). `write_document` (v0.9.98) writes DOCX and PDF through the same path. Since v0.9.98 a file that may hold work that is not the agent's no longer needs a separate decision; a user-selected `unode.writeApproval` Ask still asks. |
 | **MCP servers** (local `stdio` subprocess / remote) | **Default-deny** | Any subprocess/remote/env server requires explicit one-time approval before mounting ([`shouldRequireApproval`](src/mcp/McpApproval.ts)); an agent sees only servers it was granted. Since v0.9.99, adding a server yourself in the Marketplace or with **Add MCP Server** records that approval, for this workspace and the server's exact launch spec (command, arguments, URL, environment placeholders, timeout), so its mount asks nothing more; a server from any other source, such as a file, or a later change to one of those fields, still asks. MCP tool calls have no implicit deadline; a server's configured `timeoutMs` still applies, and Stop ends a call. |
 | **Agent Skills** | **Extension-owned instructions; actions ask once** | Bundled skills may contain source resources; loading does not execute them. A bundled action manifest may select only a handler compiled into the fixed VSIX runner; remote catalogs cannot register code. Every action requires Workspace Trust and a fresh digest-bound approval. |
 | **Plan mode** | Backend-specific | OpenAI-compatible planning turns receive no write/run/delegate/MCP tools. Claude Headless's tool hook refuses effect tools in Plan (reads and searches stay); read-only Folder Access adds CLI-level native write/shell/worktree/external-effect denies as defense in depth. |
-| **OpenAI Codex CLI** | **Native permission profiles** | A separate pre-spawn consent gates the App Server (since v0.9.99 recorded at the first start of a Codex program the user chose, with a notice; a modal only after a revoke or decline; §2). Act offers **Ask for approval** and **Approve for me** (the default). UnodeAi handles these approval requests. Under **Approve for me**, UnodeAi can ask Codex to retry inside its sandbox, use a matching approval rule or review an eligible file command. Requests that still need your decision show a card. Act also offers separately confirmed **Full access (unsafe)**. Full access has no sandbox, enables network, has no approval prompts, and records no UnodeAi checkpoints. Plan, Workspace Trust and write-incapable ceilings resolve to Read only; a Folder Access or task ceiling resolves to a `workspace-write` profile limited to its write roots. The Workbench shows the effective profile instead of Commands/Writes; UnodeAi's own `build_office` and `render_office` tools, and since v0.9.108 `recalculate_workbook`, `export_pdf`, `convert_pdf_to_docx` and `view_pdf_pages`, still follow Commands (see "Managed Office JavaScript and native Office rendering" below). Codex owns its network and read behaviour; no destination-enforcement or workspace-read-confinement claim is made. With network access off, Codex 0.163.0's Windows sandbox refused connections to other machines but not to this computer (`127.0.0.1`), so a local service, or the internet through a local proxy, stays reachable from a sandboxed command. |
+| **OpenAI Codex CLI** | **Native permission profiles** | A separate pre-spawn consent gates the App Server (since v0.9.99 recorded at the first start of a Codex program the user chose, with a notice; a modal only after a revoke or decline; §2). Act offers **Ask for approval** and **Approve for me** (the default). UnodeAi handles these approval requests. With **Approve for me** and **Commands** set to **Automatic**, Codex uses the same command check as Claude. Everyday commands can run without an AI check or a question. This includes ordinary deletes in a project folder, reads and writes outside the project, and network use. Commands accepted this way run outside the Codex sandbox with your account’s rights. When a request still needs a decision, an existing approval or the checking AI can answer it if eligible. A card appears when you still need to decide. Act also offers separately confirmed **Full access (unsafe)**. Full access has no sandbox, enables network, has no approval prompts, and records no UnodeAi checkpoints. Plan, Workspace Trust and write-incapable ceilings resolve to Read only; a Folder Access or task ceiling resolves to a `workspace-write` profile limited to its write roots. The Workbench shows the effective profile instead of Commands/Writes; UnodeAi's own `build_office` and `render_office` tools, and since v0.9.108 `recalculate_workbook`, `export_pdf`, `convert_pdf_to_docx` and `view_pdf_pages`, still follow Commands (see "Managed Office JavaScript and native Office rendering" below). Codex owns its network and read behaviour; no destination-enforcement or workspace-read-confinement claim is made. With network access off, Codex 0.163.0's Windows sandbox refused connections to other machines but not to this computer (`127.0.0.1`), so a local service, or the internet through a local proxy, stays reachable from a sandboxed command. |
 
 **Processes UnodeAi may launch after the relevant user action:** the selected Claude CLI; the selected Codex
 App Server (plus bounded version/login/model-list probes); the fixed Claude tool-gate wrapper running the packaged
@@ -3070,9 +3103,10 @@ own CLI configuration.
 
 ---
 
-The shell outside-root detector is a **detect-and-alert heuristic**, not a sandbox boundary. For
-model-emitted OpenAI-compatible `run_command` calls, an out-of-workspace absolute path forces a human
-approval prompt with a warning when `CommandPolicy` would otherwise allow the command; without an approver,
+The shell outside-root detector uses a limited heuristic. For model-emitted OpenAI-compatible `run_command`
+calls, a detected absolute path outside the agent’s writable folders needs a decision when `CommandPolicy`
+would otherwise allow the command and no applicable folder access covers the path. Under **Approve for me**,
+the checking AI can decide an eligible request. If you need to decide, a card asks you. Without an approver,
 the command is refused. Configured verification commands (`unode.verifyCommand`, `run_checks`, completion
 gate, and worktree verifier) have deliberately different semantics: they are Workspace-Trust-gated,
 checked by `CommandPolicy`, and still run when policy allows them, but a one-time non-blocking warning is
@@ -3253,7 +3287,7 @@ these effect approvals and remain part of the read limitation below.
 **Sandbox crossings since v0.9.102 (the Owner's decision of 2026-11-12).** No profile selects Codex's reviewer
 (`auto_review` or `guardian_subagent`); a reviewer notification that still arrives is shown and never becomes an
 "approve anyway" card.
-- **Permission checks for command requests.** UnodeAi checks the approval requests Codex sends. Under **Approve for me**, it can ask Codex to retry inside its sandbox and show a line in Chat. An existing approval or the checking AI can answer an eligible request. With the new **Ask for approval** rules, an eligible project check or verified delete may be retried inside the sandbox. Requests that still need your decision show a card.
+- **Permission checks for command requests.** With **Approve for me** and **Commands** set to **Automatic**, Codex uses the same command check as Claude. Everyday commands can run without an AI check or a question. This includes ordinary deletes in a project folder, reads and writes outside the project, and network use. Commands accepted this way run outside the Codex sandbox with your account’s rights. When a request still needs a decision, an existing approval or the checking AI can answer it if eligible. A card appears when you still need to decide. With the new **Ask for approval** rules, an eligible project check or verified delete may be retried inside the sandbox.
 - **The card** shows the exact command. An approved command runs once outside the sandbox and can write outside the project if the operating system account has access. See **Exact approvals** for the choices on eligible pushes and ordinary installs.
   It may offer one lasting choice it names: Read + Write to the crew for exactly one physical folder for this session (the
   same crew-wide grant Grant access makes; only when Grant access could be offered now, and only when
@@ -3625,16 +3659,18 @@ Three kinds of work content are written, unencrypted, to folders UnodeAi creates
 file that is locked (for example by an antivirus scan) or cannot be removed for another reason is left in place
 without an error, like a crash leftover.
 
-- **Attachments being added** (`unode-attach-*`). The chat composer hands each file it attaches to the host in
-  1 MiB pieces, at most four unacknowledged, and the host appends them to one temporary file per attachment, per chat
-  view. There is no fixed size limit; a file larger than one sent file may take in memory (an eighth of the extension
-  host's heap, and no more than one base64 string can hold) is refused when it is added. When the message is sent,
-  the host reads its copy into memory whole and deletes the temporary file. The file is also deleted when the person
-  removes the attachment, when a message to a working agent drops its files, and when that chat view closes; the
-  folder is deleted when the extension shuts down normally. **Residual:** after a crash of the extension host or the
-  editor, or a deletion that fails, leftover attachment copies can stay in that folder until the person or the system cleans the temporary
-  folder. The files of one message that together exceed what the window can safely hold in memory produce a warning
-  in the composer and the transcript; the send is not stopped, so a very large message can still exhaust memory.
+- **Attachments being added** (`unode-attach-*`). The chat composer hands each file it attaches to the host in 1 MiB
+  pieces, at most four unacknowledged, and the host appends them to one temporary file per attachment, per chat view.
+  There is no fixed size limit; a file larger than one sent file may take in memory (an eighth of the extension host's
+  heap, and no more than one base64 string can hold) is refused when it is added. When Chat takes the message, the
+  host reads its copy into memory whole and deletes the temporary file. A file still in the message box is also
+  deleted when the person removes it and when that chat view closes; the folder is deleted when the extension shuts
+  down normally. If the agent is working, a message Chat has taken waits with its files in memory until the running
+  turn ends. Closing the chat view does not discard it. **Residual:** after a crash of the extension host or the
+  editor, or a deletion that fails, leftover attachment copies can stay in that folder until the person or the system
+  cleans the temporary folder. The files of one message that together exceed what the window can safely hold in memory
+  produce a warning in the composer and the transcript; the send is not stopped, so a very large message can still
+  exhaust memory.
 - **The content store** (`unode-content-*`), which already held attachments, fetched sources and extracted
   documents. Since v0.9.99 it also keeps the complete text of a tool result or fetched page that is longer than what
   the model is given (24,000 characters for an OpenAI-compatible tool result, 64 KiB for a managed integration's
@@ -4166,6 +4202,16 @@ in a security advisory.
 **Paused native command cards.** **Run and continue** resumes the same task. If Codex or Claude Code asks again for a paused command that still matches, UnodeAi closes the older card. An earlier approval that still applies answers that retry once. Without an applicable approval, the new request follows the usual approval rules. Deliberately running the same command again is a new request.
 
 ## Audit log
+
+- **2027-01-01. 1.0.11 release security review.** Scope covers product changes since 1.0.10.
+
+  - **Command checks.** With **Approve for me** and **Commands** set to **Automatic**, eligible requests to run outside the Codex sandbox use the same command check as Claude. The review distinguishes deletes that go directly to the person from those that can go to the checking AI first. Ordinary commands, including some commands using the network or paths outside the project, can proceed without a question or AI check.
+  - **Secret screening.** The release accepts remaining limits in masking. Screening can miss parts of a password split across lines, a value written with escapes, doubled quotes or percent codes and repeated in plain form elsewhere, or a value mistaken for a variable reference or a redaction marker. The command replay found none of its test passwords in 694 texts prepared for the checking AI.
+  - **Saved teams and copied history.** Opening a saved project team loads its recorded permissions within the limits of the host, role and connection. It does not bring **Full access** for a Codex member. The installed history check upgraded from 1.0.10 with about 31 MB of history on the package built from `92e9af0d4`. All 20 cycles passed: each confirmed answer was found after the restart and again after another save, and the safety copy was intact.
+  - **Completed checks.** The activation run on `fe61269e4` recorded 561 passing tests in 72 files. The wider Windows run on `92e9af0d4` covered 266 test files: 6,524 tests passed and 2 were skipped. Of these, 53 passed on a second run, after the compiled output they need was built. The Linux run on `e4cbdb79c` recorded 3,823 passing tests, 68 skipped and 0 failed. The command replay covered 132 everyday commands and 106 observed Codex requests.
+  - **Installed checks on `92e9af0d4`.** The checks covered the update from 1.0.10, restarts, two windows on one project, messages with files to working members, delete questions, the Recycle Bin, a long unattended run and **Reset workspace**. The saved history checked was intact and appeared once. If you reload while a message with files is waiting, send it again. It can still appear in Chat without reaching the member. With the screen locked for about three minutes, a member’s result and an approval request still arrived, and the request played its sound. After unlocking, the newest result and the request were visible, and **Deny** stopped the command.
+  - **Dependencies.** `js-yaml` 4.3.3 and `ws` 8.23.4 replace the versions named in three advisories that the GitHub Advisory Database published on 30 and 31 December 2026 UTC (GHSA-2xrw-5p2q-h55j, GHSA-8862-65x6-997w and GHSA-25qv-j4h4-x525). The installed checks above ran before this update. After it, `npm audit --omit=dev` reports 0 findings. The full `npm audit` still reports moderate findings in development tools, which are not part of the extension package.
+  - **Final checks on `222818bd3`, after the dependency update.** The complete suite has 20,888 tests in 1,115 files. On Linux 20,733 passed and 155 were skipped; on Windows 20,872 passed and 16 were skipped. None failed. The mutation run for the changes since 1.0.10 covered 3,157 cases, and the tests caught every one.
 
 - **2026-12-29. 1.0.10 release security review.** Reviewed product changes since 1.0.9.
 

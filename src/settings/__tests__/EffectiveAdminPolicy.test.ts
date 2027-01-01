@@ -9,6 +9,9 @@ import { declaredDirectShellIdentity } from '../../backend/CommandShell';
 import { resolveWebAccessPolicy } from '../../backend/WebAccessPolicy';
 import { resolveAutonomyPolicy } from '../AutonomyPolicy';
 import type { AgentConfig } from '../../types';
+import { WorkspaceTools } from '../../backend/WorkspaceTools';
+import { AgentConfigBuilder } from '../../roles/RoleConfig';
+import { applySavedPermissions, seedPortableTeamMembers } from '../../state/TeamRosterRestore';
 
 const shell = { shell: declaredDirectShellIdentity() };
 const bytes = (policy: object): PolicyRead => ({
@@ -123,6 +126,19 @@ describe('effective administrator decisions', () => {
     expect(policy.writeReview).toBe(true);
     expect(policy.commandReview).toBe(true);
     expect(resolveWebAccessPolicy('allow', true)?.allow).toBe(false);
+  });
+  it('stops commands and asks before writes also for a member with the saved permissions of its team file', async () => {
+    const scope = { workspaceRoot: process.cwd(), trusted: true };
+    const [member] = applySavedPermissions(seedPortableTeamMembers([new AgentConfigBuilder().fromTemplate('senior-dev').build()], scope), scope);
+    expect(member.allowedTools).toEqual(expect.arrayContaining(['write', 'execute']));
+    await setup(bytes({ commands: { mode: 'none' }, writes: 'ask' }));
+    const tools = new WorkspaceTools(scope.workspaceRoot, new Set(member.allowedTools), 'test', undefined, new CommandPolicy('all'));
+    expect((await tools.run('run_command', { command: 'echo fixture' })).status).toBe('refused');
+    expect(resolveAutonomyPolicy({ config: member, backend: 'openai-compat', defaultMode: 'full-access', trusted: true,
+      commandMode: 'all', writeApproval: 'none' }).writeReview).toBe(true);
+    read = { kind: 'absent', verified: true };
+    await refreshAdminPolicy();
+    expect(await tools.run('run_command', { command: 'echo fixture' })).toMatchObject({ status: 'success' });
   });
   it('never loosens a stricter user or member choice', async () => {
     await setup(bytes({ commands: { mode: 'all' }, writes: 'none', publicWebAccess: 'allow', autonomy: 'full-access' }));

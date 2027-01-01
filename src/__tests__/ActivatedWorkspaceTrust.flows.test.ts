@@ -4,9 +4,11 @@ import { beforeAll, expect, it, vi } from 'vitest';
 import { OpenAICompatBackend } from '../backend/OpenAICompatBackend';
 import { TaskInputResolver } from '../backend/TaskContract';
 import { MessageBus } from '../bus/MessageBus';
+import { PersistenceManager } from '../state/PersistenceManager';
+import type { AgentConfig } from '../types';
 import { allowActivatedFixtureCommand } from './support/activatedCliIsolation';
 import {
-  agent, type chatScreen, installActivatedExtension, lastToolResult, latestUser, pumpWhile, replies, requests, scripts, sibling, workspace,
+  agent, type chatScreen, context, installActivatedExtension, lastToolResult, latestUser, pumpWhile, replies, requests, scripts, sibling, workspace,
 } from './support/activatedHarness';
 
 const host = await vi.hoisted(async () => (await import('./support/activatedVscode')).createActivatedHost());
@@ -273,5 +275,77 @@ it('returns a correlated error for a delegation queued behind a failed trust ref
     reportStop();
     stop.mockRestore();
     sent.mockRestore();
+  }
+});
+
+it('uses the original and copied saved team on both sides of Workspace Trust', async () => {
+  const ref = { scope: 'workspace' as const, slug: 'trust-fixture' };
+  const copy = 'trust-copy';
+  const storage = new PersistenceManager(context as never, undefined, () => workspace);
+  await storage.saveTeamToLibrary(ref, 'Trust fixture', [
+    agent('senior-dev', 'saved-dev', 'Saved developer', 'saved-trust-model'),
+    { ...agent('senior-dev', 'saved-off', 'Saved Off', 'saved-off-model'), executePreference: 'deny', publicSearch: 'off' },
+  ]);
+  const teamDir = path.join(workspace, '.unode', 'teams');
+  fs.copyFileSync(path.join(teamDir, `${ref.slug}.json`), path.join(teamDir, `${copy}.json`));
+  const prior = host.overrides['vscode.window.createQuickPick'];
+  const open = async (slug: string) => {
+    type Pick = { ref?: { slug: string } };
+    host.overrides['vscode.window.createQuickPick'] = () => {
+      let accept: () => void;
+      return {
+        items: [] as Pick[], selectedItems: [] as Pick[],
+        onDidAccept(callback: () => void) { accept = callback; },
+        onDidHide() {}, onDidTriggerItemButton() {}, hide() {}, dispose() {},
+        show() {
+          this.selectedItems = this.items.filter(item => item.ref?.slug === slug);
+          expect(this.selectedItems).toHaveLength(1);
+          accept();
+        },
+      };
+    };
+    const loaded = await host.commands.get('unode.openSavedTeam')!() as AgentConfig[];
+    expect(loaded.find(member => member.id === 'saved-off')).toMatchObject({ executePreference: 'deny', publicSearch: 'off' });
+    expect(loaded.find(member => member.id === 'saved-off')?.allowedTools).not.toContain('execute');
+    await screen.select('saved-dev');
+  };
+  const tryTools = async (name: string, permitted: boolean) => {
+    const write = `${name}-write.txt`;
+    const run = `${name}-command.txt`;
+    const command = `node -e "require('fs').writeFileSync('${run}', 'command')"`;
+    allowActivatedFixtureCommand(command, workspace);
+    const marker = `finished ${name}`;
+    const results: string[] = [];
+    const calls = [{ name: 'write_file', args: { path: write, content: 'file tool' } }, { name: 'run_command', args: { command } }];
+    scripts.set('saved-trust-model', request => {
+      const result = lastToolResult(request);
+      if (result) results.push(result);
+      const call = calls[results.length];
+      return call ? { calls: [call] } : { text: marker };
+    });
+    await screen.send(`Try both saved tools for ${name}.`);
+    await pumpWhile(() => !replies('saved-dev').includes(marker), screen.pump);
+    if (permitted) {
+      expect(fs.readFileSync(path.join(workspace, write), 'utf8')).toBe('file tool');
+      expect(fs.readFileSync(path.join(workspace, run), 'utf8')).toBe('command');
+    } else {
+      expect(results.join('\n')).toMatch(/write_file refused: trust[\s\S]*run_command refused: trust/);
+      expect(fs.existsSync(path.join(workspace, write))).toBe(false);
+      expect(fs.existsSync(path.join(workspace, run))).toBe(false);
+    }
+  };
+  const vscode = await import('vscode');
+  await vscode.workspace.getConfiguration('unode').update('commandApproval', 'all', vscode.ConfigurationTarget.Global);
+  try {
+    host.overrides[trustKey] = false;
+    await open(copy);
+    await tryTools('restricted-copy', false);
+    grantTrust();
+    await tryTools('trusted-copy', true);
+    await open(ref.slug);
+    await tryTools('trusted-original', true);
+  } finally {
+    host.overrides[trustKey] = true;
+    host.overrides['vscode.window.createQuickPick'] = prior;
   }
 });

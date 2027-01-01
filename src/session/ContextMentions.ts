@@ -8,6 +8,7 @@
 import * as fs from 'fs/promises';
 import * as path from 'path';
 import { isPathInsideOrEqual } from '../backend/pathContainment';
+import { isTaskTemporaryPath } from '../backend/taskTemporaryPath';
 import { expandFileMentions, FileReader, parseMentions, RealPathResolver } from './FileMentions';
 
 export type PathStat = (absPath: string) => Promise<{ isDirectory(): boolean; isFile(): boolean }>;
@@ -124,7 +125,7 @@ async function formatFolder(
   deps: Required<Pick<ContextMentionDeps, 'realpath' | 'stat' | 'readDir'>>
 ): Promise<string | undefined> {
   const abs = safeResolve(root, rel);
-  if (!abs) {
+  if (!abs || isTaskTemporaryPath(root, abs)) {
     return undefined;
   }
   let realAbs: string;
@@ -133,7 +134,7 @@ async function formatFolder(
   } catch {
     return undefined;
   }
-  if (!isInside(realRoot, realAbs)) {
+  if (!isInside(realRoot, realAbs) || isTaskTemporaryPath(realRoot, realAbs)) {
     return undefined;
   }
   try {
@@ -178,6 +179,7 @@ async function listFolderTree(
       break;
     }
     const childAbs = path.join(absDir, entry.name);
+    if (isTaskTemporaryPath(realRoot, childAbs)) continue;
     const display = slash(path.join(displayRoot, entry.name)) + (entry.isDirectory() ? '/' : '');
     out.push(display);
     if (entry.isDirectory() && depth < FOLDER_MAX_DEPTH) {
@@ -187,7 +189,7 @@ async function listFolderTree(
       } catch {
         continue;
       }
-      if (isInside(realRoot, realChild)) {
+      if (isInside(realRoot, realChild) && !isTaskTemporaryPath(realRoot, realChild)) {
         await listFolderTree(realChild, path.join(displayRoot, entry.name), realRoot, deps, depth + 1, out);
       }
     }

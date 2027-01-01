@@ -337,10 +337,11 @@ export class TaskRecovery {
   /**
    * v0.9.110 R2: complete what the journal left unfinished and repair missing notices, without writing any file.
    * Commands call it before they list operations, and a request of the person calls it before its notices are read.
+   * Returns whether reconciliation finished a Revert that moved the active branch.
    */
-  async settle(): Promise<void> {
+  async settle(): Promise<boolean> {
     await this.ports.store.refresh();
-    await this.reconcile();
+    return this.reconcile();
   }
 
   /** v0.9.110 R2 (F1): whether Redo revert can still change the current files: its chain is not yet history. */
@@ -382,8 +383,9 @@ export class TaskRecovery {
    * found as the operation expected it before counts as not written, anything else is unknown. Nothing is written to a
    * file. Event ids are fixed per operation and target, so two windows completing one operation record it once.
    */
-  private async reconcile(): Promise<void> {
+  private async reconcile(): Promise<boolean> {
     const store = this.ports.store;
+    let finishedRevert = false;
     for (const operation of store.recoveryOperations()) {
       if (this.inFlight.has(operation.operationId)) continue;
       // A finished operation needs nothing here unless it changed files and its notice was never recorded.
@@ -434,6 +436,7 @@ export class TaskRecovery {
       const closed = await store.append({ kind: 'recovery-closed', operationId: operation.operationId, applied, ...(branchId ? { branchId } : {}) },
         { eventId: `rc-closed-${operation.operationId}` }).catch(() => undefined);
       if (closed?.status !== 'durable' && closed?.status !== 'duplicate') continue;
+      if (branchId) finishedRevert = true;
       if (applied > 0 && !store.hasRecoveryNotice(operation.operationId) && !store.recoveryNoticeErased(operation.operationId)) {
         const plans = operation.targets.map((target) => ({ targetKey: target.targetKey, displayPath: target.displayPath,
           physicalTarget: target.physicalTarget, content: target.restoreTo }));
@@ -443,6 +446,7 @@ export class TaskRecovery {
       }
     }
     await store.refresh();
+    return finishedRevert;
   }
 
   /**

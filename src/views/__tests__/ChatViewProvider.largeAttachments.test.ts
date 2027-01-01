@@ -786,17 +786,59 @@ describe('the composer and host around a large attachment', () => {
     expect(staging.completeSize('sidebar', 'up-elsewhere')).toBe(2);
   });
 
-  it('tells the person that a message to a working agent carried its text only, and lets go of its files', () => {
+  it('can pick and drop files in the composer while the selected agent works', async () => {
+    const interject = vi.fn();
+    const chat = composerOverHost({ deps: { interject } });
+    (chat.provider as any).runningAgentIds.add('dev');
+    const state = (chat.provider as any).currentState();
+    for (const listener of chat.page.listeners.message ?? []) {
+      listener({ data: projectionFixture(chat.page, state) });
+    }
+
+    expect(chat.element('stop').hidden).toBe(false);
+    const attach = chat.element('attach');
+    const picker = chat.element('fileInput');
+    picker.click = vi.fn();
+    expect(attach.disabled).toBe(false);
+    chat.page.dispatchElementEvent(attach, 'click');
+    expect(picker.click).toHaveBeenCalledTimes(1);
+    picker.files = [new File(['picked'], 'picked.txt', { type: 'text/plain' })];
+    chat.page.dispatchElementEvent(picker, 'change');
+    chat.drop([new File(['dropped'], 'dropped.txt', { type: 'text/plain' })]);
+    await chat.settle(() => chipsOf(chat).length === 2 && chipsOf(chat).every(chip => !chip.size.includes('attaching')));
+    chat.pressSend('Read both.');
+    await chat.settle(() => interject.mock.calls.length > 0);
+    const attachments = interject.mock.calls[0][4] as UserAttachment[];
+    expect(attachments.map(item => [item.name, bytesOf(item).toString()])).toEqual([
+      ['picked.txt', 'picked'], ['dropped.txt', 'dropped'],
+    ]);
+  });
+
+  it.each(['Also look at this.', ''])('admits a picture and file together for a working agent with text %j', (text) => {
     const staging = new AttachmentStaging();
-    const chat = composerOverHost({ staging });
+    const interject = vi.fn();
+    const chat = composerOverHost({ staging, deps: { interject } });
+    const picture = solidPng();
     staging.append('sidebar', 'up-1', 0, 2, Buffer.from('hi'));
+    staging.append('sidebar', 'up-2', 0, picture.length, picture);
     (chat.provider as any).runningAgentIds.add('dev');
     (chat.provider as any).onMessage({
-      command: 'send', requestId: 'send-s', agentId: 'dev', text: 'Also look at this.',
-      attachments: [{ name: 'late.txt', mime: 'text/plain', kind: 'file', size: 2, uploadId: 'up-1' }],
+      command: 'send', requestId: 'send-s', agentId: 'dev', text,
+      attachments: [
+        { name: 'late.txt', mime: 'text/plain', kind: 'file', size: 2, uploadId: 'up-1' },
+        { name: 'photo.png', mime: 'image/png', kind: 'image', size: picture.length, uploadId: 'up-2' },
+      ],
     }, 'sidebar');
-    expect(chat.transcriptNotices()).toEqual(['late.txt was not sent: a message to an agent that is working carries its text only. '
-      + 'Attach the files to your next message.']);
+    expect(interject).toHaveBeenCalledExactlyOnceWith('dev', text, expect.any(Object), 'act', [
+      expect.objectContaining({ name: 'late.txt' }), expect.objectContaining({ name: 'photo.png' }),
+    ]);
+    const attachments = interject.mock.calls[0][4] as UserAttachment[];
+    expect(bytesOf(attachments[0])).toEqual(Buffer.from('hi'));
+    expect(bytesOf(attachments[1])).toEqual(picture);
+    expect((chat.provider as any).loadHistory('dev')).toContainEqual(expect.objectContaining({ role: 'user', text,
+      attachments: [expect.objectContaining({ name: 'late.txt' }), expect.objectContaining({ name: 'photo.png' })],
+    }));
+    expect(chat.transcriptNotices()).toEqual([]);
     expect(staging.heldCount()).toBe(0);
   });
 });

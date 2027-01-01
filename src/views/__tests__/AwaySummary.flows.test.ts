@@ -46,10 +46,11 @@ function harness(beforeSave?: (key: string, value: unknown) => void | Promise<vo
   let windowFocused = true;
   const read = vi.fn((agentId: string) => facts.read(agentId, { projectId: project, runs: ledger.snapshot(), closeouts }, new Date().toISOString()));
   const send = vi.fn();
+  const interject = vi.fn<(agentId: string, text: string, entry: { messageId: string }) => void>();
   const members = [{ id: 'pm', name: 'Project Manager', role: 'Project Manager' }, { id: 'dev', name: 'Developer', role: 'Developer' }];
   const deps = {
     listAgents: () => members,
-    send, interject: vi.fn(), interrupt: vi.fn(), onReply: (listener: (reply: ChatReply) => void) => {
+    send, interject, interrupt: vi.fn(), onReply: (listener: (reply: ChatReply) => void) => {
       receiveReply = listener;
       return () => {};
     }, state,
@@ -147,7 +148,8 @@ function harness(beforeSave?: (key: string, value: unknown) => void | Promise<vo
     receiveReply?.({ from: agentId, fromName: agentId, text: 'Tell me which version to keep.', isError: false, turnId: terminalTurnId, requestId, epoch });
   }
   return { host, state, facts, broker, chat, ledger, get page() { return page; }, receiver: (message: unknown) => receiver(message), repeat,
-    outbound, reply, read, card, open, refused, focus, blur, pump, disposePage, replacePage, setVisible, setProject: (id: string) => { project = id; } };
+    outbound, reply, read, card, open, refused, focus, blur, pump, disposePage, replacePage, setVisible, interject,
+    setProject: (id: string) => { project = id; } };
 }
 
 type Node = WebviewElement & { children?: Node[]; textContent?: string; hidden?: boolean; onclick?: () => void };
@@ -326,6 +328,27 @@ describe('Away summary in Project Manager Chat', () => {
     expect(answer).toBeDefined();
     expect(text(answer)).not.toContain('Not checked');
     expect(h.host.recent()[0]?.summary.unfinished.map(row => row.title)).toEqual(['Finish the report', 'Before the last interaction']);
+  });
+
+  it('titles a queued message from its own request after the PM answers', async () => {
+    const h = harness();
+    await h.pump();
+    const send = (requestId: string, text: string) => h.receiver({ command: 'send', agentId: 'pm', mode: 'act',
+      attachments: [], requestId, text });
+    await send('first', 'Review the plan.');
+    const title = 'Review the waiting notes.';
+    await send('second', title);
+    expect(h.interject).toHaveBeenCalledOnce();
+    h.blur();
+    tick(1);
+    const [, , { messageId }] = h.interject.mock.calls[0];
+    h.chat.bindQueuedRequest('pm', messageId, 'queued-request');
+    h.reply('pm', 'queued-request');
+    tick(2);
+    h.focus(true);
+    await h.pump();
+    await h.host.flush();
+    expect(all(h.card()).some(node => node.textContent === title)).toBe(true);
   });
 
   it('excludes an older unseen expiry from quiet and unrelated returns, then ages it out', async () => {

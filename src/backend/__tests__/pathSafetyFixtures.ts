@@ -7,6 +7,7 @@ import { execFileSync } from 'child_process';
 import * as fs from 'fs/promises';
 import * as os from 'os';
 import * as path from 'path';
+import { vi } from 'vitest';
 
 const created: string[] = [];
 
@@ -15,6 +16,11 @@ export async function temporaryFolder(prefix: string): Promise<string> {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), prefix));
   created.push(root);
   return root;
+}
+
+/** Makes `folder` the system's temporary folder, so that the other fixtures are outside it. Undo with `vi.unstubAllEnvs()`. */
+export function useSystemTemporaryFolder(folder: string): void {
+  for (const name of ['TEMP', 'TMP', 'TMPDIR']) vi.stubEnv(name, folder);
 }
 
 export async function removeTemporaryFolders(): Promise<void> {

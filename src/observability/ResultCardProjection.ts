@@ -20,33 +20,60 @@ export interface ResultCardInputs {
 type OutcomeCard = {
   key: string;
   view: JobOutcomeViewV1;
+  runIds: ReadonlySet<string>;
+  closingTurn: { coordinatorId: string; closingTurnId?: string } | undefined;
+  usageUnitIds: readonly string[];
   paths: ReadonlyMap<string, string | undefined>;
   names: ReadonlyMap<string, string | undefined>;
   participationNames: ReadonlyMap<string, string>;
 };
 
-/** Display only. Source facts are read on demand, and only the finished view is reused. */
+/** Display only. The ledger announces which cached views need to read their records again. */
 export class ResultCardProjection {
   private readonly outcomes = new Map<string, OutcomeCard>();
+  private readonly cardsByRun = new Map<string, Set<string>>();
+  // Key by record identity, since legacy ledgers can hold distinct records with the same ID.
+  private chainCopies = new WeakMap<RunRecord, { run: RunRecord; chain: RunRecord[] }>();
   private readonly summaries = new WeakMap<RequestCloseoutRecordV1, { key: string; view: RequestSummaryViewV1 }>();
+  private ledger?: RunLedger;
+  private unsubscribe?: () => void;
 
   constructor(private readonly inputs: ResultCardInputs) {}
 
+  /** Bind before other ledger listeners can publish a view. Lazy callers also handle a replaced ledger. */
+  observeLedger(): RunLedger | undefined {
+    const ledger = this.inputs.ledger();
+    if (ledger === this.ledger) return ledger;
+    this.dispose();
+    this.ledger = ledger;
+    // A new ledger starts with an empty cache, including any constructor repairs already applied.
+    this.unsubscribe = ledger?.onDidChange((_progressOnly, changed, reordered) => this.invalidate(ledger, reordered ? undefined : changed),
+      { includePersistedMerges: true });
+    return ledger;
+  }
+
+  dispose(): void {
+    this.unsubscribe?.();
+    this.unsubscribe = undefined;
+    this.ledger = undefined;
+    this.outcomes.clear();
+    this.cardsByRun.clear();
+    this.chainCopies = new WeakMap();
+  }
+
   jobView(runId: string, anchor: 'anchored' | 'conflict' = 'anchored'): JobOutcomeViewV1 {
     if (anchor === 'conflict') return jobOutcomeView(unavailableJobOutcome(runId, 'anchor-conflict'));
-    const ledger = this.inputs.ledger();
-    const facts = ledger?.jobOutcomeFacts(runId);
-    if (!ledger || !facts) return jobOutcomeView(unavailableJobOutcome(runId, 'run-not-retained'));
+    const ledger = this.observeLedger();
+    if (!ledger) return jobOutcomeView(unavailableJobOutcome(runId, 'run-not-retained'));
     const root = this.inputs.workspaceRoot();
-    let closing: RequestCloseoutRecordV1 | undefined;
-    try { closing = closingTurnCloseout(facts, this.inputs.closeout); } catch { /* Use the run alone. */ }
-    const units = this.usageUnits(facts.usageUnitIds);
-    const key = JSON.stringify([facts.signature, root, closing?.observations.limits, closing?.observations.changes.files,
-      closing?.observations.changes.documents, [...units]]);
     const before = this.outcomes.get(runId);
-    if (before?.key === key && namesMatch(before.names, this.inputs.agentName)
+    const current = before && this.externalFacts(root, before.closingTurn, before.usageUnitIds);
+    if (before && before.key === current?.key && namesMatch(before.names, this.inputs.agentName)
       && namesMatch(before.participationNames, this.inputs.participationName)) return before.view;
-    const { run, chain } = ledger.jobOutcomeRuns(runId);
+    const { run, chain } = ledger.jobOutcomeRuns(runId, this.chainCopies);
+    const closingTurn = run && { coordinatorId: run.coordinatorId, closingTurnId: run.closingTurnId };
+    const usageUnitIds = run?.turns.flatMap(turn => turn.state === 'recorded' && turn.usageUnitId ? [turn.usageUnitId] : []) ?? [];
+    const { closing, units, key } = current ?? this.externalFacts(root, closingTurn, usageUnitIds);
     const paths = new Map<string, string | undefined>();
     const names = new Map<string, string | undefined>();
     const participationNames = new Map<string, string>();
@@ -55,7 +82,14 @@ export class ResultCardProjection {
       captureNames(participationNames, this.inputs.participationName), paths);
     const displayed = displayedJobOutcomeView(jobOutcomeView(outcome, labels), run, () => closing);
     const view = Object.freeze(withReviewLoop(displayed, chain, root, closing, labels.agentName));
-    this.outcomes.set(runId, { key, view, paths, names, participationNames });
+    const runIds = new Set([runId, ...chain.map(row => row.id)]);
+    this.forget(runId);
+    this.outcomes.set(runId, { key, view, runIds, closingTurn, usageUnitIds, paths, names, participationNames });
+    for (const id of runIds) {
+      const cards = this.cardsByRun.get(id) ?? new Set<string>();
+      cards.add(runId);
+      this.cardsByRun.set(id, cards);
+    }
     return view;
   }
 
@@ -79,7 +113,7 @@ export class ResultCardProjection {
   }
 
   retainRuns(ids: ReadonlySet<string>): void {
-    for (const id of this.outcomes.keys()) if (!ids.has(id)) this.outcomes.delete(id);
+    for (const id of this.outcomes.keys()) if (!ids.has(id)) this.forget(id);
   }
 
   /** On focus, recheck each distinct path once and retire only views with a changed resolution. */
@@ -93,11 +127,46 @@ export class ResultCardProjection {
         if (current(input) !== previous) changed = true;
       }
       if (changed) {
-        this.outcomes.delete(id);
+        this.forget(id);
         affected = true;
       }
     }
     return affected;
+  }
+
+  private invalidate(ledger: RunLedger, changed: ReadonlySet<string> | undefined): void {
+    if (ledger !== this.ledger || changed?.size === 0) return;
+    this.chainCopies = new WeakMap();
+    if (this.outcomes.size === 0) return;
+    if (!changed) {
+      this.outcomes.clear();
+      this.cardsByRun.clear();
+      return;
+    }
+    const affected = new Set(ledger.jobOutcomeRelatedIds(changed));
+    // Retired runs and lost links are still dependencies of the views built before the change.
+    for (const id of changed) for (const card of this.cardsByRun.get(id) ?? []) affected.add(card);
+    for (const id of affected) this.forget(id);
+  }
+
+  private forget(runId: string): void {
+    const entry = this.outcomes.get(runId);
+    if (!entry) return;
+    this.outcomes.delete(runId);
+    for (const id of entry.runIds) {
+      const cards = this.cardsByRun.get(id)!;
+      cards.delete(runId);
+      if (cards.size === 0) this.cardsByRun.delete(id);
+    }
+  }
+
+  private externalFacts(root: string | undefined, turn: OutcomeCard['closingTurn'], usageUnitIds: readonly string[]) {
+    let closing: RequestCloseoutRecordV1 | undefined;
+    try { closing = closingTurnCloseout(turn, this.inputs.closeout); } catch { /* Use the run alone. */ }
+    const units = this.usageUnits(usageUnitIds);
+    const key = JSON.stringify([root, closing?.observations.limits, closing?.observations.changes.files,
+      closing?.observations.changes.documents, [...units]]);
+    return { closing, units, key };
   }
 
   private usageUnits(ids: readonly string[]) {

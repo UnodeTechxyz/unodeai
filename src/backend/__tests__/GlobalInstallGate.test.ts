@@ -17,6 +17,8 @@ import { createDirectCommandPreparer, createDirectExecutionProvider } from '../D
 import { BASH_SHELL } from './shellFixtures';
 import { removeTemporaryFolders, temporaryFolder } from './pathSafetyFixtures';
 import { modelFacingToolOutput } from '../toolSummary';
+import { commandApprovalWithReview } from '../../security/ApprovalRouting';
+import { TaskContext } from '../../host/ApprovalTaskContext';
 
 afterEach(removeTemporaryFolders);
 
@@ -42,6 +44,32 @@ async function gate(command: string, root: string, mode: CommandApprovalMode, ap
 }
 
 describe('the shell gate sends an install outside the project to the existing card', () => {
+  it('sends a timed-out install check as unknown and still recognizes a genuinely undeclared tool', async () => {
+    const root = await project();
+    const { contexts, approve } = recorder();
+    const task = new TaskContext('install-check-fixture');
+    const reviewer = vi.fn(async () => ({ decision: 'ask' as const }));
+    const routed = commandApprovalWithReview({
+      backend: 'api', human: approve, route: { taskContext: () => task, reviewer },
+      captureCurrent: () => () => true, mayReview: () => true, timeoutMs: () => 5_000,
+    });
+    expect(await gate('npx tsc --noEmit', root, 'all', routed, {
+      installRecognitionReadForTest: { readFile: () => new Promise(() => {}), budgetMs: 20 },
+    })).toMatchObject({ ok: true });
+    expect(reviewer).toHaveBeenCalledOnce();
+    expect(reviewer).toHaveBeenLastCalledWith(expect.objectContaining({ facts: expect.objectContaining({
+      installCheckIncomplete: true, installScope: undefined,
+    }) }));
+    expect(contexts[0].warning).toContain('The local check for an install outside the project did not finish.');
+    expect(contexts[0].warning).not.toContain('This command installs outside the project:');
+
+    expect(await gate('npx undeclared-tool', root, 'all', routed)).toMatchObject({ ok: true });
+    expect(contexts[1].warning).toContain('This command installs outside the project:');
+    expect(reviewer).toHaveBeenLastCalledWith(expect.objectContaining({ facts: expect.objectContaining({
+      installScope: 'outside-project', installCheckIncomplete: undefined,
+    }) }));
+  });
+
   it.each([
     'npm exec --offline --no -- eslint src',
     "cat <<'NOTES' > report.md\nnpm install -g example-tool\nNOTES",

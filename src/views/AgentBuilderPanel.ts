@@ -259,11 +259,10 @@ export interface AgentBuilderViewModel {
   /** File-blocked tools with their display notice, or null for tools without a notice. */
   importedToolBlocks?: Readonly<Partial<Record<string, string | null>>>;
   importedFolderLimit?: boolean;
-  importedReviewTools?: readonly ('execute' | 'write' | 'delegate')[];
   agent?: AgentBuilderInitialAgent;
   smartCompaction?: AgentBuilderSmartCompactionView;
   /** Open this group and bring it into view when the panel renders (the roster gear's Smart compaction row). */
-  focus?: 'smart-compaction' | 'instructions' | 'tools';
+  focus?: 'smart-compaction' | 'instructions';
   addedMemberResult?: { message: string; member: AddedMember };
   /**
    * `unode.defaultProvider` — the provider the user picked in Setup Guide or Providers. A new agent must open
@@ -1182,7 +1181,7 @@ export function renderAgentBuilderHtml(
         <p class="selection-heading" id="selectedToolsHeading">Selected tools</p>
         <div class="checks" id="selectedCapabilityChecks"></div>
         <div class="empty" id="selectedToolsEmpty">No tools selected yet. Open All tools to add one.</div>
-        <details class="section-advanced" id="toolFullList"${view.focus === 'tools' && view.importedReviewTools?.some(tool => tool !== 'execute') ? ' open' : ''}>
+        <details class="section-advanced" id="toolFullList">
           <summary><span>All tools</span><span class="advanced-hint" id="toolFullListHint">${Math.max(0, view.capabilities.length - initial.skillIds.length)} unselected; usually left unselected</span></summary>
           <div class="checks" id="capabilityChecks">${capabilityChecks(view.capabilities, initial.skillIds, view.importedToolBlocks)}</div>
         </details>
@@ -1324,6 +1323,7 @@ ${smartCompactionGroup(view.smartCompaction, view.focus === 'smart-compaction')}
     // could keep a Roam/DeepSeek model as a "custom" option). Updated on manual change; reset on switch.
     let selectedModel = initialModel;
     let modelEdited = false;
+    let connectionChosenByUser = false;
     const editingMember = ${jsonForScript(view.mode === 'edit')};
     let selectedFallback = initialFallbackModel;
     let roleTemplateAdopted = false;
@@ -1514,7 +1514,7 @@ ${smartCompactionGroup(view.smartCompaction, view.focus === 'smart-compaction')}
       }
       if (userInitiated) {
         // Explicit role pick = adopt the role's template. Preserve a user-typed custom NAME (only replace an
-        // empty or auto-filled role name) and a user-uploaded image ICON; everything else follows the role.
+        // empty or auto-filled role name) and a user-uploaded image ICON.
         const roleNames = new Set(roles.map((r) => r.name));
         const curName = byId('name').value.trim();
         if (!curName || roleNames.has(curName)) { byId('name').value = role.name; }
@@ -1526,7 +1526,7 @@ ${smartCompactionGroup(view.smartCompaction, view.focus === 'smart-compaction')}
         } else {
           roleTemplateAdopted = false;
         }
-        if (role.providerId && !editingMember && !modelEdited) {
+        if (role.providerId && !editingMember && !connectionChosenByUser && !modelEdited) {
           selectedModel = role.model || (byId('provider').value === role.providerId ? selectedModel : '');
           byId('provider').value = role.providerId;
           byId('model').value = selectedModel;
@@ -1780,16 +1780,6 @@ ${smartCompactionGroup(view.smartCompaction, view.focus === 'smart-compaction')}
     function focusRequestedSection() {
       if (focusSection === 'instructions') {
         focusInstructions(); return;
-      }
-      if (focusSection === 'tools') {
-        const reviewTools = ${jsonForScript(view.importedReviewTools ?? [])};
-        const control = reviewTools[0] && reviewTools[0] !== 'execute'
-          ? Array.from(byId('capabilityChecks').querySelectorAll('[data-capability-tools]')).find(box =>
-              box.dataset.capabilityTools.split(',').includes(reviewTools[0])) ?? byId('toolFullList').querySelector('summary')
-          : byId('executePreference');
-        control.scrollIntoView({ block: 'center' });
-        control.focus();
-        return;
       }
       if (focusSection !== 'smart-compaction') return;
       // The host rendered this group open because the user asked for it; the script only brings it into view.
@@ -2535,6 +2525,7 @@ ${smartCompactionGroup(view.smartCompaction, view.focus === 'smart-compaction')}
         syncToolProtocolAutoLabel();
       }
       if (event.target.id === 'provider') {
+        connectionChosenByUser = true;
         // New provider → drop the previous provider's model so it can't be saved against this one.
         selectedModel = '';
         modelEdited = false;

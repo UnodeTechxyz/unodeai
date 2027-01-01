@@ -119,6 +119,7 @@ export function interruptionStatusLabel(
 }
 
 export interface DelegationProgressItem {
+  temporaryFolderHasFiles?: boolean;
   documentReads?: TaskDocumentEvidence;
   evidencePresentation?: DelegationEvidencePresentation;
   evidenceHeadline?: EvidenceLine;

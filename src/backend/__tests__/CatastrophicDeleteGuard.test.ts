@@ -143,7 +143,7 @@ function notOpaque(commands: Array<[string, CheckOptions]>): string[] {
  * The gate's authorisation of an opaque command: refused in none and allowlist and with no policy, a single-use
  * prompt in ask (the approver is asked, for this one command only), and run in all. An approval cannot persist.
  */
-async function expectOpaqueModeMatrix(command: string, cwd: string, root: string, shell: Shell): Promise<void> {
+async function expectOpaqueModeMatrix(command: string, cwd: string, root: string, shell: Shell, namesGit = false): Promise<void> {
   for (const mode of ['none', 'allowlist'] as const) {
     const approve = vi.fn(async () => ({ allow: true }));
     const outcome = await gate(command, cwd, root, shell, new CommandPolicy(mode, ['rmdir', 'rd', 'rm', 'Remove-Item']), approve);
@@ -160,7 +160,10 @@ async function expectOpaqueModeMatrix(command: string, cwd: string, root: string
   const asked = await gate(command, cwd, root, shell, new CommandPolicy('ask', ['rmdir', 'rd', 'rm', 'Remove-Item']), askApprove);
   expect(asked, `ask: ${command}`).toMatchObject({ ok: true, outsidePath: undefined, revalidate: expect.any(Function) });
   expect(askApprove, `ask: ${command}`).toHaveBeenCalledWith(command, expect.objectContaining({ singleUse: true, forcePrompt: true }));
-  const ran = await gate(command, cwd, root, shell, new CommandPolicy('all'));
+  // A readable `.git` target is the person's decision in "all" mode too, whatever stands beside it.
+  const allApprove = vi.fn(async () => ({ allow: true }));
+  const ran = await gate(command, cwd, root, shell, new CommandPolicy('all'), allApprove);
+  expect(allApprove.mock.calls, `all: ${command}`).toEqual(namesGit ? [[command, expect.objectContaining({ hostRequiresHuman: true })]] : []);
   expect(ran, `all: ${command}`).toMatchObject({ ok: true, revalidate: expect.any(Function) });
 }
 
@@ -455,7 +458,7 @@ describe('N1: an escape is opaque; a cmd single quote is an ordinary character',
 
   it('the gate makes the POSIX escaped-quote form a single-use prompt, not a silent run', async () => {
     const root = await protectedFixture();
-    await expectOpaqueModeMatrix(String.raw`rm -r a\" .git`, root, root, BASH_SHELL);
+    await expectOpaqueModeMatrix(String.raw`rm -r a\" .git`, root, root, BASH_SHELL, true);
     expect(await protectedFoldersIntact(root)).toBe(true);
   });
 

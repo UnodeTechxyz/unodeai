@@ -1,5 +1,10 @@
 import { join } from 'node:path';
-import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { readFile } from 'node:fs/promises';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+
+// Exercise real startup and persistence costs with hundreds of old results.
+// RunLedgerChanges.test.ts checks changed IDs independently with the same fixture size.
+vi.unmock('../observability/RunLedger');
 
 const host = await vi.hoisted(async () => (await import('./support/activatedVscode')).createActivatedHost());
 vi.mock('vscode', async () => (await import('./support/activatedVscode')).activatedVscodeModule(host));
@@ -7,11 +12,13 @@ vi.mock('vscode', async () => (await import('./support/activatedVscode')).activa
 import { ResultDeliveryHost, type ResultDeliveryHostPort } from '../host/orchestration/ResultDeliveryHost';
 import { RunLedger, type RunRecord } from '../observability/RunLedger';
 import { PersistenceManager } from '../state/PersistenceManager';
+import { RunHistoryFiles } from '../state/RunHistoryFiles';
+import { RunFileStore } from '../state/RunFileStore';
 import { RootScopedWorkspaceState } from '../state/RootScopedWorkspaceState';
 import { workspaceRootIdentity } from '../state/WorkspaceRootIdentity';
 import type { SessionManager } from '../session/SessionManager';
 import { isolateActivatedCli } from './support/activatedCliIsolation';
-import { base, context, fakeFetch, flush, installActivatedExtension, latestUser, memento, scripts, workspace } from './support/activatedHarness';
+import { base, context, fakeFetch, flush, installActivatedExtension, latestUser, memento, pumpWhile, scripts, workspace } from './support/activatedHarness';
 
 const oldHost = { hostInstanceId: 'ended-host', epoch: 'old' };
 const newHost = { hostInstanceId: 'recovery-host', epoch: 'new' };
@@ -216,19 +223,42 @@ describe('extension activation with 350 old results', () => {
       liveDelivery = this;
       return open.call(this);
     });
-    const record = PersistenceManager.prototype.recordRunChange;
-    vi.spyOn(PersistenceManager.prototype, 'recordRunChange').mockImplementation(function (
-      this: PersistenceManager, ...args: Parameters<typeof record>
-    ) {
-      changed();
-      return record.apply(this, args);
+    const start = RunHistoryFiles.prototype.start;
+    vi.spyOn(RunHistoryFiles.prototype, 'start').mockImplementation(function (this: RunHistoryFiles, ...args) {
+      const save = RunFileStore.prototype.save;
+      vi.spyOn(RunFileStore.prototype, 'save').mockImplementation(function (this: RunFileStore, rows) {
+        if (rows.length) changed();
+        return save.call(this, rows);
+      });
+      return start.apply(this, args);
     });
+    // Activation adoption is counted here. Recurring ownership maintenance has its own clock-driven tests.
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
   }, 120_000);
+  afterAll(() => { vi.useRealTimers(); });
   installActivatedExtension(host, () => {});
 
   it('reaches activated and records one ownership change', () => {
     expect(activated).toHaveLength(1);
     expect(changed).toHaveBeenCalledTimes(1);
+  });
+
+  it('exports imported run facts through the portable command without exporting task prose', async () => {
+    const destination = join(base, 'migrated-run.json');
+    host.overrides['vscode.window.showQuickPick'] = async (items: Array<{ runId: string }>) => {
+      const { ledger } = (liveDelivery as unknown as { port: ResultDeliveryHostPort }).port;
+      return items.find(({ runId }) => ledger.get(runId)?.delegations.some(row => row.handle === handle(0)));
+    };
+    host.overrides['vscode.window.showSaveDialog'] = async () => ({ fsPath: destination, scheme: 'file' });
+    try {
+      await host.commands.get('unode.exportPortableRun')!();
+      const exported = await readFile(destination, 'utf8');
+      expect(exported).toContain(handle(0));
+      expect(exported).not.toContain('Synthetic old work');
+    } finally {
+      delete host.overrides['vscode.window.showQuickPick'];
+      delete host.overrides['vscode.window.showSaveDialog'];
+    }
   });
 
   it('Start and Start All reopen suspended bodies from the previous host once', async () => {
@@ -238,12 +268,13 @@ describe('extension activation with 350 old results', () => {
       return { text: 'Read the saved result.' };
     });
     await host.commands.get('unode.agentStart')!('pm');
-    await vi.waitFor(() => expect(seen).toEqual(['pm']));
+    await pumpWhile(() => seen.length === 0, flush);
+    expect(seen).toEqual(['pm']);
     const { sessionManager } = host.views.get('unode.teamPanel') as { sessionManager: SessionManager };
     await sessionManager.start('writer', { pin: 'take' });
     expect(seen).toEqual(['pm']);
     await host.commands.get('unode.startAllAgents')!();
-    await vi.waitFor(() => expect(seen).toEqual(['pm', 'writer']));
+    await pumpWhile(() => seen.length < 2, flush);
     await flush();
     expect(seen).toEqual(['pm', 'writer']);
   });
@@ -272,7 +303,7 @@ describe('extension activation with 350 old results', () => {
       await host.commands.get('unode.agentStop')!('pm');
     }
     await host.commands.get('unode.agentRestart')!('pm');
-    await vi.waitFor(() => expect(seen).toHaveLength(1));
+    await pumpWhile(() => seen.length === 0, flush);
     await liveDelivery.drain();
     await flush();
     expect(seen).toHaveLength(1);

@@ -8,7 +8,7 @@ vi.mock('vscode', () => ({
   QuickPickItemKind: { Separator: -1 },
   FileType: { File: 1, Directory: 2 },
   Uri: { file: (fsPath: string) => ({ fsPath, scheme: 'file' }), joinPath: (uri: { fsPath: string; scheme?: string }, ...parts: string[]) => ({ fsPath: [uri.fsPath, ...parts].join('/'), scheme: 'file' }) },
-  workspace: { get workspaceFolders() { return [{ uri: { fsPath: disk.root, scheme: 'file' } }]; }, fs: {
+  workspace: { isTrusted: true, get workspaceFolders() { return [{ uri: { fsPath: disk.root, scheme: 'file' } }]; }, fs: {
     readFile: vi.fn(async (uri: { fsPath: string }) => {
       const bytes = disk.files.get(uri.fsPath); if (!bytes) throw Object.assign(new Error('missing'), { code: 'ENOENT' }); return bytes;
     }),
@@ -33,7 +33,7 @@ import { SessionManager } from '../../session/SessionManager';
 import { MessageBus } from '../../bus/MessageBus';
 import { AgentConfigBuilder, ROLE_TEMPLATES, SKILL_LIBRARY } from '../../roles/RoleConfig';
 import { SkillResolver } from '../../roles/SkillResolver';
-import { filterReviewedPermissionWarnings, savedPermissionSkillIds, shouldReviewSavedPermissions } from '../SavedPermissionReview';
+import { filterReviewedPermissionWarnings, savedPermissionSkillIds } from '../SavedPermissionReview';
 import { automaticSnapshotSlug, automaticSnapshotsToPrune } from '../TeamLibrary';
 import { savedCommandPreference, restoredCommandTools } from '../SavedPermissionRestore';
 
@@ -82,9 +82,9 @@ function fixture() {
     SettingsPanel: { refreshTeamCurrent: vi.fn() }, teamViewProvider: { refresh: vi.fn() }, chatViewProvider: { refresh: vi.fn() },
     // v0.9.106: openSavedTeam records which saved team was opened last.
     recordTeamUse: vi.fn(async () => {}),
-    vscode, showResultNotice: vi.fn(), filterReviewedPermissionWarnings: () => [], savedPermissionSummary: () => 'Saved grants',
+    vscode, showResultNotice: vi.fn(), filterReviewedPermissionWarnings: () => [],
     savedCommandPreference, restoredCommandTools, reviewLegacyCommandTools: vi.fn(async () => {}),
-    shouldReviewSavedPermissions: () => false, savedPermissionLoadResult: () => 'Loaded.',
+    savedPermissionLoadResult: () => 'Loaded.',
     restoreAllSavedPermissions: vi.fn(async () => ({ regainedPermissionAgents: 0, failures: [] })),
     automaticSnapshotSlug, automaticSnapshotsToPrune, outputChannel: { error: vi.fn(), info: vi.fn() } };
   Object.assign(host, { ROLE_TEMPLATES, SKILL_LIBRARY, skillResolver: new SkillResolver(SKILL_LIBRARY), savedPermissionSkillIds });
@@ -97,71 +97,58 @@ function fixture() {
 beforeEach(() => { disk.files.clear(); vi.clearAllMocks(); });
 
 describe('audit regression: saved-team snapshots and legacy native command ceilings', () => {
-  it.each(['trusted', 'edited', 'legacy-agents'])('restores workspace team media only from an exact host save (%s)', async source => {
+  it.each(['original', 'edited', 'legacy-agents'])('restores valid saved media from each project save (%s)', async source => {
     const h = fixture();
     const ref = { scope: 'workspace' as const, slug: 'media' };
     const desired = document('media').members[0];
     desired.mediaModels = { imageGeneration: { connectionId: 'unode', modelId: 'gpt-image-2' }, transcription: 'off' };
     await h.persistence.saveTeamToLibrary(ref, 'Media choices', [desired]);
     const file = '/workspace/.unode/teams/media.json';
-    const edited = source !== 'trusted';
+    const edited = source !== 'original';
     if (source === 'legacy-agents') {
       const { members, ...team } = JSON.parse(Buffer.from(disk.files.get(file)!).toString('utf8'));
-      members[0].mediaModels = { imageGeneration: { modelId: 'forged-model' } };
       disk.files.set(file, Buffer.from(JSON.stringify({ ...team, agents: members })));
     } else if (edited) {
       disk.files.set(file, Buffer.concat([Buffer.from(disk.files.get(file)!), Buffer.from(' ')]));
     }
     const loaded = await h.persistence.loadSavedTeamWithTrust(ref);
-    expect(loaded?.fingerprintMatched).toBe(!edited);
-    expect(loaded?.permissionSource?.[0].mediaModels).toEqual(edited ? undefined : desired.mediaModels);
+    expect(loaded?.permissionSource?.[0].mediaModels).toEqual(desired.mediaModels);
     h.host.filterReviewedPermissionWarnings = filterReviewedPermissionWarnings;
     const members = await h.openSavedTeam(ref);
-    expect(members[0].mediaModels).toEqual(edited ? undefined : desired.mediaModels);
+    expect(members[0].mediaModels).toEqual(desired.mediaModels);
     const warnings = vi.mocked(h.host.showResultNotice as typeof vi.fn).mock.calls;
-    expect(warnings.some(call => call[0] === 'warning' && String(call[1]).includes('were ignored'))).toBe(edited);
+    expect(warnings.some(call => call[0] === 'warning' && String(call[1]).includes('were ignored'))).toBe(false);
     expect(h.persistence.loadAgents().find(member => member.id === desired.id)?.mediaModels)
-      .toEqual(edited ? undefined : desired.mediaModels);
+      .toEqual(desired.mediaModels);
   });
-  it.each([true, false])('v0.9.99 B9: a recognised project save loads its saved Codex Full access with no question; a copied file does not (recognised=%s)', async recognised => {
+  it.each([true, false])('opens project Full access as Approve for me without a question (trusted=%s)', async trusted => {
     const h = fixture(); const ref = { scope: 'workspace' as const, slug: 'codex-full' };
     const member = { ...new AgentConfigBuilder().fromTemplate('business-analyst').setProviderById('codex').setId('codex').build(), backend: 'codex' as const, codexPermissionProfile: 'full-access' as const };
     await h.persistence.saveTeamToLibrary(ref, 'Codex Full', [member]);
     const saved = await h.persistence.loadSavedTeamWithTrust(ref);
-    vi.spyOn(h.persistence, 'loadSavedTeamWithTrust').mockResolvedValue({ ...saved!, fingerprintMatched: recognised, permissionSource: [member],
+    vi.spyOn(h.persistence, 'loadSavedTeamWithTrust').mockResolvedValue({ ...saved!, permissionSource: [member],
       document: { ...saved!.document, members: [{ ...saved!.document.members[0], backend: 'codex', provider: member.provider }] } });
-    h.host.savedPermissionSummary = () => 'saved';
-    h.host.shouldReviewSavedPermissions = shouldReviewSavedPermissions;
-    h.host.reviewSavedPermissions = vi.fn(async () => 0);
     h.host.restoreAllSavedPermissions = vi.fn(async () => ({ regainedPermissionAgents: 1, failures: [] }));
-    const loaded = await h.openSavedTeam(ref);
-    expect(loaded).toMatchObject([{ id: 'codex', codexPermissionProfile: recognised ? 'full-access' : 'approve-for-me' }]);
+    (vscode.workspace as { isTrusted: boolean }).isTrusted = trusted;
+    const loaded = await h.openSavedTeam(ref).finally(() => { (vscode.workspace as { isTrusted: boolean }).isTrusted = true; });
+    expect(loaded).toMatchObject([{ id: 'codex', codexPermissionProfile: 'approve-for-me' }]);
     // No "Restore saved permissions / Load read-only" question on either path.
     expect(vscode.window.showInformationMessage).not.toHaveBeenCalled();
     expect(vi.mocked(vscode.window.showWarningMessage).mock.calls.some(call => (call[1] as { modal?: boolean } | undefined)?.modal)).toBe(false);
-    expect(h.host.restoreAllSavedPermissions).toHaveBeenCalledTimes(recognised ? 1 : 0);
-    // A copied file still goes to the unticked per-agent review.
-    expect(h.host.reviewSavedPermissions).toHaveBeenCalledTimes(recognised ? 0 : 1);
+    expect(h.host.restoreAllSavedPermissions).toHaveBeenCalledTimes(1);
   });
-  it('an actual read-only project load keeps built-in commands and excludes them from the removal notice and review', async () => {
+  it('a project save opened without trust shows no extra notice about permissions', async () => {
     const h = fixture(); const ref = { scope: 'workspace' as const, slug: 'builtin' };
     const desired = document('new').members[0]; desired.allowedTools = ['read', 'execute'];
     await h.persistence.saveTeamToLibrary(ref, 'Built-in', [desired]);
-    // An unrecognised project copy uses the explicit unticked review, not trusted restoration.
+    (vscode.workspace as { isTrusted: boolean }).isTrusted = false;
     const load = await h.persistence.loadSavedTeamWithTrust(ref);
-    vi.spyOn(h.persistence, 'loadSavedTeamWithTrust').mockResolvedValue({ ...load!, fingerprintMatched: false, permissionSource: [desired] });
-    h.host.shouldReviewSavedPermissions = () => true;
-    h.host.permissionToolLabel = actualExtensionFunction('permissionToolLabel', h.host);
-    h.host.savedPermissionSummary = actualExtensionFunction('savedPermissionSummary', h.host);
-    h.host.permissionPicks = actualExtensionFunction('permissionPicks', h.host);
-    h.host.reviewSavedPermissions = vi.fn(async () => 0);
-    const members = await h.openSavedTeam(ref);
+    vi.spyOn(h.persistence, 'loadSavedTeamWithTrust').mockResolvedValue({ ...load!, permissionSource: [desired] });
+    const members = await h.openSavedTeam(ref).finally(() => { (vscode.workspace as { isTrusted: boolean }).isTrusted = true; });
+    expect(h.host.restoreAllSavedPermissions).toHaveBeenCalledOnce();
     expect(members[0].allowedTools).toContain('execute');
-    const notice = vi.mocked(h.host.showResultNotice as any).mock.calls.find((call: any[]) => call[0] === 'warning')?.[1];
-    expect(notice).toContain('Built-in agents can still run commands; turn it off per agent in Agent Builder.');
-    expect(notice).not.toContain('; run commands');
-    const summary = (h.host.savedPermissionSummary as any)([desired]); expect(summary).not.toContain('run commands');
-    const picks = (h.host.permissionPicks as any)(desired); expect(JSON.stringify(picks)).not.toContain('run commands');
+    const notice = vi.mocked(h.host.showResultNotice as any).mock.calls.find((call: any[]) => call[0] === 'information')?.[1];
+    expect(notice).toBe('Opened "Built-in" — 1 agent(s) restored. Agents remain stopped until you start them.');
   });
   it('actual snapshot failure is a reminder and never opens another switch confirmation', async () => {
     const h = fixture(); vi.spyOn(h.persistence, 'saveTeamToLibrary').mockRejectedValueOnce(new Error('disk full'));

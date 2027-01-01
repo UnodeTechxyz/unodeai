@@ -33,6 +33,7 @@ import {
   type PersistedCommandShellGrammar,
   templateRunsUnder,
 } from './CommandShell';
+import { inspectQuotedWrites } from './QuotedHeredoc';
 
 export { isPowerShellOnlyCmdlet } from './CommandShell';
 
@@ -155,6 +156,15 @@ const DELETE_WORD = new RegExp(
 /** A review signal anywhere in the command, including quoted text. It says nothing about targets or safety. */
 export function commandMayDelete(command: string): boolean {
   return DELETE_WORD.test(command);
+}
+
+/** Return the text that triggered review, without claiming a shell effect. */
+export function commandDeleteDoubt(command: string): { match: string; nearby: string } | undefined {
+  const match = DELETE_WORD.exec(command);
+  if (!match) return undefined;
+  const before = command.slice(0, match.index);
+  const after = command.slice(match.index + match[0].length);
+  return { match: match[0], nearby: (before.match(/\S*\s*$/)?.[0] ?? '') + match[0] + (after.match(/^\s*\S*/)?.[0] ?? '') };
 }
 
 /** Presence of a direct delete verb even when its operands are opaque. This is not an execution verdict. */
@@ -313,7 +323,7 @@ export class CommandPolicy {
     // The bounded scanner classifies the command under the grammar that will run it: a recognised dangerous
     // delete (blocked, dominant in every mode), a simple literal command the scanner can read (supported), or
     // something it will not decode (opaque). It is the fact; the mode below is the authorisation.
-    const inspection = inspectCommand(command, options.shell, options.ordinaryDelete);
+    const inspection = inspectCommand(rawCommand, options.shell, options.ordinaryDelete);
     if (this.mode === 'none') {
       // F2.3: fire the one-shot callback so the user sees a non-modal
       // "Enable Commands" button the first time an agent tries to run a command.
@@ -555,7 +565,7 @@ const REJECT_OUTSIDE_QUOTE: Readonly<Record<LexGrammar, RegExp>> = {
  */
 export function inspectCommand(command: string, shell?: Pick<CommandShellIdentity, 'kind' | 'grammar'>,
   ordinaryDelete = false): CommandInspection {
-  const text = (command ?? '').trim();
+  const text = inspectQuotedWrites(command ?? '', shell).command.trim();
   if (!text) {
     return { kind: 'opaque', reason: 'empty command' };
   }

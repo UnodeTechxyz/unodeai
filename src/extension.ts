@@ -108,7 +108,7 @@ import {
 } from './testing/E2EFixture';
 import { ProjectConventions, resolveVerifyCommand } from './session/ProjectConventions';
 import { completionVerificationFields, type TeamFileDocument } from './state/TeamFileSchema';
-import { enforceImportedTeamScope, importedPermissionsNeedingReview, importedTeamBlocksTool, narrowImportedTeamMember, seedPortableTeamMembers } from './state/TeamRosterRestore';
+import { applySavedPermissions, enforceImportedTeamScope, importedTeamBlocksTool, narrowImportedTeamMember, seedPortableTeamMembers } from './state/TeamRosterRestore';
 import { isSameAgentDirectory } from './backend/CompletionVerificationCheck';
 import { readHostCompletionGatePolicy, readHostVerificationEligibility, readHostVerificationPolicy, runHostVerificationCheck } from './host/HostCompletionVerification';
 import { TeamVerificationEditor } from './host/TeamVerificationEditor';
@@ -145,9 +145,7 @@ import { keepDelegatedToolResult, noteDelegatedSourcesDelivered, readDelegatedSo
 import { shouldRestartAfterAgentConfigEdit } from './session/sessionLifecycle';
 import {
   filterReviewedPermissionWarnings,
-  savedPermissionLoadResult,
   savedPermissionSkillIds,
-  shouldReviewSavedPermissions,
 } from './state/SavedPermissionReview';
 import { SAVE_TEAM_SCOPE_DIALOG } from './state/SavedTeamScopeDialog';
 import { applySavedPermissionRestore, restoreSavedPermissionsIndividually, savedCommandPreference, restoredCommandTools,
@@ -280,6 +278,8 @@ import {
   type UserInitiatedProviderKeyStoreInput,
 } from './secrets/UserInitiatedProviderKeyStore';
 import { PersistenceManager, TeamLibraryFolderUnavailableError, TeamReplacementRecoveryError, type StartupTeamConfig } from './state/PersistenceManager';
+import { RunHistoryFiles } from './state/RunHistoryFiles';
+import { isLegacyRunKey } from './state/RunHistoryUpgrade';
 import {
   classifyLegacyWorkspaceStateHost,
   RootScopedWorkspaceState,
@@ -296,6 +296,8 @@ import { ActivationWorkspaceTrustNotice, MANAGE_WORKSPACE_TRUST_LABEL, offerWork
 import { EngineOptions, FileDiagnostic } from './backend/Diagnostics';
 import { physicalPath, resolveInsideRoot, resolveInsideRootPhysical } from './backend/workspacePath';
 import { isPathInsideOrEqual, isPathStrictlyInside } from './backend/pathContainment';
+import { prepareTaskTemporaryFolder, recoverTaskTemporaryFolder, taskTemporaryContents, verifyTaskTemporaryTarget, type TaskTemporaryFolder } from './backend/TaskTemporaryFolder';
+import { openTaskTemporaryFolderList } from './views/TaskTemporaryFolderList';
 import {
   commitCheckpointRestore,
   currentBytesAsPrepared,
@@ -308,7 +310,7 @@ import {
 import { RawCheckpointStore } from './backend/RawCheckpointStore';
 import { PreChangeCheckpoints, rawCheckpointLocation, legacyRawCheckpointLocation, type PreChangeCheckpoint } from './backend/PreChangeCheckpoints';
 import { createUnifiedDiff } from './backend/diff';
-import { DEFAULT_WEB_ACCESS_POLICY, normalizeWebAccessPolicy, SessionWebAccessApprover, WebAccessApprovalRequest, WebAccessDecision, WEB_ACCESS_HUMAN_WINDOW_MS, type WebAccessPolicyGate } from './backend/WebAccessPolicy';
+import { APPROVAL_EXPIRED_NOTE, DEFAULT_WEB_ACCESS_POLICY, normalizeWebAccessPolicy, SessionWebAccessApprover, WebAccessApprovalRequest, WebAccessDecision, WEB_ACCESS_HUMAN_WINDOW_MS, type WebAccessPolicyGate } from './backend/WebAccessPolicy';
 import { UnodeSearchHost } from './backend/UnodeSearchHost';
 import { BoundedOperationHistory } from './state/BoundedOperationHistory';
 import { UNODE_SEARCH_CALLS_PER_TURN, UNODE_SEARCH_MODEL, UNODE_SEARCH_USES_PER_CALL, unodeSearchDiscountNote } from './backend/UnodeSearchPricing';
@@ -385,16 +387,17 @@ import { AgentCommandPolicy } from './backend/AgentCommandPolicy';
 import { createAgentCommandPolicy, createClaudeBackend, type ClaudeBackendBaseDeps } from './host/claudeBackendComposition';
 import { UnrequestedTurnOffers } from './host/unrequestedTurnOffer';
 import { CheckpointOperation, CommandApprovalDecision, CommandApprover, RESTART_FOR_WORKSPACE_TRUST, WorkspaceTools, WriteApprover } from './backend/WorkspaceTools';
-import { commandApprovalWithReview, type ApprovalRoute, type HostCommandReviewPorts, type ObservedOutwardAction,
+import { commandApprovalWithReview, deleteFolderQueue, type ApprovalRoute, type HostCommandReviewPorts, type ObservedOutwardAction,
   type OutsideReadReviewPorts } from './security/ApprovalRouting';
-import { fitApprovalReviewTranscript, parseApprovalReviewReply, reviewApproval, type ApprovalReviewRequest, type ApprovalReviewDecision } from './security/ApprovalReview';
+import { approvalReviewDeleteFacts, fitApprovalReviewTranscript, InvalidApprovalReviewReply, parseApprovalReviewReply,
+  reviewApproval, type ApprovalReviewRequest, type ApprovalReviewDecision } from './security/ApprovalReview';
 import type { ContentReceiptObservation } from './content/ContentReceipt';
 import {
   formatPromptedCommandLog,
   PromptedCommandLog,
   SerializedPromptedCommandLog,
 } from './backend/PromptedCommandLog';
-import type { CommandApprovalContext } from './backend/ShellCommandGate';
+import type { CommandApprovalContext, DeleteFolderProof } from './backend/ShellCommandGate';
 import {
   autoAllowSegments,
   type CommandShellIdentity,
@@ -492,7 +495,7 @@ import { createCliRuntimeHost, managedSelectionForSettings, type CliRuntimeHost 
 import type { ManagedLaunchPlan } from './host/managedCli/managedLauncher';
 import { CliSelectionGeneration, cliUpdateRow, runningVersion, type CliSelection } from './host/CliUpdateSettings';
 import { parseSessionRuntimePin } from './host/cliRuntimePin';
-import { isProgramNotChosen, managedChoice } from './host/cliRuntimeResolver';
+import { CliStartRefused, isProgramNotChosen, managedChoice } from './host/cliRuntimeResolver';
 import { ManagedCodexActions } from './host/managedCodexActions';
 import { reconcilePolicy } from './host/managedCli/qualify/policyReconcile';
 import { loadCodexAccountModels } from './backend/CodexModelLoader';
@@ -557,6 +560,7 @@ import { deleteRestorePoint,
   checkpointRestoreDisabledMessage,
   checkpointRestorePlan,
 } from './backend/Checkpoints';
+import { EditHistorySave } from './history/EditHistorySave';
 import { confirmDangerousCommand, confirmFolderDelete, promptCommandApproval, showBlockedWarning } from './backend/CommandApprovalPrompter';
 import { FirstWorkspaceBinding } from './backend/WorkspaceBinding';
 import { DEFAULT_RESULT_NOTICE_STYLE, readResultNoticeStyle, RESULT_NOTICE_STYLE_SETTING, showResultNotice } from './resultNotice';
@@ -670,7 +674,7 @@ import { replySuggestionCliEnvironment, reviewerEffort, runReplySuggestionCli, t
 import { selectApprovalReviewer, type ApprovalReviewerFacts, type ApprovalReviewerSelection } from './security/ApprovalReviewerSelection';
 import { qualifyLatestReviewerModel, QUALIFIED_APPROVAL_REVIEWER_MODELS } from './security/ApprovalReviewerModels';
 import { sendOneTextRequest } from './backend/oneRequestTextTransport';
-import { ReviewAttemptError, reviewRateLimitSeen } from './backend/CodexReview';
+import { markReviewDispatched, ReviewAttemptError, ReviewStartError, reviewRateLimitSeen, type ReviewStartReason } from './backend/CodexReview';
 import { commandReviewerChoice } from './settings/AuthoritySettings';
 import { ProjectCommandApprovals } from './settings/ProjectCommandApprovals';
 import { CodexCommandApprovals } from './settings/CodexCommandApprovals';
@@ -786,7 +790,8 @@ import { ResultDeliveryHost, recoveredResultDelivery } from './host/orchestratio
 import { DocumentRenderer } from './content/document/DocumentRenderer';
 import { PresentationRenderer } from './office/PresentationRenderer';
 import {
-  type RunLedger,
+  RunLedger,
+  type RunLedgerOptions,
   RunPermissionDecision,
   RunPermissionKind,
   RunRouteReceipt,
@@ -918,7 +923,7 @@ function currentPythonCache(agentId = '@host'): OwnedPythonCache | undefined {
   return cache;
 }
 const checkpointStore = new CheckpointStore();
-let checkpointSaveTimer: ReturnType<typeof setTimeout> | undefined;
+let checkpointSaves: EditHistorySave;
 let dashboardProvider: DashboardProvider;
 /** The open Dashboard webview panel (retained so the N-control + task events can re-render it). */
 let dashboardPanel: vscode.WebviewPanel | undefined;
@@ -1041,6 +1046,61 @@ const agentRosterEdits = new AgentRosterEdits({
   notice: message => { void showResultNotice('warning', message); },
 });
 let rootWorkspaceState: RootScopedWorkspaceState;
+const activeTaskTemporaryFolders = new Map<string, { turnId: string; handle: string; folder: TaskTemporaryFolder }>();
+const taskFolderRecordsKey = 'taskTemporaryFolders.v1';
+
+interface TaskFolderRecord extends TaskTemporaryFolder {
+  handle: string;
+  taskName?: string;
+  turnId?: string;
+  hasFiles?: boolean;
+}
+
+function taskFolderRecords(): TaskFolderRecord[] {
+  return rootWorkspaceState.get<TaskFolderRecord[]>(taskFolderRecordsKey) ?? [];
+}
+
+function saveTaskFolderRecord(record: TaskFolderRecord): void {
+  const records = taskFolderRecords().filter(existing => !samePath(existing.root, record.root));
+  void Promise.resolve(rootWorkspaceState.update(taskFolderRecordsKey, [...records, record])).catch(() => undefined);
+}
+
+function showTaskTemporaryFolders(): void {
+  const workspace = firstWorkspaceRoot();
+  if (!workspace || workspaceBinding.isStale()) return;
+  const workspaceRoots = (vscode.workspace.workspaceFolders ?? []).map(folder => realpathOrResolved(folder.uri.fsPath));
+  const records = taskFolderRecords();
+  const recordOf = (folder: TaskTemporaryFolder) => records.find(record => samePath(record.root, folder.root)
+    && record.identity === folder.identity);
+  const active = (folder: TaskTemporaryFolder) => [...activeTaskTemporaryFolders.values()]
+    .some(item => samePath(item.folder.root, folder.root));
+  const forget = (matches: (record: TaskFolderRecord) => boolean) => {
+    const current = taskFolderRecords();
+    const kept = current.filter(record => active(record) || !matches(record)
+      || !records.some(old => samePath(old.root, record.root) && old.turnId === record.turnId && old.identity === record.identity));
+    if (kept.length === current.length) return;
+    void Promise.resolve(rootWorkspaceState.update(taskFolderRecordsKey, kept)).catch(() => undefined);
+    publishDelegationProgress();
+  };
+  openTaskTemporaryFolderList({
+    projects: [...new Set([...workspaceRoots, ...records.map(record => record.project).filter(project =>
+      workspaceRoots.some(root => isPathInsideOrEqual(root, project)))])],
+    taskName: folder => recordOf(folder)?.taskName,
+    listed: (project, roots) => forget(record => samePath(record.project, project)
+      && !roots.some(root => samePath(record.root, root))),
+    active,
+    current: () => firstWorkspaceRoot() === workspace && !workspaceBinding.isStale() && !hostShutdown.started,
+    trash: vscode.workspace.isTrusted && fileWritePolicy.folderTrash() ? async target => {
+      const trash = vscode.workspace.isTrusted ? fileWritePolicy.folderTrash() : undefined;
+      if (!trash) throw new Error('The Recycle Bin is unavailable here.');
+      await trash(target);
+    } : undefined,
+    trashed: folder => forget(record => samePath(record.root, folder.root) && record.identity === folder.identity),
+  });
+}
+let runHistoryFiles: RunHistoryFiles | undefined;
+let fileRunHistory = false;
+let resettingRunHistory = false;
 /** v0.9.99: each Claude agent's "Always allow this tool" answers, kept in this project's storage. */
 let agentToolAlwaysAllow: AgentToolAlwaysAllow | undefined;
 /** v0.9.99: the host's content asset store, so a removed agent's request hold is released with it. */
@@ -1676,7 +1736,7 @@ async function listWorkspaceTree(root: string): Promise<string> {
   try {
     uris = await vscode.workspace.findFiles(
       '**/*',
-      '**/{node_modules,.git,dist,out,build,.next,coverage,.venv,venv,__pycache__,target,bin,obj}/**',
+      '{**/{node_modules,.git,dist,out,build,.next,coverage,.venv,venv,__pycache__,target,bin,obj}/**,**/.unode/tmp/**}',
       WORKSPACE_TREE_FILE_CAP
     );
   } catch {
@@ -2998,7 +3058,7 @@ export async function activate(context: vscode.ExtensionContext, injectedApprova
   const began = performance.now();
   const cpuBegan = process.cpuUsage();
   rosterPersistence = 'loading';
-  const activation = activateHost(context, injectedApprovalReviewer).catch(error => {
+  const activation = activateHost(context, { began, cpuBegan }, injectedApprovalReviewer).catch(error => {
     hostGapWatch?.dispose();
     hostGapWatch = undefined;
     throw error;
@@ -3011,13 +3071,32 @@ export async function activate(context: vscode.ExtensionContext, injectedApprova
   return result;
 }
 
-async function activateHost(context: vscode.ExtensionContext, injectedApprovalReviewer?: InjectedApprovalReviewer) {
+async function activateHost(
+  context: vscode.ExtensionContext,
+  activationStart: { began: number; cpuBegan: NodeJS.CpuUsage },
+  injectedApprovalReviewer?: InjectedApprovalReviewer,
+) {
   currentFileNavigationLocation = () => fileNavigationLocation(
     (vscode.workspace.workspaceFolders ?? []).map((folder) => folder.uri.scheme),
     isFileBackedStorageScheme(context.globalStorageUri.scheme), vscode.env.remoteName,
     context.extension.extensionKind === vscode.ExtensionKind.Workspace);
   outputChannel = vscode.window.createOutputChannel('UnodeAi', { log: true });
   const activationLog = outputChannel;
+  const startStage = (
+    stage: string,
+    synchronous = stage !== 'ledger-write' && stage !== 'members',
+    { began, cpuBegan } = { began: performance.now(), cpuBegan: process.cpuUsage() },
+  ) => () => {
+    const ended = performance.now();
+    const elapsedMs = ended - began;
+    const cpu = process.cpuUsage(cpuBegan);
+    if (synchronous) hostGapWatch?.observeSynchronousStage(stage, began, ended);
+    activationLog.info(`[startup] ${stage} elapsedMs=${elapsedMs.toFixed(2)} cpuMs=${((cpu.user + cpu.system) / 1000).toFixed(2)}`);
+  };
+  const measureWait = async <T>(stage: string, work: () => PromiseLike<T> | T): Promise<T> => {
+    const finish = startStage(stage, false);
+    try { return await work(); } finally { finish(); }
+  };
   hostGapWatch = startHostGapWatch(line => activationLog.info(line));
   context.subscriptions.push(hostGapWatch);
   outputChannel.info('UnodeAi activating...');
@@ -3030,7 +3109,8 @@ async function activateHost(context: vscode.ExtensionContext, injectedApprovalRe
   installCohort = readInstallCohort(context);
   // Integrated terminals are renderer-owned and can survive an extension-host restart. Remove every
   // durably marked terminal from the previous host before binding this host to a workspace root.
-  await terminalManager.disposeAll();
+  startStage('activation-setup', false, activationStart)();
+  await measureWait('terminal-cleanup', () => terminalManager.disposeAll());
   const workspaceTrustNotice = new ActivationWorkspaceTrustNotice({
     isTrusted: () => vscode.workspace.isTrusted,
     workspaceFolderCount: () => vscode.workspace.workspaceFolders?.length ?? 0,
@@ -3040,11 +3120,12 @@ async function activateHost(context: vscode.ExtensionContext, injectedApprovalRe
   workspaceTrustNotice.showIfNeeded();
   extensionContext = context;
   const adminPolicyLoader = new AdminPolicyLoader(createAdminPolicyAdapter(context.extensionUri.fsPath));
-  const stopPolicyLoader = await installAdminPolicy(adminPolicyLoader,
-    message => { outputChannel.warn(message); void showResultNotice('warning', message); });
+  const stopPolicyLoader = await measureWait('admin-policy', () => installAdminPolicy(adminPolicyLoader,
+    message => { outputChannel.warn(message); void showResultNotice('warning', message); }));
   stopAdminPolicy = stopPolicyLoader;
   try {
-    return await activateWithAdminPolicy(context, workspaceTrustNotice, adminPolicyLoader, stopPolicyLoader, injectedApprovalReviewer);
+    return await activateWithAdminPolicy(context, workspaceTrustNotice, adminPolicyLoader, stopPolicyLoader,
+      startStage, measureWait, injectedApprovalReviewer);
   } catch (error) {
     await deactivate().catch(() => undefined);
     stopPolicyLoader();
@@ -3057,21 +3138,10 @@ async function activateWithAdminPolicy(
   workspaceTrustNotice: ActivationWorkspaceTrustNotice,
   adminPolicyLoader: AdminPolicyLoader,
   stopPolicyLoader: () => void,
+  startStage: (stage: string, synchronous?: boolean) => () => void,
+  measureWait: <T>(stage: string, work: () => PromiseLike<T> | T) => Promise<T>,
   injectedApprovalReviewer?: InjectedApprovalReviewer,
 ) {
-  const startupLog = outputChannel;
-  const startStage = (stage: string) => {
-    const began = performance.now();
-    const cpuBegan = process.cpuUsage();
-    return () => {
-      const ended = performance.now();
-      const elapsedMs = ended - began;
-      const cpu = process.cpuUsage(cpuBegan);
-      // These two stages await work. While pending, they cannot identify what was executing.
-      if (stage !== 'ledger-write' && stage !== 'members') hostGapWatch?.observeSynchronousStage(stage, began, ended);
-      startupLog.info(`[startup] ${stage} elapsedMs=${elapsedMs.toFixed(2)} cpuMs=${((cpu.user + cpu.system) / 1000).toFixed(2)}`);
-    };
-  };
   let firstViewMeasured = false;
   const policyStatus = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 99);
   policyStatus.command = { command: 'unode.openSettings', title: 'Review managed permissions', arguments: ['team'] };
@@ -3111,7 +3181,7 @@ async function activateWithAdminPolicy(
     const scrubbed = previousDiagnostics.map(withoutStoredStartupFailure);
     if (scrubbed.some((record, index) => record !== previousDiagnostics[index])) {
       try {
-        await context.globalState.update(EXTERNAL_CLI_DIAGNOSTICS_KEY, scrubbed);
+        await measureWait('cli-diagnostics-cleanup', () => context.globalState.update(EXTERNAL_CLI_DIAGNOSTICS_KEY, scrubbed));
       } catch { outputChannel.warn('Earlier CLI startup details could not be removed from local state.'); }
     }
   }
@@ -3128,13 +3198,17 @@ async function activateWithAdminPolicy(
     () => firstWorkspaceRoot() !== undefined,
     boundWorkspaceIdentity,
   );
-  try { await rootWorkspaceState.importProvenRootState(); }
+  const runHistoryFolder = boundWorkspaceIdentity && context.storageUri?.scheme === 'file'
+    ? path.join(context.storageUri.fsPath, 'run-ledger', 'v1', boundWorkspaceIdentity.id) : undefined;
+  const excludeRunKeys = runHistoryFolder ? isLegacyRunKey : undefined;
+  try { await measureWait('proven-root-import', () => rootWorkspaceState.importProvenRootState(excludeRunKeys)); }
   catch (error) { outputChannel.warn(`[workspace-state] C4 compatibility import did not complete: ${String(error)}`); }
   agentToolAlwaysAllow = new AgentToolAlwaysAllow(rootWorkspaceState, () => {
     outputChannel.warn('An "Always allow this tool" answer could not be saved; it still applies until the window closes.');
   });
   const workspaceStateHost = classifyLegacyWorkspaceStateHost(vscode.env.appName);
-  const importedLegacyWorkspaceKeys = await rootWorkspaceState.importLegacyWorkspaceLocalState(workspaceStateHost);
+  const importedLegacyWorkspaceKeys = await measureWait('legacy-workspace-import',
+    () => rootWorkspaceState.importLegacyWorkspaceLocalState(workspaceStateHost, excludeRunKeys));
   if (importedLegacyWorkspaceKeys.length > 0) {
     outputChannel.info(
       `[workspace-state] imported ${importedLegacyWorkspaceKeys.length} v0.9.81 key(s) into the bound-root namespace.`,
@@ -3143,7 +3217,7 @@ async function activateWithAdminPolicy(
   projectCommandApprovals = new ProjectCommandApprovals(rootWorkspaceState, firstWorkspaceRoot, boundWorkspaceIdentity);
   codexCommandApprovals = new CodexCommandApprovals(rootWorkspaceState, firstWorkspaceRoot, boundWorkspaceIdentity);
   context.subscriptions.push({ dispose: codexCommandApprovals.onChange(() => SecurityPanel.refreshIfOpen()) });
-  await noticeIgnoredWorkspaceAuthoritySettings();
+  await measureWait('workspace-authority-notice', noticeIgnoredWorkspaceAuthoritySettings);
   integrationEvidenceStore = firstWorkspaceRoot()
     ? new IntegrationEvidenceStore(rootWorkspaceState, firstWorkspaceRoot()!)
     : undefined;
@@ -3167,7 +3241,10 @@ async function activateWithAdminPolicy(
         'UnodeAi is still using the original workspace folder. Reload the window to switch to the new first folder.',
         'Reload Window',
       );
-      if (choice === 'Reload Window') await vscode.commands.executeCommand('workbench.action.reloadWindow');
+      if (choice === 'Reload Window') {
+        await checkpointSaves?.flush().catch(reportEditHistorySaveError);
+        await vscode.commands.executeCommand('workbench.action.reloadWindow');
+      }
     })();
   }));
   promptedCommandLog.restoreFrom(context.globalState.get<SerializedPromptedCommandLog>(PROMPTED_COMMAND_LOG_KEY));
@@ -3187,13 +3264,13 @@ async function activateWithAdminPolicy(
       activeExecutionHooks(context, { report: true });
     }
   }));
-  if (migratedEgress.migratedLegacy) { await persistConsentGrants('model'); }
-  if (migratedCodex.migratedLegacy) { await persistConsentGrants('codex'); }
-  if (migratedMetadata.migratedLegacy) { await persistConsentGrants('metadata'); }
-  if (migratedMedia.migratedLegacy) { await persistConsentGrants('media'); }
-  await migrateRoamSettingsToUnode(context); // rebrand: carry legacy roam.* settings into unode.*
-  await migrateRoamWorkspaceDir();           // rebrand: move legacy .roam/ workspace data → .unode/
-  await noticeIgnoredWorkspaceAuthoritySettings(); // includes legacy workspace values just migrated
+  if (migratedEgress.migratedLegacy) { await measureWait('model-consent-migration', () => persistConsentGrants('model')); }
+  if (migratedCodex.migratedLegacy) { await measureWait('codex-consent-migration', () => persistConsentGrants('codex')); }
+  if (migratedMetadata.migratedLegacy) { await measureWait('metadata-consent-migration', () => persistConsentGrants('metadata')); }
+  if (migratedMedia.migratedLegacy) { await measureWait('media-consent-migration', () => persistConsentGrants('media')); }
+  await measureWait('settings-migration', () => migrateRoamSettingsToUnode(context));
+  await measureWait('workspace-folder-migration', migrateRoamWorkspaceDir);
+  await measureWait('migrated-authority-notice', noticeIgnoredWorkspaceAuthoritySettings);
 
   activeExecutionHooks(context, { report: true });
 
@@ -3221,7 +3298,7 @@ async function activateWithAdminPolicy(
   nativeOfficeRenderer = new NativeOfficeRenderer({ catalog: localApplications, stagingLedger: path.join(context.globalStorageUri.fsPath, 'native-staging-v1') });
   pdfSignatures = new PdfSignatureStore(path.join(context.globalStorageUri.fsPath, 'signature'));
   void pdfSignatures.current();
-  await nativeOfficeRenderer.recoverStaging();
+  await measureWait('staging-recovery', () => nativeOfficeRenderer!.recoverStaging());
   // v0.9.108: recalculation stages share the native staging ledger, so the same recovery reclaims them.
   workbookRecalcEngine = new WorkbookRecalcEngine({ catalog: localApplications, stagingLedger: path.join(context.globalStorageUri.fsPath, 'native-staging-v1') });
   const gatewayKeyRevisions = new CustomGatewayKeyRevisions();
@@ -3249,7 +3326,7 @@ async function activateWithAdminPolicy(
   customGatewayRegistryPath = path.join(context.globalStorageUri.fsPath, CUSTOM_GATEWAY_REGISTRY_FILE_NAME);
   securityControlLocations = createSecurityControlLocationAdapter(context);
   refreshDefaultClis();
-  await reloadEffectiveConnectionRegistry();
+  await measureWait('connection-registry', reloadEffectiveConnectionRegistry);
   watchCustomGatewayRegistry(context);
   const runOwnershipActivatedAt = new Date().toISOString();
   runHostIdentity = { hostInstanceId: randomUUID(), epoch: randomUUID() };
@@ -3279,26 +3356,60 @@ async function activateWithAdminPolicy(
     readDocument: () => persistence.loadTeamConfigForEdit(),
     updateDocument: edit => persistence.updateTeamConfig(edit),
   });
-  runLedger = await persistence.restoreRunLedger(runOwnershipActivatedAt, {
+  const runOptions: RunLedgerOptions = {
     fileCommitFacts: persistence.loadFileCommitFacts(),
     saveFileCommitFacts: facts => persistence.saveFileCommitFacts(facts),
     host: runHostIdentity,
     // The session manager is created after the ledger; a run the host closes before that has no active turn.
-    activeTurnId: (agentId) => sessionManager?.currentTurnId(agentId),
-  }, startStage);
+    activeTurnId: (agentId: string) => sessionManager?.currentTurnId(agentId),
+  };
+  const earlierRunSources = rootWorkspaceState.provenEarlierState(workspaceStateHost, isLegacyRunKey);
+  runHistoryFiles = runHistoryFolder && boundWorkspaceIdentity ? new RunHistoryFiles({
+    folder: runHistoryFolder, bound: { id: boundWorkspaceIdentity.id, state: rootWorkspaceState },
+    provenEarlierRoots: earlierRunSources, storeOptions: { host: runHostIdentity },
+    copying: () => {
+      const status = vscode.window.setStatusBarMessage('Copying earlier history');
+      return () => status.dispose();
+    },
+  }, () => firstWorkspaceRoot() !== undefined,
+  error => outputChannel.warn(`[run-history] ${String(error)}`), text => { void showResultNotice('warning', text); }) : undefined;
+  const upgradedHistory = await (runHistoryFiles && measureWait('ledger-upgrade', () => runHistoryFiles!.upgrade()));
+  fileRunHistory = upgradedHistory?.mode === 'files';
+  resettingRunHistory = false;
   persistence.setPersistenceReporter(error => outputChannel.warn(`[persistence] Recovery degraded: ${String(error)}`));
-  runLedger.onDidChange(scheduleRunSave);
-  const finishReconciliation = startStage('reconciliation');
+  const finishReconciliation = startStage('reconciliation', false);
   const activationReconciliationDecisions: RunOwnershipReconciliationDecision[] = [];
-  const restoredInterruptions = runLedger.reconcileRestoredActiveDelegations(
-    runOwnershipActivatedAt,
-    (decision) => activationReconciliationDecisions.push(decision),
-  );
-  // v0.9.100: after the rows above, whose interrupted work a continuation's run is left waiting on.
-  runLedger.reconcileRestoredContinuations(runOwnershipActivatedAt);
-  // End orphaned access waits without restarting them. Maintenance rechecks waits with a fresh foreign lease.
-  runLedger.reconcileRestoredAwaitingAccess(runOwnershipActivatedAt);
-  finishReconciliation();
+  let restoredInterruptions: ReturnType<RunLedger['reconcileRestoredActiveDelegations']> = [];
+  const reconcile = () => {
+    const finish = startStage('reconcile');
+    try {
+      restoredInterruptions = runLedger.reconcileRestoredActiveDelegations(runOwnershipActivatedAt,
+        decision => activationReconciliationDecisions.push(decision));
+      runLedger.reconcileRestoredContinuations(runOwnershipActivatedAt);
+      runLedger.reconcileRestoredAwaitingAccess(runOwnershipActivatedAt);
+    } finally { finish(); }
+  };
+  try {
+    if (fileRunHistory) {
+      await measureWait('ledger-files-restore', () => {
+        runLedger = new RunLedger([], runOptions);
+        return runHistoryFiles!.start(runLedger, upgradedHistory!.files, reconcile);
+      });
+    } else {
+      runLedger = await persistence.restoreRunLedger(runOwnershipActivatedAt, runOptions, startStage);
+      if (upgradedHistory?.files.length) runLedger.mergePersistedRuns(upgradedHistory.files);
+      for (const { state } of runHistoryFolder ? earlierRunSources : []) {
+        for (const key of state.keys()) {
+          const rows = state.get<unknown>(key);
+          if (Array.isArray(rows)) runLedger.mergePersistedRuns(rows);
+        }
+      }
+      runLedger.onDidChange(scheduleRunSave);
+      reconcile();
+    }
+    resultCards.observeLedger();
+    context.subscriptions.push(resultCards);
+  } finally { finishReconciliation(); }
   if (activationReconciliationDecisions.length === 0) {
     outputChannel.info('[run-ownership] activation reconciliation branch=no-active-rows.');
   } else {
@@ -3312,6 +3423,7 @@ async function activateWithAdminPolicy(
     );
   }
   checkpointStore.restoreFrom(persistence.loadCheckpoints()); // V1: restore points survive reloads
+  checkpointSaves = new EditHistorySave(() => persistence.saveCheckpointsSettled(checkpointStore.serialize()), reportEditHistorySaveError);
   // v0.9.97: the exact bytes of a file before a host change replaces or removes it. The store is opened in the
   // background after trusted input. A change that needs a restore point waits for it.
   const storageRoot = context.globalStorageUri?.fsPath;
@@ -3335,7 +3447,7 @@ async function activateWithAdminPolicy(
     owns: (id, handle) => {
       const row = runLedger.delegationOwnership(id, handle);
       return !!row && (row.owner?.hostInstanceId === runHostIdentity.hostInstanceId
-        || !row.owner || Date.now() - Date.parse(row.owner.heartbeatAt) >= 30000);
+        || !row.owner || Date.now() - runLedger.ownerHeartbeat(row.owner) >= 30000);
     },
     archive: (identity, text) => {
       const message = messageBus.send('unode', identity.coordinatorId, 'system.heartbeat', { instruction: text,
@@ -3364,7 +3476,7 @@ async function activateWithAdminPolicy(
     },
     logRecoveryWarning: (id, source) => outputChannel.warn(`[result-recovery] coordinator=${id} source=${source}`),
   });
-  await resultDeliveryHost.open();
+  await measureWait('result-delivery-open', () => resultDeliveryHost.open());
   documentRenderer = new DocumentRenderer(path.join(context.extensionUri.fsPath, 'out', 'content', 'document', 'DocumentRenderWorker.js'),
     undefined, { forbiddenRoots: () => vscode.workspace.workspaceFolders?.map(folder => folder.uri.fsPath) ?? [] });
   presentationRenderer = new PresentationRenderer(path.join(context.extensionUri.fsPath, 'out', 'office', 'PresentationWorker.js'));
@@ -3809,7 +3921,8 @@ async function activateWithAdminPolicy(
       outputChannel.info(`[saved batches] ${report.discardedUnconfirmed} unconfirmed partial write(s) removed; `
         + `${report.damaged} unreadable entr${report.damaged === 1 ? 'y' : 'ies'} left on disk and not listed.`);
     }
-    await taskCheckpointStore?.pruneExpired();
+    // The checkpoint load and prune already run in the background.
+    await measureWait('checkpoint-prune', () => taskCheckpointStore?.pruneExpired());
   }, () => undefined);
   for (const interruption of restoredInterruptions) {
     if (interruption.attemptId) taskInputResolver.endAttempt(interruption.attemptId, 'interrupted');
@@ -3867,11 +3980,11 @@ async function activateWithAdminPolicy(
   // instead of falling back to the editor process directory.
   if (rulesFile && projectKnowledge && sharedMemory && projectConventions) {
     try {
-      await rulesFile.ensureExists();
-      await rulesFile.load();
-      await projectKnowledge.load();
-      await sharedMemory.load();
-      await projectConventions.load();
+      await measureWait('rules-ensure', () => rulesFile!.ensureExists());
+      await measureWait('rules-load', () => rulesFile!.load());
+      await measureWait('project-knowledge', () => projectKnowledge!.load());
+      await measureWait('shared-memory', () => sharedMemory!.load());
+      await measureWait('project-conventions', () => projectConventions!.load());
     } catch (err) {
       outputChannel.warn(`Project memory/conventions load skipped: ${String(err)}`);
     }
@@ -3951,9 +4064,12 @@ async function activateWithAdminPolicy(
         log: line => outputChannel.warn(line),
         admit: executable => {
           const current = suggestionCliProgram(provider);
-          return !!identity && !!current && sameHostPath(identity.executable, executable)
-            && sameHostPath(current.executable, executable) && identity.stamp === current.stamp
-            && allowed(executable) && request.admit();
+          if (!identity || !current || !sameHostPath(identity.executable, executable)
+              || !sameHostPath(current.executable, executable) || identity.stamp !== current.stamp) {
+            throw new ReviewStartError('program-changed');
+          }
+          if (!allowed(executable)) throw new ReviewStartError('connection-changed');
+          return request.admit();
         },
       }, {
         env: process.env,
@@ -3962,10 +4078,17 @@ async function activateWithAdminPolicy(
           provider, diagnose: false, external: () => requireSuggestionCliProgram(provider),
           beforeStart: async executable => {
             signal.throwIfAborted();
-            if (!identity || !sameHostPath(identity.executable, executable) || identity.stamp !== cliProgramStamp(executable)
-              || !allowed(executable)) throw new ReviewAttemptError('refused-before-start');
+            if (!identity || !sameHostPath(identity.executable, executable) || identity.stamp !== cliProgramStamp(executable)) {
+              throw new ReviewStartError('program-changed');
+            }
+            if (!allowed(executable)) throw new ReviewStartError('connection-changed');
           },
-        }, spawn),
+        }, spawn).catch(error => {
+          if (request.commandReview && error instanceof CliStartRefused && error.reason !== 'spawn-failed') {
+            throw new ReviewStartError('program-changed');
+          }
+          throw error;
+        }),
       });
   };
   replySuggestions = new ReplySuggestionService({
@@ -4010,7 +4133,7 @@ async function activateWithAdminPolicy(
     SettingsPanel.refreshCurrent();
   }));
   const reviewPreferenceKey = 'unode.codexReview.preference';
-  const reviewNoticeKey = 'unode.codexReview.taskMessagesNoticeShown';
+  const reviewNoticeKey = 'unode.codexReview.fileTextNoticeShown';
   // `automatic`: Automatic was the project's own choice before Turn off.
   type ReviewPreference = { enabled?: boolean; model?: MediaModel; binding?: string; automatic?: true };
   let reviewPreference = rootWorkspaceState.get<ReviewPreference>(reviewPreferenceKey) ?? {};
@@ -4391,16 +4514,24 @@ async function activateWithAdminPolicy(
       super('exit-code', exitCode);
     }
   }
+  const logReviewStart = (reason: ReviewStartReason) => {
+    teamApprovalTiming.reviewOutcome(reason);
+    outputChannel.info(`[approval-review] outcome=refused-before-start reason=${reason}`);
+  };
+  const failReviewStart = (reason: ReviewStartReason): never => { throw new ReviewStartError(reason); };
   const automaticReview = async (agentId: string, request: ApprovalReviewRequest, previousError?: ReviewAttemptError) => {
     const requestId = sessionManager.currentRequestId(agentId);
     const chat = chatViewProvider;
-    if (!requestId || !chat || !reviewEnabled() || !reviewWorkspaceCurrent()) return undefined;
+    if (!requestId || !chat || !reviewEnabled() || !reviewWorkspaceCurrent()) {
+      const reason = !reviewEnabled() ? 'off' : 'request-changed';
+      logReviewStart(reason);
+      return failReviewStart(reason);
+    }
     const preference = reviewChoice();
     const selectedModel = typeof preference === 'object' ? preference : undefined;
     const failedCli = preference === 'automatic' && previousError instanceof ReviewCliExit ? previousError : undefined;
     const authority = reviewAuthorityToken;
     const controller = new AbortController();
-    controller.signal.addEventListener('abort', request.chooseManually, { once: true });
     reviewOperations.add(controller);
     const signal = AbortSignal.any([request.signal, controller.signal]);
     const pin = ceiling.pinAuxiliaryParent(requestId);
@@ -4413,7 +4544,7 @@ async function activateWithAdminPolicy(
       const conversation = sessionManager.approvalConversationIdentity(agentId);
       const stored = conversation ? await taskHistory?.store()
         .then(store => store?.approvalTaskMessages(agentId, conversation)).catch(() => undefined) : undefined;
-      if (!current() || conversation !== sessionManager.approvalConversationIdentity(agentId)) return undefined;
+      if (!current() || conversation !== sessionManager.approvalConversationIdentity(agentId)) return failReviewStart('request-changed');
       const approvalMessageKey = ({ requestId, at, text, correction }: ApprovalReviewRequest['taskMessages'][number]) =>
         JSON.stringify([requestId, correction ? at : null, text]);
       const liveMessages = new Set(request.taskMessages.map(approvalMessageKey));
@@ -4435,7 +4566,7 @@ async function activateWithAdminPolicy(
         if (explicitCli || preference === 'automatic') {
           const first = explicitCli || 'claude-cli';
           cliFacts[first] = await refreshReviewCli(first, cliFacts[first]);
-          if (!current()) return undefined;
+          if (!current()) return failReviewStart('request-changed');
         }
         const claudeProgram = cliFacts['claude-cli'].program;
         if (!selectedModel && (!claudeProgram || !suggestionCliEgressGranted('claude-cli', claudeProgram.executable))) {
@@ -4461,7 +4592,7 @@ async function activateWithAdminPolicy(
             if (consentDeclines.has(modelDeclineKey(profile.id, target.destination))) declined.add(profile.id);
             return readApiReviewCredential(connection).catch(() => undefined);
           }))).filter(credential => credential !== undefined);
-          if (!current()) return undefined;
+          if (!current()) return failReviewStart('request-changed');
           const consentFor = ({ binding }: ApiReviewCredential, modelId: string) =>
             apiReviewConsents.get(JSON.stringify([binding, modelId]));
           const candidates = credentials.map(credential => {
@@ -4517,14 +4648,12 @@ async function activateWithAdminPolicy(
               } finally { discovery.abort(); }
             }
           }
-          if (!current()) return undefined;
+          if (!current()) return failReviewStart('request-changed');
         }
         const retrySameCli = failedCli && selection.kind !== 'reviewer' ? failedCli : undefined;
         if (retrySameCli) selection = retrySameCli.reviewer;
         if (selection.kind === 'ordinary-card' && selection.reason !== 'api-consent-required') {
-          if (explicitCli && selection.reason === 'declined') {
-            return JSON.stringify({ decision: 'ask', reason: 'You declined AI checks with this CLI, so this one is yours to decide.' });
-          }
+          if (explicitCli && selection.reason === 'declined') return failReviewStart('cli-declined');
           if ('noticeKey' in selection && selection.noticeKey) {
             const notice = selection.reason === 'explicit-unavailable'
               ? 'Your chosen AI that checks commands is unavailable. You can choose a model in Settings.'
@@ -4534,14 +4663,14 @@ async function activateWithAdminPolicy(
               void Promise.resolve(rootWorkspaceState.update(reviewNoticeKeysState, [...reviewNoticeKeys])).catch(() => undefined);
             }
           }
-          return undefined;
+          return failReviewStart(selection.reason === 'off' ? 'off' : 'unavailable');
         }
         const reviewer = selection.kind === 'reviewer' ? selection : selection.candidate;
         const credentials = apiCredentials.get(reviewer.connectionId);
         const connectionName = displayNameForProviderId(reviewer.connectionId, effectiveConnectionRegistry);
         const payment = reviewer.route === 'api' ? 'Usage is billed to your API key.'
           : reviewer.provider === 'codex-cli' ? 'This uses your ChatGPT plan quota.' : 'This uses your Claude plan quota.';
-        const disclose = `${connectionName} (${reviewer.modelId}) receives the proposed action, available facts and your task messages. This can send your messages to a different provider than the one running the agent. ${payment}`;
+        const disclose = `${connectionName} (${reviewer.modelId}) receives the proposed action, facts about it, text from files it uses, and your task messages. This provider can be different from the one running the agent. ${payment}`;
         const consentKey = credentials && JSON.stringify([credentials.binding, reviewer.modelId]);
         const program = reviewer.route === 'cli' ? retrySameCli?.program ?? cliFacts[reviewer.provider].program : undefined;
         const cliCurrent = () => {
@@ -4556,6 +4685,11 @@ async function activateWithAdminPolicy(
           && !consentDeclines.has(modelDeclineKey(reviewer.connectionId, credentials.destination));
         const apiCurrent = () => !!consentKey && apiReviewConsents.get(consentKey) === true && apiBindingCurrent();
         const apiDeclined = () => !!consentKey && apiReviewConsents.get(consentKey) === false && apiBindingCurrent();
+        const retryBinding = JSON.stringify([reviewer.connectionId, reviewer.modelId, consentKey,
+          program?.executable, program?.stamp]);
+        if (previousError instanceof ReviewStartError && previousError.retryBinding !== retryBinding) {
+          return failReviewStart('connection-changed');
+        }
         if (selection.kind === 'ordinary-card' && credentials && consentKey && !apiReviewConsents.has(consentKey)) {
           let pending = activeApiReviewConsents.get(consentKey);
           if (!pending) {
@@ -4573,18 +4707,15 @@ async function activateWithAdminPolicy(
           }
           await pending;
         }
-        if (credentials && await secrets.get(credentials.connection.apiKeySecretName!) !== credentials.key) return undefined;
-        if (!current()) return undefined;
-        if (apiDeclined()) {
-          return JSON.stringify({ decision: 'ask',
-            reason: 'AI checks for this model are not allowed, but you can ask again by choosing it under “AI that checks commands”.' });
-        }
-        if (!(reviewer.route === 'cli' ? cliCurrent() : apiCurrent())) return undefined;
+        if (credentials && await secrets.get(credentials.connection.apiKeySecretName!) !== credentials.key) return failReviewStart('connection-changed');
+        if (!current()) return failReviewStart('request-changed');
+        if (apiDeclined()) return failReviewStart('api-declined');
+        if (!(reviewer.route === 'cli' ? cliCurrent() : apiCurrent())) return failReviewStart('connection-changed');
         destinationCurrent = reviewer.route === 'cli' ? cliCurrent : apiCurrent;
         if (!reviewNoticeShown.has(reviewer.connectionId)) {
-          if (!chat.postRuntimeNoticeOnce(agentId, `codex-review:task-messages:${reviewer.connectionId}`, disclose, {
+          if (!chat.postRuntimeNoticeOnce(agentId, `codex-review:file-text:${reviewer.connectionId}`, disclose, {
             codexReview: { kind: 'notice', help: 'Turn off AI command checks from this notice.' },
-          })) return undefined;
+          })) throw new ReviewStartError('start-failed', retryBinding);
           reviewNoticeShown.add(reviewer.connectionId);
           void Promise.resolve(rootWorkspaceState.update(reviewNoticeKey, [...reviewNoticeShown])).catch(() => undefined);
         }
@@ -4593,9 +4724,11 @@ async function activateWithAdminPolicy(
         let reservation: import('./host/RequestCeiling').AuxiliaryReservation | undefined;
         let usage: import('./backend/AgentBackend').TurnUsage | undefined;
         const admit = () => {
-          if (!current() || !(reviewer.route === 'cli' ? cliCurrent() : apiCurrent())) return false;
+          if (!current()) return failReviewStart('request-changed');
+          if (!(reviewer.route === 'cli' ? cliCurrent() : apiCurrent())) return failReviewStart('connection-changed');
           const reserved = ceiling.tryReserveAuxiliary(pin, id);
-          if (!reserved.ok) return false;
+          if (!reserved.ok) return failReviewStart(reserved.reason === 'disposed' || reserved.reason === 'unavailable'
+            ? 'request-changed' : 'limit-reached');
           reservation = reserved.reservation;
           limitMeter.beginUsageUnit({ usageUnitId: id, requestId, agentId: reservation.meterAgentId }, 'request');
           spendSafely(() => spendHost?.coordinator.beginUsageUnit({
@@ -4604,10 +4737,11 @@ async function activateWithAdminPolicy(
               route: reviewer.route === 'cli' ? 'subscription' : 'gateway' },
             purpose: 'automatic-review',
           }));
-          return reservation.confirmBeforeSend();
+          return reservation.confirmBeforeSend() || failReviewStart(current() ? 'limit-reached' : 'request-changed');
         };
         const sent = () => {
           dispatchedAt = Date.now();
+          markReviewDispatched(request.signal);
           limitMeter.noteModelRequest(id);
           spendSafely(() => spendHost?.coordinator.noteModelRequest(id));
         };
@@ -4618,38 +4752,38 @@ async function activateWithAdminPolicy(
             || model.resolvedModel === reviewer.modelId)?.supportedEffortLevels)
           : reviewerEffort(cachedCodexAccountModels().find(model => model.id === reviewer.modelId)?.reasoningEfforts);
         let logged = false;
-        const log = (outcome: string, exitCode?: number) => {
+        const log = (outcome: string, exitCode?: number, invalidKind?: InvalidApprovalReviewReply['kind']) => {
           if (logged) return;
           logged = true;
           teamApprovalTiming.reviewOutcome(outcome);
           const modelForLog = /^[A-Za-z0-9][A-Za-z0-9._-]*(?:\/[A-Za-z0-9][A-Za-z0-9._-]*)?$/.test(reviewer.modelId)
             ? reviewer.modelId : '<model-id>';
           const rateLimit = reviewer.provider === 'codex-cli' ? ` rateLimitSeen=${reviewRateLimitSeen(signal)}` : '';
+          const invalid = outcome === 'invalid-reply'
+            ? ` invalidKind=${invalidKind ?? (reviewer.route === 'cli' ? 'cli-output' : 'api-output')} deleteFacts=${approvalReviewDeleteFacts(request.facts)}` : '';
           outputChannel.info(
-            `[approval-review] route=${reviewer.route} model=${modelForLog} effort=${reviewer.route === 'cli' ? effort : 'provider'} reportedModel=${reportedModel ?? 'unreported'} outcome=${outcome}${exitCode === undefined ? '' : ' exitCode=' + exitCode} preparationMs=${(dispatchedAt ?? Date.now()) - started} totalMs=${Date.now() - started}${rateLimit}`);
+            `[approval-review] route=${reviewer.route} model=${modelForLog} effort=${reviewer.route === 'cli' ? effort : 'provider'} reportedModel=${reportedModel ?? 'unreported'} outcome=${outcome}${exitCode === undefined ? '' : ' exitCode=' + exitCode} preparationMs=${(dispatchedAt ?? Date.now()) - started} totalMs=${Date.now() - started}${rateLimit}${invalid}`);
         };
         const logExpiredAttempt = () => {
           if (signal.reason instanceof ReviewAttemptError) {
             const reason = signal.reason.reason;
-            log(reason === 'timeout' && reviewRateLimitSeen(signal) ? 'rate-limited' : reason, signal.reason.exitCode);
+            log(reason !== 'timeout' ? reason : reviewRateLimitSeen(signal) ? 'rate-limited'
+              : dispatchedAt === undefined ? 'preparation-timeout' : 'timeout', signal.reason.exitCode);
           }
         };
         signal.addEventListener('abort', logExpiredAttempt, { once: true });
         try {
           const window = resolveContextWindow({ model: reviewer.modelId,
             measuredContextWindow: discoveredContextWindow(reviewer.connectionId, reviewer.modelId) });
-          const fittedTranscript = fitApprovalReviewTranscript(transcript, window.tokens);
-          if (fittedTranscript === undefined) {
-            log('context-too-large');
-            return JSON.stringify({ decision: 'ask', reason: 'This request and its corrections exceed the AI check’s context window. This one is yours to decide.' });
-          }
+          const fittedTranscript = fitApprovalReviewTranscript(transcript, window.tokens, systemPrompt);
+          if (fittedTranscript === undefined) return failReviewStart('context-too-large');
           let text: string;
           if (reviewer.route === 'cli') {
             text = await runTextCli({ provider: reviewer.provider, commandReview: { modelId: reviewer.modelId, effort },
               routeCurrent: cliCurrent, transcript: fittedTranscript, systemPrompt, signal, admit, onSpawn: sent,
               onUsage: value => { usage = value; }, onModel: model => { reportedModel = model; } });
           } else {
-            if (!credentials?.connection.endpointBase) throw new ReviewAttemptError('refused-before-start');
+            if (!credentials?.connection.endpointBase) return failReviewStart('connection-changed');
             const { connection, key } = credentials;
             const endpointBase = connection.endpointBase!;
             const protocol = textProtocol({ connectionId: connection.connectionId, profileRevision: connection.revision,
@@ -4660,8 +4794,8 @@ async function activateWithAdminPolicy(
                 { role: 'system', content: systemPrompt }, { role: 'user', content: fittedTranscript },
               ]), scope: { profileId: connection.connectionId, profileRevision: connection.revision }, signal, onRequestSent: sent,
             }, {
-              approveEgress: async () => { if (!apiCurrent()) throw new ReviewAttemptError('refused-before-start'); },
-              finalCheck: admit, cancelled: () => new ReviewAttemptError('refused-before-start'), fetch: oneTextRequestFetch,
+              approveEgress: async () => { if (!apiCurrent()) failReviewStart('connection-changed'); },
+              finalCheck: admit, cancelled: () => new ReviewStartError('request-changed'), fetch: oneTextRequestFetch,
             });
             if (!result.ok) throw new ReviewAttemptError('transport-failed');
             const completion = (() => {
@@ -4671,11 +4805,16 @@ async function activateWithAdminPolicy(
             text = completion.text;
             usage = summaryCompletionUsage(completion.data);
           }
-          if (!(reviewer.route === 'cli' ? cliCurrent() : apiCurrent())) return undefined;
+          if (!(reviewer.route === 'cli' ? cliCurrent() : apiCurrent())) return failReviewStart('connection-changed');
           log(parseApprovalReviewReply(text).decision);
           return text;
         } catch (error) {
-          if (error instanceof ReviewAttemptError) log(error.reason, error.exitCode);
+          if (error instanceof ReviewStartError) {
+            throw new ReviewStartError(error.startReason, retryBinding);
+          }
+          if (error instanceof ReviewAttemptError) {
+            log(error.reason, error.exitCode, error instanceof InvalidApprovalReviewReply ? error.kind : undefined);
+          }
           else if (!signal.aborted) log('transport-failed');
           if (preference === 'automatic' && reviewer.route === 'cli' && program && !signal.aborted
             && error instanceof ReviewAttemptError && error.reason === 'exit-code') {
@@ -4694,10 +4833,15 @@ async function activateWithAdminPolicy(
         }
       });
       return verdict && destinationCurrent ? { ...verdict, current: destinationCurrent } : verdict;
+    } catch (error) {
+      if (error instanceof ReviewStartError) {
+        if (dispatchedAt === undefined) logReviewStart(error.startReason);
+        else outputChannel.info(`[approval-review] outcome=discarded reason=${error.startReason}`);
+      }
+      throw error;
     } finally {
       if (dispatchedAt !== undefined) teamApprovalTiming.reviewed(Date.now() - dispatchedAt);
       closeChoice?.();
-      controller.signal.removeEventListener('abort', request.chooseManually);
       reviewOperations.delete(controller);
       pin.release();
     }
@@ -4867,6 +5011,7 @@ async function activateWithAdminPolicy(
   // The backend factory decides "how an agent runs", keyed off config.backend (falling back to
   // a provider-based default). Add codex/gemini/etc. factories here as they land.
   const packageSessionApprovals = new Set<'package-network'>();
+  const deleteFolderGrants = new Map<string, { requestId: string; authority: string; folders: Set<string>; queues: Map<string, ReturnType<typeof deleteFolderQueue>> }>();
   const approvalConversationState = new Map<string, {
     memoryKey?: string; decisions: Set<string>; outward?: { conversationId: string; entries: ObservedOutwardAction[] };
   }>();
@@ -5141,10 +5286,36 @@ async function activateWithAdminPolicy(
     const taskContext = () => sessionManager.approvalTaskContext(scopedConfig.id);
     const taskWorkBranches = new WeakMap<NonNullable<ReturnType<typeof taskContext>>, ReturnType<WorktreeCoordinator['approvalWorkBranch']>>();
     const approvalRoute: ApprovalRoute = {
+      deleteFolder: key => {
+        const task = taskContext();
+        if (!task || agentCommandPolicy.approvalMode !== 'all') return;
+        const revision = () => JSON.stringify([personFullFileAccessRevision(), agentCommandPolicy.approvalRevision,
+          livePathAccess(), launchId, vscode.workspace.workspaceFolders?.map(folder => folder.uri.fsPath)]);
+        const held = revision();
+        const prior = deleteFolderGrants.get(scopedConfig.id);
+        const grants = prior?.requestId === task.requestId && prior.authority === held ? prior
+          : { requestId: task.requestId, authority: held, folders: new Set<string>(), queues: new Map<string, ReturnType<typeof deleteFolderQueue>>() };
+        deleteFolderGrants.set(scopedConfig.id, grants);
+        const current = () => task === taskContext() && held === revision() && grants === deleteFolderGrants.get(scopedConfig.id);
+        const wait = grants.queues.get(key) ?? deleteFolderQueue();
+        grants.queues.set(key, wait);
+        return { current, wait, remembered: () => grants.folders.has(key), remember: () => { if (current()) grants.folders.add(key); } };
+      },
+      projectFolders: () => (vscode.workspace.workspaceFolders ?? []).map(folder => folder.uri.fsPath),
+      teamFileActivity: () => sessionManager.teamFileActivity,
       reviewer: (request, previousError) => injectedApprovalReviewer
         ? injectedApprovalReviewer(scopedConfig.id, request) : automaticReview(scopedConfig.id, request, previousError),
       taskContext,
+      taskTemporaryFolder: () => {
+        const active = activeTaskTemporaryFolders.get(scopedConfig.id);
+        return active && active.turnId === sessionManager.currentTurnId(scopedConfig.id)
+          && sessionManager.currentTurnMode(scopedConfig.id) === 'act' && sessionManager.get(scopedConfig.id)?.status === 'running'
+          && sessionManager.isCurrentBackendLaunch(scopedConfig.id, launchId) && isTrustedForLaunch()
+          && currentAutonomy().requested !== 'review' ? active.folder : undefined;
+      },
       reviewAuthority: () => reviewEnabled() && reviewWorkspaceCurrent() ? reviewAuthorityToken : undefined,
+      reviewStartRefusal: () => !reviewEnabled() ? 'off' : !reviewWorkspaceCurrent() ? 'request-changed' : undefined,
+      logReviewStart,
       workBranch: () => {
         const task = taskContext();
         if (!task) return undefined;
@@ -5665,6 +5836,9 @@ async function activateWithAdminPolicy(
         // The list belongs to the program that returned it (v0.9.96).
         onModels: (models, cliVersion, program) => (cliVersion ? rememberCodexAccountModels(models, program.executable, cliVersion) : undefined),
         onProgramStarted: (executable, version) => startCliUpdateNotice('codex-cli', executable, version),
+        // Automatic Commands gives Codex the checks of every other member. Any other choice stays out of Codex's own rules.
+        get commandPolicy() { return agentCommandPolicy.approvalMode === 'all' ? agentCommandPolicy : undefined; },
+        commandCheckPolicy: agentCommandPolicy,
         commandApprovals: codexCommandApprovals,
         commandWorkspaceRoots: () => vscode.workspace.workspaceFolders?.filter(folder => isFileBackedStorageScheme(folder.uri.scheme))
           .map(folder => folder.uri.fsPath) ?? [],
@@ -5918,6 +6092,14 @@ async function activateWithAdminPolicy(
 
   // v0.9.102: kept with the rest of this folder's state, as every other record of its agents is.
   const pmReplies = pmReplyStore(rootWorkspaceState);
+  const noteEditorPaths = (uris: readonly vscode.Uri[]) => {
+    for (const uri of uris) if (uri.scheme === 'file') sessionManager?.teamFileActivity.edited(uri.fsPath);
+  };
+  for (const subscription of [
+    vscode.workspace.onDidSaveTextDocument?.(document => noteEditorPaths([document.uri])),
+    vscode.workspace.onDidCreateFiles?.(event => noteEditorPaths(event.files)),
+    vscode.workspace.onDidRenameFiles?.(event => noteEditorPaths(event.files.flatMap(file => [file.oldUri, file.newUri]))),
+  ]) if (subscription) context.subscriptions.push(subscription);
   sessionManager = new SessionManager(
     configuredSetting('maxConcurrentAgents', 10),
     messageBus,
@@ -5926,7 +6108,9 @@ async function activateWithAdminPolicy(
       // v0.9.110 R2 (F1, F5, F6): what a member's next request of the person carries after files were restored, from
       // any entrance; it names only files the member may read when the request is sent.
       recoveryNotices: recoveryNoticePort(() => taskHistory, (agentId, physical) => recoveryNoticeReadable(agentId, physical),
-        async () => { await (await taskRecovery())?.settle(); }),
+        async () => {
+          if (await (await taskRecovery())?.settle()) chatViewProvider?.refresh();
+        }),
       leaveApprovals: (sessionId) => { approvalBroker.leave(sessionId); },
       nativeCommandAuthorityRevision: (agentId) => [nativePathAccessRevision, autonomyPolicyGeneration,
         agentAutonomyGenerations.get(agentId), autonomyDefaults?.revision, vscode.workspace.isTrusted,
@@ -5934,6 +6118,15 @@ async function activateWithAdminPolicy(
         chatViewProvider?.getAgentMode(agentId)],
       endDetachedCoordinator: (id, cause, reason) => orchestrationHost.endDetachedCoordinator(id, cause, reason),
       logRequestComposition: (line) => outputChannel.info(line),
+      prepareQueuedAttachments: async (agentId, payload, current) => {
+        const text = payload.instruction ?? '';
+        const sources = await userTurnSources(delegationContentAssets, {
+          text, expanded: text, mentions: [], userAttachments: payload.userAttachments,
+        });
+        if (!current()) return;
+        Object.assign(payload, sources);
+        delegationContentAssets.holdForUserRequest(agentId, sources.delegationContentSources.map(source => source.assetId));
+      },
       // Every restart and removal, from any surface, resets the agent's command lane after its session stopped.
       resetCommandLane: (sessionId) => terminalManager.dispose(sessionId),
       // v0.9.99: without a folder, an agent the host can run without file or command tools still runs (chat).
@@ -6102,6 +6295,22 @@ async function activateWithAdminPolicy(
           : undefined;
       },
       admitTaskExecution: (attempt, identity) => admitArtifactReviewAttempt(attempt, identity),
+      prepareTaskTemporaryFolder: (config, handle, turnId, taskWriteRoots, taskName) => {
+        const project = config.workingDirectory || firstWorkspaceRoot();
+        if (!project || !firstWorkspaceRoot() || !vscode.workspace.isTrusted || workspaceBinding.isStale() || hostShutdown.started) return undefined;
+        const workspaceRoots = (vscode.workspace.workspaceFolders ?? []).map(folder => folder.uri.fsPath);
+        if (!workspaceRoots.some(root => isPathInsideOrEqual(realpathOrResolved(root), realpathOrResolved(project)))) return undefined;
+        if ([...activeTaskTemporaryFolders.values()].some(active => active.handle === handle && active.turnId !== turnId)) return undefined;
+        const roots = resolveEffectiveRoots({ grants: config.folderAccess, fallbackPrimaryRoot: project,
+          fallbackReadRoots: orchestrationHost.readRootsForAgent(project),
+          workspaceRoots, isTrusted: true });
+        const previous = taskFolderRecords().find(record => record.handle === handle);
+        const folder = prepareTaskTemporaryFolder(project, handle, taskWriteRoots ?? roots.writeRoots, previous);
+        if (!folder) return undefined;
+        activeTaskTemporaryFolders.set(config.id, { turnId, handle, folder });
+        saveTaskFolderRecord({ ...folder, handle, turnId, taskName: taskName?.replace(/\s+/g, ' ').trim().slice(0, 120) || previous?.taskName });
+        return `Use ${path.relative(folder.project, folder.root).split(path.sep).join('/')} for temporary files. You may delete files there. Save results in the project.`;
+      },
       // v0.9.97: a stop ends the stopped turn's attempt before its backend is told to stop.
       endTaskAttempt: (attemptId) => taskInputResolver.endAttempt(attemptId, 'cancelled'),
       settleBackgroundAttempt: (attemptId) => taskInputResolver.endAttempt(attemptId, 'settled'),
@@ -6466,7 +6675,7 @@ async function activateWithAdminPolicy(
   // v0.9.93: Job outcome cards. Every closed run that has a closing turn has one anchor, computed from the run.
   // Chat keeps the anchor and shows the projection of the run's stored facts, so a repeated close, a late
   // receipt and a restored ledger all end in the same one card.
-  runLedger.onDidChange(scheduleJobOutcomeSync);
+  runLedger.onDidChange(scheduleJobOutcomeSync, { includePersistedMerges: true });
   context.subscriptions.push({ dispose: () => {
     if (jobOutcomeSyncTimer) clearTimeout(jobOutcomeSyncTimer);
     jobOutcomeSyncTimer = undefined;
@@ -6527,8 +6736,23 @@ async function activateWithAdminPolicy(
     return progress ? workProductLabel(progress, taskInputResolver.checkpointSummary(progress.attemptId)) : undefined;
   });
   sessionManager.on('session.workProduct', () => { teamViewProvider?.refresh(); });
+  sessionManager.on('session.turnEnded', ({ sessionId, data }) => {
+    const active = activeTaskTemporaryFolders.get(sessionId);
+    if (!active || data.turnId !== active.turnId) return;
+    activeTaskTemporaryFolders.delete(sessionId);
+    void (async () => {
+      const folder = await verifyTaskTemporaryTarget(active.folder, active.folder.root) ? active.folder
+        : (await recoverTaskTemporaryFolder(active.folder, sessionManager.teamFileActivity))?.recovered ?? active.folder;
+      const hasFiles = await taskTemporaryContents(folder);
+      const record = taskFolderRecords().find(item => samePath(item.root, active.folder.root));
+      if (workspaceBinding.isStale() || record?.turnId !== active.turnId) return;
+      saveTaskFolderRecord({ ...record, identity: folder.identity, hasFiles });
+      publishDelegationProgress();
+    })();
+  });
   for (const event of ['session.turnEnded', 'session.stopped', 'session.removed'] as const) {
     sessionManager.on(event, ({ sessionId, timestamp }) => {
+      if (event !== 'session.turnEnded') deleteFolderGrants.delete(sessionId);
       if (orchestrationProgress.recordReworkExecution(sessionId, undefined, timestamp)) publishDelegationProgress();
       const pythonCache = codexNativePolicySnapshots.get(sessionId)?.pythonCache;
       codexNativePolicySnapshots.delete(sessionId);
@@ -6651,7 +6875,7 @@ async function activateWithAdminPolicy(
     },
   });
   // Open the existing canonical history once during activation, not on ordinary Start or Send.
-  await taskHistory.store();
+  await measureWait('task-history-open', () => taskHistory!.store());
   context.subscriptions.push(
     { dispose: () => { void taskHistory?.store().then((store) => store?.dispose()); } },
     vscode.window.onDidChangeWindowState((state) => {
@@ -6670,6 +6894,9 @@ async function activateWithAdminPolicy(
       }
     }
     if (e.data?.historyId) taskHistory?.requestAdmitted(e.sessionId, e.data.historyId, e.data.requestId, e.data.approvalConversationId);
+    const { messageId, requestId } = e.data;
+    // Admission can be synchronous with Send. Let Chat append the message first.
+    if (messageId) queueMicrotask(() => chatViewProvider?.bindQueuedRequest(e.sessionId, messageId, requestId));
   });
   sessionManager.on('session.runtimeNotice', e => {
     if (awayProjectId() && e.data.pmStopped) awaySource.stopped(e.sessionId, e.data.pmStopped);
@@ -6818,7 +7045,9 @@ async function activateWithAdminPolicy(
       if (attemptCards.size > 512) attemptCards.delete(attemptCards.keys().next().value!);
       return card;
     },
-    openDelegationFile: async (coordinatorId, handle, reference) => {
+      hasTaskTemporaryFiles: handle => taskFolderRecords().some(record => record.handle === handle && record.hasFiles === true),
+      openTaskTemporaryFolders: showTaskTemporaryFolders,
+      openDelegationFile: async (coordinatorId, handle, reference) => {
       const attempt = runLedger.delegationAttempt(coordinatorId, handle);
       const recordedPaths = attempt?.state === 'interrupted' ? attempt.interruption?.work?.changedFiles ?? []
         : attemptOutputFiles(attempt).map(file => file.recordedPath);
@@ -6865,7 +7094,7 @@ async function activateWithAdminPolicy(
     voiceNotice: (kind, message) => { void (kind === 'warning' ? showResultNotice('warning', message) : showResultNotice('information', message)); },
     history: taskHistory,
     visibleConversation: id => sessionManager.visibleConversation(id),
-    handoffStatus: id => sessionManager.handoffStatus(id),
+    handoffStatus: id => sessionManager.handoffDisplayStatus(id),
     handoffReviewAvailable: id => sessionManager.handoffReviewAvailable(id),
     handoffAdmissionReason: id => sessionManager.handoffAdmissionReason(id),
     reviewHandoff: async id => {
@@ -7020,9 +7249,9 @@ async function activateWithAdminPolicy(
         },
       });
     },
-    interject: (agentId, text, entry, mode) => {
+    interject: (agentId, text, entry, mode, attachments) => {
       localReadScopeConsent.beginUserRequest();
-      return sessionManager.interjectAgent(agentId, text, entry, mode);
+      return sessionManager.interjectAgent(agentId, text, entry, mode, attachments);
     },
     interrupt: (agentId) => {
       // v0.9.99: Stop also ends a message still being prepared; it is not sent, and the chat says so.
@@ -7048,6 +7277,8 @@ async function activateWithAdminPolicy(
     // by `from` and the handler scopes each completion to that agent's own chat tab.
     onReply: (cb) =>
       messageBus.subscribe({}, (msg) => {
+        // Other members receive their correlated reply from the same turn. Only its original terminal event closes the chat reply.
+        if (msg.payload.metadata?.packetReply === true) return;
         // v0.9.103 slice 2 (G3): a teammate's turn that ended waiting for its coordinator's answer ends in its chat with its
         // reply, kept as a progress note on the task; its task goes on.
         const waitingNote = msg.type === 'task.status' && !!(msg.payload.metadata as { taskWaiting?: unknown } | undefined)?.taskWaiting;
@@ -7056,10 +7287,10 @@ async function activateWithAdminPolicy(
           if (msg.type === 'system.error' && typeof queuedReturn === 'string') {
             // A queued message can be returned while another turn still owns the live reply.
             if (sessionManager.currentTurnCorrelationId(msg.from)) {
-              chatViewProvider?.postRuntimeNoticeOnce(msg.from, `queued-message-returned:${msg.id}`, queuedReturn);
+              chatViewProvider?.postRuntimeNoticeOnce(msg.from, `queued-message-returned:${msg.id}`, queuedReturn, undefined, 'now');
             } else chatViewProvider?.postNotice(msg.from, queuedReturn);
             const repair = cliRuntimeFailureNotice(msg.from, msg.payload.instruction ?? '', msg.id);
-            if (repair) chatViewProvider?.postRuntimeNoticeOnce(msg.from, repair.noticeKey, repair.text);
+            if (repair) chatViewProvider?.postRuntimeNoticeOnce(msg.from, repair.noticeKey, repair.text, undefined, 'now');
             return;
           }
           const metadata = msg.payload.metadata as { turnId?: unknown; delegationReceipt?: unknown; turnTrigger?: unknown; verbatim?: unknown; responseOutcome?: unknown; turnOutcome?: unknown; interruption?: unknown; continuesInTurn?: unknown } | undefined;
@@ -7413,7 +7644,7 @@ async function activateWithAdminPolicy(
 
   // Restore persisted state (P1#4/#5): first carry legacy MCP approvals/configuration into the
   // host-owned UnodeAi keys, then hydrate approvals, messages, and the roster.
-  const legacyMcpMigration = await persistence.migrateLegacyMcpState();
+  const legacyMcpMigration = await measureWait('mcp-migration', () => persistence.migrateLegacyMcpState());
   if (legacyMcpMigration.importedApprovedIds.length > 0 || legacyMcpMigration.ignoredUnapprovedIds.length > 0) {
     const imported = legacyMcpMigration.importedApprovedIds.length > 0
       ? `Imported already-approved integrations: ${legacyMcpMigration.importedApprovedIds.join(', ')}. `
@@ -7450,9 +7681,9 @@ async function activateWithAdminPolicy(
   registerCommands(context, reportProblem, reviewSecurity);
   void vscode.commands.executeCommand('setContext', 'unode.teamCompact', false);
   syncConcurrencyContext(); // pick the right concurrency icon for the Team title bar
-  await migrateToProviderSplit(context); // 0.9.0: Roam→weroam default; existing roam agents+key kept on Unode
-  await migrateLegacySingletonCustomGateways();
-  await correctStaleRoamBaseUrl(); // every launch (idempotent): heal a stale persisted unode.baseUrl=unode
+  await measureWait('provider-split-migration', () => migrateToProviderSplit(context));
+  await measureWait('singleton-gateway-migration', migrateLegacySingletonCustomGateways);
+  await measureWait('stale-base-url-correction', correctStaleRoamBaseUrl);
   // v0.9.106 quiet first screen: `unode.hasAgents` follows every agent added or removed from here on (the restore
   // below included), and is set once more after the restore, also when it loaded nothing. Until it is first set it
   // is undefined, which the manifest's when clauses read as no agents.
@@ -7490,7 +7721,7 @@ async function activateWithAdminPolicy(
   hasAgents.sync();
   // v0.9.106 (first use): an interrupted start is recovered (never resent), then the presentation is settled.
   try {
-    await firstUseController?.rosterLoaded();
+    await measureWait('first-use-recovery', () => firstUseController?.rosterLoaded());
   } catch (error) {
     outputChannel.warn(`[first-use] the first goal could not be restored: ${String(error)}`);
   }
@@ -7755,14 +7986,12 @@ export async function deactivate(): Promise<void> {
     },
     pendingSaves: () => {
       const saves: Array<() => unknown> = [];
+      if (fileRunHistory) saves.push(() => runHistoryFiles?.flush());
       if (resultDeliveryHost) saves.push(() => resultDeliveryHost.drain());
       if (persistence && sessionManager && rosterPersistence === 'ready') saves.push(() => agentRosterEdits.retryUnsaved());
       if (persistence) saves.push(() => persistence.closePersistence());
       if (taskHistory) saves.push(() => taskHistory?.flush());
-      if (checkpointSaveTimer) {
-        clearTimeout(checkpointSaveTimer);
-        saves.push(() => persistence?.saveCheckpoints(checkpointStore.serialize()));
-      }
+      if (checkpointSaves) saves.push(() => checkpointSaves.flush());
       // A Workbench draft copy still being written. Like the saves above, it starts now and is waited for last.
       if (chatDraftMirror?.writePending()) {
         saves.push(() => chatDraftMirror?.flush());
@@ -7801,7 +8030,8 @@ export async function deactivate(): Promise<void> {
       }
       agentChannels.clear();
     },
-    finalSaves: () => [() => persistence?.closePersistence(), () => taskHistory?.flush(), () => sessionManager?.drainConversationWrites()],
+    finalSaves: () => [() => runHistoryFiles?.close(), () => persistence?.closePersistence(),
+      () => taskHistory?.flush(), () => sessionManager?.drainConversationWrites()],
     saveFailed: (error) => { outputChannel?.warn(`A save while the window closed failed: ${String(error)}`); },
   });
 }
@@ -8505,6 +8735,32 @@ function approvalMetricDecision(action: string, expired?: true): RunPermissionDe
   return expired ? 'expired' : action === 'deny' ? 'denied' : 'allowed';
 }
 
+async function requestDeleteFolderApproval(proof: DeleteFolderProof, command: string, agentName: string,
+  origin: { agentId?: string; sessionId?: string }, timeout: number | undefined, signal?: AbortSignal,
+  review?: { reviewReason?: string }) {
+  const { startedAtMs, outcome } = await timedApproval(origin, () => {
+    const opened: ReturnType<ApprovalDecisionBroker['openModal']> = approvalBroker.openModal(
+      { kind: 'command', agentName, singleUseOnly: true, ...origin }, timeout, async () => {
+        const allowOnce = { title: 'Allow once' };
+        const allowFolder = { title: 'Allow for this folder' };
+        // The broker already signals this appearance. Reuse its key so the window sounds once.
+        const choice = await blockingPrompt(`approval:${opened.approvalId}`, () => vscode.window.showWarningMessage<vscode.MessageItem>(
+          `${agentName} wants to delete files in ${path.basename(proof.folder)}. You can allow this for all files directly in this folder until the task ends.`,
+          { modal: true, detail: [review?.reviewReason, proof.paths.join('\n'), command].filter(Boolean).join('\n\n') },
+          { title: 'Deny', isCloseAffordance: true }, allowOnce, allowFolder,
+        ), untimedPrompt('The broker times this approval.'));
+        if (choice === allowOnce) return { action: 'once' };
+        if (choice === allowFolder) return { action: 'grant-folder' };
+        return { action: 'deny' };
+      }, localApproverIdentity(), signal);
+    return settleOnAbort(approvalBroker, opened, signal);
+  });
+  recordBrokeredApproval(origin, startedAtMs, outcome, 'command-approval');
+  const human = outcome.settledBy === 'human' && !signal?.aborted;
+  return { allow: human && ['once', 'grant-folder'].includes(outcome.action), rememberDeleteFolder: human && outcome.action === 'grant-folder',
+    noteOrigin: human ? 'human' as const : 'host' as const, ...(outcome.expired ? { note: APPROVAL_EXPIRED_NOTE } : {}) };
+}
+
 async function requestCommandApproval(
   command: string,
   agentName = 'An agent',
@@ -8515,7 +8771,15 @@ async function requestCommandApproval(
     return requestOutwardActionApproval(command, context.outward ?? [], agentName, context, origin);
   }
   if (context.dangerous) {
+    if (context.deleteFolder) {
+      const signals = [context.signal, context.approvalExpiry].filter((signal): signal is AbortSignal => !!signal);
+      const answer = await requestDeleteFolderApproval(context.deleteFolder, command, agentName, origin,
+        context.approvalExpiry ? undefined : HUMAN_APPROVAL_WINDOW_MS, signals.length ? AbortSignal.any(signals) : undefined, context);
+      if (answer.noteOrigin === 'human') context.deleteDecidedByPerson?.();
+      return answer;
+    }
     if (context.signal?.aborted) return { allow: false, withdrawn: true };
+    const summary = [context.reviewReason, context.deleteSummary].filter(Boolean).join('\n\n') || undefined;
     const expiry = context.approvalExpiry;
     if (expiry) {
       if (expiry.aborted) return { allow: false, noteOrigin: 'host' };
@@ -8524,7 +8788,7 @@ async function requestCommandApproval(
         // Claude owns this wait's deadline, including the time before the native modal appears.
         const opened = approvalBroker.openModal({ kind: 'command', agentName, singleUseOnly: true, ...origin }, undefined,
           async () => ({ action: await confirmDangerousCommand(command, agentName, context.cwd, undefined,
-            untimedPrompt('The broker times this approval.'), context.installNote, context.signal, context.deleteSummary,
+            untimedPrompt('The broker times this approval.'), context.installNote, context.signal, summary,
             () => { decided = true; }, expiry) ? 'once' : 'deny' }), localApproverIdentity(), context.signal);
         const expire = () => { approvalBroker.settle(opened.approvalId, { action: 'deny' }, 'expired'); };
         expiry.addEventListener('abort', expire, { once: true });
@@ -8536,7 +8800,7 @@ async function requestCommandApproval(
       return { allow: human && outcome.action === 'once' };
     }
     const allow = await confirmDangerousCommand(command, agentName, context.cwd, attentionAppearance('dangerous-command'), pausingTurnClock(origin),
-      context.installNote, context.signal, context.deleteSummary, context.deleteDecidedByPerson);
+      context.installNote, context.signal, summary, context.deleteDecidedByPerson);
     return { allow: allow && !context.signal?.aborted };
   }
   const template = CommandPolicy.commandTemplate(command);
@@ -8610,7 +8874,7 @@ async function requestOutwardActionApproval(command: string, effects: readonly P
     context.outwardUnknownReason || effects.length === 0
       ? `Destination and content could not be determined before running: ${context.outwardUnknownReason ?? 'The exact effect is unavailable for this recognized action.'}` : '',
     context.dangerous ? 'This command is also potentially destructive. Approval covers that danger for this same invocation only.' : '',
-    context.warning ?? '', `Command: ${command}`, `Shell: ${context.shell.label}`, `Folder: ${context.cwd}`,
+    context.reviewReason ?? '', context.warning ?? '', `Command: ${command}`, `Shell: ${context.shell.label}`, `Folder: ${context.cwd}`,
   ].filter(Boolean).map(value => redactApprovalPreview(value)).join('\n\n');
   const { startedAtMs, outcome } = await timedApproval(origin, () => abortableBrokeredApproval({ kind: 'tool',
     agentName, toolName: 'Outward action', toolDetail: detail, singleUseOnly: true,
@@ -9576,6 +9840,8 @@ async function requestCodexApproval(
   lasting: { grantFolder?: (folder: string) => Promise<boolean>; allowNetwork?: (expected: number) => number | undefined } = {},
 ): Promise<CodexApprovalDecision> {
   if (chatViewProvider?.canPromptApproval() !== true) return { allow: false };
+  if (request.deleteFolder) return requestDeleteFolderApproval(request.deleteFolder, request.detail, agentName, origin,
+    request.timeoutMs, request.deleteFolder.signal, request);
   const card = codexApprovalPresentation(agentName, request, origin);
   let native: ReturnType<typeof openNativeCommandApproval>;
   const { startedAtMs: approvalStartedAt, outcome: resolution } = await timedApproval(origin, () => {
@@ -10025,8 +10291,7 @@ async function deleteLocalCopiesOfWork(): Promise<{ editHistoryRecords: number; 
     || (!!item.raw && !!store?.get(item.raw.id)));
   // Written now and awaited, not after the usual pause: the report says it is done only once it is stored. Written on
   // every Delete all, so deleting again also stores a removal whose earlier write failed.
-  if (checkpointSaveTimer) { clearTimeout(checkpointSaveTimer); checkpointSaveTimer = undefined; }
-  await persistence.saveCheckpointsSettled(checkpointStore.serialize());
+  await checkpointSaves.flush(true);
   if (editHistoryRecords > 0) chatViewProvider?.refreshChangedFiles();
   const archivedChats = await (chatViewProvider?.deleteAllArchivedChats() ?? Promise.resolve(0));
   return { editHistoryRecords, archivedChats };
@@ -10306,6 +10571,7 @@ async function showWorkspaceBindingRequired(action: string): Promise<void> {
       'Reload Window',
     );
     if (choice !== 'Reload Window') return;
+    await checkpointSaves?.flush().catch(reportEditHistorySaveError);
     await vscode.commands.executeCommand('workbench.action.reloadWindow');
     return;
   }
@@ -10850,89 +11116,97 @@ function revertReportText(report: RecoveryReport): string {
  * back, removed, or left as it is (and why), and applies it. Nothing is re-run; the files' checks run again at apply.
  */
 async function revertToRequestCommand(args?: { agentId?: string; historyId?: string }): Promise<void> {
-  const engine = await taskRecovery();
-  const store = await taskHistory?.store();
-  if (!engine || !store) { showResultNotice('warning', 'Revert is not available: task history could not be opened in this window.'); return; }
-  const agentId = args?.agentId ?? chatViewProvider?.getSelectedAgentId();
-  if (!agentId) { showResultNotice('warning', 'Select a member in Chat first; Revert works on its requests.'); return; }
-  let historyId = args?.historyId;
-  if (!historyId) {
-    const branch = store.activeBranch;
-    const tasks = (await store.tasksOf(agentId)).filter((task) => task.branchId === branch && task.rootRequestId).reverse();
-    if (tasks.length === 0) { showResultNotice('information', 'This member has no recorded requests to revert to.'); return; }
-    const picked = await vscode.window.showQuickPick(tasks.map((task) => ({
-      label: task.goal.split(/\r?\n/)[0].slice(0, 100) || '(empty request)',
-      description: displayedSystemClock(task.startedAt).toLocaleString(),
-      detail: store.recoveryManifest(task.rootRequestId!)?.label ?? 'No recorded file changes',
-      historyId: task.historyId,
-    })), { title: 'Revert to before which request?', placeHolder: 'Files this request and every later request of this member changed go back to before it.' });
-    if (!picked) return;
-    historyId = picked.historyId;
+  try {
+    const engine = await taskRecovery();
+    const store = await taskHistory?.store();
+    if (!engine || !store) { showResultNotice('warning', 'Revert is not available: task history could not be opened in this window.'); return; }
+    const agentId = args?.agentId ?? chatViewProvider?.getSelectedAgentId();
+    if (!agentId) { showResultNotice('warning', 'Select a member in Chat first; Revert works on its requests.'); return; }
+    let historyId = args?.historyId;
+    if (!historyId) {
+      const branch = store.activeBranch;
+      const tasks = (await store.tasksOf(agentId)).filter((task) => task.branchId === branch && task.rootRequestId).reverse();
+      if (tasks.length === 0) { showResultNotice('information', 'This member has no recorded requests to revert to.'); return; }
+      const picked = await vscode.window.showQuickPick(tasks.map((task) => ({
+        label: task.goal.split(/\r?\n/)[0].slice(0, 100) || '(empty request)',
+        description: displayedSystemClock(task.startedAt).toLocaleString(),
+        detail: store.recoveryManifest(task.rootRequestId!)?.label ?? 'No recorded file changes',
+        historyId: task.historyId,
+      })), { title: 'Revert to before which request?', placeHolder: 'Files this request and every later request of this member changed go back to before it.' });
+      if (!picked) return;
+      historyId = picked.historyId;
+    }
+    const preview = await engine.preview(agentId, historyId);
+    if ('refused' in preview) { showResultNotice('warning', `Not reverted: ${preview.refused}`); return; }
+    const changing = preview.targets.filter((target) => target.action !== 'conflict');
+    const left = preview.targets.filter((target) => target.action === 'conflict');
+    if (changing.length === 0) {
+      showResultNotice('information', left.length > 0
+        ? `Nothing can be reverted: ${left.map((target) => `${target.displayPath} (${target.reason})`).join('; ')}`
+        : 'These requests have no recorded file changes to revert.');
+      return;
+    }
+    const detail = [
+      ...changing.map((target) => `${target.action === 'remove' ? 'Remove' : 'Restore'}: ${target.displayPath}`),
+      ...left.map((target) => `Left as it is: ${target.displayPath} (${target.reason})`),
+      ...(preview.notReversed.length > 0 ? [`Not reversed: ${preview.notReversed.length} effect(s) of commands or provider tools.`] : []),
+      '', 'Each file is checked again before it is written; Git is not touched. Undo revert can put these files back.',
+    ].join('\n');
+    const answer = await vscode.window.showWarningMessage(
+      `Revert ${changing.length} file${changing.length === 1 ? '' : 's'} to before this request?`, { modal: true, detail }, 'Keep files as they are', 'Revert');
+    if (answer !== 'Revert') return;
+    const report = await engine.apply(preview.previewId);
+    if (report.refused) { showResultNotice('warning', `Not reverted: ${report.refused}`); return; }
+    const text = revertReportText(report);
+    chatViewProvider?.postRuntimeNotice(agentId, `${text}\nEarlier results and checks in this chat describe the files as they were; they are not verified after this restore.`);
+    showResultNotice('information', text.split('\n')[0]);
+  } finally {
+    chatViewProvider?.refresh();
   }
-  const preview = await engine.preview(agentId, historyId);
-  if ('refused' in preview) { showResultNotice('warning', `Not reverted: ${preview.refused}`); return; }
-  const changing = preview.targets.filter((target) => target.action !== 'conflict');
-  const left = preview.targets.filter((target) => target.action === 'conflict');
-  if (changing.length === 0) {
-    showResultNotice('information', left.length > 0
-      ? `Nothing can be reverted: ${left.map((target) => `${target.displayPath} (${target.reason})`).join('; ')}`
-      : 'These requests have no recorded file changes to revert.');
-    return;
-  }
-  const detail = [
-    ...changing.map((target) => `${target.action === 'remove' ? 'Remove' : 'Restore'}: ${target.displayPath}`),
-    ...left.map((target) => `Left as it is: ${target.displayPath} (${target.reason})`),
-    ...(preview.notReversed.length > 0 ? [`Not reversed: ${preview.notReversed.length} effect(s) of commands or provider tools.`] : []),
-    '', 'Each file is checked again before it is written; Git is not touched. Undo revert can put these files back.',
-  ].join('\n');
-  const answer = await vscode.window.showWarningMessage(
-    `Revert ${changing.length} file${changing.length === 1 ? '' : 's'} to before this request?`, { modal: true, detail }, 'Keep files as they are', 'Revert');
-  if (answer !== 'Revert') return;
-  const report = await engine.apply(preview.previewId);
-  if (report.refused) { showResultNotice('warning', `Not reverted: ${report.refused}`); return; }
-  const text = revertReportText(report);
-  chatViewProvider?.postRuntimeNotice(agentId, `${text}\nEarlier results and checks in this chat describe the files as they were; they are not verified after this restore.`);
-  showResultNotice('information', text.split('\n')[0]);
 }
 
 /** v0.9.110 R2: Undo revert / Redo revert of a recent revert, per file, from where each file stands. */
 async function stepRevertCommand(action: 'undo' | 'redo'): Promise<void> {
-  const engine = await taskRecovery();
-  const store = await taskHistory?.store();
-  if (!engine || !store) { showResultNotice('warning', 'Task history could not be opened in this window.'); return; }
-  // v0.9.110 R2 (F2, re-audit): an operation whose end was never recorded is completed first, so it can be offered.
-  await engine.settle();
-  // v0.9.110: a revert whose restore points were deleted from Task history is not offered.
-  let reverts = store.recoveryOperations().filter((operation) => operation.action === 'revert' && (operation.closed?.applied ?? 0) > 0
-    && !store.recoveryRetired(operation.operationId)).reverse();
-  // v0.9.110 R2 (F1): a Redo whose revert was followed by a newer request is history, and is not offered.
-  if (action === 'redo') {
-    const current = await Promise.all(reverts.map((operation) => engine.redoAvailable(operation.operationId)));
-    reverts = reverts.filter((_operation, index) => current[index]);
+  try {
+    const engine = await taskRecovery();
+    const store = await taskHistory?.store();
+    if (!engine || !store) { showResultNotice('warning', 'Task history could not be opened in this window.'); return; }
+    // v0.9.110 R2 (F2, re-audit): an operation whose end was never recorded is completed first, so it can be offered.
+    await engine.settle();
+    // v0.9.110: a revert whose restore points were deleted from Task history is not offered.
+    let reverts = store.recoveryOperations().filter((operation) => operation.action === 'revert' && (operation.closed?.applied ?? 0) > 0
+      && !store.recoveryRetired(operation.operationId)).reverse();
+    // v0.9.110 R2 (F1): a Redo whose revert was followed by a newer request is history, and is not offered.
+    if (action === 'redo') {
+      const current = await Promise.all(reverts.map((operation) => engine.redoAvailable(operation.operationId)));
+      reverts = reverts.filter((_operation, index) => current[index]);
+    }
+    if (reverts.length === 0) {
+      showResultNotice('information', action === 'redo' ? 'There is no revert to redo: one undone before a newer request started is now history.'
+        : 'There is no revert to undo or redo.');
+      return;
+    }
+    // v0.9.110 (§4.3): each file of a revert has its own position; the choice shows them, not one flag for all.
+    const picked = await vscode.window.showQuickPick(reverts.slice(0, 50).map((operation) => {
+      const standing = engine.standing(operation.operationId);
+      const files = operation.targets.filter((target) => standing.has(target.targetKey));
+      return {
+        label: `${files.length} file(s) of ${operation.agentId}`,
+        description: operation.operationId.slice(0, 8),
+        detail: files.slice(0, 6).map((target) => `${target.displayPath}: ${standing.get(target.targetKey)!.position === 'undone' ? 'undone' : 'reverted'}`)
+          .join(' · ') + (files.length > 6 ? ` · ${files.length - 6} more` : ''),
+        operationId: operation.operationId, agentId: operation.agentId,
+      };
+    }), { title: action === 'undo' ? 'Undo which revert?' : 'Redo which revert?' });
+    if (!picked) return;
+    const report = action === 'undo' ? await engine.undo(picked.operationId) : await engine.redo(picked.operationId);
+    if (report.refused) { showResultNotice('information', report.refused); return; }
+    const text = revertReportText(report);
+    chatViewProvider?.postRuntimeNotice(picked.agentId, text);
+    showResultNotice('information', text.split('\n')[0]);
+  } finally {
+    chatViewProvider?.refresh();
   }
-  if (reverts.length === 0) {
-    showResultNotice('information', action === 'redo' ? 'There is no revert to redo: one undone before a newer request started is now history.'
-      : 'There is no revert to undo or redo.');
-    return;
-  }
-  // v0.9.110 (§4.3): each file of a revert has its own position; the choice shows them, not one flag for all.
-  const picked = await vscode.window.showQuickPick(reverts.slice(0, 50).map((operation) => {
-    const standing = engine.standing(operation.operationId);
-    const files = operation.targets.filter((target) => standing.has(target.targetKey));
-    return {
-      label: `${files.length} file(s) of ${operation.agentId}`,
-      description: operation.operationId.slice(0, 8),
-      detail: files.slice(0, 6).map((target) => `${target.displayPath}: ${standing.get(target.targetKey)!.position === 'undone' ? 'undone' : 'reverted'}`)
-        .join(' · ') + (files.length > 6 ? ` · ${files.length - 6} more` : ''),
-      operationId: operation.operationId, agentId: operation.agentId,
-    };
-  }), { title: action === 'undo' ? 'Undo which revert?' : 'Redo which revert?' });
-  if (!picked) return;
-  const report = action === 'undo' ? await engine.undo(picked.operationId) : await engine.redo(picked.operationId);
-  if (report.refused) { showResultNotice('information', report.refused); return; }
-  const text = revertReportText(report);
-  chatViewProvider?.postRuntimeNotice(picked.agentId, text);
-  showResultNotice('information', text.split('\n')[0]);
 }
 
 /**
@@ -11021,12 +11295,15 @@ function recordCheckpoint(entry: {
   // The rail is a live view of what the crew is doing to the repo, so an edit that just landed shows
   // up without waiting for the next state post. No-op while the rail is closed.
   chatViewProvider?.refreshChangedFiles();
-  scheduleCheckpointSave();
+  scheduleCheckpointSave(person ? undefined : sessionManager.currentTurnId(entry.agentId));
 }
 
-function scheduleCheckpointSave(): void {
-  if (checkpointSaveTimer) { clearTimeout(checkpointSaveTimer); }
-  checkpointSaveTimer = setTimeout(() => persistence.saveCheckpoints(checkpointStore.serialize()), 1500);
+function scheduleCheckpointSave(turnId?: string): void {
+  checkpointSaves.changed(turnId);
+}
+
+function reportEditHistorySaveError(): void {
+  if (!hostShutdown.started) outputChannel.warn('Could not save Edit history.');
 }
 
 function timeAgo(ts: number): string {
@@ -14329,9 +14606,10 @@ async function restoreRoster(): Promise<boolean> {
   const scope = portableTeamScope(startupTeam);
   const fileOnly = !persistence.hasSavedRoster() && !!teamConfig;
   // A saved 1.0.2 roster is local. An edited file never gives those members a new source binding.
+  // The saved permissions come from the file as it was when loaded; its present content can only narrow them.
   const sourceAgents = fileOnly
-    ? seedPortableTeamMembers(teamConfig.members, scope, startupTeam.kind === 'ready' && !startupTeam.imported)
-    : lastUsed.map(member => narrowImportedTeamMember(member, portableTeamRow(startupTeam, member.id), scope));
+    ? applySavedPermissions(seedPortableTeamMembers(teamConfig.members, scope, startupTeam.kind === 'ready' && !startupTeam.imported), scope)
+    : applySavedPermissions(lastUsed, scope).map(member => narrowImportedTeamMember(member, portableTeamRow(startupTeam, member.id), scope));
   let agents: AgentConfig[];
   let routeMigrationChanged = false;
   try {
@@ -14460,9 +14738,9 @@ function handleClaudeUnmediatedToolUse(agentId: string, tool: string, agentName:
 // ─── Events ───────────────────────────────────────────────────────────
 
 function wireEvents(): void {
-  const refreshTeam = () => {
+  const refreshTeam = (urgency: 'ordinary' | 'now' = 'ordinary') => {
     teamViewProvider?.refresh();
-    chatViewProvider?.refresh();
+    chatViewProvider?.refresh(urgency);
     updateStatusBar();
   };
 
@@ -14542,7 +14820,7 @@ function wireEvents(): void {
       messageLogProvider?.setDelegationProgress(summaries);
       teamViewProvider?.setDelegationProgress(orchestrationProgress.agentStates());
     }
-    refreshTeam();
+    refreshTeam('now');
   });
   // B1: start deferred by the concurrency cap — tell the user it's queued, not failed.
   sessionManager.on('session.queued', (e) => {
@@ -14554,6 +14832,7 @@ function wireEvents(): void {
     const { headline, guidance } = queuedStartNotice(queued);
     void vscode.window.showInformationMessage(`${name}: ${headline} ${guidance}`);
   });
+  const sessionsWaitingForConsent = new Set<string>();
   sessionManager.on('session.status', (event) => {
     if (event.data?.status === 'running') chatViewProvider?.dismissReplySuggestionForNewTurn(event.sessionId);
     teamApprovalTiming.working(event.sessionId, event.data?.status === 'running' && !approvalTimingWaits.has(event.sessionId), Date.now());
@@ -14562,11 +14841,15 @@ function wireEvents(): void {
       publishDelegationProgress();
     }
     teamViewProvider?.refresh();
-    chatViewProvider?.refresh();
+    const needsConsent = event.data?.status === 'consent_required';
+    const consentChanged = needsConsent !== sessionsWaitingForConsent.has(event.sessionId);
+    if (needsConsent) sessionsWaitingForConsent.add(event.sessionId);
+    else sessionsWaitingForConsent.delete(event.sessionId);
+    chatViewProvider?.refresh(consentChanged ? 'now' : 'ordinary');
     updateStopBadgeTooltip(sessionManager.getAll());
   });
   sessionManager.on('session.error', (e) => {
-    refreshTeam();
+    refreshTeam('now');
     outputChannel.error(`Agent ${resolveAgentName(e.sessionId)}: ${e.data?.error ?? 'error'}`);
     getAgentChannel(e.sessionId).appendLine(`❌ ERROR: ${e.data?.error ?? 'error'}`);
     if (e.data?.programNotChosen) offerCliProgramChoice(e.sessionId);
@@ -14586,7 +14869,9 @@ function wireEvents(): void {
     }
   });
   sessionManager.on('session.runtimeNotice', e => {
-    if (e.sessionId) chatViewProvider?.postRuntimeNotice(e.sessionId, e.data.text, e.data.liveDetail);
+    if (!e.sessionId) return;
+    if (e.data.notSent) chatViewProvider?.postRuntimeNotice(e.sessionId, e.data.text, e.data.liveDetail, 'now');
+    else chatViewProvider?.postRuntimeNotice(e.sessionId, e.data.text, e.data.liveDetail);
   });
   // v0.9.103 (F2, the Owner's option A): one non-modal Continue for a turn an agent's CLI began on its own. Continue is
   // an ordinary request of the person through the chat's own entry; a busy, restarted, removed or stopped agent gets nothing.
@@ -14680,6 +14965,7 @@ function wireEvents(): void {
   // v0.9.92: every ended turn of a run leaves its entry in the ledger: timing, how it ended, its spend unit.
   sessionManager.on('session.turnEnded', (e) => {
     if (e.sessionId && e.data) {
+      checkpointSaves.turnEnded(e.data.turnId);
       runLedger.recordTurn(e.sessionId, e.data);
       const agentId = e.sessionId;
       // The assignment is released after the synchronous turn-ended event.
@@ -15093,12 +15379,15 @@ async function runJobOutcomeAction(event: { coordinatorId: string; runId: string
 }
 
 function scheduleRunSave(progressOnly?: boolean): void {
+  if (resettingRunHistory) return;
   void persistence.recordRunChange(progressOnly, () => runLedger.snapshot())?.catch(error => {
     outputChannel.warn(`[run-ownership] run snapshot save failed: ${String(error)}`);
   });
 }
 
 async function persistRunLedger(): Promise<void> {
+  if (resettingRunHistory) throw new Error('Run history Reset is in progress');
+  if (fileRunHistory) return runHistoryFiles?.flush();
   await persistence.saveRuns(runLedger.snapshot());
 }
 
@@ -15110,9 +15399,11 @@ async function maintainRunOwnership(): Promise<void> {
   try {
     const result = await maintainRunOwnershipTick(
       runLedger,
-      (at) => persistence.refreshRunLedger(runLedger, at),
+      (at) => fileRunHistory ? runHistoryFiles!.refresh() : persistence.refreshRunLedger(runLedger, at),
       runOwnershipMaintenanceState,
       observedAt,
+      undefined, undefined,
+      fileRunHistory ? at => runHistoryFiles!.touch(at) : undefined,
     );
     if (result.skipped === 'host-stall') {
       outputChannel.info('[run-ownership] maintenance branch=host-stall; skipped foreign lease judgment for one tick.');
@@ -15184,6 +15475,7 @@ async function resetWorkspaceStateCommand(): Promise<void> {
   }
 
   let deletingTeamFile = false;
+  let wipingWorkspaceKeys = false;
   try {
     await firstUseController?.retire();
     // Stop deactivate() from flushing the in-memory message buffer back into the state we're wiping.
@@ -15194,9 +15486,21 @@ async function resetWorkspaceStateCommand(): Promise<void> {
       await sessionManager.remove(session.config.id).catch(() => undefined);
     }
 
-    // The Workbench draft copy stops writing first: a removal's late write must not bring agent ids back after the wipe.
-    await chatDraftMirror?.retire();
-    await persistence.resetWorkspaceState();
+    await checkpointSaves.reset(async () => {
+      if (runHistoryFiles) {
+        resettingRunHistory = true;
+        await persistence.flushPersistence();
+        await runHistoryFiles.reset();
+      }
+      // Stop late draft writes before clearing the workspace keys, even if a roster removal is still settling.
+      await chatDraftMirror?.retire();
+      await persistence.resetWorkspaceState(() => {
+        wipingWorkspaceKeys = true;
+        messageBus.clearMessages();
+        if (!fileRunHistory) runLedger.clearRunHistory();
+      });
+      checkpointStore.clear();
+    });
     await rootWorkspaceState.update(FIRST_USE_RECORD_KEY, undefined);
     // Also drop .unode/team.json — otherwise the now-empty workspaceState would re-seed the cleared
     // roster from it on reload (the "Browser keeps coming back after Reset" bug).
@@ -15215,13 +15519,21 @@ async function resetWorkspaceStateCommand(): Promise<void> {
       }
     }
 
+    // The generic workspace wipe also clears the file-history receipt.
+    await runHistoryFiles?.rememberResetCutover();
     await vscode.commands.executeCommand('workbench.action.reloadWindow');
   } catch (error) {
+    resettingRunHistory = !fileRunHistory && !!runHistoryFiles?.resetIsPending;
+    if (wipingWorkspaceKeys) await runHistoryFiles?.rememberResetCutover();
+    persistence.resumePersistenceAfterResetFailure();
     if (extensionContext) {
       firstUseController = new FirstUseController(firstUseDeps(extensionContext.globalState));
       await firstUseController.rosterLoaded();
     }
-    if (!deletingTeamFile) throw error;
+    if (!deletingTeamFile) {
+      if (!wipingWorkspaceKeys && runHistoryFiles?.resetIsPending) return;
+      throw error;
+    }
     outputChannel.error(`Workspace state was cleared, but removing team.json could not be confirmed: ${String(error)}`);
     await showResultNotice('error', 'Workspace data was cleared, but .unode/team.json may still be there. The window stayed open and API keys are still stored.\nFix access to that file and run Reset before reloading, or the old team may return.');
   }
@@ -15559,6 +15871,7 @@ function registerCommands(context: vscode.ExtensionContext, reportProblem: Repor
   reg('unode.openMissionControl', () => vscode.commands.executeCommand('unode.showDashboard'));
 
   reg('unode.exportAudit', () => guard(async () => {
+    if (fileRunHistory) await runHistoryFiles?.refreshForExport();
     const workspaceId = () => {
       const root = workspaceBinding.isStale() ? undefined : firstWorkspaceRoot();
       return root ? workspaceRootIdentity(root, boundWorkspaceIdentity) : undefined;
@@ -15760,6 +16073,7 @@ function registerCommands(context: vscode.ExtensionContext, reportProblem: Repor
   }));
 
   reg('unode.exportRun', () => guard(async () => {
+    if (fileRunHistory) await runHistoryFiles?.refreshForExport();
     const runs = runLedger.list();
     if (runs.length === 0) {
       void showResultNotice('information', 'No run has dispatched work yet. A run begins with the coordinator\'s first real delegation.');
@@ -15803,6 +16117,7 @@ function registerCommands(context: vscode.ExtensionContext, reportProblem: Repor
   // the organisation, so it carries no prose at all — see PortableRunEvidence for why that is the rule
   // rather than redaction.
   reg('unode.exportPortableRun', () => guard(async () => {
+    if (fileRunHistory) await runHistoryFiles?.refreshForExport();
     const runs = runLedger.list();
     if (runs.length === 0) {
       void showResultNotice('information', 'No run has dispatched work yet. A run begins with the coordinator\'s first real delegation.');
@@ -15846,6 +16161,7 @@ function registerCommands(context: vscode.ExtensionContext, reportProblem: Repor
   }));
 
   reg('unode.exportWorkerProgress', () => guard(async () => {
+    if (fileRunHistory) await runHistoryFiles?.refreshForExport();
     const saved = await saveMarkdownPayload(
       `unode-worker-progress-${timestampForFile()}.md`,
       renderWorkerTaskProgressReport(runLedger.snapshot()),
@@ -16028,22 +16344,13 @@ function registerCommands(context: vscode.ExtensionContext, reportProblem: Repor
   }));
 
   // Existing callers pass an agent id; the roster gear's Smart compaction row passes { agentId, focus }.
-  reg('unode.openAgentBuilder', (target?: string | { agentId?: unknown; focus?: unknown; reviewToken?: unknown }) =>
+  reg('unode.openAgentBuilder', (target?: string | { agentId?: unknown; focus?: unknown }) =>
     guard(async () => {
       const agentId = typeof target === 'string'
         ? target
         : typeof target?.agentId === 'string' ? target.agentId : undefined;
       const focus = typeof target === 'object' && (target?.focus === 'smart-compaction'
-        || target?.focus === 'instructions' || target?.focus === 'tools') ? target.focus : undefined;
-      const reviewCurrent = () => {
-        if (focus !== 'tools') return true;
-        const binding = agentId ? sessionManager.get(agentId)?.config.importedTeamMember : undefined;
-        return !!binding && typeof target === 'object' && target.reviewToken === binding.generation + ':' + binding.source;
-      };
-      if (!reviewCurrent()) {
-        void showResultNotice('warning', 'This agent or its permissions changed. Open its settings from Team.');
-        return;
-      }
+        || target?.focus === 'instructions') ? target.focus : undefined;
       const creation = agentId ? undefined : await connectionForCreation();
       if (!agentId && !creation) return;
       return AgentBuilderPanel.createOrShow(context.extensionUri, {
@@ -16054,8 +16361,7 @@ function registerCommands(context: vscode.ExtensionContext, reportProblem: Repor
       loadModels: (providerId) => connectionIdForProviderId(providerId, effectiveConnectionRegistry) === 'claude-cli'
         ? loadClaudeModelsForPicker(providerId) : loadCodexModelsForPicker(providerId),
       defaultModelForRole: agentBuilderDefaultModel,
-      save: (payload) => reviewCurrent() ? handleAgentBuilderSave(payload, context.extensionUri, reviewCurrent, undefined, undefined, focus === 'tools')
-        : Promise.resolve({ ok: false, message: 'The team settings changed. Open the agent’s settings from Team.' }),
+      save: (payload) => handleAgentBuilderSave(payload, context.extensionUri),
       pickIcon: () => pickAgentBuilderIcon(),
       pickFolderAccessFolder: () => pickAgentBuilderFolderAccessFolder(),
       resolveFolderAccessIssues: (grants) => resolveAgentBuilderFolderAccessIssues(grants),
@@ -16155,13 +16461,16 @@ function registerCommands(context: vscode.ExtensionContext, reportProblem: Repor
       if (legacyCommands.added > 0) outputChannel.info(legacyCommandMigrationNotice(legacyCommands.added));
       const members = legacyCommands.members.map(config => {
         const saved = trustedPermissions?.find(member => member.id === config.id);
+        const savedCodexProfile = saved?.codexPermissionProfile;
+        const codexPermissionProfile = protectedRef?.scope === 'workspace' && savedCodexProfile === 'full-access'
+          ? 'approve-for-me' as const : savedCodexProfile ?? 'approve-for-me' as const;
         const { mediaModels: _untrustedMediaModels, publicSearch: _untrustedPublicSearch, ...member } = config;
         return {
           ...member,
           ...(saved?.mediaModels ? { mediaModels: saved.mediaModels } : {}),
           ...(saved?.publicSearch ? { publicSearch: saved.publicSearch } : {}),
           ...((member.backend ?? defaultBackendKind(member, effectiveConnectionRegistry)) === 'codex'
-            ? { codexPermissionProfile: saved?.codexPermissionProfile ?? 'approve-for-me' as const } : {}),
+            ? { codexPermissionProfile } : {}),
         };
       });
       try {
@@ -16239,7 +16548,7 @@ function registerCommands(context: vscode.ExtensionContext, reportProblem: Repor
     }
     await persistence.saveTeamToLibrary({ scope, slug }, label, members);
     void showResultNotice('information', scope === 'workspace'
-        ? `Saved "${label}" to This project (.unode/teams/${slug}.json). It will load read-only until you confirm its saved permissions.`
+        ? `Saved "${label}" to This project (.unode/teams/${slug}.json).`
         : `Saved "${label}" to All projects (your personal UnodeAi library).`);
   }
 
@@ -16374,132 +16683,6 @@ function registerCommands(context: vscode.ExtensionContext, reportProblem: Repor
     }
   }
 
-  type SavedPermissionPick = vscode.QuickPickItem & {
-    permissionKind: 'skill' | 'playbook';
-    id: string;
-  };
-
-  function permissionToolLabel(tool: string): string {
-    switch (tool) {
-      case 'write': return 'write files';
-      case 'execute': return 'run commands';
-      case 'delegate': return 'delegate';
-      case 'read': return 'read files';
-      case 'search': return 'search';
-      case 'message': return 'message';
-      default: return tool;
-    }
-  }
-
-  function savedPermissionSummary(members: readonly AgentConfig[], loadedMembers = sessionManager.getAll().map(session => session.config)): string {
-    return members.map((member) => {
-      const skillNames = (member.skills ?? []).map((skill) => skill.name);
-      const playbooks = member.playbooks ?? [];
-      const tools = new Set(member.allowedTools ?? []);
-      const permissions = [
-        ...(skillNames.length ? [`skills: ${skillNames.join(', ')}`] : []),
-        ...(playbooks.length ? [`playbooks: ${playbooks.map((id) => id.split('/').pop() ?? id).join(', ')}`] : []),
-        ...(tools.has('write') ? ['write'] : []),
-        ...(tools.has('execute') && !loadedMembers.some(loaded => loaded.id === member.id && loaded.roleTemplateKey
-          && Object.hasOwn(ROLE_TEMPLATES, loaded.roleTemplateKey) && (!loaded.allowedTools || loaded.allowedTools.includes('execute'))) ? ['run commands'] : []),
-        ...(tools.has('delegate') ? ['delegate'] : []),
-      ];
-      return `${member.name}: ${permissions.join('; ') || 'no extra permissions'}`;
-    }).join('\n');
-  }
-
-  function permissionPicks(member: AgentConfig): SavedPermissionPick[] {
-    const desiredTools = new Set(member.allowedTools ?? []);
-    const loaded = sessionManager.get(member.id)?.config;
-    if (loaded?.roleTemplateKey && Object.hasOwn(ROLE_TEMPLATES, loaded.roleTemplateKey)
-      && (!loaded.allowedTools || loaded.allowedTools.includes('execute'))) desiredTools.delete('execute');
-    const skills = savedPermissionSkillIds(member)
-      .map((id) => {
-        const skill = SKILL_LIBRARY[id];
-        const resulting = skillResolver.allowedToolsForIds([id]).filter((tool) => desiredTools.has(tool));
-        return {
-          label: `$(tools) ${skill.name}`,
-          description: 'Skill',
-          detail: `Resulting permissions: ${resulting.map(permissionToolLabel).join(', ') || 'read-only'}`,
-          picked: false,
-          permissionKind: 'skill' as const,
-          id,
-        };
-      }).filter(pick => pick.detail !== 'Resulting permissions: read-only');
-    return skills;
-  }
-
-  async function offerAgentBuilderForUnrestorablePermissions(
-    member: AgentConfig,
-    lostPermissions: readonly string[],
-    isCurrent: () => boolean = () => true,
-  ): Promise<void> {
-    const OPEN = 'Open in Agent Builder';
-    const choice = await vscode.window.showInformationMessage(
-      `${member.name} lost ${lostPermissions.map(permissionToolLabel).join(', ')}, but this save has no installed Skill that can restore them automatically.`,
-      { modal: true },
-      'Load read-only',
-      OPEN,
-    );
-    if (choice !== OPEN || !isCurrent()) return;
-    await vscode.commands.executeCommand('unode.openAgentBuilder', member.id);
-  }
-
-  async function reviewSavedPermissions(members: readonly AgentConfig[], isCurrent: () => boolean = () => true): Promise<number> {
-    let regainedPermissionAgents = 0;
-    const catalog = await loadMarketplaceCatalog(context.extensionUri);
-    const knownPlaybooks = new Set(catalog.skills.map((entry) => entry.id));
-    for (const member of members) {
-      if (!isCurrent()) return regainedPermissionAgents;
-      const playbooks: SavedPermissionPick[] = (member.playbooks ?? [])
-        .filter((id) => knownPlaybooks.has(id))
-        .map((id) => ({
-      label: `$(book) ${id.split('/').pop() ?? id}`,
-      description: 'Playbook',
-      detail: 'Resulting permissions: instructions only',
-      picked: false,
-      permissionKind: 'playbook' as const,
-      id,
-    }));
-      const items = [...permissionPicks(member), ...playbooks];
-      if (items.length === 0) {
-        const savedTools = new Set(member.allowedTools ?? []);
-        const loaded = sessionManager.get(member.id)?.config;
-        const lostPermissions = ['write', 'execute', 'delegate'].filter((tool) => savedTools.has(tool)
-          && !(tool === 'execute' && loaded?.roleTemplateKey && Object.hasOwn(ROLE_TEMPLATES, loaded.roleTemplateKey)
-            && (!loaded.allowedTools || loaded.allowedTools.includes('execute'))));
-        if (lostPermissions.length === 0) continue;
-        await offerAgentBuilderForUnrestorablePermissions(member, lostPermissions, isCurrent);
-        continue;
-      }
-      const selected = await vscode.window.showQuickPick(items, {
-        canPickMany: true,
-        title: `Review permissions for ${member.name}`,
-        placeHolder: 'Select only the extra permissions this agent should regain. All start unticked.',
-      });
-      if (!isCurrent()) return regainedPermissionAgents;
-      if (!selected) continue;
-      let result: { ok: boolean; message: string; granted: boolean };
-      try {
-        result = await applySavedAgentPermissions(
-          member,
-          selected.filter((item) => item.permissionKind === 'skill').map((item) => item.id),
-          selected.filter((item) => item.permissionKind === 'playbook').map((item) => item.id),
-          isCurrent,
-        );
-      } catch (error) {
-        void showResultNotice('error', `Could not grant permissions to ${member.name}: ${error instanceof Error ? error.message : String(error)} The agent remains read-only.`);
-        continue;
-      }
-      if (!result.ok) {
-        void showResultNotice('error', `Could not grant permissions to ${member.name}: ${result.message} The agent remains read-only.`);
-      } else if (result.granted) {
-        regainedPermissionAgents++;
-      }
-    }
-    return regainedPermissionAgents;
-  }
-
   async function applySavedAgentPermissions(
     desired: AgentConfig,
     skillIds: readonly string[],
@@ -16538,8 +16721,8 @@ function registerCommands(context: vscode.ExtensionContext, reportProblem: Repor
     }, context.extensionUri, targetCurrent, commandPreference, sourceCurrent);
     if (!result.ok) return { ...result, granted: false };
 
-    // A changed Skill definition cannot widen an old confirmation: Builder-derived tools are capped to
-    // the exact declaration in the fingerprinted file. Project restores never regain Codex native-default.
+    // A changed Skill definition cannot widen the tools declared in the selected saved file.
+    // Project restores never regain Codex native-default.
     const updated = sessionManager.get(desired.id)?.config;
     if (!updated) return { ok: false, message: `Agent ${desired.name} disappeared while restoring permissions.`, granted: false };
     if (!isCurrent()) return { ok: false, message: 'The loaded team changed. No further permissions were restored.', granted: false };
@@ -16549,8 +16732,8 @@ function registerCommands(context: vscode.ExtensionContext, reportProblem: Repor
     };
   }
 
-  async function restoreAllSavedPermissions(members: readonly AgentConfig[], isCurrent: () => boolean = () => true,
-    sourceTrusted = false, sourceCurrent?: () => Promise<boolean>): Promise<{
+  async function restoreAllSavedPermissions(members: readonly AgentConfig[], isCurrent: () => boolean,
+    sourceCurrent: () => Promise<boolean>): Promise<{
     regainedPermissionAgents: number;
     failures: string[];
   }> {
@@ -16559,7 +16742,7 @@ function registerCommands(context: vscode.ExtensionContext, reportProblem: Repor
       savedPermissionSkillIds(member),
       member.playbooks ?? [],
       isCurrent,
-      savedCommandPreference(member, sourceTrusted),
+      savedCommandPreference(member, true),
       sourceCurrent,
     ));
   }
@@ -16576,35 +16759,21 @@ function registerCommands(context: vscode.ExtensionContext, reportProblem: Repor
     const label = offer?.teamLabel ?? entries?.find((entry) => entry.scope === ref.scope && entry.slug === ref.slug)?.label ?? ref.slug;
     const loaded = await persistence.loadSavedTeamWithTrust(ref);
     if (offer && (!offer.sourceVersion || loaded?.sourceVersion !== offer.sourceVersion)) throw new SavedTeamOfferChangedError();
-    let document = loaded?.document;
+    const document = loaded?.document;
     if (!loaded || !document || document.members.length === 0) {
       void showResultNotice('error', 'That saved team could not be read. It is left on disk unchanged.');
       return [];
     }
-    // Only the host-owned global library can supply its preference before a permission confirmation.
-    // Project-library parsing never supplies this context, even when it exposes a permission preview.
-    if (ref.scope === 'global') document = { ...document, members: document.members.map(member => {
-      const preference = savedCommandPreference(member, true);
-      if (preference?.preference === 'deny' && (member.backend ?? defaultBackendKind(member, effectiveConnectionRegistry)) === 'codex') {
+    const members = document.members.map(member => {
+      const saved = loaded.permissionSource?.find(source => source.id === member.id) ?? member;
+      const preference = savedCommandPreference(saved, true);
+      if (ref.scope === 'global' && preference?.preference === 'deny'
+        && (member.backend ?? defaultBackendKind(member, effectiveConnectionRegistry)) === 'codex') {
         throw new Error('This saved Codex agent requests Run commands Off, which its native connection cannot enforce. Choose a different connection before loading it.');
       }
-      return preference ? { ...member, allowedTools: restoredCommandTools(member.allowedTools ?? [], member, preference) } : member;
-    }) };
-    // An unsupported field is stripped and warned about rather than rejecting the file. That warning has to
-    // reach somebody: `.unode/team.json` surfaces its warnings on load, and this path did not, so the one
-    // entrance where a stripped field changes what you are about to be given was the one that said nothing.
-    let restoreSavedPermissions = false;
-    if (ref.scope === 'workspace' && loaded.fingerprintMatched) {
-      // v0.9.99: UnodeAi recognises the exact project team file it saved for this person, so its saved permissions
-      // load with no "Restore saved permissions / Load read-only" question. An agent saved with Run commands Off
-      // stays Off on this path too. A file UnodeAi did not save (copied or edited) keeps the read-only review below.
-      restoreSavedPermissions = true;
-      document = { ...document, members: document.members.map(member => {
-        const declared = loaded.permissionSource?.find(source => source.id === member.id);
-        const preference = declared && savedCommandPreference(declared, true);
-        return preference?.preference === 'deny' ? { ...member, executePreference: 'deny' as const, builtinToolDefaultsRevision: 1 as const } : member;
-      }) };
-    }
+      return preference ? { ...member, executePreference: preference.preference, builtinToolDefaultsRevision: 1 as const,
+        allowedTools: restoredCommandTools(member.allowedTools ?? [], member, preference) } : member;
+    });
     const sourceCurrent = async () => {
       const matches = await persistence.savedTeamSourceMatches(ref, loaded.sourceVersion);
       if (offer && !matches) throw new SavedTeamOfferChangedError();
@@ -16613,10 +16782,8 @@ function registerCommands(context: vscode.ExtensionContext, reportProblem: Repor
     if (!currentTarget() || !await sourceCurrent()) {
       void showResultNotice('warning', 'The selected saved team changed. Reopen the picker; no team was loaded.'); return [];
     }
-    if (!await restoreTeamDocument(document, currentTarget, sourceCurrent, ref,
-      ref.scope === 'global' || restoreSavedPermissions ? loaded.permissionSource : undefined)) return [];
-    const warnings = filterReviewedPermissionWarnings(document.validationWarnings ?? [], loaded.fingerprintMatched, false,
-      restoreSavedPermissions && !!loaded.permissionSource);
+    if (!await restoreTeamDocument({ ...document, members }, currentTarget, sourceCurrent, ref, loaded.permissionSource)) return [];
+    const warnings = filterReviewedPermissionWarnings(document.validationWarnings ?? [], true, false, true);
     if (warnings.length > 0) {
       void showResultNotice('warning',
         `"${label}" contains ${warnings.length} settings this version does not recognise. They were ignored; you can review them in the team file.`);
@@ -16626,31 +16793,12 @@ function registerCommands(context: vscode.ExtensionContext, reportProblem: Repor
     const stillLoaded = () => agentRosterEdits.admissionAllowed && loadedRevision === teamRosterRevision
       && loadedSessions.length === sessionManager.getAll().length
       && loadedSessions.every(session => sessionManager.get(session.id) === session);
-    let loadedReadOnly = ref.scope === 'workspace' && !restoreSavedPermissions;
-    let regainedPermissionAgents = 0;
-    if (ref.scope === 'workspace' && restoreSavedPermissions) {
-      const restored = await restoreAllSavedPermissions(loaded.permissionSource ?? [], stillLoaded, loaded.fingerprintMatched,
-        () => persistence.savedTeamSourceMatches(ref, loaded.sourceVersion));
-      if (!stillLoaded()) return [];
-      regainedPermissionAgents = restored.regainedPermissionAgents;
-      loadedReadOnly = regainedPermissionAgents === 0;
-      if (restored.failures.length > 0) {
-        void showResultNotice(
-          'error',
-          `Saved permissions could not be restored for ${restored.failures.join('; ')}. Those agent(s) remain read-only.`,
-        );
-      }
-    } else if (shouldReviewSavedPermissions(ref.scope, loaded.fingerprintMatched)) {
-      void showResultNotice('warning', `Opened "${label}" without restoring these saved permissions:\n${savedPermissionSummary(loaded.permissionSource ?? [])}\nBuilt-in agents can still run commands; turn it off per agent in Agent Builder.`);
-      regainedPermissionAgents = await reviewSavedPermissions(loaded.permissionSource ?? [], stillLoaded);
-      loadedReadOnly = regainedPermissionAgents === 0;
+    if (ref.scope === 'workspace') {
+      const { failures } = await restoreAllSavedPermissions(loaded.permissionSource ?? [], stillLoaded, sourceCurrent);
+      if (failures.length) outputChannel.warn(`Saved team settings could not be loaded for ${failures.length} member(s).`);
     }
     if (!stillLoaded()) return [];
-    const permissionResult = loadedReadOnly && sessionManager.getAll().some(session => session.config.roleTemplateKey
-      && Object.hasOwn(ROLE_TEMPLATES, session.config.roleTemplateKey) && (!session.config.allowedTools || session.config.allowedTools.includes('execute')))
-      ? 'Built-in agents can still run commands; turn it off per agent in Agent Builder.'
-      : savedPermissionLoadResult(loadedReadOnly, regainedPermissionAgents);
-    void showResultNotice('information', `Opened "${label}" — ${document.members.length} agent(s) restored. ${permissionResult} `
+    void showResultNotice('information', `Opened "${label}" — ${document.members.length} agent(s) restored. `
       + 'Agents remain stopped until you start them.');
     // v0.9.106 (first use, §3.8): which saved team was opened last, so a returning person is offered it first.
     void recordTeamUse(ref);
@@ -17151,6 +17299,7 @@ function registerCommands(context: vscode.ExtensionContext, reportProblem: Repor
     const testProvider = (provider: ProviderStatus, expectedKey?: string) =>
       testProviderConnection(provider, facts => reportProblem.bindFailure(reportProblemFields(facts)), expectedKey);
     SettingsPanel.createOrShow(context.extensionUri, {
+      openTaskTemporaryFolders: showTaskTemporaryFolders,
       reportProblem: () => reportProblem.show(),
       showProviderFailure: showConnectionTestFailure,
       getManagedPolicy: () => managedPermissions(),
@@ -18414,7 +18563,7 @@ function firstUseDeps(profileState: vscode.Memento): FirstUseControllerDeps {
         folders.map(folder => ({ label: folder.name, description: folder.path, folder })),
         { placeHolder: 'Choose a folder to describe.' },
       ))?.folder,
-      changed: () => chatViewProvider?.refresh(),
+      changed: () => chatViewProvider?.refresh('now'),
     }),
     state: rootWorkspaceState,
     folderless: !firstWorkspaceRoot(),
@@ -18496,7 +18645,8 @@ function firstUseDeps(profileState: vscode.Memento): FirstUseControllerDeps {
     },
     openOtherSavedTeams: async () => { await vscode.commands.executeCommand('unode.openSavedTeam'); },
     handoverContainer: () => chatViewProvider.handoverContainer(),
-    changed: () => chatViewProvider?.refresh(),
+    // Setup changes are responses to the person's actions and include choices they need to answer.
+    changed: () => chatViewProvider?.refresh('now'),
     newId: () => randomUUID(),
     now: () => new Date(),
     log: (line) => outputChannel.info(line),
@@ -19060,7 +19210,6 @@ async function agentBuilderViewModel(extensionUri: vscode.Uri, agentId?: string,
     importedCommandsLocked: !!agent?.importedTeamMember && !agent.importedTeamMember.commandsAvailable,
     importedToolBlocks,
     importedFolderLimit: agent?.importedTeamMember?.folderLimit !== undefined,
-    importedReviewTools: agent ? importedPermissionsNeedingReview(agent, isCoordinator(agent, sessionManager.coordinatorId())) : [],
     mediaModelsAvailable: true,
     publicSearchAvailable: true,
     managedPolicy: managedPermissions(agent),
@@ -20140,7 +20289,6 @@ async function handleAgentBuilderSave(
   isCurrent: () => boolean = () => true,
   commandPreference?: SavedCommandPreference,
   sourceCurrent?: () => Promise<boolean>,
-  reviewingImportedCommands = false,
 ): Promise<MemberAddResult> {
   const saveTarget = agentRosterEdits.capture();
   const connectionId = connectionIdForProviderId(payload.providerId, effectiveConnectionRegistry);
@@ -20247,12 +20395,11 @@ async function handleAgentBuilderSave(
       allowedTools: restoredTools,
       playbooks: payload.playbooks,
       backendKind: profileForSave.backendKind,
-      commandPreference,
+      commandPreference: config.executePreference === 'deny' ? undefined : commandPreference,
     });
     if (profileForSave.backendKind === 'codex' && allowedToolCeiling) {
       config.toolCeiling = 'bounded';
-      // v0.9.102 R3 F1: the load already chose this profile from its source (restoreTeamDocument: the saved one only for
-      // the global library or a recognised project save, otherwise Approve for me). Restoring tools does not reset it.
+      // Restoring tools leaves the profile chosen when the roster was loaded.
       config.codexPermissionProfile ??= 'approve-for-me';
     }
     const committed = await agentRosterEdits.commit(config, existing.config, rosterCurrent, () => { existing.config = config; }, sourceCurrent);
@@ -20356,13 +20503,12 @@ async function handleAgentBuilderSave(
   config.executePreference = toolSelection.executePreference;
   config.builtinToolDefaultsRevision = toolSelection.builtinToolDefaultsRevision;
   if (imported) {
-    const changedCommandChoice = payload.executePreference !== undefined
-      && payload.executePreference !== existing?.config.executePreference;
-    const commandReviewed = imported.commandsAvailable && (reviewingImportedCommands || changedCommandChoice);
-    const reviewedTools = reviewingImportedCommands && existing && imported.requestedTools?.length
-      ? imported.requestedTools.filter(tool => tool !== 'delegate' || isCoordinator(existing.config, sessionManager.coordinatorId())) : [];
-    config.importedTeamMember = { ...imported, ...(commandReviewed ? { commandsReviewed: true } : {}),
-      ...(reviewedTools.length ? { reviewedTools: [...new Set([...(imported.reviewedTools ?? []), ...reviewedTools])] } : {}) };
+    const changedCommandChoice = payload.executePreference !== undefined;
+    const changedTools = [...new Set([...priorTools, ...requestedTools])]
+      .filter(tool => (tool !== 'execute' || !imported.commandsAvailable) && priorTools.includes(tool) !== requestedTools.includes(tool));
+    config.importedTeamMember = { ...imported, ...(imported.commandsAvailable && changedCommandChoice ? { commandsReviewed: true } : {}),
+      ...(!imported.savedPermissionsApplied && changedTools.length
+        ? { reviewedTools: [...new Set([...(imported.reviewedTools ?? []), ...changedTools])] } : {}) };
   }
   if (profileForSave.backendKind === 'codex') {
     config.toolCeiling = requestedToolCeiling;

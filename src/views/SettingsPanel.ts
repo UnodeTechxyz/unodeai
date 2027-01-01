@@ -205,6 +205,7 @@ function externalCliSummary(row: import('../host/CliUpdateSettings').CliUpdateRo
 }
 
 export interface SettingsPanelDeps {
+  openTaskTemporaryFolders?: () => void;
   reportProblem?: () => void;
   showProviderFailure?: (text: string, report: () => void) => Promise<void>;
   getManagedPolicy?: () => ManagedPolicyPresentation;
@@ -848,6 +849,9 @@ export class SettingsPanel {
           return;
         // v0.9.106: the two native links at the top of every tab. Both only open an editor surface; neither writes a
         // setting, and the JSON file is opened by the editor's own command, never rewritten here.
+        case 'openTaskTemporaryFolders':
+          this.deps.openTaskTemporaryFolders?.();
+          return;
         case 'openNativeSettings':
           await vscode.commands.executeCommand('workbench.action.openSettings', NATIVE_SETTINGS_QUERY);
           return;
@@ -1432,6 +1436,7 @@ export class SettingsPanel {
     <div class="topbar-actions">
       <nav class="native-links" aria-label="VS Code settings">
         <button class="link-btn" data-command="openNativeSettings" title="Open VS Code Settings for UnodeAi.">All settings</button>
+        <button class="link-btn" data-command="openTaskTemporaryFolders">Temporary folders</button>
         <button class="link-btn" data-command="openSettingsJson" title="Open your User Settings JSON.">Open settings file (JSON)</button>
       </nav>
       <button class="btn" data-command="closePanel">Close</button>

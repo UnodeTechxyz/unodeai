@@ -10,6 +10,7 @@ import * as path from 'path';
 import type { CommandOutputCapture } from './BoundedCommandOutput';
 import type { CommandShellIdentity } from './CommandShell';
 import type { ProcessTerminationOutcome } from './processTree';
+import type { HostToolRefusalDetail } from './toolSummary';
 
 /** The same execution, not a replay in another shell. Ownership passes to the existing background registry. */
 export interface ContinuingCommand {
@@ -37,15 +38,23 @@ export type CommandExecResult =
   | ({ status: 'running'; code: null; continuation: ContinuingCommand } & CommandOutputFields)
   | ({ status: 'exited'; code: number | null } & CommandOutputFields)
   | ({ status: 'timed-out'; code: null; stopConfirmed: true } & CommandOutputFields)
-  | ({ status: 'not-started'; code: null; reason: CommandNotStartedReason; changed?: 'working-folder' } & CommandOutputFields)
+  | ({ status: 'not-started'; code: null; reason: CommandNotStartedReason; changed?: 'working-folder'; detail?: HostToolRefusalDetail } & CommandOutputFields)
   | ({ status: 'outcome-unknown'; code: null; reason: CommandOutcomeUnknownReason } & CommandOutputFields);
 
-export interface CommandPreparationFailure {
+export type CommandPreparationFailure = {
   readonly ok: false;
-  readonly reason: 'shell-compatibility' | 'cwd-unverified' | 'disposed' | 'effect-changed' | 'policy-changed';
   readonly message: string;
   /** v0.9.101 (audit R2): set when what changed is the physical working folder the approval was bound to. */
   readonly changed?: 'working-folder';
+  /** What the agent is told, when the check that refused has its own fixed text for it. */
+  readonly detail?: HostToolRefusalDetail;
+} & (
+  | { readonly reason: 'shell-compatibility' | 'cwd-unverified' | 'disposed' | 'effect-changed' }
+  | { readonly reason: 'policy-changed'; readonly detail: HostToolRefusalDetail | undefined });
+
+/** A permission changed while the command waited. The fixed text is both the result and what the agent is told. */
+export function policyChanged(text: HostToolRefusalDetail): CommandPreparationFailure {
+  return { ok: false, reason: 'policy-changed', message: text, detail: text };
 }
 
 /** Revalidate the already approved concrete effect after transport setup, immediately before execution. */
@@ -88,7 +97,8 @@ export const ALREADY_USED_MESSAGE = 'Command not run: this prepared command was 
 export function notStartedBy(refused: CommandPreparationFailure): CommandExecResult {
   const reason = refused.reason === 'disposed' || refused.reason === 'effect-changed' || refused.reason === 'policy-changed'
     ? refused.reason : 'environment-changed';
-  return { status: 'not-started', code: null, reason, output: refused.message, ...(refused.changed ? { changed: refused.changed } : {}) };
+  return { status: 'not-started', code: null, reason, output: refused.message, ...(refused.changed ? { changed: refused.changed } : {}),
+    ...(refused.detail ? { detail: refused.detail } : {}) };
 }
 
 /** A callback failure is not evidence of an effect, and private exception text is not a command result. */

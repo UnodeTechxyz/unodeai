@@ -1,8 +1,8 @@
-import { afterEach, describe, expect, it } from 'vitest';
-import { SessionManager, SpendSessionPort, STEER_QUEUED_NOTICE } from '../SessionManager';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { SessionManager, SessionManagerDeps, SpendSessionPort, STEER_QUEUED_NOTICE } from '../SessionManager';
 import { MessageBus } from '../../bus/MessageBus';
-import { AgentBackend, BackendEvent, BackendEventHandler, TurnUsage, unreadSteerNotice } from '../../backend/AgentBackend';
-import type { AgentConfig } from '../../types';
+import { AgentBackend, BackendEvent, BackendEventHandler, TurnAttachments, TurnUsage, unreadSteerNotice } from '../../backend/AgentBackend';
+import type { AgentBackendKind, AgentConfig, UserAttachment } from '../../types';
 import { UserRequestEntrance } from '../../host/UserRequestEntrance';
 import { reviewApproval } from '../../security/ApprovalReview';
 
@@ -15,8 +15,9 @@ import { reviewApproval } from '../../security/ApprovalReview';
 
 class SteerBackend implements AgentBackend {
   readonly agentId: string;
-  readonly snapshotKind = 'claude' as const;
+  readonly snapshotKind: AgentBackendKind;
   readonly turns: string[] = [];
+  readonly inputs: Array<TurnAttachments | undefined> = [];
   readonly interjected: string[] = [];
   accept = true;
   unread: string[] = [];
@@ -25,11 +26,15 @@ class SteerBackend implements AgentBackend {
   private alive = false;
   constructor(config: AgentConfig, private readonly withInterject = true) {
     this.agentId = config.id;
+    this.snapshotKind = config.backend ?? 'claude';
     if (!withInterject) (this as { interject?: unknown }).interject = undefined;
   }
   onEvent(h: BackendEventHandler): () => void { this.handler = h; return () => (this.handler = undefined); }
   async start(): Promise<void> { this.alive = true; }
-  sendUserTurn(instruction: string): void { this.turns.push(instruction); }
+  sendUserTurn(instruction: string, attachments?: TurnAttachments): void {
+    this.turns.push(instruction);
+    this.inputs.push(attachments);
+  }
   interject(text: string): boolean { this.interjected.push(text); return this.accept; }
   unreadSteers(): string[] { this.calls.push('unreadSteers'); return [...this.unread]; }
   async stop(): Promise<void> { this.calls.push('stop'); this.alive = false; }
@@ -64,7 +69,8 @@ describe('v0.9.103 SessionManager and a message sent while an agent works', () =
   let manager: SessionManager | undefined;
   afterEach(() => { manager?.dispose(); manager = undefined; });
 
-  async function setup(options: { withInterject?: boolean } = {}) {
+  async function setup(options: { withInterject?: boolean; kind?: AgentBackendKind;
+    prepareQueuedAttachments?: SessionManagerDeps['prepareQueuedAttachments'] } = {}) {
     const bus = new MessageBus();
     const backends: SteerBackend[] = [];
     const spend = new RecordingSpend();
@@ -72,8 +78,11 @@ describe('v0.9.103 SessionManager and a message sent while an agent works', () =
       createBackend: (c) => { const backend = new SteerBackend(c, options.withInterject !== false); backends.push(backend); return backend; },
       resolveEnv: async () => ({}),
       spend,
+      prepareQueuedAttachments: options.prepareQueuedAttachments,
     });
-    created.create(config('claude'));
+    const kind = options.kind ?? 'claude';
+    const providerId = { claude: 'claude-cli', codex: 'codex', 'openai-compat': 'openai' }[kind];
+    created.create({ ...config('claude'), backend: kind, provider: { providerId, apiKeySecretName: '' } });
     await created.start('claude', { pin: 'take' });
     backends[0].emit({ kind: 'ready' });
     manager = created;
@@ -96,6 +105,133 @@ describe('v0.9.103 SessionManager and a message sent while an agent works', () =
     expect(created.get('claude')?.status).toBe('running');
     return { bus, backends, spend, sessions: created, notices, statusChanges, requests, initial };
   }
+
+  const picture: UserAttachment = { name: 'diagram.png', mime: 'image/png', kind: 'image', dataBase64: 'aW1hZ2U=' };
+  const notes: UserAttachment = { name: 'notes.txt', mime: 'text/plain', kind: 'file', dataBase64: 'bm90ZXM=' };
+  const done = { kind: 'turn_complete', result: { text: 'done', isError: false, responseOutcome: { kind: 'reply' } } } as const;
+
+  it.each(['claude', 'codex', 'openai-compat'] as const)('queues two complete attachment messages once on %s', async kind => {
+    const { backends: [backend], sessions, notices, bus } = await setup({ kind });
+    const busInputs: Array<UserAttachment[] | undefined> = [];
+    bus.subscribe({ from: 'user', to: 'claude', type: 'ask.question' }, msg => { busInputs.push(msg.payload.userAttachments); });
+    sessions.interjectAgent('claude', 'Read these.', undefined, 'plan', [picture, notes]);
+    sessions.interjectAgent('claude', '', undefined, 'act', [notes]);
+    expect(busInputs).toEqual([[picture, notes], [notes]]);
+    expect(backend.interjected).toEqual([]);
+    expect(backend.turns).toHaveLength(1);
+    expect(notices).toEqual([STEER_QUEUED_NOTICE, STEER_QUEUED_NOTICE]);
+    backend.emit(done);
+    await flush();
+    expect(backend.turns.at(-1)).toContain('Read these.');
+    expect(backend.inputs.at(-1)).toMatchObject({ mode: 'plan', userAttachments: [picture, notes] });
+    backend.emit(done);
+    await flush();
+    expect(backend.inputs.at(-1)).toMatchObject({ mode: 'act', userAttachments: [notes] });
+    backend.emit(done);
+    await flush();
+    expect(backend.turns).toHaveLength(3);
+  });
+
+  it.each(['claude', 'codex', 'openai-compat'] as const)('Stop ends queued attachment delivery on %s', async kind => {
+    const { backends: [backend], sessions } = await setup({ kind });
+    sessions.interjectAgent('claude', 'Read these.', undefined, 'act', [picture, notes]);
+    sessions.interrupt('claude');
+    backend.emit(done);
+    await flush();
+    expect(backend.interjected).toEqual([]);
+    expect(backend.turns).toHaveLength(1);
+  });
+
+  it('keeps the next attachment message behind preparation, and Stop invalidates work still preparing', async () => {
+    const preparations: Array<{ current: () => boolean; finish: () => void }> = [];
+    const { backends: [backend], sessions } = await setup({
+      prepareQueuedAttachments: (_id, payload, current) => new Promise<void>(resolve => {
+        preparations.push({ current, finish: () => {
+          if (current()) payload.delegationContentSources = [];
+          resolve();
+        } });
+      }),
+    });
+    sessions.interjectAgent('claude', 'First.', undefined, 'act', [picture]);
+    sessions.interjectAgent('claude', 'Second.', undefined, 'act', [notes]);
+    backend.emit(done);
+    await flush();
+    expect(preparations).toHaveLength(1);
+    expect(preparations[0].current()).toBe(true);
+    expect(backend.turns).toHaveLength(1);
+    preparations[0].finish();
+    await flush();
+    expect(backend.turns.at(-1)).toContain('First.');
+    expect(backend.inputs.at(-1)?.userAttachments).toEqual([picture]);
+    backend.emit(done);
+    await flush();
+    expect(preparations).toHaveLength(2);
+    sessions.interrupt('claude');
+    expect(preparations[1].current()).toBe(false);
+    preparations[1].finish();
+    await flush();
+    expect(backend.turns).toHaveLength(2);
+  });
+
+  it.each([false, true])('keeps a PM assignment behind attachment preparation (Stop: %s)', async stop => {
+    const source = { assetId: 'content-1', kind: 'user-attachment', label: notes.name,
+      location: notes.name, mediaKind: 'text' } as const;
+    let finish: (() => void) | undefined;
+    const hold = vi.fn();
+    const { bus, backends, sessions } = await setup({
+      prepareQueuedAttachments: (_id, payload, current) => new Promise<void>(resolve => {
+        finish = () => {
+          if (current()) {
+            payload.delegationContentSources = [source];
+            hold();
+          }
+          resolve();
+        };
+      }),
+    });
+    const [backend] = backends;
+    sessions.interjectAgent('claude', 'Read the notes.', undefined, 'act', [notes]);
+    backend.emit(done);
+    await flush();
+    expect(finish).toBeDefined();
+
+    // Bound the synchronous scheduler loop. An ordinary test timeout cannot interrupt it.
+    const scheduler = sessions as unknown as { isIdle(id: string): boolean };
+    const isIdle = scheduler.isIdle.bind(scheduler);
+    const maxChecks = 30;
+    let checks = 0;
+    const idleSpy = vi.spyOn(scheduler, 'isIdle').mockImplementation(id => {
+      if (++checks > maxChecks) throw new Error('Scheduler did not yield during attachment preparation');
+      return isIdle(id);
+    });
+    try {
+      const assignment = bus.send('pm', 'claude', 'task.assign', { instruction: 'Do the PM task.' });
+      expect(checks).toBeLessThanOrEqual(maxChecks);
+      expect(sessions.deliverySnapshot('claude').queuedIds.at(-1)).toBe(assignment.id);
+    } finally {
+      idleSpy.mockRestore();
+    }
+    expect(backend.turns).toHaveLength(1);
+
+    if (stop) sessions.interrupt('claude');
+    finish!();
+    await flush();
+    if (stop) {
+      expect(hold).not.toHaveBeenCalled();
+      expect(backend.turns).toHaveLength(1);
+      expect(sessions.deliverySnapshot('claude')).toMatchObject({ queuedIds: [], liveIds: [] });
+      return;
+    }
+    expect(hold).toHaveBeenCalledTimes(1);
+    expect(backend.turns[1]).toContain('Read the notes.');
+    expect(backend.inputs[1]).toMatchObject({ userAttachments: [notes], delegationContentSources: [source] });
+    backend.emit(done);
+    await flush();
+    expect(backend.turns[2]).toContain('Do the PM task.');
+    backend.emit(done);
+    await flush();
+    expect(backend.turns).toHaveLength(3);
+  });
 
   it('a refused steer is queued and says once that it runs after this turn; an accepted one says nothing', async () => {
     const { backends, sessions, notices } = await setup();

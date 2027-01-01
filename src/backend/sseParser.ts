@@ -1,4 +1,4 @@
-import { toolInputProgress, type ToolInputProgress } from './ToolInputProgress';
+import { appendedArgumentBytes, toolInputProgress, type ToolInputProgress } from './ToolInputProgress';
 export type SseChunk = string | Uint8Array;
 /** Source-owned SSE event metadata; cannot be manufactured by an error-like JSON message. */
 export class ProviderSseError extends Error {
@@ -124,7 +124,7 @@ export class OpenAIStreamReconstructor {
   private content = '';
   private reasoningContent = '';
   private usageValue: OpenAIStreamUsage | undefined;
-  private toolCalls = new Map<number, ReconstructedToolCall>();
+  private toolCalls = new Map<number, ReconstructedToolCall & { argumentBytes: number }>();
   /** Slot of the tool call currently being streamed — used to attach index-less continuation deltas. */
   private lastToolCallIndex = 0;
   private finishReasonValue: string | undefined;
@@ -164,6 +164,7 @@ export class OpenAIStreamReconstructor {
           id: '',
           type: 'function' as const,
           function: { name: '', arguments: '' },
+          argumentBytes: 0,
         };
         if (call.id) {
           existing.id = call.id;
@@ -175,7 +176,14 @@ export class OpenAIStreamReconstructor {
           existing.function.name = call.function.name;
         }
         if (call.function?.arguments) {
-          existing.function.arguments = appendToolCallArguments(existing.function.arguments, call.function.arguments);
+          const previous = existing.function.arguments;
+          const fragment = call.function.arguments;
+          existing.function.arguments = appendToolCallArguments(previous, fragment);
+          if (typeof fragment === 'string') {
+            existing.argumentBytes = appendedArgumentBytes(existing.argumentBytes, previous, fragment);
+          } else if (existing.function.arguments !== previous) {
+            existing.argumentBytes = Buffer.byteLength(existing.function.arguments, 'utf8');
+          }
         }
         this.toolCalls.set(index, existing);
       }
@@ -233,7 +241,7 @@ export class OpenAIStreamReconstructor {
   /** v0.9.99: the tool call being streamed now: its name and how much of its arguments has arrived. */
   currentToolInput(): ToolInputProgress | undefined {
     const call = this.toolCalls.get(this.lastToolCallIndex);
-    return call ? toolInputProgress(call.function.name || undefined, call.function.arguments) : undefined;
+    return call ? toolInputProgress(call.function.name || undefined, call.function.arguments, call.argumentBytes) : undefined;
   }
 
   /**
@@ -252,8 +260,9 @@ export class OpenAIStreamReconstructor {
     const toolCalls = Array.from(this.toolCalls.entries())
       .sort(([a], [b]) => a - b)
       .map(([index, call]) => ({
-        ...call,
         id: call.id || `tool_${index}`,
+        type: call.type,
+        function: call.function,
       }));
     const message: ReconstructedMessage = {
       role: 'assistant',

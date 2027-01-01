@@ -1,6 +1,26 @@
 import { describe, expect, it } from 'vitest';
 import { OpenAIStreamReconstructor, parseSseEvents } from '../sseParser';
 
+it('counts new argument fragments across a surrogate split, parallel slots and an object replacement', () => {
+  const stream = new OpenAIStreamReconstructor();
+  const accept = (index: number, args: string | Record<string, unknown>) => stream.accept({
+    choices: [{ delta: { tool_calls: [{ index, function: { name: 'write_file', arguments: args } }] } }],
+  });
+  const first = '{"path":"a.md","content":"\uD83D';
+  accept(0, first);
+  expect(stream.currentToolInput()).toEqual({ tool: 'write_file', target: 'a.md', bytes: Buffer.byteLength(first) });
+  accept(1, '文');
+  expect(stream.currentToolInput()?.bytes).toBe(3);
+  accept(0, '\uDE03"}');
+  expect(stream.currentToolInput()?.bytes).toBe(Buffer.byteLength('{"path":"a.md","content":"😃"}'));
+  const replacement = { path: 'b.md', content: '文' };
+  accept(0, replacement);
+  expect(stream.currentToolInput()).toEqual({ tool: 'write_file', target: 'b.md', bytes: Buffer.byteLength(JSON.stringify(replacement)) });
+  expect(stream.result().choices[0].message.tool_calls?.[0]).toEqual({
+    id: 'tool_0', type: 'function', function: { name: 'write_file', arguments: JSON.stringify(replacement) },
+  });
+});
+
 async function collect(chunks: Iterable<string | Uint8Array>): Promise<unknown[]> {
   const out: unknown[] = [];
   for await (const event of parseSseEvents(chunks)) {

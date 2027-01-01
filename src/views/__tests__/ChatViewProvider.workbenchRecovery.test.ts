@@ -1123,6 +1123,7 @@ function rosterLoaderState(stored: unknown[], migrate: (config: any, registry: u
   const state = {
     migrateLegacyCommandTools, legacyCommandMigrationNotice,
     firstWorkspaceRoot: () => process.cwd(), narrowImportedTeamMember: (config: AgentConfig) => config,
+    applySavedPermissions: (members: AgentConfig[]) => members,
     refreshAdminPolicy: async () => undefined,
     rosterPersistence: 'loading',
     persistence: {

@@ -815,6 +815,8 @@ export interface TurnAttachments {
   modelParams?: AgentModelParams;
   /** Latest `.unode/rules.md` project memory for this turn (F4). */
   projectContext?: string;
+  /** Host instruction for the temporary folder assigned to this turn. */
+  taskTemporaryFolderNote?: string;
   /** Host-owned disclosure record for this exact assembled turn. It is never injected into the model prompt. */
   contextManifest?: TurnContextManifest;
   /** Opaque user-source receipts available to a coordinator for this turn's delegations. */

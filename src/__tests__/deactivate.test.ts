@@ -25,6 +25,7 @@ function closingWindow(
   chatDraftMirror?: { writePending(): boolean; flush(): Promise<boolean> },
   resultDrain: () => Promise<void> = async () => {},
   rosterPersistence: 'loading' | 'ready' = 'ready',
+  fileRunHistory = false,
 ) {
   const did: string[] = [];
   const warnings: string[] = [];
@@ -56,21 +57,24 @@ function closingWindow(
     outputChannel: { info: () => undefined, warn: (message: string) => { warnings.push(message); } },
     dashboardRefreshTimer: undefined,
     runOwnerHeartbeatTimer: undefined,
-    checkpointSaveTimer: undefined,
+    fileRunHistory,
+    runHistoryFiles: fileRunHistory ? {
+      flush: () => { did.push('file save'); return persistRunLedger(); },
+      close: async () => { did.push('file drain'); },
+    } : undefined,
+    checkpointSaves: undefined,
     persistence: {
       closePersistence: () => {
         if (++closeCalls === 1) {
           did.push(`run save, shutdown begun: ${hostShutdown.started}`);
-          return persistRunLedger();
+          return fileRunHistory ? Promise.resolve() : persistRunLedger();
         }
         did.push('final persistence drain');
         return Promise.resolve();
       },
-      saveCheckpoints: () => undefined,
     },
     taskHistory: { flush: async () => {} },
     messageBus: { exportMessages: () => [], dispose: () => { did.push('message bus disposed'); } },
-    checkpointStore: { serialize: () => ({}) },
     terminalManager: { disposeAll: terminalDispose },
     sessionManager: {
       hostExiting: () => { did.push('host exiting'); },
@@ -92,6 +96,18 @@ function closingWindow(
 }
 
 const EVERY_STOP = ['host exiting', 'terminals', 'sessions', 'direct children', 'mcp'];
+
+it('starts the file save before the stops and drains again after teardown', async () => {
+  const saving = Promise.withResolvers<void>();
+  const window = closingWindow(() => saving.promise, undefined, undefined, 'ready', true);
+  const closing = window.deactivate();
+  await tick();
+  expect(window.did[0]).toBe('file save');
+  expect(window.did).toEqual(expect.arrayContaining([...EVERY_STOP, 'file drain']));
+  expect(window.did.indexOf('file drain')).toBeGreaterThan(window.did.indexOf('sessions disposed'));
+  saving.resolve();
+  await closing;
+});
 
 it('the actual shutdown starts the pending Off-save retry without delaying process stops', async () => {
   const window = closingWindow(async () => {});

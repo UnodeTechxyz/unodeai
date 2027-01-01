@@ -583,7 +583,7 @@ describe('v0.9.103 the extension through activate(): a teammate\'s question and 
 
       // A new host preserves the waiting task until the saved owner's lease expires.
       const findTask = (ledger: RunLedger) => ledger.snapshot().flatMap((run) => run.delegations).find((row) => row.handle === handle);
-      const atAge = (age: number) => (ledger: RunLedger) => new Date(Date.parse(findTask(ledger)!.owner!.heartbeatAt) + age).toISOString();
+      const atAge = (age: number) => (ledger: RunLedger) => new Date(ledger.ownerHeartbeat(findTask(ledger)!.owner!) + age).toISOString();
       const beforeExpiry = await readReloadedStrip(atAge(RUN_OWNER_LEASE_MS - 1));
       expect(findTask(beforeExpiry.ledger)?.state).toBe('active');
       const reloaded = await readReloadedStrip(atAge(RUN_OWNER_LEASE_MS));

@@ -28,6 +28,7 @@ export async function maintainRunOwnershipTick(
   observedAt = new Date().toISOString(),
   heartbeatIntervalMs = RUN_OWNER_HEARTBEAT_INTERVAL_MS,
   ownerLeaseMs = RUN_OWNER_LEASE_MS,
+  touchFiles?: (observedAt: string) => Promise<void>,
 ): Promise<RunOwnershipMaintenanceResult> {
   const observedAtMs = Date.parse(observedAt);
   const elapsedMs = Number.isFinite(observedAtMs)
@@ -36,17 +37,19 @@ export async function maintainRunOwnershipTick(
   if (Number.isFinite(observedAtMs)) state.previousTickAtMs = observedAtMs;
 
   if (elapsedMs > heartbeatIntervalMs + ownerLeaseMs) {
-    ledger.recordHostHeartbeat(observedAt);
+    if (touchFiles) await touchFiles(observedAt);
+    else ledger.recordHostHeartbeat(observedAt);
     return { skipped: 'host-stall', interruptions: [], decisions: [] };
   }
-  if (!ledger.hasOpenAccessWaits()
+  if (!touchFiles && !ledger.hasOpenAccessWaits()
       && !ledger.hasActiveDelegations() && !ledger.hasOpenResultScopes() && !ledger.hasOwedContinuations()) {
     return { skipped: 'idle', interruptions: [], decisions: [] };
   }
 
   // Publish this process's liveness in memory before considering foreign rows. The host-aware merge
   // keeps these locally-owned rows authoritative over a terminal stamp from a stalled observer.
-  ledger.recordHostHeartbeat(observedAt);
+  if (touchFiles) await touchFiles(observedAt);
+  else ledger.recordHostHeartbeat(observedAt);
   const restored = await refreshRuns(observedAt);
   if (restored) ledger.mergePersistedRuns(restored);
   const decisions: RunOwnershipReconciliationDecision[] = [];

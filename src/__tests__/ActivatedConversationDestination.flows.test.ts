@@ -16,8 +16,8 @@ const panels = recordPanels(host);
 let screen: Parameters<Parameters<typeof installActivatedExtension>[1]>[0]['screen'];
 let manager: SessionManager | undefined;
 let chat: any;
-const status = SessionManager.prototype.handoffStatus;
-vi.spyOn(SessionManager.prototype, 'handoffStatus').mockImplementation(function (this: SessionManager, id) {
+const status = SessionManager.prototype.handoffDisplayStatus;
+vi.spyOn(SessionManager.prototype, 'handoffDisplayStatus').mockImplementation(function (this: SessionManager, id) {
   manager = this;
   return status.call(this, id);
 });

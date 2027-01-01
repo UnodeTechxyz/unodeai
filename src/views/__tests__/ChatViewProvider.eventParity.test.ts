@@ -273,6 +273,7 @@ describe('UX7 row 3 — each event kind reaches BOTH the sidebar and the Workben
       const h = harness();
 
       c.inject(h);
+      vi.advanceTimersByTime(250);
 
       expect(h.workbenchPosts.length, `the Workbench received nothing at all for "${c.kind}"`).toBeGreaterThan(0);
       expect(c.carries(h.workbenchPosts), `Workbench is missing "${c.kind}": ${c.ifMissing}`).toBe(true);
@@ -293,6 +294,7 @@ describe('UX7 row 3 — each event kind reaches BOTH the sidebar and the Workben
   });
 
   it('pushes task.status activity into the mounted Workbench delegation card state, not merely a changed key (T10)', () => {
+    vi.useFakeTimers();
     const h = harness();
     h.provider.setDelegationProgress([{
       id: 'del-status', coordinatorId: AGENT.id, coordinatorName: 'Dev',
@@ -312,6 +314,7 @@ describe('UX7 row 3 — each event kind reaches BOTH the sidebar and the Workben
       }],
     }]);
 
+    vi.advanceTimersByTime(250);
     for (const posts of [h.sidebarPosts, h.workbenchPosts]) {
       const newest = states(posts).at(-1);
       const card = newest?.rows?.find((message: Posted) => message.kind === 'delegation');

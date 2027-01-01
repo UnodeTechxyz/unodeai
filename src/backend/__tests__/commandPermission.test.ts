@@ -70,6 +70,17 @@ describe('decideCommandPermission (claude --permission-prompt-tool gate)', () =>
     expect(d).toEqual({ behavior: 'allow', updatedInput: { command: 'npm install left-pad' } });
   });
 
+  it('never returns an updated command using the previous command’s approval', async () => {
+    const input = { command: 'echo before' };
+    const approve = vi.fn(async () => {
+      input.command = 'echo after';
+      return { allow: true };
+    });
+    expect(await decideCommandPermission('Bash', input, { policy: new CommandPolicy('ask'), requestApproval: approve }))
+      .toMatchObject({ behavior: 'deny', message: 'The command or its working folder changed while it was waiting. Ask again for the current command.' });
+    expect(approve).toHaveBeenCalledExactlyOnceWith('echo before', expect.anything());
+  });
+
   it('applies the same command policy to PowerShell tool calls', async () => {
     const approvals: string[] = [];
     const allowed = await decideCommandPermission('PowerShell', { command: 'npm test' }, {

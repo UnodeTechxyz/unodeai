@@ -39,7 +39,7 @@ import {
   TurnDelegationCounts,
 } from './chatHistory';
 import type { TurnOutcomeReceiptV1 } from '../session/turnOutcomeReceipt';
-import { presentPmLiveStrip, samePmLiveStrip, type PmLiveStrip } from '../session/PmLiveStrip';
+import { presentPmLiveStrip, samePmLiveStrip, type PmLiveReminderItem, type PmLiveStrip } from '../session/PmLiveStrip';
 import type { ResultRef } from '../backend/DelegationResultProjection';
 import { verbatimReplyBlocks } from './verbatimReply';
 import {
@@ -69,7 +69,7 @@ import {
   type FileNavigationRefusal,
 } from './fileLinks';
 import type { FileNavigationLocation } from '../host/ExecutionHostFacts';
-import { buildTranscriptProjection, orderProjectedRows, windowProjectedRows, patchTranscriptProjection, LiveTranscriptProjection, transcriptRowId, TranscriptCommit } from './transcriptProjection';
+import { buildTranscriptProjection, copyProjectionValue, sameProjectionValue, orderProjectedRows, windowProjectedRows, patchTranscriptProjection, LiveTranscriptProjection, transcriptRowId, TranscriptCommit } from './transcriptProjection';
 import { createTranscriptReducer, encodeTranscript, TranscriptSnapshot, TranscriptSubscription, TranscriptDisposition, TranscriptFrame } from './transcriptProjectionProtocol';
 import { WEBVIEW_TRANSCRIPT_RENDERER_SOURCE } from './transcriptRenderer';
 import { WEBVIEW_LIVE_BLOCKS_SOURCE } from './liveBlocks';
@@ -330,6 +330,8 @@ export interface ChatViewDeps {
   delegationAttemptCard?: (item: DelegationProgressSummary['items'][number], viewer: string) => AttemptCard;
   recoverDelegationAttempt?: (coordinatorId: string, handle: string, action: 'continue' | 'retry') => Promise<string | undefined>;
   openDelegationFile?: (coordinatorId: string, handle: string, reference: string) => Promise<void>;
+  hasTaskTemporaryFiles?: (handle: string) => boolean;
+  openTaskTemporaryFolders?: () => void;
   unavailableDelegationFile?: () => void;
   bindProblemReport?: (fields: ReportProblemFields) => () => void;
   voiceInput?: VoiceInputHost;
@@ -359,7 +361,7 @@ export interface ChatViewDeps {
   history?: ChatHistorySink;
   /** Host-owned visible row origin. Never accept it from the page or imported chat. */
   visibleConversation?: (agentId: string) => string | undefined;
-  handoffStatus?: (agentId: string) => string | undefined;
+  handoffStatus?: (agentId: string) => { text: string; blocked: boolean } | undefined;
   handoffReviewAvailable?: (agentId: string) => boolean;
   handoffAdmissionReason?: (agentId: string) => string | undefined;
   reviewHandoff?: (agentId: string) => Promise<void>;
@@ -404,7 +406,7 @@ export interface ChatViewDeps {
   /** Host-owned count of settled delegation results queued behind a coordinator's active turn. */
   delegationWaitingResults?: (agentId: string) => number;
   /** Steer a running agent (G-001). Routed to the backend's interject(). */
-  interject: (agentId: string, text: string, entry?: { messageId: string; ts: string }, mode?: ChatMode) => void;
+  interject: (agentId: string, text: string, entry?: { messageId: string; ts: string }, mode?: ChatMode, attachments?: UserAttachment[]) => void;
   interrupt: (agentId: string) => void;
   /** Context the selected agent is carrying, including whether its window was measured or assumed. */
   contextMeter?: (agentId: string) => ContextMeterState | undefined;
@@ -637,6 +639,16 @@ interface ChatDelegationItem extends DelegationProgressSummary {
   }>;
 }
 
+interface DelegationParts {
+  item: DelegationProgressSummary['items'][number];
+  itemKey: string;
+  contextId?: string;
+  manifest?: TurnContextManifest;
+  sources?: DelegatedContextSource[];
+  contextKey: string;
+  attempt?: AttemptCard;
+}
+
 interface ChatContextManifestItem {
   kind: 'contextManifest';
   id: string;
@@ -809,6 +821,7 @@ interface ChatViewState {
   /** Context the selected agent carries, including the source of the guard's denominator. */
   contextMeter?: ContextMeterState;
   handoffStatus?: string;
+  handoffBlocked?: boolean;
   handoffReviewAvailable?: boolean;
   selectedAgentId: string;
   runningAgentIds: string[];
@@ -1111,6 +1124,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
   private composerInsertion?: ComposerInsertion & { container?: ChatContainer };
   /** At most one visible document receives each event; see announcementTarget(). */
   private focusedContainer?: ChatContainer;
+  private readonly documentHidden = new Map<ChatContainer, string>();
   /** Subscriptions bound to concrete containers, never to shared session state. */
   private sidebarDisposables: vscode.Disposable[] = [];
   private workbenchDisposables: vscode.Disposable[] = [];
@@ -1134,7 +1148,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
   private readonly hostInstanceId = randomUUID();
   /** v0.9.110: the one reply suggestion this chat may offer, and the answer each offer was made for. */
   private readonly suggestionState = new ReplySuggestionState(() => randomUUID());
-  private suggestionOffer?: { offerId: string; budget: SuggestionBudget; agentId: string; agentName: string; turnId: string };
+  private suggestionOffer?: { offerId: string; budget: SuggestionBudget; agentId: string; agentName: string; turnId: string; postWhenVisible?: () => void };
   /** v0.9.110: what waits for the held posts: an offer is shown only after the state that ends the turn. */
   private afterHeldPosts: Array<() => void> = [];
   /** v0.9.96: the live Workbench page's generation. Its draft and send messages carry it; any other is stale. */
@@ -1159,7 +1173,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
   ) {
     this.attachmentStaging = deps.attachmentStaging ?? new AttachmentStaging();
     this.approvals = new ApprovalQueue(
-      () => this.postState(),
+      () => this.postState('now'),
       (event) => this.handleApprovalEvent(event),
       deps.approvalBroker,
     );
@@ -1261,6 +1275,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     // shared presentation model, but event listeners belong to one concrete view and must not accumulate.
     this.disposeSidebarView();
     this.sidebarView = webviewView;
+    const boot = () => {
+      const finishFirstView = this.deps.startFirstView?.();
+      webviewView.webview.html = this.getHtml(webviewView.webview, 'sidebar');
+      finishFirstView?.();
+    };
     let wasVisible = webviewView.visible;
     webviewView.webview.options = {
       enableScripts: true,
@@ -1271,15 +1290,24 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     // may not reach the webview, which could leave a stale agent list (e.g. showing a removed agent
     // while the Team panel shows the current roster). Re-syncing on show keeps the two in lockstep.
     webviewView.onDidChangeVisibility(() => {
+      if (wasVisible !== webviewView.visible) this.documentHidden.delete('sidebar');
       wasVisible = webviewView.visible;
       if (!webviewView.visible) this.clearAwayFocus('sidebar');
       if (!webviewView.visible && !this.workbenchPanel?.visible) this.noteAwayDeparture();
       this.sidebarVisibilityChanged('chat', webviewView.visible);
-      if (!webviewView.visible) this.cancelVoiceSurface("sidebar");
+      if (!webviewView.visible) {
+        this.cancelVoiceSurface("sidebar");
+        this.pausePostsIfHidden();
+      }
       if (webviewView.visible) {
         const page = this.projectionPages.get('sidebar');
-        if (page) page.revision = -1;
-        this.refresh();
+        if (page) {
+          page.revision = -1;
+          this.refresh('now');
+        } else {
+          boot();
+          void this.refreshRepairState();
+        }
         this.refreshVoiceAvailability(undefined, 'sidebar');
       } else if (this.focusedContainer === 'sidebar') {
         this.focusedContainer = undefined;
@@ -1291,9 +1319,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
         this.disposeSidebarView(wasVisible);
       }
     }, null, this.sidebarDisposables);
-    const finishFirstView = this.deps.startFirstView?.();
-    webviewView.webview.html = this.getHtml(webviewView.webview, 'sidebar');
-    finishFirstView?.();
+    if (webviewView.visible !== false) boot();
     // VS Code may resolve a sidebar for the first time on a reveal after startup.
     this.sidebarVisibilityChanged('chat', webviewView.visible);
     void this.refreshRepairState();
@@ -1320,7 +1346,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     if (existing) {
       existing.reveal(existing.viewColumn, preserveFocus);
       if (existing.visible) this.deps.onWorkbenchVisible?.(this.sidebarView?.visible === true);
-      this.postState();
+      this.postState('now');
       return;
     }
     // A shown Workbench tab this host never received is the old page left by an extension host restart. Recovery
@@ -1388,7 +1414,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     const waiting = this.pendingDraftSync;
     this.pendingDraftSync = undefined;
     if (waiting) this.onDraftMessage(waiting, 'workbench');
-    this.postState();
+    this.postState('now');
     this.workbenchRecovery?.changed();
   }
 
@@ -1402,7 +1428,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     if (this.rosterKnown || this.rosterFailed || this.disposed) return;
     this.rosterFailed = true;
     this.pendingDraftSync = undefined;
-    this.postState();
+    this.postState('now');
   }
 
   /** Native tab disposal remains the close path; this command merely invokes that native action. */
@@ -1449,6 +1475,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     let wasVisible = panel.visible;
     // Each page of this panel is one generation: a message from an earlier page can never change the saved copy.
     const surface = this.deps.draftMirror?.beginSurface();
+    const boot = () => {
+      const finishFirstView = this.deps.startFirstView?.();
+      panel.webview.html = this.getHtml(panel.webview, 'workbench', this.workbenchDraftInit(surface, origin));
+      finishFirstView?.();
+    };
     this.workbenchSurface = surface;
     this.workbenchSurfaceRestored = !origin.fresh;
     this.pendingDraftSync = undefined;
@@ -1458,15 +1489,24 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     };
     panel.webview.onDidReceiveMessage((msg) => this.onMessage(msg, 'workbench'), null, this.workbenchDisposables);
     panel.onDidChangeViewState(() => {
+      if (wasVisible !== panel.visible) this.documentHidden.delete('workbench');
       wasVisible = panel.visible;
       if (!panel.visible) this.clearAwayFocus('workbench');
       if (!panel.visible && !this.sidebarView?.visible) this.noteAwayDeparture();
-      if (!panel.visible) this.cancelVoiceSurface("workbench");
+      if (!panel.visible) {
+        this.cancelVoiceSurface("workbench");
+        this.pausePostsIfHidden();
+      }
       if (panel.visible) {
         this.deps.onWorkbenchVisible?.(this.sidebarView?.visible === true);
         const page = this.projectionPages.get('workbench');
-        if (page) page.revision = -1;
-        this.refresh();
+        if (page) {
+          page.revision = -1;
+          this.refresh('now');
+        } else {
+          boot();
+          void this.refreshRepairState();
+        }
         this.refreshVoiceAvailability(undefined, 'workbench');
       } else {
         if (this.focusedContainer === 'workbench') this.focusedContainer = undefined;
@@ -1482,9 +1522,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
         this.disposeWorkbenchPanel(wasVisible);
       }
     }, null, this.workbenchDisposables);
-    const finishFirstView = this.deps.startFirstView?.();
-    panel.webview.html = this.getHtml(panel.webview, 'workbench', this.workbenchDraftInit(surface, origin));
-    finishFirstView?.();
+    if (panel.visible !== false) boot();
     this.deps.onWorkbenchOpenChange?.(true);
     if (panel.visible) {
       this.deps.onWorkbenchVisible?.(this.sidebarView?.visible === true);
@@ -1512,6 +1550,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
   private disposeSidebarView(wasVisible = this.sidebarView?.visible): void {
     this.clearAwayFocus('sidebar');
     this.projectionPages.delete('sidebar');
+    this.documentHidden.delete('sidebar');
     this.cancelVoiceSurface("sidebar");
     this.voiceGenerations.delete("sidebar");
     this.sidebarDisposables.forEach((disposable) => disposable.dispose());
@@ -1524,12 +1563,14 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       this.focusedContainer = undefined;
     }
     this.sidebarView = undefined;
+    this.pausePostsIfHidden();
     if (wasVisible && !this.workbenchPanel?.visible) this.noteAwayDeparture();
   }
 
   private disposeWorkbenchPanel(wasVisible = this.workbenchPanel?.visible): void {
     this.clearAwayFocus('workbench');
     this.projectionPages.delete('workbench');
+    this.documentHidden.delete('workbench');
     this.cancelVoiceSurface("workbench");
     this.voiceGenerations.delete("workbench");
     this.workbenchDisposables.forEach((disposable) => disposable.dispose());
@@ -1543,6 +1584,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     if (this.workbenchSurface) this.deps.draftMirror?.endSurface(this.workbenchSurface);
     this.workbenchSurface = undefined;
     this.workbenchPanel = undefined;
+    this.pausePostsIfHidden();
     if (wasVisible && !this.sidebarView?.visible) this.noteAwayDeparture();
     this.deps.onWorkbenchOpenChange?.(false);
     this.refreshSidebarSetup();
@@ -1550,7 +1592,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
   }
 
   private refreshSidebarSetup(): void {
-    if (!this.disposed && this.sidebarView?.visible && this.deps.firstUse?.view()?.active) this.postState();
+    if (!this.disposed && this.sidebarView?.visible && this.deps.firstUse?.view()?.active) this.postState('now');
   }
 
   private postToVisible(message: ChatWebviewOutboundMessage): void {
@@ -1576,17 +1618,19 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
    * one the user is working in; otherwise prefer the Workbench, then the sidebar. If neither is visible,
    * preserve the host event in state but deliberately do not replay it when a container reopens.
    */
-  private announcementTarget(): ChatContainer | undefined {
-    if (this.focusedContainer === 'sidebar' && this.sidebarView?.visible) {
-      return 'sidebar';
-    }
-    if (this.focusedContainer === 'workbench' && this.workbenchPanel?.visible) {
-      return 'workbench';
-    }
-    if (this.workbenchPanel?.visible) {
-      return 'workbench';
-    }
-    return this.sidebarView?.visible ? 'sidebar' : undefined;
+  private announcementTarget(visible = (source: ChatContainer) => this.voiceVisible(source)): ChatContainer | undefined {
+    if (this.focusedContainer && visible(this.focusedContainer)) return this.focusedContainer;
+    if (visible('workbench')) return 'workbench';
+    return visible('sidebar') ? 'sidebar' : undefined;
+  }
+
+  private chatSurfaceVisible(source: ChatContainer): boolean {
+    const hiddenPage = this.documentHidden.get(source);
+    return this.voiceVisible(source) && (!hiddenPage || hiddenPage !== this.projectionPages.get(source)?.page);
+  }
+
+  private chatDeliveryTarget(): ChatContainer | undefined {
+    return this.announcementTarget(source => this.chatSurfaceVisible(source));
   }
 
   importChatContainer(): ChatContainer {
@@ -1633,9 +1677,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     );
   }
 
-  refresh(): void {
-    this.syncAgents();
-    this.postState();
+  refresh(urgency: 'ordinary' | 'now' = 'ordinary'): void {
+    const agents = this.syncAgents();
+    if (!this.chatDeliveryTarget()) this.observeHiddenRepair(agents);
+    this.postState(urgency);
     void this.refreshRepairState();
   }
 
@@ -1657,9 +1702,12 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       }
       const next = isChatRepairState(state) ? state : undefined;
       if (next !== this.repairState || (next === 'missing-credential' && agentId !== this.repairStateAgentId)) {
+        const hiddenAgents = !this.chatDeliveryTarget() ? this.deps.listAgents() : undefined;
+        if (hiddenAgents && !this.repairAnnouncementInitialized) this.observeHiddenRepair(hiddenAgents);
         this.repairState = next;
         this.repairStateAgentId = agentId;
-        this.postState();
+        if (hiddenAgents) this.observeHiddenRepair(hiddenAgents);
+        this.postState('now');
       }
     } catch {
       // A readiness check must not turn an otherwise usable transcript into an opaque error.
@@ -1682,14 +1730,17 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
   }
 
   setDelegationProgress(summaries: DelegationProgressSummary[]): void {
-    this.delegations = summaries;
+    const hasFiles = this.deps.hasTaskTemporaryFiles;
+    this.delegations = hasFiles ? summaries.map(summary => ({ ...summary, items: summary.items.map(item => ({
+      ...item, temporaryFolderHasFiles: item.status !== 'working' && hasFiles(item.id),
+    })) })) : summaries;
     this.postState();
   }
 
   selectAgent(agentId: string): void {
     this.syncAgents(agentId);
     if (agentId && this.agentIds.has(agentId)) this.deps.draftMirror?.setSelected(agentId);
-    this.postState();
+    this.postState('now');
     void this.refreshRepairState();
   }
 
@@ -1833,7 +1884,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
         role: 'agent', text, ts: new Date().toISOString(), fromName: 'UnodeAi', runtimeNotice: true, noticeKey,
       });
     }
-    this.postState();
+    this.postState('now');
   }
 
   private clearOutcomeRepairsForAgent(agentId: string): void {
@@ -2226,9 +2277,13 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     if (this.acceptEventEpoch(agentId, epoch) === undefined) {
       return;
     }
+    const previous = this.turnPhases.get(agentId);
+    const decisionOrStopChanged = Boolean(previous?.approvalPending) !== Boolean(phase?.approvalPending)
+      || Boolean(previous?.accessPending) !== Boolean(phase?.accessPending)
+      || Boolean(previous?.providerStopping) !== Boolean(phase?.providerStopping);
     if (!phase) {
       if (this.turnPhases.delete(agentId) && agentId === this.selectedAgentId) {
-        this.postState();
+        this.postState(decisionOrStopChanged ? 'now' : 'ordinary');
       }
       return;
     }
@@ -2241,7 +2296,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       return;
     }
     if (agentId === this.selectedAgentId) {
-      this.postState();
+      this.postState(decisionOrStopChanged ? 'now' : 'ordinary');
     }
   }
 
@@ -2532,6 +2587,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     }
     const trimmed = trimTransientItems(next, CHAT_TOOLS_LIMIT);
     this.toolActivities.set(agentId, trimmed);
+    if (event.phase === 'use' && agentId === this.selectedAgentId) this.toolStartAwaitingPost = true;
     // Durable tool cards (0.6.13): persist on finalize so diffs/output survive a reload. We persist
     // only on 'result' (pending cards are filtered out by serializeToolActivities), which also keeps
     // the write frequency to one per completed tool rather than one per phase.
@@ -2734,7 +2790,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     }
     this.composerInsertion = { agentId, text, revision: ++this.composerInsertionSeq };
     this.openWorkbench(false);
-    this.postState();
+    this.postState('now');
     return true;
   }
 
@@ -2743,7 +2799,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     this.syncAgents();
     this.taskHistoryRequest++;
     this.openWorkbench(false);
-    this.postState();
+    this.postState('now');
   }
 
   /** v0.9.110 H1: an answer of the Task history controller, to the Workbench that shows the view. */
@@ -2785,7 +2841,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       this.presentation.replaceTranscript(agentId, kept);
       this.writeProjection(agentId, serializeChatHistory(kept));
     }
-    if (agentId === this.selectedAgentId) this.postState();
+    if (agentId === this.selectedAgentId) this.postState('now');
   }
 
   /**
@@ -2804,7 +2860,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       if (this.sidebarView) this.sidebarView.show(false);
       else void vscode.commands.executeCommand('unode.chat.focus').then(undefined, () => undefined);
     }
-    this.postState();
+    this.postState('now');
     return true;
   }
 
@@ -2837,7 +2893,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       this.queueTurnStarted(agentId);
     }
     this.deps.send(agentId, goal, 'act', [], turnEpoch, task);
-    this.postState();
+    this.postState('now');
     return true;
   }
 
@@ -2930,7 +2986,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       role: 'agent', text, ts: new Date().toISOString(), fromName: 'UnodeAi', runtimeNotice: true,
     });
     if (agentId === this.selectedAgentId) {
-      this.postState();
+      this.postState('now');
     }
   }
 
@@ -2974,14 +3030,14 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
   }
 
   /** Append a host-observed runtime event without ending the active turn. */
-  postRuntimeNotice(agentId: string, text: string, liveDetail?: string): boolean {
+  postRuntimeNotice(agentId: string, text: string, liveDetail?: string, urgency: 'ordinary' | 'now' = 'ordinary'): boolean {
     this.syncAgents();
     if (!this.agentIds.has(agentId)) return false;
     const noticeKey = `runtime:${randomUUID()}`;
     if (liveDetail) this.liveRuntimeDetails.set(agentId, { noticeKey, text: liveDetail });
     this.append(agentId, { role: 'agent', text, ts: new Date().toISOString(), fromName: 'UnodeAi', runtimeNotice: true,
       noticeKey });
-    if (agentId === this.selectedAgentId) this.postState();
+    if (agentId === this.selectedAgentId) this.postState(urgency);
     return true;
   }
 
@@ -2991,8 +3047,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
   offerCodexReviewChoice(agentId: string, choose: () => void): () => void {
     const id = randomUUID();
     this.pendingCodexReviews.set(id, { agentId, choose });
-    this.postState();
-    return () => { if (this.pendingCodexReviews.delete(id)) this.postState(); };
+    this.postState('now');
+    return () => { if (this.pendingCodexReviews.delete(id)) this.postState('now'); };
   }
 
   postCodexReviewReceipt(agentId: string, receipt: import('../backend/CodexReview').CodexReviewReceipt,
@@ -3020,6 +3076,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     noticeKey: string,
     text: string,
     extra?: Pick<ChatHistoryMessage, 'compactionSummary' | 'handoffConversation' | 'codexReview'>,
+    urgency: 'ordinary' | 'now' = 'ordinary',
   ): boolean {
     this.syncAgents();
     if (!this.agentIds.has(agentId) || !noticeKey || !text.trim()) return false;
@@ -3033,7 +3090,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     this.append(agentId, {
       role: 'agent', text, ts: new Date().toISOString(), fromName: 'UnodeAi', runtimeNotice: true, noticeKey, ...extra,
     });
-    if (agentId === this.selectedAgentId) this.postState();
+    if (agentId === this.selectedAgentId) this.postState(urgency);
     return true;
   }
 
@@ -3119,13 +3176,13 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     this.initializedSeqs.delete(agent.id);
     this.initializeSeqs(agent.id);
     this.nextSeqs.set(agent.id, Math.max(given, this.nextSeqs.get(agent.id) ?? 0));
-    this.postState();
+    this.postState('now');
     return true;
   }
 
   setCompact(compact = !this.compact): boolean {
     this.compact = compact;
-    this.postState();
+    this.postState('now');
     return this.compact;
   }
 
@@ -3136,7 +3193,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       return;
     }
     this.wipeAgentView(agentId);
-    this.postState();
+    this.postState('now');
   }
 
   /**
@@ -3165,7 +3222,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     const list = deserializeArchives(this.deps.state.get(CHAT_ARCHIVE_KEY));
     void this.deps.state.update(CHAT_ARCHIVE_KEY, serializeArchives([entry, ...list]));
     this.wipeAgentView(agentId, 'archive');
-    this.postState();
+    this.postState('now');
     return messages.length;
   }
 
@@ -3334,6 +3391,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
 
   clearAgent(agentId: string): void {
     if (agentId === this.selectedAgentId) { this.deps.voiceInput?.cancel(); this.endVoiceAttempts(); }
+    if (agentId === this.delegationPartsAgent) {
+      this.delegationParts.clear();
+      this.delegationPartsAgent = undefined;
+    }
     // v0.9.99: a message to the removed agent is not sent late, also not to a later agent with the same id.
     this.cancellationPoint([agentId], 'removed');
     this.clearInterruptionDetails(agentId);
@@ -3374,6 +3435,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     this.reportActions.clear();
     this.gatewayRepairs.clear();
     this.disposed = true;
+    clearTimeout(this.statePostTimer);
+    this.statePostTimer = undefined;
+    this.pendingStatePost = undefined;
     this.attachmentStaging.dispose();
     this.replyDisposer();
     // Release any in-flight approval waiters as a deny so a torn-down panel never hangs the agent.
@@ -3396,7 +3460,32 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       this.recordRejectedWebviewMessage(parsed.reason);
       return;
     }
-    const msg = parsed.message;
+    const previous = this.handlingPageMessage;
+    this.handlingPageMessage = true;
+    try {
+      this.dispatchPageMessage(parsed.message, source);
+    } finally {
+      this.handlingPageMessage = previous;
+    }
+  }
+
+  private dispatchPageMessage(msg: ChatWebviewInboundMessage, source?: ChatContainer): void {
+    if (msg.command === 'chatPageVisibility') {
+      const page = source && this.projectionPages.get(source);
+      if (!source || !page || page.page !== msg.page) return;
+      const wasVisible = this.chatSurfaceVisible(source);
+      if (msg.hidden) {
+        this.documentHidden.set(source, msg.page);
+        this.pausePostsIfHidden();
+      } else {
+        this.documentHidden.delete(source);
+        if (!wasVisible && this.chatSurfaceVisible(source)) {
+          page.revision = -1;
+          this.postState('now');
+        }
+      }
+      return;
+    }
     if (msg.command.startsWith('firstUse') && 'page' in msg
       && (!source || this.projectionPages.get(source)?.page !== msg.page || !this.voiceVisible(source))) return;
     if (msg.command === 'firstUseOpenFolder' || msg.command === 'firstUseManageTrust') {
@@ -3645,7 +3734,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       return;
     }
     if (msg.command === 'transcriptSnapshotRequest') {
-      if (source && this.projectionPages.get(source)?.page === msg.page && msg.selection <= this.projectionSelection) {
+      if (source && this.chatSurfaceVisible(source)
+        && this.projectionPages.get(source)?.page === msg.page && msg.selection <= this.projectionSelection) {
         this.projectionPages.get(source)!.revision = -1;
         this.postState();
       }
@@ -3720,7 +3810,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     // v0.9.102 (the PM strip): Review Delivered Work on a decision the person owes runs the existing command.
     if (msg.command === 'reviewHandoff') {
       const agentId = this.selectedAgentId;
-      if (agentId && this.agentIds.has(agentId)) void this.deps.reviewHandoff?.(agentId).catch(() => this.postRuntimeNotice(agentId, 'Conversation review could not be completed. Try again.')).finally(() => this.postState());
+      if (agentId && this.agentIds.has(agentId)) void this.deps.reviewHandoff?.(agentId).catch(() => this.postRuntimeNotice(agentId, 'Conversation review could not be completed. Try again.')).finally(() => this.postState('now'));
       return;
     }
     if (msg.command === 'pmLiveReview') {
@@ -3780,6 +3870,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       }
       return;
     }
+    if (msg.command === 'openTaskTemporaryFolders') {
+      if (this.delegations.some(summary => summary.items.some(item => item.id === msg.handle && item.temporaryFolderHasFiles
+        && (item.agentId === this.selectedAgentId || item.coordinatorId === this.selectedAgentId)))) this.deps.openTaskTemporaryFolders?.();
+      return;
+    }
     if (msg.command === 'openDelegationFile') {
       const viewer = this.selectedAgentId;
       const item = viewer && this.delegations.flatMap(summary => summary.items)
@@ -3815,7 +3910,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
             this.recoveryNotices.set(key, { text: notice, state: this.recoveryNoticeState(current, card) });
           }
           if (this.recoveryNotices.size > 512) this.recoveryNotices.delete(this.recoveryNotices.keys().next().value!);
-          this.postState();
+          this.postState('now');
         });
       return;
     }
@@ -3842,7 +3937,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
           if (!stillShown()) return;
           this.toolActivities.set(agentId, this.loadTools(agentId).map(tool => tool.id === toolId
             ? { ...tool, documentUnavailable: true } : tool));
-          this.postState();
+          this.postState('now');
         } : undefined;
         if (!unavailable) void this.deps.openWorkspaceFile?.(agentId, filePath, stillShown);
         else {
@@ -4011,7 +4106,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       }
       void Promise.resolve(this.deps.setAutonomy?.(msg.agentId, msg.choice))
         .catch(() => undefined)
-        .finally(() => this.postState());
+        .finally(() => this.postState('now'));
       return;
     }
     if (msg.command === 'setApproval') {
@@ -4022,7 +4117,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
         // including when the write fails, because this control states live authority.
         void Promise.resolve(this.deps.setApproval(msg.kind, msg.value))
           .catch(() => undefined)
-          .finally(() => this.postState());
+          .finally(() => this.postState('now'));
       }
       return;
     }
@@ -4040,7 +4135,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       }
       void Promise.resolve(this.deps.setCodexPermissionProfile?.(msg.agentId, msg.profile))
         .catch(() => undefined)
-        .finally(() => this.postState());
+        .finally(() => this.postState('now'));
       return;
     }
   }
@@ -4097,7 +4192,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       }
       const handoffHold = this.deps.handoffAdmissionReason?.(agentId);
       if (handoffHold) {
-        this.postState();
+        this.postState('now');
         reject('handoff-held', handoffHold);
         return;
       }
@@ -4108,27 +4203,6 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
         this.loadHistory(agentId);
         this.deps.onSelectAgent?.(agentId);
       }
-      if (this.runningAgentIds.has(agentId)) {
-        if (!text) {
-          reject('empty', 'A steering message needs text. Your attachments were kept.');
-          return;
-        }
-        const entry = { messageId: randomUUID(), ts: new Date().toISOString() };
-        // The running turn keeps its mode; this one is for a message that has to wait and run as its own turn.
-        this.deps.interject(agentId, text, entry, normalizeChatMode(msg.mode ?? this.modes.get(agentId)));
-        admitted = true;
-        this.append(agentId, { role: 'user', text, ...entry });
-        // v0.9.99: a message to a working agent carries its text only. Its files are let go of, and the person is told.
-        if (attachmentInputs.length > 0) {
-          for (const input of attachmentInputs) {
-            if (isStagedAttachmentReference(input)) this.attachmentStaging.discard(attachmentScope(source), input.uploadId);
-          }
-          this.postRuntimeNotice(agentId, `${attachmentInputs.map((input) => input.name).join(', ')} ${attachmentInputs.length === 1 ? 'was' : 'were'} `
-            + 'not sent: a message to an agent that is working carries its text only. Attach the files to your next message.');
-        }
-        this.postState();
-        return;
-      }
       // v0.9.99: the files of this message, read from the host's own copies; one that cannot be taken is named.
       const pmComposer = this.deps.listAgents().some(agent => agent.id === agentId && agent.role === 'pm');
       const { attachments, notes } = this.admitComposerAttachments(attachmentScope(source), attachmentInputs, msg.attachmentErrors ?? [], pmComposer);
@@ -4136,8 +4210,19 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
         reject('empty', `${notes.join(' ')} Your message had nothing else, so it was not sent.`);
         return;
       }
-      const turnEpoch = this.bumpTurnEpoch(agentId);
       const mode = normalizeChatMode(msg.mode ?? this.modes.get(agentId));
+      if (this.runningAgentIds.has(agentId)) {
+        const entry = { messageId: randomUUID(), ts: new Date().toISOString() };
+        // If it has to wait, this message runs in the mode shown when it was sent.
+        if (attachments.length) this.deps.interject(agentId, text, entry, mode, attachments);
+        else this.deps.interject(agentId, text, entry, mode);
+        admitted = true;
+        this.append(agentId, { role: 'user', text, ...entry, attachments: attachmentMetadata(attachments) });
+        for (const note of notes) this.postRuntimeNotice(agentId, note);
+        this.postState('now');
+        return;
+      }
+      const turnEpoch = this.bumpTurnEpoch(agentId);
       this.modes.set(agentId, mode);
       const task = newTaskRef();
       // Publish the optimistic transcript and running state once dispatch returns.
@@ -4154,7 +4239,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       if (this.markRunning(agentId)) {
         this.queueTurnStarted(agentId);
       }
-      this.postState();
+      this.postState('now');
     } catch {
       if (!admitted) {
         const intentKey = msg.intentId === undefined ? undefined : waitingSendKey(source, msg.intentId);
@@ -4296,7 +4381,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       this.flushLiveMessage(reply.from);
       this.heldSegments.delete(reply.from);
       this.turnReasoningIds.delete(reply.from);
-      if (reply.from === this.selectedAgentId || wasRunning) this.postState();
+      if (reply.from === this.selectedAgentId || wasRunning) this.postState(reply.isError ? 'now' : 'ordinary');
       return;
     }
     // v0.9.94: the delivery is the host's typed fact of the turn. Reply text is never read to decide this.
@@ -4353,7 +4438,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
           this.queueTurnOutcome(reply.from, reply.isError, reply.fromName);
         }
         if (reply.from === this.selectedAgentId || wasRunning) {
-          this.postState();
+          this.postState(reply.isError ? 'now' : 'ordinary');
         }
         this.offerReplySuggestion(reply);
         return;
@@ -4387,7 +4472,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       this.queueTurnOutcome(reply.from, reply.isError, reply.fromName);
     }
     if (reply.from === this.selectedAgentId || wasRunning) {
-      this.postState();
+      this.postState(reply.isError ? 'now' : 'ordinary');
     }
     this.offerReplySuggestion(reply);
   }
@@ -4428,7 +4513,13 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     const agentId = reply.from;
     const post = (): void => {
       // The offer is posted only after the state that shows this turn ended, so the composer sees an idle agent.
-      if (this.suggestionOffer?.offerId !== offerId) return;
+      const offer = this.suggestionOffer;
+      if (offer?.offerId !== offerId) return;
+      if ((this.documentHidden.has(view) || offer.postWhenVisible) && !this.chatSurfaceVisible(view)) {
+        offer.postWhenVisible = post;
+        return;
+      }
+      offer.postWhenVisible = undefined;
       this.postToContainer(view, { command: 'replySuggestionOffer', offerId, agentId });
     };
     if (this.postsHeld > 0) this.afterHeldPosts.push(post);
@@ -4702,7 +4793,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       if (picked.ref) await this.runPmTaskAction(agentId, picked.ref);
       else if (picked.prompt) {
         this.composerInsertion = { agentId, text: picked.prompt, revision: ++this.composerInsertionSeq };
-        this.postState();
+        this.postState('now');
       }
       return;
     }
@@ -4716,7 +4807,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
           : 'Choose a reminder to draft a message to the PM. Press Send to send it.' });
     if (!picked || !picked.prompt || this.selectedAgentId !== agentId) return;
     this.composerInsertion = { agentId, text: picked.prompt, revision: ++this.composerInsertionSeq };
-    this.postState();
+    this.postState('now');
   }
 
   private async openPmReminderResult(agentId: string, key: string): Promise<void> {
@@ -4759,7 +4850,27 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     }
     this.pmLive = new Map(strips);
     const after = this.selectedAgentId ? this.pmLive.get(this.selectedAgentId) : undefined;
-    if (!samePmLiveStrip(before, after)) this.postState();
+    const decisions = (strip: PmLiveStrip | undefined) => strip?.lines.filter(line => line.kind === 'decision') ?? [];
+    if (JSON.stringify(decisions(before)) !== JSON.stringify(decisions(after))) {
+      this.postState('now');
+      return;
+    }
+    if (samePmLiveStrip(before, after)) return;
+    const actionRefs = (strip: PmLiveStrip | undefined) => {
+      const items = (strip?.lines ?? []).flatMap<PmLiveReminderItem>(line =>
+        line.kind === 'reminder-group' || line.kind === 'more' ? line.items : line.taskControl ?? []);
+      return [...items, ...(strip?.taskItems ?? [])].flatMap(item => item.action ? [item.action.ref] : []);
+    };
+    const nextActions = new Set(actionRefs(after));
+    // A retired control can still draft a message about work the PM has already reported on.
+    const retiredAction = actionRefs(before).some(ref => !nextActions.has(ref));
+    this.postState(retiredAction ? 'now' : 'ordinary');
+  }
+
+  bindQueuedRequest(agentId: string, messageId: string, requestId: string): void {
+    if (!this.agentIds.has(agentId)) return;
+    const message = this.loadHistory(agentId).find(item => item.role === 'user' && item.messageId === messageId);
+    if (message && !message.requestId) this.patchHistoryMessage(agentId, message, { requestId });
   }
 
   private append(agentId: string, message: ChatHistoryMessage, startsTask?: { historyId: string }): void {
@@ -5025,7 +5136,13 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       return { ...agent, costLabel: cost.label, ...(cost.title ? { costTitle: cost.title } : {}) };
     });
     const previousAgentId = this.selectedAgentId;
+    const previousAgentIds = this.agentIds;
     this.agentIds = new Set(agents.map((a) => a.id));
+    // Establish draft incarnations even if no chat has rendered the roster yet.
+    if (this.rosterKnown && this.deps.draftMirror &&
+      (previousAgentIds.size !== this.agentIds.size || agents.some(agent => !previousAgentIds.has(agent.id)))) {
+      this.deps.draftMirror.epochsFor(this.agentIds);
+    }
     const preferred = preferredAgentId && this.agentIds.has(preferredAgentId) ? preferredAgentId : undefined;
     if (preferred) {
       this.selectedAgentId = preferred;
@@ -5055,10 +5172,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     // v0.9.106 (first use): with no agent the Chat is the goal box, not a card asking for a team first. Until the roster
     // is known neither shows, so a restoring roster never flashes the goal box.
     const firstUse = this.rosterKnown ? this.deps.firstUse?.view() : undefined;
-    const repair = agents.length === 0
-      ? (firstUse?.active || (this.deps.firstUse && !this.rosterKnown) ? undefined : 'no-team')
-      : this.repairState === 'missing-credential' && this.repairStateAgentId !== this.selectedAgentId
-        ? undefined : this.repairState;
+    const repair = this.visibleRepair(agents, firstUse?.active);
+    const handoff = this.deps.handoffStatus?.(this.selectedAgentId);
     return {
       fileLinkActions: this.fileLinkActions(),
       hostInstanceId: this.hostInstanceId,
@@ -5067,7 +5182,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       attentionSound: this.deps.attentionSoundEnabled?.() === true,
       agents,
       selectedAgentId: this.selectedAgentId,
-      handoffStatus: this.deps.handoffStatus?.(this.selectedAgentId),
+      handoffStatus: handoff?.text,
+      handoffBlocked: handoff?.blocked,
       handoffReviewAvailable: this.deps.handoffReviewAvailable?.(this.selectedAgentId),
       ...(queued ? { queuedStart: { ...queuedStartNotice(queued),
         ...(busyAgent ? { busyNote: `${busyAgent.name} is busy now.` } : {}),
@@ -5160,7 +5276,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       return;
     }
     this.inspectorOpen = open;
-    this.postState();
+    this.postState('now');
   }
 
   isInspectorOpen(): boolean {
@@ -5246,7 +5362,13 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
   }
 
   private postsHeld = 0;
-  private postHeldBack = false;
+  private handlingPageMessage = false;
+  private pendingStatePost?: 'full' | 'results';
+  private toolStartAwaitingPost = false;
+  private heldImmediatePost = false;
+  private statePostTimer?: ReturnType<typeof setTimeout>;
+  private nextStatePostAt = -Infinity;
+  private postedAnnouncementSeq = 0;
 
   /**
    * v0.9.103: what `run` changes is shown in one state, after it. A reply and the records and Job outcome it closed
@@ -5258,11 +5380,12 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       run();
     } finally {
       this.postsHeld -= 1;
-      if (this.postsHeld === 0 && this.postHeldBack) {
-        this.postHeldBack = false;
-        this.postState();
+      if (this.postsHeld === 0) {
+        const immediate = this.heldImmediatePost || this.afterHeldPosts.length > 0;
+        this.heldImmediatePost = false;
+        if (this.pendingStatePost) this.postState(immediate ? 'now' : 'ordinary');
+        this.runAfterHeldPosts();
       }
-      if (this.postsHeld === 0) this.runAfterHeldPosts();
     }
   }
 
@@ -5347,10 +5470,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
   projectionForTests(): ChatProjection { return this.deriveProjection(this.currentState(), true).snapshot; }
 
   private publishProjection(commit: ChatProjectionCommit, state: ChatViewState): void {
-    const announcementTarget = this.announcementTarget();
+    const announcementTarget = this.chatDeliveryTarget();
     for (const container of ['sidebar', 'workbench'] as const) {
       const view = container === 'sidebar' ? this.sidebarView : this.workbenchPanel;
-      if (!view?.visible) continue;
+      if (!view || !this.chatSurfaceVisible(container)) continue;
       const cursor = this.projectionPages.get(container);
       if (!cursor) continue;
       const delta = commit.delta && cursor.selection === this.projectionSelection && cursor.revision === commit.delta.baseRevision ? commit.delta : undefined;
@@ -5361,6 +5484,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
         state: this.projectionShell(this.composerStateForContainer(state, container)), announce: announcementTarget === container }, container);
       this.publishAway(container, subscription, commit.snapshot, state);
     }
+    this.suggestionOffer?.postWhenVisible?.();
   }
 
   /** The frame payload is built once; only delivery metadata differs by page. */
@@ -5369,7 +5493,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     for (const container of ['sidebar', 'workbench'] as const) {
       const view = container === 'sidebar' ? this.sidebarView : this.workbenchPanel;
       const page = this.projectionPages.get(container);
-      if (!view?.visible || !page) continue;
+      if (!view || !this.chatSurfaceVisible(container) || !page) continue;
       const selection = this.projectionSelection;
       const contiguous = page.selection === selection && page.revision === frame.revision - 1;
       const subscription = contiguous ? page : { page: page.page, selection, token: ++this.projectionToken, revision: frame.revision };
@@ -5561,15 +5685,73 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       expired: new Set(snapshot.decisionsAtReturn.filter(decision => decision.state === 'expired').map(decision => decision.sourceId)) };
   }
 
-  private postState(): void {
-    if (this.postsHeld > 0) {
-      this.postHeldBack = true;
+  private postState(urgency: 'ordinary' | 'now' = 'ordinary'): void {
+    this.requestStatePost('full', urgency);
+  }
+
+  private requestStatePost(kind: 'full' | 'results', urgency: 'ordinary' | 'now'): void {
+    if (this.disposed) return;
+    if (kind === 'full' || !this.pendingStatePost) this.pendingStatePost = kind;
+    if (!this.chatDeliveryTarget()) {
+      this.pausePostsIfHidden();
       return;
     }
+    // Announcements use one sequence slot. Publish a new one before another event can replace it.
+    const now = urgency === 'now' || this.handlingPageMessage || this.postedAnnouncementSeq !== this.announcementSeq;
+    if (this.postsHeld > 0) {
+      this.heldImmediatePost ||= now;
+      return;
+    }
+    const remaining = this.nextStatePostAt - performance.now();
+    if (!now && remaining > 0) {
+      this.statePostTimer ??= setTimeout(() => {
+        try { this.flushStatePost(); }
+        catch (error) { console.warn('[UnodeAi] Delayed chat refresh failed.', error); }
+      }, Math.ceil(remaining));
+      return;
+    }
+    this.flushStatePost();
+  }
+
+  private pausePostsIfHidden(): void {
+    if (this.chatDeliveryTarget()) return;
+    clearTimeout(this.statePostTimer);
+    this.statePostTimer = undefined;
+    // An announcement is an event for a listening page, not a message to replay on reveal.
+    this.postedAnnouncementSeq = this.announcementSeq;
+  }
+
+  private flushStatePost(): void {
+    clearTimeout(this.statePostTimer);
+    this.statePostTimer = undefined;
+    const kind = this.pendingStatePost;
+    if (!kind || this.disposed || !this.chatDeliveryTarget()) return;
+    this.pendingStatePost = undefined;
+    const startedAt = performance.now();
+    try {
+      if (kind === 'results') this.publishChangedResults();
+      else {
+        this.publishState();
+        this.toolStartAwaitingPost = false;
+      }
+    } catch (error) {
+      // Keep the failed work for the next request, with full state taking precedence.
+      if (kind === 'full' || !this.pendingStatePost) this.pendingStatePost = kind;
+      throw error;
+    } finally {
+      const endedAt = performance.now();
+      // Keep ordinary refreshes at least 250 ms apart. After a slow build, yield for up to
+      // one second so other host work can run before the next ordinary refresh.
+      this.nextStatePostAt = Math.max(startedAt + 250, endedAt + Math.min(endedAt - startedAt, 1000));
+    }
+  }
+
+  private publishState(): void {
     const state = this.currentState();
     if (state.pendingApprovals.length > 0 && this.isShowing()) this.deps.approvalCardsVisible?.(state.pendingApprovals);
     this.observeRepairState(state.repair, state.repairCopy);
-    state.announcement = this.announcement;
+    state.announcement = this.announcementSeq !== this.postedAnnouncementSeq ? this.announcement : undefined;
+    this.postedAnnouncementSeq = this.announcementSeq;
     this.publishProjection(this.commitProjection(state), state);
   }
 
@@ -5587,6 +5769,20 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     return container === 'sidebar' && state.firstUse?.active && this.workbenchPanel?.visible
       ? { ...scoped, firstUseInWorkbench: true }
       : scoped;
+  }
+
+  private visibleRepair(agents: readonly ChatAgent[], firstUseActive?: boolean): ChatRepairState | undefined {
+    if (agents.length === 0) {
+      return firstUseActive || (this.deps.firstUse && !this.rosterKnown) ? undefined : 'no-team';
+    }
+    if (this.repairState === 'missing-credential' && this.repairStateAgentId !== this.selectedAgentId) return undefined;
+    return this.repairState;
+  }
+
+  private observeHiddenRepair(agents: readonly ChatAgent[]): void {
+    const repair = this.visibleRepair(agents, this.rosterKnown && this.deps.firstUse?.view()?.active);
+    const copy = repair ? repairCopyFor(repair, agents.find(agent => agent.id === this.selectedAgentId)?.routeLabel) : undefined;
+    this.observeRepairState(repair, copy);
   }
 
   private observeRepairState(repair: ChatRepairState | undefined, copy: ChatRepairCopy | undefined): void {
@@ -5692,6 +5888,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
   }
 
   private scheduleLiveMarkdownFrame(agentId: string, kind: 'message' | 'reasoning', epoch: number): void {
+    if (!this.chatDeliveryTarget()) return;
     const timers = kind === 'message' ? this.liveMessageTimers : this.liveReasoningTimers;
     if (timers.has(agentId)) {
       return;
@@ -5727,7 +5924,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       return undefined;
     }
     const frame = markdown.snapshot();
-    if (frame && !flush && agentId === this.selectedAgentId) {
+    // The pending state includes both sides of a tool boundary in transcript order.
+    if (frame && !flush && agentId === this.selectedAgentId && !this.toolStartAwaitingPost && this.chatDeliveryTarget()) {
       const live = kind === 'message' ? this.liveMessages.get(agentId) : this.liveReasoning.get(agentId);
       const cursor = this.projections.get(agentId);
       const id = kind === 'message' ? 'msg:' + live?.seq : 'reasoning:' + live?.seq;
@@ -5739,7 +5937,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
         if (kind === 'reasoning' && reasoning) start = { kind: 'reasoning', id: reasoning.id, ts: reasoning.ts, seq: reasoning.seq, text: '', live: true };
       }
       const delta = this.postsHeld === 0 && cursor && patchTranscriptProjection(cursor, id, frame.replaceFrom, frame.blocks, frame.allBlocks, start);
-      if (!cursor || !delta) this.postState();
+      if (!cursor || !delta) this.postState('now');
       else this.publishLiveDelta(cursor, delta);
     }
     return frame?.allBlocks ?? markdown.finish();
@@ -5763,7 +5961,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
   }
 
   private transcriptItems(agentId: string, readOnly = false): ChatTranscriptItem[] {
-    const legacyOccurrences = new Map<string, number>();
+    const legacyOccurrences = new Map<string, Map<string, number>>();
     // v0.9.103: the host-observed cards, one per request. Those whose reply is not shown come first, in one entry.
     const cards = this.resultCards(agentId);
     const liveDetail = readOnly ? undefined : this.liveRuntimeDetails.get(agentId);
@@ -5771,9 +5969,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       agentId,
       [
         ...this.loadHistory(agentId).map((message): ChatViewMessage => {
-          const legacyIdentity = JSON.stringify([message.ts, message.text]);
-          const occurrence = legacyOccurrences.get(legacyIdentity) ?? 0;
-          legacyOccurrences.set(legacyIdentity, occurrence + 1);
+          let byText = legacyOccurrences.get(message.ts);
+          if (!byText) legacyOccurrences.set(message.ts, byText = new Map());
+          const occurrence = byText.get(message.text) ?? 0;
+          byText.set(message.text, occurrence + 1);
           const noticeViewKey = noticeKeyFor(message, occurrence);
           this.ensureSeq(agentId, message);
           const { turnOutcome: _hostOnly, ...m } = message;
@@ -5936,9 +6135,12 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
   }
 
   private refreshResultProjection(): void {
+    this.requestStatePost('results', 'ordinary');
+  }
+
+  private publishChangedResults(): void {
     const state = this.currentState();
     if (!state.selectedAgentId) return;
-    if (this.postsHeld > 0) { this.postHeldBack = true; return; }
     const prior = this.projections.get(state.selectedAgentId)?.snapshot();
     const commit = this.commitProjection(state);
     if (commit.snapshot !== prior) this.publishProjection(commit, state);
@@ -6331,7 +6533,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     }
     if (approvalWording === undefined) this.deps.send(agentId, request, mode, [], turnEpoch, task);
     else this.deps.send(agentId, request, mode, [], turnEpoch, task, undefined, approvalWording);
-    this.postState();
+    this.postState('now');
     return true;
   }
 
@@ -6354,20 +6556,33 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
   private readonly recoveryNotices = new Map<string, { text: string; state: string }>();
   private readonly attemptCardRevisions = new WeakMap<AttemptCard, number>();
   private nextAttemptCardRevision = 0;
+  private delegationPartsAgent?: string;
+  private delegationParts = new Map<string, Map<string, DelegationParts>>();
 
   private recoveryNoticeState(item: DelegationProgressSummary['items'][number], card?: AttemptCard): string {
     return JSON.stringify([item.status, item.taskState, item.completionState, item.replacementHandle, card?.canContinue, card?.canRetry]);
   }
 
   private delegationItems(agentId: string): ChatDelegationItem[] {
-    return this.delegations
+    const previous = this.delegationPartsAgent === agentId ? this.delegationParts : undefined;
+    const current = new Map<string, Map<string, DelegationParts>>();
+    const manifests = new Map<string, Map<string, TurnContextManifest>>();
+    const rows = this.delegations
       .filter((summary) =>
         summary.coordinatorId === agentId ||
         summary.items.some((item) => item.agentId === agentId)
       )
-      .map((summary) => {
+      .map((summary): ChatDelegationItem => {
+        const parts = new Map<string, DelegationParts>();
+        const itemKeys: string[] = [];
+        const presentationKeys: string[] = [];
+        current.set(summary.id, parts);
         const items = summary.items.map(item => {
-          const attemptCard = this.deps.delegationAttemptCard?.(item, agentId);
+          const prior = previous?.get(summary.id)?.get(item.id);
+          const unchanged = prior && sameProjectionValue(prior.item, item);
+          const next = this.deps.delegationAttemptCard?.(item, agentId);
+          const attemptCard = next && (prior?.attempt && sameProjectionValue(prior.attempt, next)
+            ? prior.attempt : copyProjectionValue(next));
           const key = `${agentId}\0${item.id}`;
           const notice = this.recoveryNotices.get(key);
           if (notice && notice.state !== this.recoveryNoticeState(item, attemptCard)) this.recoveryNotices.delete(key);
@@ -6377,24 +6592,49 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
             this.attemptCardRevisions.set(attemptCard, ++this.nextAttemptCardRevision);
           const maySeeContext = item.coordinatorId === summary.coordinatorId
             && (agentId === item.coordinatorId || agentId === item.agentId);
-          const receipt = maySeeContext ? this.loadContextManifests(item.agentId).find(entry =>
-            entry.id === delegationContextId(item.coordinatorId, item.agentId, item.id)) : undefined;
-          const contextSources = receipt && delegatedContextSources(receipt.manifest);
+          const contextId = maySeeContext && (prior?.contextId && prior.item.coordinatorId === item.coordinatorId
+            && prior.item.agentId === item.agentId ? prior.contextId : delegationContextId(item.coordinatorId, item.agentId, item.id));
+          if (contextId && !manifests.has(item.agentId)) {
+            const byId = new Map<string, TurnContextManifest>();
+            for (const entry of this.loadContextManifests(item.agentId)) {
+              if (!byId.has(entry.id)) byId.set(entry.id, entry.manifest);
+            }
+            manifests.set(item.agentId, byId);
+          }
+          const receipt = contextId ? manifests.get(item.agentId)?.get(contextId) : undefined;
+          const sameContext = receipt && prior?.manifest && sameProjectionValue(prior.manifest, receipt);
+          const contextSources = sameContext ? prior.sources : receipt && copyProjectionValue(delegatedContextSources(receipt));
           const contextMissing = maySeeContext && !contextSources
             ? item.status === 'not-started' ? 'This attempt did not receive context.' : 'Context sources unavailable for this attempt.'
             : undefined;
-          return { ...item, attemptCard, recoveryNotice, recoveryPending, contextSources, contextMissing };
+          const retained = unchanged ? prior.item : copyProjectionValue(item);
+          const itemKey = unchanged ? prior.itemKey : delegationItemRenderKey(item);
+          const contextKey = sameContext ? prior.contextKey : JSON.stringify(contextSources ?? contextMissing);
+          parts.set(item.id, {
+            item: retained,
+            itemKey,
+            contextId: contextId || undefined,
+            manifest: sameContext ? prior.manifest : receipt && copyProjectionValue(receipt),
+            sources: contextSources,
+            contextKey,
+            attempt: attemptCard,
+          });
+          itemKeys.push(itemKey);
+          presentationKeys.push(`|${attemptCard ? this.attemptCardRevisions.get(attemptCard) : 0}:${recoveryNotice ?? ''}:${recoveryPending}:${contextKey}`);
+          return { ...retained, attemptCard, recoveryNotice, recoveryPending, contextSources, contextMissing };
         });
         return {
           ...summary,
           kind: 'delegation',
           ts: summary.startedAt,
           seq: this.delegationSeq(agentId, summary),
-          renderKey: delegationRenderKey(summary) + items.map(({ attemptCard, recoveryNotice, recoveryPending, contextSources, contextMissing }) =>
-            `|${attemptCard ? this.attemptCardRevisions.get(attemptCard) : 0}:${recoveryNotice ?? ''}:${recoveryPending}:${JSON.stringify(contextSources ?? contextMissing)}`).join(''),
+          renderKey: delegationRenderKey(summary, itemKeys.join('\u0002')) + presentationKeys.join(''),
           items,
         };
       });
+    this.delegationPartsAgent = agentId;
+    this.delegationParts = current;
+    return rows;
   }
 
   private ensureTranscriptSeq(agentId: string, item: ChatTranscriptItem): void {
@@ -6594,6 +6834,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
   /** One responsive renderer for both the narrow sidebar and wide editor Workbench. */
   private getHtml(webview: vscode.Webview, container: 'sidebar' | 'workbench' = 'sidebar', draftInit?: WorkbenchDraftInit): string {
     const scriptNonce = nonce();
+    this.documentHidden.delete(container);
     const voiceGeneration = voiceGenerationId();
     this.cancelVoiceSurface(container);
     this.voiceGenerations.set(container, voiceGeneration);
@@ -7670,12 +7911,15 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       border-radius: 2px;
       cursor: pointer;
     }
-    .send-status {
+    .send-status,
+    .handoff-status {
       margin-top: 4px;
-      color: var(--vscode-errorForeground);
       font-size: 11px;
       line-height: 1.35;
     }
+    .handoff-status { color: var(--vscode-foreground); }
+    .send-status,
+    .handoff-status.handoff-blocked { color: var(--vscode-errorForeground); }
     .draft-status {
       margin-top: 4px;
       color: var(--vscode-descriptionForeground);
@@ -8387,7 +8631,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     <summary><span>Plan</span><span class="plan-count" id="planCount"></span></summary>
     <ul id="planList"></ul>
   </details>
-  <div class="send-status" id="handoffStatus" hidden><span id="handoffText" role="status"></span> <button id="reviewHandoff" type="button">Review conversation context</button></div>
+  <div class="handoff-status" id="handoffStatus" hidden><span id="handoffText" role="status"></span> <button id="reviewHandoff" type="button">Review conversation context</button></div>
   <section id="firstUseReady" class="fu-ready" aria-label="First task started" hidden></section>
   <section id="awaySummaryCard" aria-label="While you were away" hidden></section>
   <div id="transcript" tabindex="-1">
@@ -8554,10 +8798,12 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     const voiceDraftPreview = document.getElementById('voiceDraftPreview');
     voiceDraftPreview.hidden = true;
     const voiceDraftWords = document.getElementById('voiceDraftWords');
-    // Draft restore still needs a fresh snapshot when the page becomes visible.
-    document.addEventListener('visibilitychange', () => {
-      if (!document.hidden && awaitingDraftState) vscode.postMessage({ command: 'transcriptSnapshotRequest', page: initialProjection.page, selection: projectionReducer.selection() });
-    });
+    function reportChatVisibility() {
+      if (typeof document.hidden === 'boolean') {
+        vscode.postMessage({ command: 'chatPageVisibility', page: initialProjection.page, hidden: document.hidden });
+      }
+    }
+    document.addEventListener('visibilitychange', reportChatVisibility);
     const sendButton = document.getElementById('send');
     const firstUseOwnLabel = document.getElementById('firstUseOwnLabel');
     const credentialRepair = document.getElementById('credentialRepair');
@@ -9599,6 +9845,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       if (previousSelectedAgentId !== state.selectedAgentId) renderAttachmentChips();
       renderSessionSummary();
       handoffStatus.hidden = !state.handoffStatus;
+      handoffStatus.classList.toggle('handoff-blocked', state.handoffBlocked === true);
       handoffText.textContent = state.handoffStatus || '';
       document.getElementById('reviewHandoff').hidden = state.handoffReviewAvailable === false;
       renderInspector();
@@ -13071,6 +13318,17 @@ ${WEBVIEW_TRANSCRIPT_RENDERER_SOURCE}
             details.appendChild(explanation);
           }
         }
+        if (item.temporaryFolderHasFiles) {
+          const line = document.createElement('div');
+          line.className = 'delegation-scope';
+          line.textContent = 'Temporary folder still has files';
+          const show = document.createElement('button');
+          show.type = 'button';
+          show.textContent = 'Show';
+          show.addEventListener('click', () => vscode.postMessage({ command: 'openTaskTemporaryFolders', handle: item.id }));
+          line.append(' ', show);
+          (details || row).appendChild(line);
+        }
         if (item.documentReads?.inputs?.length) {
           const sources = document.createElement('span');
           sources.className = 'delegation-scope';
@@ -14361,7 +14619,7 @@ ${WEBVIEW_TRANSCRIPT_RENDERER_SOURCE}
       const canSteer = agent?.canSteer !== false;
       input.disabled = disabled;
       sendButton.disabled = disabled || missingKey;
-      if (typeof attachButton !== 'undefined' && attachButton) attachButton.disabled = disabled || running;
+      if (typeof attachButton !== 'undefined' && attachButton) attachButton.disabled = disabled;
       // Icon only. The word now lives in title + aria-label, so it is a hover away for a mouse and
       // always present for a screen reader. The GLYPH still carries the state change on its own: an
       // up-arrow sends, a bolt steers a running agent, a down-arrow queues behind one — three different
@@ -15111,13 +15369,13 @@ ${WEBVIEW_TRANSCRIPT_RENDERER_SOURCE}
       fileInput.value = '';
     });
     composer.addEventListener('dragover', (event) => {
-      if (!state.selectedAgentId || selectedIsRunning()) return;
+      if (!state.selectedAgentId) return;
       event.preventDefault();
       composer.classList.add('drag');
     });
     composer.addEventListener('dragleave', () => composer.classList.remove('drag'));
     composer.addEventListener('drop', (event) => {
-      if (!state.selectedAgentId || selectedIsRunning()) return;
+      if (!state.selectedAgentId) return;
       event.preventDefault();
       composer.classList.remove('drag');
       void addFiles(event.dataTransfer ? event.dataTransfer.files : []);
@@ -15676,6 +15934,7 @@ ${WEBVIEW_STREAM_PACING_SOURCE}
       document.addEventListener('keydown', noteAwayInteraction, true);
     }
     ${container === 'workbench' ? taskHistoryScript() : ''}
+    reportChatVisibility();
     if (awaitingDraftState) {
       // Do not show or save a draft under the stale initial selection while waiting for the host.
       input.disabled = sendButton.disabled = agentSelect.disabled = true;
@@ -16286,10 +16545,15 @@ export function delegatingCountsFrom(summaries: readonly DelegationProgressSumma
  * Transcript nodes are keyed for incremental DOM updates. Completion counters alone do not change when a
  * worker publishes `task.status`, which previously caused the old card to be reused and hid the activity.
  */
-export function delegationRenderKey(summary: DelegationProgressSummary): string {
-  const itemState = summary.items.map((item) => [
+export function delegationRenderKey(summary: DelegationProgressSummary, itemState = summary.items.map(delegationItemRenderKey).join('\u0002')): string {
+  return `delegation:${summary.id}:${summary.done}:${summary.partial}:${summary.blocked}:${summary.working}:${summary.closeoutCompletionState ?? ''}:${itemState}`;
+}
+
+function delegationItemRenderKey(item: DelegationProgressSummary['items'][number]): string {
+  return [
     item.id,
     item.status,
+    item.temporaryFolderHasFiles ? 'temporary-files' : '',
     item.completionState ?? '',
     JSON.stringify(item.documentReads ?? null),
     JSON.stringify([item.evidenceHeadline, item.inputHeadline, item.evidencePresentation]),
@@ -16307,8 +16571,7 @@ export function delegationRenderKey(summary: DelegationProgressSummary): string 
     item.dispositionAt ?? '',
     item.amendedFrom ?? '',
     item.reworkReplyAt ?? '',
-  ].join('\u0001')).join('\u0002');
-  return `delegation:${summary.id}:${summary.done}:${summary.partial}:${summary.blocked}:${summary.working}:${summary.closeoutCompletionState ?? ''}:${itemState}`;
+  ].join('\u0001');
 }
 
 /** Largest tool detail/diff we keep in the transcript. Big enough to read, small enough that re-serializing

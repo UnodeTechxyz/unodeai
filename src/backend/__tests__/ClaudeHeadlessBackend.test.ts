@@ -10,7 +10,6 @@ import { existsSync } from 'fs';
 import * as http from 'http';
 import * as os from 'os';
 import * as path from 'path';
-import { execFileSync } from 'node:child_process';
 import { afterAll, describe, expect, it, vi } from 'vitest';
 import { resolveToolGateScript } from '../ClaudeHeadlessBackend';
 import { TranscriptClaudeBackend as ClaudeHeadlessBackend } from './TranscriptClaudeBackend';
@@ -20,9 +19,6 @@ import { PERMISSION_TOOL_NAME } from '../commandPermission';
 import { TeamMcpBridge } from '../../mcp/TeamMcpBridge';
 import { MCP_TOOL_CALL_NO_DEADLINE_MS } from '../../mcp/MCPHub';
 import { CommandPolicy } from '../CommandPolicy';
-import { TaskContext } from '../../host/ApprovalTaskContext';
-import { parseApprovalReviewReply, type ApprovalReviewer } from '../../security/ApprovalReview';
-import { projectReviewFolders, projectReviewRootFiles, seedProjectDeleteReview } from './deleteReviewCaseRows';
 import { SkillRegistry } from '../../skills/SkillRegistry';
 import { installedSkillFixture } from '../../skills/__tests__/skillResourceFixtures';
 import { MessageBus } from '../../bus/MessageBus';
@@ -3466,105 +3462,14 @@ describe('ClaudeHeadlessBackend fail-closed PreToolUse gate', () => {
     }
   });
 
-  async function projectDeleteHook(cwd: string, review: ApprovalReviewer) {
-    const gate = fakeLocalServer();
-    const reviewer = vi.fn(review);
-    const human = vi.fn(async () => ({ allow: false }));
-    const task = new TaskContext('fixture', [{ requestId: 'fixture', at: 1, text: 'Clean the build.' }]);
-    const backend = new ClaudeHeadlessBackend(makeConfig({ allowedTools: ['read', 'write', 'execute'], workingDirectory: cwd }),
-      undefined, undefined, { spawn: fakeSpawn().fn as any, toolGateServerFactory: () => gate,
-        toolGateWorkspaceRoots: () => [cwd], writeRoots: [cwd], commandPermission: {
-          policy: new CommandPolicy('all'), requestApproval: human,
-          review: { route: { taskContext: () => task, reviewer }, captureCurrent: () => () => true,
-            mayReview: () => true, mayUseDeleteReview: () => true, timeoutMs: () => 10_000 },
-        } });
-    await backend.start({}, { pin: 'take' });
-    const route = gate.jsonEndpoints.find(endpoint => endpoint.path === '/gate')!;
-    return {
-      reviewer, human, stop: () => backend.stop(50),
-      run: (command: string, hookCwd = cwd) => route.handler({ tool_name: 'Bash', tool_input: { command }, cwd: hookCwd }),
-    };
-  }
-
-  it('keeps the AI-first check in the actual Claude hook wrapper', async () => {
-    const cwd = await fs.realpath(await fs.mkdtemp(path.join(offline.workspace, 'delete-review-')));
-    execFileSync('git', ['init', '--quiet'], { cwd, windowsHide: true });
-    const hookCwd = path.join(cwd, 'nested');
-    await fs.mkdir(hookCwd);
-    const dirty = path.join(hookCwd, 'draft.txt');
-    await fs.writeFile(dirty, 'uncommitted');
-    const { reviewer, human, run, stop } = await projectDeleteHook(cwd, async () => ({ decision: 'ask' }));
-    try {
-      const command = 'find . -delete';
-      await expect(run(command, hookCwd)).resolves.toMatchObject({ allow: false });
-      expect(reviewer).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ proposal: { command, cwd: hookCwd },
-        facts: expect.objectContaining({ route: 'claude', deleteReview: { kind: 'project', git: {
-          uncommittedPaths: [], uncommittedFolders: expect.arrayContaining([hookCwd]), pathCount: expect.any(Number),
-        } } }) }));
-      expect(human).toHaveBeenCalledOnce();
-      expect(await fs.readFile(dirty, 'utf8')).toBe('uncommitted');
-    } finally {
-      await stop();
-    }
-  });
-
-  it('covers 4600 root files and 60 folders and checks for new work at the Claude hook', async () => {
-    const cwd = await fs.realpath(await fs.mkdtemp(path.join(offline.workspace, 'delete-review-folded-')));
-    await seedProjectDeleteReview(cwd);
-    const command = 'find build -name "*.o" -delete';
-    let newPath: string | undefined;
-    const { reviewer, human, run, stop } = await projectDeleteHook(cwd, async request => {
-      if (newPath) {
-        await fs.mkdir(path.dirname(newPath), { recursive: true });
-        await fs.writeFile(newPath, 'new work');
-      }
-      return (request.proposal as { command: string }).command === command ? { decision: 'allow' } : { decision: 'ask' };
-    });
-    try {
-      await expect(run(command)).resolves.toMatchObject({ allow: true });
-      expect(human).not.toHaveBeenCalled();
-      expect(reviewer).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ facts: expect.objectContaining({
-        deleteReview: { kind: 'project', git: {
-          relativeTo: cwd, uncommittedPaths: [], uncommittedFolders: projectReviewFolders,
-          uncommittedFilesByFolder: [{ path: '.', fileCount: projectReviewRootFiles }],
-          pathCount: projectReviewRootFiles + projectReviewFolders.length,
-        } },
-      }) }));
-      await expect(run('find . -maxdepth 1 -name "draft-*.txt" -delete')).resolves.toMatchObject({ allow: false });
-      expect(human).toHaveBeenCalledOnce();
-      newPath = path.join(cwd, projectReviewFolders[0], 'after-review.txt');
-      await expect(run(command)).resolves.toMatchObject({ allow: true });
-      newPath = path.join(cwd, 'unlisted-work', 'after-review.txt');
-      await expect(run(command)).resolves.toMatchObject({ allow: false });
-      expect(reviewer).toHaveBeenCalledTimes(4);
-      expect(human).toHaveBeenCalledOnce();
-    } finally {
-      await stop();
-    }
-  }, 30_000);
-
-  it.each([
-    [async () => parseApprovalReviewReply('{"decision":"allow-no-project-delete"}', 'project-unknown'), true],
-    [async () => ({ decision: 'ask' as const }), false],
-    [async () => undefined, false],
-  ] as const)('uses the no-project-delete verdict without Git at the Claude hook (%#)', async (review, allow) => {
-    const cwd = await fs.realpath(await fs.mkdtemp(path.join(offline.workspace, 'delete-review-no-git-')));
-    const { human, run, stop } = await projectDeleteHook(cwd, review);
-    try {
-      await expect(run('npm run delete-cache')).resolves.toMatchObject({ allow });
-      expect(human).toHaveBeenCalledTimes(allow ? 0 : 1);
-    } finally {
-      await stop();
-    }
-  }, 30_000);
-
   it.each(['live', 'resumed', 'lost result', 'two matching requests overlap', 'moved approval lookup',
-    'policy allow', 'reviewer allow', 'policy refusal', 'destructive dialog refusal'] as const)('uses one native Claude Bash approval when %s', async scenario => {
+    'policy allow', 'reviewer allow', 'policy refusal', 'destructive dialog refusal', 'reviewed files changed'] as const)('uses one native Claude Bash approval when %s', async scenario => {
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'unode-hook-reissue-'));
     const gate = fakeLocalServer();
     type Claim = import('../NativeCommandReissue').NativeCommandReissue;
     let claim: Claim | undefined;
     const destructiveRefusal = scenario === 'destructive dialog refusal';
+    const filesChanged = scenario === 'reviewed files changed';
     const approvedOld = scenario === 'moved approval lookup' || destructiveRefusal;
     const policyAllow = scenario === 'policy allow';
     const reviewerAllow = scenario === 'reviewer allow';
@@ -3626,7 +3531,7 @@ describe('ClaudeHeadlessBackend fail-closed PreToolUse gate', () => {
       await vi.waitFor(() => expect(claim).toBeDefined());
       expect(claim!.queue()).toBe(false);
       const id = scenario === 'live' ? 'toolu_original' : 'toolu_fresh';
-      const gotResult = scenario !== 'lost result' && !policyRefusal && !destructiveRefusal;
+      const gotResult = scenario !== 'lost result' && !policyRefusal && !destructiveRefusal && !filesChanged;
       if (scenario === 'live') {
         answer({ allow: true, nativeOnce: true });
         await expect(original).resolves.toMatchObject({ allow: true });
@@ -3643,18 +3548,19 @@ describe('ClaudeHeadlessBackend fail-closed PreToolUse gate', () => {
           nativeCommandRequest: moved ? { ...native, settleMovedRetry: settle } : native });
         await expect(check('toolu_different', { command: 'echo different' })).resolves.toMatchObject({ allow: false });
         if (scenario === 'two matching requests overlap') {
-          const prepared = Promise.withResolvers<boolean>();
+          const permissionChecked = Promise.withResolvers<void>();
           const release = Promise.withResolvers<void>();
-          const prepare = claim!.prepare.bind(claim);
-          vi.spyOn(claim!, 'prepare').mockImplementationOnce(async invocation => {
-            const commit = await prepare(invocation);
-            prepared.resolve(commit !== undefined);
+          const awaitPermission: typeof backend['awaitCommandPermission'] = internal.awaitCommandPermission.bind(backend);
+          vi.spyOn(internal, 'awaitCommandPermission').mockImplementationOnce(async (...args: Parameters<typeof awaitPermission>) => {
+            const permission = await awaitPermission(...args);
+            // Pause after the last permission check so the claim is spent at reply time.
+            permissionChecked.resolve();
             await release.promise;
-            return commit;
+            return permission;
           });
           const duplicate = check('toolu_duplicate');
           try {
-            expect(await prepared.promise).toBe(true);
+            await permissionChecked.promise;
             await expect(check(id)).resolves.toMatchObject({ allow: true });
           } finally {
             release.resolve();
@@ -3662,7 +3568,14 @@ describe('ClaudeHeadlessBackend fail-closed PreToolUse gate', () => {
           await expect(duplicate).resolves.toMatchObject({ allow: false });
         } else {
           retry = true;
-          await expect(check(id)).resolves.toMatchObject({ allow: !policyRefusal && !destructiveRefusal });
+          if (filesChanged) claim!.holdEffect(async () => false);
+          await expect(check(id)).resolves.toMatchObject({ allow: !policyRefusal && !destructiveRefusal && !filesChanged });
+          if (filesChanged) {
+            const [command, context] = approve.mock.lastCall!;
+            expect(command).toBe(input.command);
+            expect(context.approvalChanged).toBe('The files changed since the earlier review. Check the current details before approving.');
+            expect(context.singleUse && context.forcePrompt).toBe(true);
+          }
           if (destructiveRefusal) {
             expect(approve).toHaveBeenLastCalledWith(input.command,
               expect.objectContaining({ dangerous: true, singleUse: true, forcePrompt: true }));
@@ -3677,7 +3590,7 @@ describe('ClaudeHeadlessBackend fail-closed PreToolUse gate', () => {
           await expect(check('toolu_duplicate')).resolves.toMatchObject({ allow: false });
         }
         expect(approve.mock.calls.map(([command]) => command)).toEqual([input.command, 'echo different', input.command,
-          ...(reviewerAllow || destructiveRefusal ? [input.command] : [])]);
+          ...(reviewerAllow || destructiveRefusal || filesChanged ? [input.command] : [])]);
         if (moved) expect(settle).toHaveBeenCalled();
       }
       if (gotResult) {

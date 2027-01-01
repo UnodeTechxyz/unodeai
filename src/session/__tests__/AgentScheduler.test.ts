@@ -12,11 +12,14 @@ const choose = (facts: Partial<SchedulerFacts<string>>) => nextAgentAction({ ...
 
 it('keeps recovery, carried work, enforcement and native resume ahead of ordinary flush', () => {
   expect(choose({ recovery: 'ready' })).toEqual({ kind: 'send recovery' });
-  expect(choose({})).toEqual({ kind: 'send', message: 'carried' });
+  expect(choose({ continuing: 'approved' })).toEqual({ kind: 'send', message: 'approved' });
+  expect(choose({})).toEqual({ kind: 'continuation', work: native });
+  expect(choose({ continuation: undefined })).toEqual({ kind: 'send', message: 'person' });
+  expect(choose({ person: undefined })).toEqual({ kind: 'send', message: 'carried' });
   expect(choose({ carried: undefined, enforcement: true })).toEqual({ kind: 'send', message: 'person' });
-  expect(choose({ carried: undefined, nativeResume: true })).toEqual({ kind: 'send', message: 'ordinary' });
+  expect(choose({ carried: undefined, nativeResume: true })).toEqual({ kind: 'send', message: 'person' });
   expect(choose({ carried: undefined })).toEqual({ kind: 'continuation', work: native });
-  expect(choose({ carried: undefined, continuation: undefined })).toEqual({ kind: 'send', message: 'ordinary' });
+  expect(choose({ person: undefined, carried: undefined, continuation: undefined })).toEqual({ kind: 'send', message: 'ordinary' });
 });
 
 it('waits for the pool and requires an eligible result to start an unconfirmed exit', () => {
@@ -31,7 +34,7 @@ it('processes a reentrant event after the current action returns', () => {
   const lane: AgentSchedule<string> = { control: [], flush: true };
   let next = 'first';
   const events: string[] = [];
-  const run = () => drainAgent(lane, flush => ({ ...idle, carried: next, idle: flush }), action => {
+  const run = () => drainAgent(lane, flush => ({ ...idle, person: undefined, carried: next, idle: flush }), action => {
     if (action.kind !== 'send') throw new Error(action.kind);
     events.push(action.message);
     if (action.message === 'first') {

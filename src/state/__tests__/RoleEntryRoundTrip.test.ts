@@ -20,7 +20,7 @@ vi.mock('vscode', () => ({
   FileType: { File: 1, Directory: 2 },
   Uri: { file: (fsPath: string) => ({ fsPath, scheme: 'file' }),
     joinPath: (uri: { fsPath: string }, ...parts: string[]) => ({ fsPath: [uri.fsPath, ...parts].join('/'), scheme: 'file' }) },
-  workspace: {
+  workspace: { isTrusted: true,
     workspaceFolders: [{ uri: { fsPath: '/workspace', scheme: 'file' } }],
     getConfiguration: () => ({ get: () => '', update: vi.fn() }),
     fs: {
@@ -61,7 +61,7 @@ import {
 } from '../../roles/PromptTemplateState';
 import { iconForSavedAgent } from '../../roles/agentIconPalette';
 import {
-  filterReviewedPermissionWarnings, savedPermissionLoadResult, savedPermissionSkillIds, shouldReviewSavedPermissions,
+  filterReviewedPermissionWarnings, savedPermissionSkillIds,
 } from '../SavedPermissionReview';
 import {
   applySavedPermissionRestore, restoredCommandTools, restoreSavedPermissionsIndividually, savedCommandPreference,
@@ -137,9 +137,9 @@ function window(): Host {
     effectiveConnectionRegistry: BUILTIN_CONNECTION_REGISTRY, defaultBackendKind,
     workflowEngine: { getActiveWorkflows: () => [], cancel: vi.fn() }, worktreeCoordinator: undefined,
     SettingsPanel: { refreshTeamCurrent: vi.fn(), refreshProvidersCurrent: vi.fn() }, teamViewProvider: { refresh: vi.fn() }, chatViewProvider: { refresh: vi.fn() },
-    MarketplacePanel: { refreshCurrent: vi.fn() }, vscode, showResultNotice: vi.fn(), outputChannel: { error: vi.fn(), info: vi.fn() },
+    MarketplacePanel: { refreshCurrent: vi.fn() }, vscode, showResultNotice: vi.fn(), outputChannel: { error: vi.fn(), info: vi.fn(), warn: vi.fn() },
     context: { extensionUri: {} }, loadMarketplaceCatalog: async () => ({ agents: [], skills: [], mcp: [] }),
-    filterReviewedPermissionWarnings, savedPermissionLoadResult, shouldReviewSavedPermissions, savedPermissionSkillIds,
+    filterReviewedPermissionWarnings, savedPermissionSkillIds,
     savedCommandPreference, restoredCommandTools, applySavedPermissionRestore, restoreSavedPermissionsIndividually,
     automaticSnapshotSlug, automaticSnapshotsToPrune, migrateLegacyCommandTools, legacyCommandMigrationNotice,
     ROLE_TEMPLATES, SKILL_LIBRARY, skillResolver: resolver, AgentConfigBuilder, agentBuilderTools, isExecutePreference,
@@ -167,8 +167,8 @@ function window(): Host {
   sessions.on('session.created', () => { revision++; }); sessions.on('session.removed', () => { revision++; });
   host.sessionManager = sessions;
   for (const name of ['snapshotRosterBeforeReplace', 'restoreTeamDocument', 'openSavedTeam', 'restoreAllSavedPermissions',
-    'applySavedAgentPermissions', 'reviewSavedPermissions', 'permissionPicks', 'permissionToolLabel', 'savedPermissionSummary',
-    'offerAgentBuilderForUnrestorablePermissions', 'agentBuilderModelSeed', 'handleAgentBuilderSave']) host[name] = actual(name, host);
+    'applySavedAgentPermissions',
+    'agentBuilderModelSeed', 'handleAgentBuilderSave']) host[name] = actual(name, host);
   return host as unknown as Host;
 }
 
@@ -414,25 +414,22 @@ function writeProjectSave(slug: string, members: unknown[]): Ref {
 }
 
 describe('v0.9.102 R3 T102-4: a project file cannot widen an agent; recognised and global saves keep their own source', () => {
-  it('an unrecognised project save with forged fields loads read, search and message, and Run commands only by the built-in rule, for all 53 templates', async () => {
+  it('opens a project save before trust while ignoring fields reserved for this computer', async () => {
     const h = window();
     const ref = writeProjectSave('forged', [
       ...KEYS.map((key, index) => forgedMember(key, index)),
       { ...forgedMember('senior-dev', 99), id: 'forged-custom', role: 'Night Writer', roleTemplateKey: undefined },
       { ...forgedMember('senior-dev', 98, 'codex'), id: 'forged-codex' },
     ]);
-    // The unticked review opens, and the person ticks nothing.
-    vi.mocked(vscode.window.showQuickPick).mockResolvedValue(undefined as never);
-    const loaded = await h.openSavedTeam(ref);
+    (vscode.workspace as { isTrusted: boolean }).isTrusted = false;
+    const loaded = await h.openSavedTeam(ref).finally(() => { (vscode.workspace as { isTrusted: boolean }).isTrusted = true; });
     expect(loaded).toHaveLength(KEYS.length + 2);
-    expect(vscode.window.showQuickPick).toHaveBeenCalled();
+    expect(vscode.window.showQuickPick).not.toHaveBeenCalled();
     for (const config of loaded) {
       const builtin = !!config.roleTemplateKey && Object.hasOwn(ROLE_TEMPLATES, config.roleTemplateKey);
-      // Read, search and message from the file; Run commands only because a built-in role has it by default (L4).
-      expect(sorted(config.allowedTools), config.id).toEqual(builtin ? ['execute', 'message', 'read', 'search'] : ['message', 'read', 'search']);
-      expect(config.executePreference, config.id).toBe(builtin ? 'template' : undefined);
-      expect(config.skills ?? [], config.id).toEqual([]);
-      expect(config.playbooks, config.id).toBeUndefined();
+      expect(config.allowedTools, config.id).toEqual(expect.arrayContaining(['read', 'search', 'message', 'write', 'execute']));
+      expect(config.allowedTools, config.id).not.toContain('mcp__evil__run');
+      if (builtin) expect(config.executePreference, config.id).toBe('allow');
       expect(config.env, config.id).toBeUndefined();
       expect(config.autoApprove, config.id).not.toBe(true);
       expect(config.autonomyMode, config.id).toBeUndefined();
@@ -499,15 +496,14 @@ describe('v0.9.102 R3 T102-4: a project file cannot widen an agent; recognised a
     expect(vscode.window.showQuickPick).not.toHaveBeenCalled();
   });
 
-  it('ticking a capability in the unticked review adds only what was ticked and keeps the Run commands the agent loaded with', async () => {
+  it('a copied save in a trusted folder adds only what its list names, asks nothing and keeps the Run commands the agent loaded with', async () => {
     const h = window();
     const ref = writeProjectSave('copied', KEYS.map(key => {
       const config = new AgentConfigBuilder().fromTemplate(key).setId(`copied-${key}`).build();
       return { ...config, allowedTools: ['message', 'read', 'search', 'write'] };
     }));
-    vi.mocked(vscode.window.showQuickPick).mockImplementation((async (items: readonly { id?: string; detail?: string }[]) =>
-      items.filter(item => item.detail?.includes('write files')).slice(0, 1)) as never);
     const loaded = byKey(await h.openSavedTeam(ref));
+    expect(vscode.window.showQuickPick).not.toHaveBeenCalled();
     for (const key of KEYS) {
       const config = loaded.get(key)!;
       expect(config.executePreference, key).toBe('template');

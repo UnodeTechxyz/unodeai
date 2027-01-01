@@ -121,8 +121,10 @@ export interface AgentConfig {
     subagentsDeniedByFile?: true;
     commandsReviewed?: true;
     commandsAvailable?: true;
-    requestedTools?: ('write' | 'delegate')[];
-    reviewedTools?: ('write' | 'delegate')[];
+    /** Tools the person set before the saved permissions were applied. Up to 1.0.10 only a review wrote it. */
+    reviewedTools?: string[];
+    /** False until a trusted folder applies the saved permissions, then true. Absent in data of 1.0.10 and earlier. */
+    savedPermissionsApplied?: boolean;
   };
   /** @deprecated v0.1.1 — prefer `modelParams.max_tokens`; kept as a fallback for old team.json. */
   maxTokens?: number;

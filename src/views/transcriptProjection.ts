@@ -13,8 +13,56 @@ function immutable<T>(value: T): T {
 function copy<T>(value: T): T {
   return immutable(JSON.parse(JSON.stringify(value)) as T);
 }
+export { copy as copyProjectionValue };
+
 function equal(a: unknown, b: unknown): boolean {
   return a === b || JSON.stringify(a) === JSON.stringify(b);
+}
+
+/** Compare a detached JSON snapshot with current facts without serializing unchanged strings and blocks. */
+export function sameProjectionValue(stored: unknown, current: unknown): boolean {
+  return compareProjectionValue(stored, current) ?? equal(stored, current);
+}
+
+function compareProjectionValue(stored: unknown, current: unknown): boolean | undefined {
+  if (stored === current) return true;
+  if (typeof current === 'function' && 'toJSON' in current) return undefined;
+  if (!current || typeof current !== 'object') {
+    return stored === null && typeof current === 'number' && !Number.isFinite(current);
+  }
+  // Let the original serializer see the whole value so a custom toJSON receives its actual key.
+  const prototype = Object.getPrototypeOf(current);
+  if ('toJSON' in current || (prototype !== Object.prototype && prototype !== null && prototype !== Array.prototype)) {
+    return undefined;
+  }
+  if (Array.isArray(current)) {
+    if (!Array.isArray(stored) || stored.length !== current.length) return false;
+    for (let index = 0; index < current.length; index++) {
+      const item = current[index];
+      if (typeof item === 'function' && 'toJSON' in item) return undefined;
+      const equalItem = compareProjectionValue(stored[index], omittedFromObject(item) ? null : item);
+      if (equalItem !== true) return equalItem;
+    }
+    return true;
+  }
+  if (!stored || typeof stored !== 'object' || Array.isArray(stored)) return false;
+  const before = stored as Record<string, unknown>;
+  const after = current as Record<string, unknown>;
+  const keys = Object.keys(before);
+  let index = 0;
+  for (const key of Object.keys(after)) {
+    const value = after[key];
+    if (typeof value === 'function' && 'toJSON' in value) return undefined;
+    if (omittedFromObject(value)) continue;
+    if (key !== keys[index++]) return false;
+    const equalField = compareProjectionValue(before[key], value);
+    if (equalField !== true) return equalField;
+  }
+  return index === keys.length;
+}
+
+function omittedFromObject(value: unknown): boolean {
+  return value === undefined || typeof value === 'function' || typeof value === 'symbol';
 }
 
 export interface TranscriptFacts<R extends TranscriptRow, D, L, W> {
@@ -51,7 +99,7 @@ export function buildTranscriptProjection<R extends TranscriptRow, D, L, W>(
     seen.add(id);
     const before = old.get(id);
     old.delete(id);
-    if (before && equal(before.row, row)) return before;
+    if (before && sameProjectionValue(before.row, row)) return before;
     const item = immutable({ id, version: (before?.version ?? 0) + 1, row: copy(row) });
     upserts.push(item);
     return item;

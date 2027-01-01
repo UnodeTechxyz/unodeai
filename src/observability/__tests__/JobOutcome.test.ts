@@ -118,20 +118,156 @@ describe('ResultCardProjection', () => {
   const fixture = (records: RunRecord[]) => {
     let ledger = new RunLedger(records), workspace = root, coordinator = 'pm';
     const names = new Map<string, string>();
+    const participantNames = new Map<string, string>();
     const units = new Map<string, JobUsageUnitFacts>();
     const closeouts = new Map<string, ReturnType<RequestCloseoutAccumulator['finish']>>();
-    const read = vi.fn((id: string) => RunLedger.prototype.jobOutcomeRuns.call(ledger, id));
+    const read = vi.fn((...args: Parameters<RunLedger['jobOutcomeRuns']>) => RunLedger.prototype.jobOutcomeRuns.apply(ledger, args));
     const watchReads = () => vi.spyOn(ledger, 'jobOutcomeRuns').mockImplementation(read);
     watchReads();
     const physical = vi.fn((value: string) => value);
-    const cards = new ResultCardProjection({ ledger: () => ledger, workspaceRoot: () => workspace,
+    const inputs = { ledger: () => ledger, workspaceRoot: () => workspace,
       effectPath: requestEffectPath, physicalPath: physical, agentName: id => names.get(id),
-      participationName: id => names.get(id) ?? id, coordinatorId: () => coordinator,
-      usage: () => id => units.get(id), closeout: (_agent, turn) => closeouts.get(turn) });
-    return { cards, read, physical, names, units, closeouts, ledger: () => ledger,
+      participationName: id => participantNames.get(id) ?? names.get(id) ?? id, coordinatorId: () => coordinator,
+      usage: () => id => units.get(id), closeout: (_agent, turn) => closeouts.get(turn) } satisfies ConstructorParameters<typeof ResultCardProjection>[0];
+    const cards = new ResultCardProjection(inputs);
+    const fresh = (ids: readonly string[]) => {
+      const projection = new ResultCardProjection(inputs);
+      try { return ids.map(id => projection.jobView(id)); }
+      finally { projection.dispose(); }
+    };
+    return { cards, read, readIds: () => read.mock.calls.map(([id]) => id), fresh, physical, names, participantNames, units, closeouts, ledger: () => ledger,
       replace: (next: RunRecord[]) => { ledger = new RunLedger(next); watchReads(); },
       setRoot: (value: string) => { workspace = value; }, setCoordinator: (value: string) => { coordinator = value; } };
   };
+
+  function namedRun(id: string, parent?: string, second = 10): RunRecord {
+    const run = closedRun({ pmTurn: false, workerTurn: false });
+    return { ...run, id, startedAt: at(second), correlationIds: parent ? [parent] : ['thread-' + id],
+      delegations: [{ ...run.delegations[0], started: true, handle: 'task-' + id, agentId: 'member-' + id }] };
+  }
+
+  it('reads no task records on a hit and only the connected requests on a change', () => {
+    const first = namedRun('first'), second = namedRun('second', first.id), third = namedRun('third', second.id);
+    const other = namedRun('other');
+    const foreign = { ...namedRun('foreign', first.id), coordinatorId: 'different-coordinator' };
+    const ids = [first, second, third, other, foreign].map(run => run.id);
+    const h = fixture([first, second, third, other, foreign]);
+    const chains = vi.spyOn(h.ledger(), 'requestRunsOf');
+    const before = ids.map(id => h.cards.jobView(id));
+    h.read.mockClear();
+    chains.mockClear();
+    expect(ids.map(id => h.cards.jobView(id))).toEqual(before);
+    expect(chains).not.toHaveBeenCalled();
+    expect(h.read).not.toHaveBeenCalled();
+
+    const observed = vi.fn(() => ids.map(id => h.cards.jobView(id)));
+    h.ledger().onDidChange(observed);
+    h.ledger().recordDisposition({ handle: 'task-second', agentId: 'member-second', outcome: 'verified',
+      disposition: 'needs-rework', reason: 'Revise this result.', recordedAt: at(45) });
+    const after = observed.mock.results[0].value;
+    expect(after[1]).not.toEqual(before[1]);
+    expect(after[3]).toBe(before[3]);
+    expect(after[4]).toBe(before[4]);
+    expect(h.readIds()).toEqual(['first', 'second', 'third']);
+    expect(chains.mock.results.map(result => result.value.map((run: RunRecord) => run.id)))
+      .toEqual([['first', 'second', 'third']]);
+    expect(after).toEqual(h.fresh(ids));
+    h.participantNames.set('member-second', 'Participant label');
+    const named = h.cards.jobView(second.id);
+    h.names.set('member-second', 'Renamed member');
+    const renamed = h.cards.jobView(second.id);
+    expect(renamed).not.toEqual(named);
+    expect(JSON.stringify(renamed)).toContain('Renamed member');
+    expect([renamed]).toEqual(h.fresh([second.id]));
+  });
+
+  it('invalidates the old card when a merge links two already retained requests', () => {
+    const first = namedRun('first'), second = namedRun('second', undefined, 20);
+    const h = fixture([first, second]);
+    const before = h.cards.jobView(first.id);
+    h.cards.jobView(second.id);
+    h.ledger().mergePersistedRuns([{ ...h.ledger().get(second.id)!, correlationIds: [first.id] }]);
+
+    const after = [first.id, second.id].map(id => h.cards.jobView(id));
+    expect(JSON.stringify(before)).not.toContain('member-second');
+    expect(JSON.stringify(after[0])).toContain('member-second (worked)');
+    expect(after).toEqual(h.fresh([first.id, second.id]));
+  });
+
+  it('refreshes the existing card when a newly merged request links to it, then follows changes in either direction', () => {
+    const first = namedRun('first'), other = namedRun('other');
+    const second = namedRun('second', first.id, 20);
+    const h = fixture([first, other]);
+    const before = h.cards.jobView(first.id), unrelated = h.cards.jobView(other.id);
+    h.ledger().mergePersistedRuns([second]);
+    const ids = [first.id, second.id];
+    const linked = ids.map(id => h.cards.jobView(id));
+    expect(linked[0]).not.toEqual(before);
+    expect(linked).toEqual(h.fresh(ids));
+    expect(h.cards.jobView(other.id)).toBe(unrelated);
+    for (const id of ids) {
+      const changed = h.ledger().get(id)!;
+      changed.delegations[0].reviewSetsRecovery = 'partial';
+      h.ledger().batchChanges(() => h.ledger().mergePersistedRuns([changed]));
+      const after = ids.map(runId => h.cards.jobView(runId));
+      expect(after).toEqual(h.fresh(ids));
+      expect(JSON.stringify(after)).toContain('Review not linked');
+    }
+  });
+
+  it('checks old links when the ledger prunes a request', () => {
+    const first = namedRun('first'), child = namedRun('child', first.id, 11);
+    const other = namedRun('other', undefined, 12);
+    const filler = Array.from({ length: 97 }, (_, i) => ({ ...other, id: 'filler-' + i, delegations: [] }));
+    const h = fixture([first, child, other, ...filler]);
+    const ids = [first.id, child.id, other.id];
+    const before = ids.map(id => h.cards.jobView(id));
+    h.read.mockClear();
+    h.ledger().mergePersistedRuns([namedRun('newest', undefined, 80)]);
+    const after = ids.map(id => h.cards.jobView(id));
+    expect(h.readIds()).toEqual(['first', 'child']);
+    expect(after[0].available).toBe(false);
+    expect(after[1]).not.toEqual(before[1]);
+    expect(after[2]).toBe(before[2]);
+    expect(after).toEqual(h.fresh(ids));
+  });
+
+  it('checks all cards once after a merge changes their source order without changing records', () => {
+    const first = namedRun('first'), second = namedRun('second', first.id, 20), other = namedRun('other', undefined, 30);
+    const h = fixture([second, first, other]);
+    const ids = [first.id, second.id, other.id];
+    const before = ids.map(id => h.cards.jobView(id));
+    h.read.mockClear();
+    h.ledger().batchChanges(() => h.ledger().mergePersistedRuns([]));
+    const after = ids.map(id => h.cards.jobView(id));
+    expect(after[0]).not.toEqual(before[0]);
+    expect(h.readIds()).toEqual(['first', 'second', 'other']);
+    expect(ids.map(id => h.cards.jobView(id))).toEqual(after);
+    expect(h.read).toHaveBeenCalledTimes(3);
+    expect(after).toEqual(h.fresh(ids));
+  });
+
+  it('updates a linked closed card on a progress-only announcement', () => {
+    const first = namedRun('first');
+    const active = { ...namedRun('active', first.id, 20), status: 'open' as const, endedAt: undefined };
+    active.delegations[0] = { ...active.delegations[0], state: 'active', started: undefined, settledAt: undefined };
+    const h = fixture([first, active]);
+    const before = h.cards.jobView(first.id);
+    const changed = vi.fn();
+    h.ledger().onDidChange(changed);
+    const agentId = 'member-active', handle = 'task-active';
+    h.ledger().recordDelegationProgress({ agentId, handle, progress: {
+      schemaVersion: 1, agentId, correlationId: handle, backend: 'openai-compat', model: 'fixture',
+      startedAt: at(20), settledAt: at(30), durationMs: 10_000, modelRequests: 1, toolCalls: 0,
+      fingerprintSequence: [], droppedFingerprintCount: 0, materialProgressCount: 0,
+      lastMaterialProgressAt: at(20), longestNoMaterialProgressMs: 10_000, outcome: 'no-framework-evidence',
+      hasFinalReply: false, terminalState: 'error-or-unresolved',
+    } });
+    expect(changed.mock.calls[0]?.slice(0, 2)).toEqual([true, new Set(['active'])]);
+    const updated = h.cards.jobView(first.id);
+    expect(updated).not.toEqual(before);
+    expect([updated]).toEqual(h.fresh([first.id]));
+  });
 
   it('does no work on repeated reads or activity-only changes and rebuilds only the changed run', () => {
     const first = closedRun();
@@ -150,7 +286,7 @@ describe('ResultCardProjection', () => {
       reason: 'Revise the result.', recordedAt: at(46) });
     expect(h.cards.jobView(first.id).headline).toContainEqual(expect.objectContaining({ text: '1 task unfinished' }));
     expect(h.cards.jobView(second.id)).toBe(b);
-    expect(h.read.mock.calls).toEqual([[first.id]]);
+    expect(h.readIds()).toEqual([first.id]);
   });
 
   it('picks up a later linked run and its participant; unrelated spend does no work', () => {
@@ -164,6 +300,7 @@ describe('ResultCardProjection', () => {
     expect(h.cards.jobView(run.id)).toBe(before);
     h.units.set('unit-pm', settled());
     expect(JSON.stringify(h.cards.jobView(run.id))).toContain('0.71');
+    expect([h.cards.jobView(run.id)]).toEqual(h.fresh([run.id]));
     const linked = closedRun();
     linked.id = 'linked-run';
     linked.correlationIds = [run.id];
@@ -172,9 +309,14 @@ describe('ResultCardProjection', () => {
     expect(JSON.stringify(h.cards.jobView(run.id))).toContain('extra (worked)');
     h.names.set('extra', 'Renamed teammate');
     expect(JSON.stringify(h.cards.jobView(run.id))).toContain('Renamed teammate (worked)');
+    expect([h.cards.jobView(run.id)]).toEqual(h.fresh([run.id]));
+    h.participantNames.set('extra', 'Participant label');
+    expect(JSON.stringify(h.cards.jobView(run.id))).toContain('Participant label (worked)');
+    expect([h.cards.jobView(run.id)]).toEqual(h.fresh([run.id]));
     expect(h.cards.jobView(run.id, 'conflict').available).toBe(false);
     h.replace([]);
     expect(h.cards.jobView(run.id).available).toBe(false);
+    expect([h.cards.jobView(run.id)]).toEqual(h.fresh([run.id]));
   });
 
   it('refreshes a late turn receipt and a linked review observation', () => {
@@ -225,11 +367,13 @@ describe('ResultCardProjection', () => {
     expect(h.physical.mock.calls).toEqual([[root], [file], [shared]]);
     expect(JSON.stringify(h.cards.jobView(run.id))).not.toContain('source.txt');
     expect(h.cards.jobView(second.id)).toBe(other);
-    expect(h.read.mock.calls).toEqual([[run.id]]);
+    expect(h.readIds()).toEqual([run.id]);
+    expect([h.cards.jobView(run.id), h.cards.jobView(second.id)]).toEqual(h.fresh([run.id, second.id]));
     expect(h.cards.refreshPaths()).toBe(false);
 
     h.setRoot(path.resolve('elsewhere'));
     expect(JSON.stringify(h.cards.jobView(run.id))).toContain('source.txt');
+    expect([h.cards.jobView(run.id)]).toEqual(h.fresh([run.id]));
   });
 
   it('rechecks an unavailable resolution once per focus and rebuilds when it recovers', () => {
@@ -265,6 +409,7 @@ describe('ResultCardProjection', () => {
     h.closeouts.set(run.closingTurnId!, revised);
     expect(h.cards.jobView(run.id).sections).toContainEqual(expect.objectContaining({ title: 'Request limit' }));
     expect(h.cards.jobView(run.id)).not.toBe(before);
+    expect([h.cards.jobView(run.id)]).toEqual(h.fresh([run.id]));
     revised.observations.changes.files = [{ path: 'own-file.txt', origin: 'own', operation: 'write' }];
     expect(JSON.stringify(h.cards.jobView(run.id))).toContain('own-file.txt');
     revised.observations.changes.documents = [{
@@ -274,6 +419,56 @@ describe('ResultCardProjection', () => {
       layoutWarnings: [],
     }];
     expect(JSON.stringify(h.cards.jobView(run.id))).toContain('result.pdf');
+    expect([h.cards.jobView(run.id)]).toEqual(h.fresh([run.id]));
+  });
+
+  it('matches fresh cards after each change in a seeded mix', () => {
+    const first = closedRun({ evidence: { ...VERIFIED, changedFiles: [path.join(root, 'fixture.txt')] }, write: false });
+    const rows = [first, namedRun('second', first.id, 20), namedRun('third', 'second', 30), namedRun('other', undefined, 40)];
+    const ids = rows.map(run => run.id);
+    const h = fixture(rows);
+    for (const id of ids) h.cards.jobView(id);
+    const closeout = new RequestCloseoutAccumulator({
+      requestId: 'req', rootAgentId: 'pm', terminalTurnId: 'turn-pm', originTurnId: 'turn-pm',
+    }).finish({ terminal: { kind: 'answered' }, recordedAt: at(45), eventsCut: false })!;
+    let seed = 20261229;
+    const next = () => (seed = (Math.imul(seed, 1_664_525) + 1_013_904_223) >>> 0);
+    for (let i = 0; i < 72; i++) {
+      const id = ids[next() % ids.length];
+      switch (next() % 7) {
+        case 0:
+          h.units.set('unit-pm', settled({ unattributed: i % 2 === 0 }));
+          break;
+        case 1:
+          h.names.set('arch', 'Reviewer ' + i);
+          break;
+        case 2:
+          h.participantNames.set('member-second', 'Participant ' + i);
+          break;
+        case 3:
+          h.closeouts.set('turn-pm', { ...closeout, observations: { ...closeout.observations,
+            limits: { coverage: 'complete', tokens: { observed: i + 10, ceiling: 10 },
+              crossings: 1, allowances: 0, decision: 'stopped' } } });
+          break;
+        case 4:
+          h.setRoot(i % 2 === 0 ? root : path.resolve('elsewhere'));
+          break;
+        case 5: {
+          const newRun = namedRun('added-' + i, id, 50 + i);
+          h.ledger().mergePersistedRuns([newRun]);
+          ids.push(newRun.id);
+          break;
+        }
+        case 6: {
+          const run = h.ledger().get(id)!;
+          const task = run.delegations[0];
+          h.ledger().recordDisposition({ handle: task.handle, agentId: task.agentId,
+            outcome: 'verified', disposition: 'needs-rework', reason: 'Revision ' + i, recordedAt: at(80 + i) });
+          break;
+        }
+      }
+      expect(ids.map(runId => h.cards.jobView(runId)), `seeded change ${i}`).toEqual(h.fresh(ids));
+    }
   });
 
   it('reuses a frozen Request summary until that record, its exact spend, names or coordinator change', () => {

@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { join } from 'node:path';
 import {
   classifyLegacyWorkspaceStateHost,
   GLOBAL_WORKSPACE_STATE_KEYS,
@@ -6,6 +7,7 @@ import {
   ROOT_STATE_PREFIX,
   type KeyedWorkspaceMemento,
 } from '../RootScopedWorkspaceState';
+import { isLegacyRunKey } from '../RunHistoryUpgrade';
 
 function memory(initial: Record<string, unknown> = {}): KeyedWorkspaceMemento & { values: Map<string, unknown> } {
   const values = new Map(Object.entries(initial));
@@ -21,6 +23,31 @@ function memory(initial: Record<string, unknown> = {}): KeyedWorkspaceMemento & 
 }
 
 describe('RootScopedWorkspaceState', () => {
+  it('leaves proven run keys to the upgrade and keeps unrelated namespaces out of its reach', async () => {
+    const root = join('projects', 'bound');
+    const legacy = `${ROOT_STATE_PREFIX}earlier.`;
+    const other = `${ROOT_STATE_PREFIX}other.`;
+    const backing = memory({ 'roam.runs': ['raw'], 'roam.messages': ['other raw state'],
+      [legacy + 'roam.runs.host.previous']: ['old scoped'], [legacy + 'roam.agents']: ['old team'],
+      [other + 'roam.runs']: ['unproven'] });
+    const state = new RootScopedWorkspaceState(backing, root, () => true, { root, id: 'bound', legacyId: 'earlier' });
+    await state.importProvenRootState(isLegacyRunKey);
+    await state.importLegacyWorkspaceLocalState('vscode', isLegacyRunKey);
+    expect(state.get('roam.agents')).toEqual(['old team']);
+    expect(state.get('roam.messages')).toEqual(['other raw state']);
+    expect(state.keys().filter(isLegacyRunKey)).toEqual([]);
+    const [scoped, raw] = state.provenEarlierState('vscode', isLegacyRunKey).map(source => source.state);
+    expect(scoped.keys()).toEqual(['roam.runs.host.previous']);
+    expect(raw.keys()).toEqual(['roam.runs']);
+    expect(state.provenEarlierState('other', isLegacyRunKey)).toHaveLength(1);
+    expect(scoped.get('roam.agents')).toBeUndefined();
+    await expect(raw.update('roam.agents', undefined)).rejects.toThrow();
+    await scoped.update('roam.runs.host.previous', ['kept after resumed Reset']);
+    expect(backing.get(legacy + 'roam.runs.host.previous')).toEqual(['kept after resumed Reset']);
+    await scoped.update('roam.runs.host.previous', undefined);
+    expect(backing.get(other + 'roam.runs')).toEqual(['unproven']);
+  });
+
   it('isolates fixed and dynamic keys in one reused backing bucket', async () => {
     const backing = memory();
     const rootA = new RootScopedWorkspaceState(backing, 'C:\\projects\\a');

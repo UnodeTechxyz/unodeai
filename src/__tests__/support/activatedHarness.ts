@@ -12,7 +12,9 @@ import type { ActivatedHost } from './activatedVscode';
 import type { AgentConfig } from '../../types';
 import { PersistenceManager } from '../../state/PersistenceManager';
 import { RootScopedWorkspaceState } from '../../state/RootScopedWorkspaceState';
-import { RunLedger } from '../../observability/RunLedger';
+import { RunFileStore } from '../../state/RunFileStore';
+import { bindWorkspaceRootIdentity } from '../../state/WorkspaceRootIdentity';
+import { RunLedger, type RunHostIdentity } from '../../observability/RunLedger';
 import { pmLiveRelevant, pmLiveStrip } from '../../session/PmLiveStrip';
 import { AgentConfigBuilder } from '../../roles/RoleConfig';
 import { bootWebviewScript, type WebviewBootResult } from '../../views/__tests__/support/webviewBoot';
@@ -212,20 +214,30 @@ export function chatScreen(provider: { resolveWebviewView(view: unknown, ...rest
   // v0.9.103 (6.2): a readable page. Its text nodes hold their words (`mutations`), its streaming row is the one the
   // script builds (`liveRows`), and it is shown with reduced motion, so streamed text appears at once: the stub runs no
   // animation frames.
-  page = bootWebviewScript(view.webview.html, { mutations: options.readable === true, liveRows: true,
-    focusModel: options.focus ? {} : undefined,
-    window: { matchMedia: () => ({ matches: true, addEventListener() {}, removeEventListener() {} }) } });
+  const boot = () => {
+    if (page || !view.webview.html) return;
+    page = bootWebviewScript(view.webview.html, { mutations: options.readable === true, liveRows: true,
+      focusModel: options.focus ? {} : undefined,
+      window: { matchMedia: () => ({ matches: true, addEventListener() {}, removeEventListener() {} }) } });
+  };
+  boot();
   let sent = 0;
   const pump = async () => {
-    for (const message of queued.splice(0)) deliver(message);
-    while (sent < page!.postedMessages.length) fromPage?.(page!.postedMessages[sent++]);
+    if (page) {
+      for (const message of queued.splice(0)) deliver(message);
+      while (sent < page.postedMessages.length) fromPage?.(page.postedMessages[sent++]);
+    }
     await flush();
   };
   const descendants = (node: any): any[] => (Array.isArray(node?.children) ? node.children : []).flatMap((child: any) => [child, ...descendants(child)]);
   const text = (node: any): string => [node?.textContent, ...(Array.isArray(node?.children) ? node.children.map(text) : [])].filter(Boolean).join(' ');
   return {
     page: () => page!,
-    setVisible: (visible: boolean) => { view.visible = visible; visibilityChanged?.(); },
+    setVisible: (visible: boolean) => {
+      view.visible = visible;
+      visibilityChanged?.();
+      boot();
+    },
     pump,
     footers: () => descendants(page!.elements.get('transcript')).filter((node) => node.className === 'turn-footer').map(text),
     transcript: () => text(page!.elements.get('transcript')),
@@ -321,12 +333,15 @@ export function agent(template: string, id: string, name: string, model: string)
  */
 /**
  * v0.9.105 (CI 44007091429): wait until this window's stored state has not changed for `quietMs`, by the process clock,
- * at most `deadlineMs`. The window saves its runs 750 ms after a change and its request records on their own write
- * chain; one fixed second, which a loaded runner can outrun, let a reload read the copy from before the last change.
+ * at most `deadlineMs`. Run revisions are published under new filenames by a separate write lane.
  */
 export async function storedStateQuiet(quietMs = 1_500, deadlineMs = WAIT_DEADLINE_MS): Promise<void> {
   const state = context.workspaceState as unknown as { keys(): string[]; get(key: string): unknown };
-  const now = () => JSON.stringify(state.keys().sort().map((key) => [key, state.get(key)]));
+  const folder = activatedRunFolder();
+  const now = () => {
+    const revisions = fs.existsSync(folder) ? fs.readdirSync(folder).filter(name => name.endsWith('.json')).sort() : [];
+    return JSON.stringify([revisions, state.keys().sort().map(key => [key, state.get(key)])]);
+  };
   const deadline = wallDeadline(deadlineMs);
   let last = now();
   let quietSince = process.hrtime.bigint();
@@ -338,7 +353,6 @@ export async function storedStateQuiet(quietMs = 1_500, deadlineMs = WAIT_DEADLI
 }
 
 export async function reloadedStrip(settled: (lines: string[]) => boolean = () => true): Promise<{ lines: string[]; ledger: RunLedger }> {
-  // The window saves its runs 750 ms after a change; a reload sooner would read the copy before it.
   await storedStateQuiet();
   let read = await readReloadedStrip();
   // v0.9.104 D0.5: polled until it shows what the caller waits for, within 10 s of wall-clock time, not 20 rounds.
@@ -353,7 +367,7 @@ export async function reloadedStrip(settled: (lines: string[]) => boolean = () =
 export async function readReloadedStrip(observationTime?: (ledger: RunLedger) => string): Promise<{ lines: string[]; ledger: RunLedger }> {
   const state = new RootScopedWorkspaceState(context.workspaceState as never, workspace);
   const host = { hostInstanceId: 'reloaded-host', epoch: `reloaded-${Date.now()}` };
-  const ledger = new RunLedger(await new PersistenceManager(context as never, undefined, () => workspace, host, undefined, state).loadRuns(), { host });
+  const ledger = await readStoredRunLedger(host);
   ledger.reconcileRestoredActiveDelegations(observationTime?.(ledger));
   const replies = state.get<Record<string, string>>('unode.pmRepliedAt') ?? {};
   const repliedAt = replies.pm ?? replies['*'] ?? new Date(0).toISOString();
@@ -363,15 +377,31 @@ export async function readReloadedStrip(observationTime?: (ledger: RunLedger) =>
   return { lines: (strip?.lines ?? []).map((line) => ('text' in line ? line.text : 'Running')), ledger };
 }
 
+function activatedRunFolder() {
+  return path.join(context.storageUri.fsPath, 'run-ledger', 'v1', bindWorkspaceRootIdentity(workspace).id);
+}
+
+export function openActivatedRunStore() {
+  return RunFileStore.open(activatedRunFolder());
+}
+
+/** Reopen the workspace's file store with an independent reader and hydrate a new ledger. */
+export async function readStoredRunLedger(host?: RunHostIdentity): Promise<RunLedger> {
+  const store = await openActivatedRunStore();
+  const ledger = new RunLedger([], { host });
+  ledger.mergePersistedRuns(await store.readChanged());
+  const heartbeats = await Promise.all([...ledger.openOwnerEpochs()].map(async epoch =>
+    [epoch, await store.effectiveHeartbeat(epoch)] as const));
+  ledger.observeFileHeartbeats(new Map(heartbeats.flatMap(([epoch, at]) => at === undefined ? [] : [[epoch, at]])));
+  return ledger;
+}
+
 /**
- * v0.9.103 (G5): the delegations this window stored, as the production persistence path loads them, unreconciled. The
- * window saves its runs 750 ms after a change; under fake timers that save is due once the timers have moved past it.
+ * v0.9.103 (G5): the delegations this window stored, as the production file reader loads them, unreconciled.
  */
 export async function storedDelegations() {
   await new Promise<void>((resolve) => setTimeout(resolve, 1_000));
-  const state = new RootScopedWorkspaceState(context.workspaceState as never, workspace);
-  const runs = await new PersistenceManager(context as never, undefined, () => workspace, undefined, undefined, state).loadRuns();
-  return runs.flatMap((run) => run.delegations);
+  return (await readStoredRunLedger()).snapshot().flatMap((run) => run.delegations);
 }
 
 /**

@@ -15,7 +15,7 @@ import { confirmDangerousCommand } from '../../backend/CommandApprovalPrompter';
 import { TranscriptClaudeBackend } from '../../backend/__tests__/TranscriptClaudeBackend';
 import { commandShellIdentity } from '../../backend/CommandShell';
 import type { CommandApprover } from '../../backend/ShellCommandGate';
-import { attentionAppearance, untimedPrompt } from '../../views/attentionSignal';
+import { attentionAppearance, blockingPrompt, untimedPrompt } from '../../views/attentionSignal';
 import { AwayProjectSource } from '../AwayProjectSource';
 import { readExpiredApprovals, retainExpiredApproval } from '../../state/ExpiredApprovalReceipts';
 import { createUnifiedDiff } from '../../backend/diff';
@@ -40,7 +40,7 @@ vi.setConfig({ testTimeout: 30_000 });
 
 // Execute the actual host functions through the real broker/store. Importing extension.ts itself needs VS Code.
 const source = ts.createSourceFile('extension.ts', readFileSync('src/extension.ts', 'utf8'), ts.ScriptTarget.Latest, true);
-const names = ['requestCommandApproval', 'requestOutwardActionApproval', 'requestSecurityControlApproval', 'requestSignaturePlacementApproval', 'requestExactSingleUseDecision', 'requestWriteApproval', 'requestExecutableSkillApproval',
+const names = ['requestCommandApproval', 'requestDeleteFolderApproval', 'requestOutwardActionApproval', 'requestSecurityControlApproval', 'requestSignaturePlacementApproval', 'requestExactSingleUseDecision', 'requestWriteApproval', 'requestExecutableSkillApproval',
   'nativeExactEffectApprovalChoice', 'securityControlApprovalPreview', 'redactApprovalPreview', 'writeDiffPreview',
   'timedApproval', 'pausingTurnClock', 'abortableBrokeredApproval', 'openBrokeredApproval', 'localApproverIdentity',
   'recordBrokeredApproval', 'recordApprovalMetric', 'approvalMetricDecision',
@@ -68,6 +68,8 @@ const actualCliExecute = actualInitializer('cliMayExecute');
 
 interface ApprovalContext {
   shell: { grammar: string; label: string }; cwd: string; dangerous?: boolean; signal?: AbortSignal;
+  deleteFolder?: { folder: string; paths: string[] };
+  reviewReason?: string;
   deleteDecidedByPerson?: () => void;
   outward?: { kind: string; destination: string; content: string }[];
   outwardUnknownReason?: string;
@@ -123,7 +125,7 @@ function fixture(dangerousPrompt: typeof confirmDangerousCommand = vi.fn(async (
       } },
     vscode: { env: { machineId: 'fixture', remoteName: undefined as string | undefined }, ExtensionKind: { UI: 1, Workspace: 2 },
       workspace: { isTrusted: true, textDocuments: [], notebookDocuments: [] },
-      window: { showWarningMessage: vi.fn(async () => 'Deny') } },
+      window: { showWarningMessage: vi.fn<(...args: unknown[]) => Promise<unknown>>().mockResolvedValue('Deny') } },
     SecurityControlLocationAdapter, isFileBackedStorageScheme, executionHostLocation, FileWritePolicy, WorkspaceTools, NoopFileCoordinator, CommandPolicy,
     createUnifiedDiff, redactSecretText, parseJsonc, firstWorkspaceRoot: () => 'fixture-workspace',
     securityControlLocations: undefined as SecurityControlLocationAdapter | undefined,
@@ -135,7 +137,7 @@ function fixture(dangerousPrompt: typeof confirmDangerousCommand = vi.fn(async (
     recordCheckpoint: undefined, taskInputResolver: undefined, configuredSetting: () => 'none',
     sessionApprovedCommands: { has: vi.fn(() => true), add: vi.fn() },
     isPersistedCommandShellGrammar: () => true, SAFE_COMMAND_TEMPLATES: [], autoAllowSegments: (command: string) => [command],
-    confirmDangerousCommand: dangerousPrompt, attentionAppearance, untimedPrompt,
+    confirmDangerousCommand: dangerousPrompt, attentionAppearance, blockingPrompt, untimedPrompt, path,
   };
   const handlers = new Function('host', `with (host) { ${actual}; return { ${names.join(',')} }; }`)(host) as Handlers;
   return { ...handlers, host, broker, ledger, events, opened };
@@ -336,7 +338,9 @@ describe('actual S3 host approvals through the real broker', () => {
   });
 
   it('outward consent precedes dangerous and remembered command grants, once for the exact proposal', async () => {
-    const h = fixture(); const ctx = { ...context(), dangerous: true };
+    const h = fixture();
+    const reviewReason = 'This could discard a draft that has not been committed.';
+    const ctx = { ...context(), dangerous: true, reviewReason };
     const result = h.requestCommandApproval('git push --token PRIVATE-CLI', 'Writer', ctx, origin);
     expect(await Promise.race([h.opened.promise.then(() => 'approval'), result.then(() => 'effect')])).toBe('approval');
     const card = await h.opened.promise;
@@ -344,6 +348,7 @@ describe('actual S3 host approvals through the real broker', () => {
     expect(card.toolDetail).toContain('main -> refs/heads/release');
     expect(card.toolDetail).toContain('https://git.example/public-repo');
     expect(card.toolDetail).toContain('potentially destructive');
+    expect(card.toolDetail?.split(reviewReason)).toHaveLength(2);
     expect(card.toolDetail).toContain('git push'); expect(card.toolDetail).not.toContain('PRIVATE-CLI');
     expect(h.host.confirmDangerousCommand).not.toHaveBeenCalled();
     expect(h.host.sessionApprovedCommands.has).not.toHaveBeenCalled();
@@ -456,6 +461,28 @@ describe('actual S3 host approvals through the real broker', () => {
       h.host.vscode.window.showWarningMessage.mockResolvedValue(answer as string);
       expect(await h.requestSecurityControlApproval(securityRequest(), 'Writer', origin)).toBe(answer === 'Allow once' ? 'once' : 'deny');
     }
+  });
+
+  it.each([
+    { buttonIndex: undefined, allow: false, remember: false },
+    { buttonIndex: 0, allow: false, remember: false },
+    { buttonIndex: 1, allow: true, remember: false },
+    { buttonIndex: 2, allow: true, remember: true },
+  ])('requires an explicit affirmative folder choice (button $buttonIndex)', async ({ buttonIndex, allow, remember }) => {
+    const h = fixture();
+    h.host.vscode.window.showWarningMessage.mockImplementation(async (_title, _options, ...buttons) =>
+      buttonIndex === undefined ? undefined : buttons[buttonIndex]);
+    const target = path.join('fixtures', 'draft.txt');
+    const command = `rm ${target}`;
+    expect(await h.requestCommandApproval(command, 'Writer', {
+      shell: { grammar: 'bash', label: 'Bash' }, cwd: 'fixtures', dangerous: true,
+      deleteFolder: { folder: 'fixtures', paths: [target] },
+    }, origin)).toMatchObject({ allow, rememberDeleteFolder: remember });
+    expect(h.host.vscode.window.showWarningMessage).toHaveBeenCalledExactlyOnceWith(
+      'Writer wants to delete files in fixtures. You can allow this for all files directly in this folder until the task ends.',
+      { modal: true, detail: `${target}\n\n${command}` },
+      { title: 'Deny', isCloseAffordance: true }, { title: 'Allow once' }, { title: 'Allow for this folder' },
+    );
   });
 
   it('requires an active proposal even if a human once answer settles immediately before Stop', async () => {

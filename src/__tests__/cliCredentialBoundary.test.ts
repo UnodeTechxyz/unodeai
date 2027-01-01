@@ -109,6 +109,19 @@ describe('CLI credential/configuration read boundary', () => {
     expect(metadata(source.replace("line.replace(this.home, '~')", "path.join(home, 'fixture')"), file).size).toBe(0);
   });
 
+  it('pins the home lookup to the spelling of a delete target and rejects file access', () => {
+    const file = 'src/backend/ShellCommandGate.ts';
+    const source = readFileSync(file, 'utf8');
+    const sites = (body: string, filename = file) => [...metadata(body, filename)].map(node => node.getStart());
+    const spelling = 'homedir().replaceAll(path.sep,';
+    expect(source.split(spelling)).toHaveLength(2);
+    const lookup = source.indexOf(spelling);
+    expect(sites(source)).toEqual([lookup]);
+    expect(sites(source, 'src/backend/Other.ts')).toEqual([]);
+    expect(sites(`${source}\nconst otherHome = homedir();`)).toEqual([lookup]);
+    expect(sites(source.replace(spelling, 'readFileSync(homedir()).replaceAll(path.sep,'))).toEqual([]);
+  });
+
   it('has no unreviewed credential-path construction beyond location-only security metadata', () => {
     const findings: string[] = [];
     for (const file of productionSources(path.resolve(process.cwd(), 'src'))) {

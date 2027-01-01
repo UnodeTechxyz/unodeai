@@ -186,7 +186,7 @@ The lock records each published archive and integrity. The bundle's generated ru
 
 ## ws (live transcription transport)
 
-ws 8.23.2 ? https://github.com/websockets/ws ? MIT.
+ws 8.23.4 ? https://github.com/websockets/ws ? MIT.
 
 ```text
 Copyright (c) 2011 Einar Otto Stangvik <einaros@gmail.com>

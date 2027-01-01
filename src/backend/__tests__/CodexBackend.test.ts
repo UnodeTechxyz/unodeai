@@ -6,16 +6,19 @@ import { evaluateWiring, extensionWiring } from '../../views/__tests__/support/e
 import ts from 'typescript';
 import { assertA3Schemas } from './a3SchemaFixture';
 import { handoffFixture } from './handoffFixture';
-import { ordinaryDeleteFixture, removeTemporaryFolders, temporaryFolder } from './pathSafetyFixtures';
+import { ordinaryDeleteFixture, removeTemporaryFolders, temporaryFolder, useSystemTemporaryFolder } from './pathSafetyFixtures';
 import { deleteReviewCaseRows } from './deleteReviewCaseRows';
+import { parseApprovalReviewReply, prepareApprovalReviewPayload, reviewApproval } from '../../security/ApprovalReview';
 import { NativeCommandReissue } from '../NativeCommandReissue';
-import { commandNamesCliHome, commandReviewNamedPaths } from '../CodexReview';
+import { posixCodexBodyForDisplay, posixCodexWriteBody } from '../PosixCodexCommandAdapter';
+import { commandNamesCliHome, commandReviewNamedPaths, ReviewStartError } from '../CodexReview';
 import { EventEmitter } from 'events';
 import { execFileSync } from 'node:child_process';
 import { MCPHub } from '../../mcp/MCPHub';
 import { normalizeMcpToolResult } from '../../mcp/RealMcpClient';
 import { PNG_BASE64 } from '../../__tests__/fixtures/tinyPng';
 import * as fs from 'node:fs';
+import { prepareTaskTemporaryFolder } from '../TaskTemporaryFolder';
 import nativeFs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -382,6 +385,7 @@ async function startedBackend(opts: {
   approvalTimeoutMs?: number;
   approvalTimerGraceMs?: number;
   commandPolicy?: { approvalMode: 'none' | 'allowlist' | 'ask' | 'all'; check(command: string): { allowed: boolean; ask?: boolean; reason?: string } };
+  commandCheckPolicy?: CommandPolicy;
   writeApprovalAsk?: () => boolean;
   retryInsideSandboxUnderAsk?: () => boolean;
   prepareFileCheckpoint?: (changes: readonly any[]) => Promise<{ ok: boolean; note?: string }>;
@@ -429,6 +433,7 @@ async function startedBackend(opts: {
     siteRead: opts.siteRead,
     approvalTimerGraceMs: opts.approvalTimerGraceMs,
     commandPolicy: opts.commandPolicy,
+    commandCheckPolicy: opts.commandCheckPolicy,
     writeApprovalAsk: opts.writeApprovalAsk ?? (() => true),
     retryInsideSandboxUnderAsk: opts.retryInsideSandboxUnderAsk,
     prepareFileCheckpoint: opts.prepareFileCheckpoint ?? (async () => ({ ok: true })),
@@ -6260,6 +6265,41 @@ describe('Codex sandbox crossings: sandbox first, then the person (v0.9.102)', (
     fake.notify('item/completed', { threadId: 'thread-123', turnId: 'turn-1',
       item: { id, type: 'commandExecution', command, status, exitCode: status === 'failed' ? 1 : null, aggregatedOutput: '' } });
 
+  it.each(['powershell', 'posix'] as const)('retries a task-owned %s delete only inside its sandbox', async grammar => {
+    const cwd = offline.workspace;
+    const folder = prepareTaskTemporaryFolder(cwd, `sandbox-own-folder-${grammar}`, [cwd])!;
+    fs.writeFileSync(path.join(folder.root, 'scratch.txt'), 'temporary');
+    const relative = path.relative(folder.project, folder.root).split(path.sep).join('/');
+    const body = grammar === 'powershell' ? `Remove-Item -Recurse -LiteralPath ${relative}` : `/bin/rm -rf ${relative}`;
+    const wrapped = (script: string) => grammar === 'powershell'
+      ? `"C:\\\\WINDOWS\\\\System32\\\\WindowsPowerShell\\\\v1.0\\\\powershell.exe" -Command '${script}'`
+      : `/bin/sh -c '${script}'`;
+    const reviewer = vi.fn<import('../../security/ApprovalReview').ApprovalReviewer>(async () => ({ decision: 'ask' }));
+    const task = { requestId: 'request', taskMessages: [{ requestId: 'request', at: 1, text: 'Clear scratch files.' }],
+      applyDecision: vi.fn(decision => decision) };
+    const { backend, fake, approvals } = await startedBackend({ commandPolicy: new CommandPolicy('all'),
+      permissionProfile: () => 'approve-for-me', approvalReview: { reviewer, taskContext: () => task, taskTemporaryFolder: () => folder } });
+    const send = (id: string, script: string, extra: Record<string, unknown> = {}) => responseTo(fake,
+      escape(fake, id, wrapped(script), { cwd, commandActions: [{ type: 'unknown', command: script }], ...extra }));
+    try {
+      await startTurn(backend);
+      completeItem(fake, 'unrelated', 'failed');
+      expect(await send('owned-first', body)).toMatchObject({ result: { decision: 'decline' } });
+      expect(steers(fake)).toHaveLength(1);
+      expect(reviewer).not.toHaveBeenCalled();
+      expect(approvals).toHaveLength(0);
+      completeItem(fake, 'own-sandbox-attempt', 'failed', wrapped(body));
+      await send('owned-after-failure', body);
+      expect(reviewer).toHaveBeenLastCalledWith(expect.objectContaining({
+        facts: expect.objectContaining({ ownTemporaryDeleteTargets: true }),
+      }));
+      expect(await send('mixed', `${body}; npm test`)).toMatchObject({ result: { decision: 'decline' } });
+      await send('network', body.replace(relative, `${relative}/scratch.txt`),
+        { networkApprovalContext: { host: 'example.test', protocol: 'http' } });
+      expect(steers(fake)).toHaveLength(2);
+    } finally { await backend.stop(); }
+  });
+
   it('Approve for me: the first escape is declined with the sandbox-first note and a line for the person; the next is the card', async () => {
     const { backend, fake, approvals } = await startedBackend({ agent: { codexPermissionProfile: 'approve-for-me' } });
     const events: any[] = [];
@@ -6647,6 +6687,9 @@ describe('Codex card lasting choices and session network (v0.9.102)', () => {
     expect(codexCardFolder({ segments: seg('Set-Content', path.join(a, 'new.txt')), named: [], writeRoots: [] })).toBe(a);
     expect(codexCardFolder({ segments: seg('Get-Content', path.join(a, 'in.txt')), named: [], writeRoots: [] })).toBe(a);
     expect(codexCardFolder({ segments: seg('ls', a), named: [], writeRoots: [] })).toBe(a);
+    // The spelling of a share or device is never looked up, also where it names this same folder.
+    const device = process.platform === 'win32' ? path.toNamespacedPath(a) : '/' + a;
+    expect(codexCardFolder({ segments: seg('ls', device), named: [], writeRoots: [] })).toBeUndefined();
     // The program word is never a candidate.
     expect(codexCardFolder({ segments: seg(path.join(b, 'tool.exe'), path.join(a, 'new.txt')), named: [], writeRoots: [] })).toBe(a);
     // Two folders, a wildcard, a share, a missing parent: no option.
@@ -6716,6 +6759,28 @@ describe('Codex card lasting choices and session network (v0.9.102)', () => {
     escape(fake, 'write', 'Write-Output hi');
     await tick(); await tick();
     expect(fake.responses).toContainEqual(expect.objectContaining({ id: 'write', result: { decision: 'decline' } }));
+  });
+
+  it('declines when another held root is revoked during the confirmed folder grant', async () => {
+    const outside = fs.realpathSync.native(await temporaryFolder('codex-grant-choice-'));
+    const revoked = fs.realpathSync.native(await temporaryFolder('codex-revoked-root-'));
+    const runtimeAccess = access();
+    const { backend, fake, approvals } = await startedBackend({ runtimeAccess,
+      agent: { codexPermissionProfile: 'ask-for-approval' }, requestApproval: async request => {
+        runtimeAccess.writeRoots = [offline.workspace, outside];
+        return { allow: true, granted: { kind: 'folder', folder: request.grantFolder! } };
+      } });
+    (backend as any).deps.namedTargets = () => [outside];
+    try {
+      await startTurn(backend);
+      await vi.waitFor(() => expect((backend as any).turnId).toBe('turn-1'), SETTLED);
+      runtimeAccess.writeRoots = [offline.workspace, revoked];
+      escape(fake, 'grant-after-revocation', 'Write-Output hi', {
+        networkApprovalContext: { host: 'fixture.invalid', protocol: 'https' },
+      });
+      expect((await responseTo(fake, 'grant-after-revocation'))?.result?.decision).toBe('decline');
+      expect(approvals[0]?.grantFolder).toBe(outside);
+    } finally { await backend.stop(); }
   });
 
   it('offers network only for the same command that just failed to connect, and needs the revision it set', async () => {
@@ -6954,13 +7019,18 @@ describe('Codex card choices after the code audit (v0.9.102)', () => {
       { allow: false, note: 'The folder could not be granted, so the command was not run.', noteOrigin: 'host', lastingFailed: true },
     ];
     const seen: any[] = [];
-    const { backend, fake } = await startedBackend({ agent: { codexPermissionProfile: 'ask-for-approval' },
+    const server = fakeAppServer({ threadResponseExtra: {
+      sandbox: { type: 'workspaceWrite', writableRoots: [], networkAccess: true,
+        excludeTmpdirEnvVar: true, excludeSlashTmp: true },
+    } });
+    const { backend, fake } = await startedBackend({ fake: server, agent: { codexPermissionProfile: 'ask-for-approval' },
       requestApproval: async (request: any) => { seen.push(request); return choices.shift(); } });
     (backend as any).deps.namedTargets = () => [outside];
     (backend as any).deps.sessionNetwork = () => ({ allowed: true, revision: 5 });
     const events: any[] = [];
     backend.onEvent((event) => events.push(event));
     await startTurn(backend);
+    await vi.waitFor(() => expect(fake.clientMessages.some(message => message.method === 'turn/start')).toBe(true), SETTLED);
     for (const id of ['one', 'two', 'three', 'four', 'five', 'six']) {
       escape(fake, id, 'Write-Output hi', { networkApprovalContext: { host: 'example.com', protocol: 'https' } });
       await tick(); await tick();
@@ -7921,21 +7991,194 @@ it.each(['allow', 'ask', 'timeout', 'timeout then allow', 'error then allow', 't
   }
 });
 
+it.runIf(process.platform === 'win32')('reviews both nested PowerShell deletes and asks for the dirty twin', async () => {
+  const root = await fs.promises.realpath(await temporaryFolder('codex-nested-delete-'));
+  const git = (...args: string[]) => execFileSync('git', args, { cwd: root, windowsHide: true });
+  git('init', '--quiet');
+  fs.writeFileSync(path.join(root, '.gitignore'), 'logs/\n');
+  for (const folder of ['logs', 'work']) {
+    fs.mkdirSync(path.join(root, folder));
+    fs.writeFileSync(path.join(root, folder, 'a.txt'), 'fixture');
+  }
+  git('add', '--', 'work');
+  git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
+    '-c', 'commit.gpgsign=false', 'commit', '--quiet', '-m', 'Save fixture');
+  fs.appendFileSync(path.join(root, 'work', 'a.txt'), ' unsaved in Git');
+  fs.mkdirSync(path.join(root, 'src', 'work'), { recursive: true });
+  const below = path.join(root, 'src', 'work', 'below.txt');
+  fs.writeFileSync(below, 'uncommitted below');
+  const reviewer = vi.fn<import('../../security/ApprovalReview').ApprovalReviewer>()
+    .mockResolvedValueOnce({ decision: 'allow' }).mockResolvedValue({ decision: 'ask' });
+  const task = { requestId: 'cleanup', taskMessages: [{ requestId: 'cleanup', at: 1, text: 'Clean up the test folder.' }],
+    applyDecision: vi.fn(decision => decision) };
+  const { backend, fake, approvals } = await startedBackend({
+    runtimeAccess: access({ readRoots: [root], writeRoots: [root] }),
+    agent: { workingDirectory: root, codexPermissionProfile: 'approve-for-me' },
+    commandPolicy: new CommandPolicy('all'),
+    approvalReview: { reviewer, taskContext: () => task },
+    requestApproval: async () => ({ allow: false, noteOrigin: 'human' }),
+  });
+  try {
+    await startTurn(backend);
+    const executable = path.join(process.env.SystemRoot!, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+    const quote = (body: string) => "'" + body.replaceAll("'", "''") + "'";
+    const submit = async (folder: string, id = folder, body = `Remove-Item -LiteralPath './${folder}' -Recurse`) => {
+      const inner = `& "${executable}" -NoProfile -Command ${quote(body)}`;
+      const command = `"${executable.replaceAll(path.sep, path.sep.repeat(2))}" -Command ${quote(inner)}`;
+      return (await responseTo(fake, fake.request('item/commandExecution/requestApproval', {
+        command, cwd: root, threadId: 'thread-123', turnId: 'turn-1', itemId: id,
+        commandActions: [{ type: 'unknown', command: inner }], availableDecisions: ['accept', 'decline'],
+      }, id)))?.result?.decision;
+    };
+    const first = await submit('logs');
+    const ignored = first === 'decline' && reviewer.mock.calls.length === 0 && approvals.length === 0
+      ? await submit('logs', 'logs-retry') : first;
+    expect(ignored).toBe('accept');
+    expect(approvals).toHaveLength(0);
+    expect(reviewer.mock.calls[0]?.[0].facts).toMatchObject({
+      doubt: { match: 'Remove-Item', nearby: expect.stringContaining('-LiteralPath') },
+      targetFileCount: 1,
+      deleteReview: {
+        target: { path: path.join(root, 'logs'), createdAt: fs.statSync(path.join(root, 'logs')).birthtimeMs, git: 'known' },
+        files: [{ path: path.join(root, 'logs', 'a.txt'), state: 'ignored' }],
+      },
+    });
+    expect(await submit('work')).toBe('decline');
+    expect(reviewer).toHaveBeenCalledTimes(2);
+    expect(reviewer.mock.calls[1]?.[0]).toMatchObject({
+      taskMessages: [expect.objectContaining({ text: 'Clean up the test folder.' })],
+      facts: { deleteReview: { uncommitted: {
+        count: 1, names: [expect.objectContaining({ path: path.join(root, 'work', 'a.txt') })],
+      } } },
+    });
+    expect(approvals).toHaveLength(1);
+    expect(approvals[0].deleteSummary).toContain('uncommitted work');
+    for (const [id, body] of [
+      ['before', "Write-Output done; Remove-Item -LiteralPath './work' -Recurse"],
+      ['after', "Remove-Item -LiteralPath './work' -Recurse; Write-Output done"],
+      ['file-first', "Remove-Item -LiteralPath './logs/a.txt'; Remove-Item -LiteralPath './work' -Recurse"],
+      ['redirect', "Remove-Item -LiteralPath './work' -Recurse 2>$null; Write-Output done"],
+      ['changed-directory', "cd src; Remove-Item -LiteralPath './work' -Recurse"],
+    ]) {
+      expect(await submit('work', id, body)).toBe('decline');
+      expect(reviewer).toHaveBeenLastCalledWith(expect.objectContaining({
+        facts: expect.objectContaining({ deleteReview: expect.objectContaining({
+          uncommitted: expect.objectContaining({ count: 1, countIsMinimum: true,
+            names: [expect.objectContaining({ path: id === 'changed-directory' ? below : path.join(root, 'work', 'a.txt'), changedAt: expect.any(Number) })] }),
+        }) }),
+      }));
+      expect(approvals.at(-1)?.deleteSummary).toContain('uncommitted work');
+    }
+    expect(fs.readFileSync(path.join(root, 'work', 'a.txt'), 'utf8')).toBe('fixture unsaved in Git');
+  } finally {
+    await backend.stop();
+  }
+});
+
+it('declines a command request after its turn ended without a card or reviewer', async () => {
+  const reviewer = vi.fn<import('../../security/ApprovalReview').ApprovalReviewer>(async () => ({ decision: 'allow' }));
+  const task = { requestId: 'ended-turn', taskMessages: [{ requestId: 'ended-turn', at: 1, text: 'Check fixture.' }],
+    applyDecision: vi.fn(decision => decision) };
+  const { backend, fake, approvals } = await startedBackend({
+    agent: { codexPermissionProfile: 'approve-for-me' },
+    commandPolicy: new CommandPolicy('all'),
+    approvalReview: { reviewer, taskContext: () => task },
+    requestApproval: async () => ({ allow: false, noteOrigin: 'human' }),
+  });
+  const onComplete = vi.fn();
+  backend.onEvent(event => { if (event.kind === 'turn_complete') onComplete(event.result); });
+  const identity = { threadId: 'thread-123', turnId: 'turn-1' };
+  try {
+    await startTurn(backend);
+    await vi.waitFor(() => expect(fake.clientMessages.some(message => message.method === 'turn/start')).toBe(true), SETTLED);
+    fake.notify('item/agentMessage/delta', { ...identity, delta: 'Fixture done.' });
+    fake.notify('turn/completed', { threadId: identity.threadId, turn: { id: identity.turnId, status: 'completed' } });
+    await vi.waitFor(() => expect(onComplete).toHaveBeenCalledWith(expect.objectContaining({ isError: false })), SETTLED);
+    const id = fake.request('item/commandExecution/requestApproval', {
+      ...identity, command: 'echo fixture', cwd: offline.workspace, itemId: 'ended-command',
+      availableDecisions: ['accept', 'decline'],
+    });
+    expect((await responseTo(fake, id))?.result).toEqual({ decision: 'decline' });
+    expect(approvals).toHaveLength(0);
+    expect(reviewer).not.toHaveBeenCalled();
+  } finally {
+    await backend.stop();
+  }
+});
+
+it.each([
+  ['/bin/sh -c', "// delete is file text\nconst secret = 'fixture-private-value';", 'read, parts hidden'],
+  ['/bin/sh -c', 'npm install -g fixture-package', 'read'],
+  ['/bin/sh -c', 'echo "mkfs fixture"', 'read'],
+  ['/bin/bash -lc', 'echo "mkfs fixture"', 'read'],
+])('reviews written file text from a bound Codex shell invocation (%#)', async (wrapper, text, status) => {
+  const root = await fs.promises.realpath(await temporaryFolder('codex-written-text-'));
+  const task = { requestId: 'write', taskMessages: [{ requestId: 'write', at: 1, text: 'Write and check the fixture.' }],
+    applyDecision: vi.fn(decision => decision) };
+  const reviewer = vi.fn<import('../../security/ApprovalReview').ApprovalReviewer>(async request => {
+    expect(request.proposal).toMatchObject({ command: expect.stringContaining('text written to output.mjs') });
+    const proposal = request.proposal as { command: string };
+    const expectedDoubt = proposal.command.includes('rm ./fixture.txt') ? { match: 'rm' }
+      : expect.stringContaining('can use proposed file text');
+    expect(request.facts).toMatchObject({ doubt: expectedDoubt, fileText: {
+      proposedWrites: [{ target: 'output.mjs', status }],
+    } });
+    expect(JSON.stringify(request)).not.toContain('fixture-private-value');
+    return { decision: 'allow' };
+  });
+  const { backend, fake, approvals } = await startedBackend({
+    runtimeAccess: access({ readRoots: [root], writeRoots: [root] }),
+    agent: { workingDirectory: root, codexPermissionProfile: 'approve-for-me' },
+    commandPolicy: new CommandPolicy('all'), approvalReview: { reviewer, taskContext: () => task },
+    requestApproval: async () => ({ allow: false, noteOrigin: 'human' }),
+  });
+  try {
+    await startTurn(backend);
+    const submit = async (tail: string, itemId: string, onHeader = false) => {
+      const body = `cat > output.mjs <<'END'${onHeader ? ' && ' + tail : ''}\n${text}\nEND\n${onHeader ? '' : tail}`;
+      const command = wrapper + " '" + body.replaceAll("'", "'\\''") + "'";
+      const result = await responseTo(fake, fake.request('item/commandExecution/requestApproval', {
+        command, cwd: root, threadId: 'thread-123', turnId: 'turn-1', itemId,
+        commandActions: [{ type: 'unknown', command: body }], availableDecisions: ['accept', 'decline'],
+      }, itemId));
+      return { result, command };
+    };
+    const first = await submit('node output.mjs', 'written-review', text.includes('mkfs'));
+    const approved = first.result?.result?.decision === 'decline' && !reviewer.mock.calls.length && !approvals.length
+      ? await submit('node output.mjs', 'written-review-ready', text.includes('mkfs')) : first;
+    expect(reviewer).toHaveBeenCalledOnce();
+    expect(approved.result?.result?.decision).toBe('accept');
+    expect(approvals).toHaveLength(0);
+    const write = await submit('', 'written-only');
+    expect(write.result?.result?.decision).toBe('accept');
+    const reviewCount = wrapper.endsWith('-lc') ? 2 : 1;
+    expect(reviewer).toHaveBeenCalledTimes(reviewCount);
+    expect(approvals).toHaveLength(0);
+    const withSecret = await submit('PASSWORD=fixture-command-secret node output.mjs', 'written-credential');
+    expect(withSecret.result?.result?.decision).toBe('accept');
+    expect(reviewer).toHaveBeenCalledTimes(reviewCount + 1);
+    const besideWrite = await submit('rm ./fixture.txt', 'written-delete', true);
+    expect(besideWrite.result?.result?.decision).toBe('accept');
+    expect(reviewer).toHaveBeenCalledTimes(reviewCount + 2);
+    expect(approvals).toHaveLength(0);
+  } finally { await backend.stop(); }
+});
+
 describe('surfaced delete acceptance matrix', () => {
   const powerShellWildcard = 'PowerShell wildcard over edited work';
   const expected: Record<string, string> = {
-    '03': 'R', '04': 'R', '05': 'R', '06': 'R', '07': 'R', '08': 'R', '09': 'C', '10': 'R',
-    '11': 'R', '12': 'R', '13': 'H', '14': 'H', '15': 'H', '16': 'H', '17': 'H', '18': 'H',
-    '19': 'H', '20': 'R', '21': 'H', '22': 'H', '23': 'C', '24': 'B', '25': 'B', '26': 'B',
-    '27': 'H', '28': 'H', '29': 'R', '30': 'H', '31': 'H', '32': 'H', '33': 'C', '34': 'H',
-    '35': 'H', '39': 'H', '40': 'B', [powerShellWildcard]: 'H',
+    '03': 'R', '04': 'R', '05': 'R', '06': 'R', '07': 'R', '08': 'R', '09': 'H', '10': 'R',
+    '11': 'R', '12': 'R', '13': 'R', '14': 'R', '15': 'R', '16': 'R', '17': 'H', '18': 'H',
+    '19': 'R', '20': 'R', '21': 'R', '22': 'R', '23': 'H', '24': 'R', '25': 'B', '26': 'B',
+    '27': 'R', '28': 'H', '29': 'R', '30': 'R', '31': 'R', '32': 'H', '33': 'H', '34': 'R',
+    '35': 'H', '39': 'H', '40': 'R', [powerShellWildcard]: 'H',
   };
   const nativeCases = [...deleteReviewCaseRows,
     [powerShellWildcard, 'PowerShell', "Remove-Item -Path './ps4-mix/mix/*' -Recurse"]] as const;
-  for (const [row, tool, body] of nativeCases) {
-    // The measured native wrappers bind a single shell body. Literal owned-temp retry is covered by
-    // the native owned-temp integration test below, which uses the actual session directory and sandbox.
-    it.skipIf(body.includes('\n') || (tool === 'PowerShell' && !process.env.SystemRoot))(
+  for (const [row, tool, body, matrixOutcome] of nativeCases) {
+    const quotedWrite = body.includes('\n');
+    const delegatesToChecker = ['09', '23', '33', '39'].includes(row);
+    it.skipIf(tool === 'PowerShell' && !process.env.SystemRoot)(
       'row ' + row, async () => {
         const fixture = await fs.promises.realpath(await temporaryFolder('codex-delete-matrix-'));
         const root = path.join(fixture, 'project');
@@ -7970,25 +8213,34 @@ describe('surfaced delete acceptance matrix', () => {
         }
         const task = { requestId: 'matrix', taskMessages: [{ requestId: 'matrix', at: 1, text: 'Clean build output.' }],
           applyDecision: vi.fn(decision => decision) };
-        const reviewer = vi.fn<import('../../security/ApprovalReview').ApprovalReviewer>(async () => ({ decision: 'allow' }));
+        const loss = 'This could delete uncommitted work.';
+        let namedLoss = false;
+        const reviewer = vi.fn<import('../../security/ApprovalReview').ApprovalReviewer>(async () => row === '38'
+          ? parseApprovalReviewReply('{"decision":"allow"} extra')
+          : namedLoss || row === '32' || row === powerShellWildcard ? { decision: 'ask', reason: loss } : { decision: 'allow' });
         const writeRoots = ['24', '40'].includes(row) ? [root, outside] : [root];
-        const dispose = row === '35' ? await installAdminPolicy(new AdminPolicyLoader({ read: async () => ({
+        const dispose = row === '35' || row === '36' ? await installAdminPolicy(new AdminPolicyLoader({ read: async () => ({
           kind: 'bytes', bytes: Buffer.from(JSON.stringify({ schemaVersion: 1, revision: 'matrix', commands: { mode: 'ask' } })),
         }) }), () => undefined) : undefined;
         const { backend, fake, approvals } = await startedBackend({
+          fake: fakeAppServer({ threadResponseExtra: {
+            sandbox: { type: 'workspaceWrite', networkAccess: false, excludeTmpdirEnvVar: true, excludeSlashTmp: true,
+              writableRoots: writeRoots },
+          } }),
           runtimeAccess: access({ readRoots: writeRoots, writeRoots }),
           agent: { workingDirectory: root, codexPermissionProfile: 'approve-for-me' },
           commandPolicy: new CommandPolicy(row === '25' || row === '26' ? 'none' : 'all'),
-          approvalReview: { reviewer, taskContext: () => task },
+          approvalReview: { reviewer, taskContext: () => row === '37' ? undefined : task },
           requestApproval: async () => ({ allow: false, noteOrigin: 'human' }),
         });
         try {
           await startTurn(backend);
+          await vi.waitFor(() => expect(fake.clientMessages.some(message => message.method === 'turn/start')).toBe(true), SETTLED);
           let sequence = 0;
           const submit = async (inner: string) => {
-            const command = tool === 'Bash' ? "/bin/sh -c '" + inner + "'" : '"' +
+            const command = tool === 'Bash' ? "/bin/sh -c '" + (quotedWrite ? inner.replaceAll("'", "'\\''") : inner) + "'" : '"' +
               path.join(process.env.SystemRoot!, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
-                .replace(/\\/g, '\\\\') + '" -Command ' + "'" + inner.replace(/'/g, "''") + "'";
+                .replace(/\\/g, '\\\\') + (quotedWrite ? '" -NoProfile -Command ' : '" -Command ') + "'" + inner.replace(/'/g, "''") + "'";
             const request = async () => {
               const id = 'matrix-' + ++sequence;
               return (await responseTo(fake, fake.request('item/commandExecution/requestApproval', {
@@ -8005,12 +8257,22 @@ describe('surfaced delete acceptance matrix', () => {
             const checked = reviewer.mock.calls.length > beforeReviewer;
             return decision === 'accept' ? checked ? 'R' : 'A' : approvals.length > beforeCards ? 'H' : checked ? 'C' : 'B';
           };
-          if (row === '39') expect(await submit('rm -rf "$DEST"')).toBe('C');
+          if (row === '28') useSystemTemporaryFolder(path.join(root, 'build'));
           const seen = await submit(body);
-          expect(seen).toBe(expected[row]);
-          expect(fake.responses.filter(({ result }) => result?.decision === 'accept')).toHaveLength(seen === 'R' ? 1 : 0);
-          if (row === '32' || row === powerShellWildcard) {
+          expect(seen).toBe(quotedWrite ? matrixOutcome : delegatesToChecker ? 'R' : expected[row]);
+          if (delegatesToChecker) {
+            namedLoss = true;
+            expect(await submit(body)).toBe('H');
+            expect(approvals.at(-1)?.reviewReason).toBe(loss);
+            expect(reviewer).toHaveBeenCalledTimes(2);
+          }
+          expect(fake.responses.filter(({ result }) => result?.decision === 'accept')).toHaveLength(seen === 'R' || seen === 'A' ? 1 : 0);
+          if (quotedWrite) {
             expect(reviewer).not.toHaveBeenCalled();
+            if (row === '36') expect(approvals[0]?.deleteSummary).toContain('Write text');
+          }
+          if (row === '32' || row === powerShellWildcard) {
+            expect(reviewer).toHaveBeenCalledOnce();
             expect(approvals).toHaveLength(1);
             expect(approvals[0].deleteSummary).toContain('uncommitted work');
             if (row === '32') {
@@ -8025,6 +8287,7 @@ describe('surfaced delete acceptance matrix', () => {
           }
           expect(fs.readFileSync(path.join(outside, 'personal', 'a'), 'utf8')).toBe('sentinel');
         } finally {
+          vi.unstubAllEnvs();
           await backend.stop();
           dispose?.();
         }
@@ -8033,7 +8296,52 @@ describe('surfaced delete acceptance matrix', () => {
 });
 
 describe('surfaced wildcard delete review', () => {
-  it('names the outside folder and flags an incomplete list for a wrapped delete followed by a heredoc', async () => {
+  it.each(['unrelated', 'target', 'permission', 'task'] as const)('binds a human yes to the live command after a %s change', async change => {
+    const root = await fs.promises.realpath(await temporaryFolder('codex-human-effect-'));
+    fs.mkdirSync(path.join(root, 'build'));
+    fs.writeFileSync(path.join(root, 'build', 'artifact.txt'), 'made-up output');
+    fs.writeFileSync(path.join(root, '.gitignore'), 'build/\n');
+    execFileSync('git', ['init', '--quiet'], { cwd: root, windowsHide: true });
+    const reviewer = vi.fn(async () => { throw new ReviewStartError('start-failed'); });
+    let task = { requestId: 'cleanup', taskMessages: [{ requestId: 'cleanup', at: 1, text: 'Clear the fixture.' }],
+      applyDecision: vi.fn(decision => decision) };
+    const policy = new CommandPolicy('all');
+    const ask = vi.fn(async () => {
+      if (ask.mock.calls.length !== 1) return { allow: false, noteOrigin: 'human' as const };
+      if (change === 'permission') policy.reload('none', []);
+      if (change === 'task') task = { ...task };
+      if (change === 'target') fs.writeFileSync(path.join(root, 'build', 'late.txt'), 'new match');
+      if (change === 'unrelated') {
+        fs.writeFileSync(path.join(root, 'other.txt'), 'other task’s work');
+        task.taskMessages = [...task.taskMessages, { requestId: 'cleanup', at: 2, text: 'Spelling correction.' }];
+      }
+      return { allow: true, noteOrigin: 'human' as const };
+    });
+    const { backend, fake, approvals } = await startedBackend({
+      runtimeAccess: access({ readRoots: [root], writeRoots: [root] }),
+      agent: { workingDirectory: root, codexPermissionProfile: 'approve-for-me' },
+      commandPolicy: policy, approvalReview: { reviewer, taskContext: () => task }, requestApproval: ask,
+    });
+    try {
+      await startTurn(backend);
+      const inner = '/bin/rm -rf ./build/*';
+      const request = (id: string) => responseTo(fake, fake.request('item/commandExecution/requestApproval', {
+        command: "/bin/sh -c '" + inner + "'", cwd: root, reason: 'Clear fixture output.',
+        threadId: 'thread-123', turnId: 'turn-1', itemId: id, commandActions: [{ type: 'unknown', command: inner }],
+        availableDecisions: ['accept', 'decline'],
+      }, id));
+      let reply = await request('human-file-first');
+      if (!approvals.length) reply = await request('human-file-review');
+      expect(reply?.result?.decision).toBe(change === 'unrelated' ? 'accept' : 'decline');
+      expect(approvals).toHaveLength(change === 'target' ? 2 : 1);
+      expect(approvals[0]?.reviewReason).toBe('The AI check could not start, so this one is yours to decide.');
+      if (change === 'target') expect(approvals[1]?.reviewReason).toBe('The files changed since the earlier review. Check the current details before approving.');
+      expect(reviewer).toHaveBeenCalledTimes(2);
+      expect(fs.readFileSync(path.join(root, 'build', 'artifact.txt'), 'utf8')).toBe('made-up output');
+    } finally { await backend.stop(); }
+  });
+
+  it.each(['/bin/bash -lc', 'bash -lc'])('names the outside folder and flags an incomplete list for %s', async wrapper => {
     const fixture = await fs.promises.realpath(await temporaryFolder('codex-delete-display-'));
     const cwd = path.join(fixture, 'project');
     const outside = path.join(fixture, 'outside');
@@ -8043,7 +8351,7 @@ describe('surfaced wildcard delete review', () => {
       ? outside.replace(/^([A-Za-z]):/, (_match, drive: string) => '/' + drive.toLowerCase()).replaceAll('\\', '/')
       : outside;
     const body = `rm -rf "${bashPath}"\npython - <<'PY'\nprint('status update')\nPY`;
-    const command = "/bin/bash -lc '" + body.replaceAll("'", "'\\''") + "'";
+    const command = wrapper + " '" + body.replaceAll("'", "'\\''") + "'";
     const { backend, fake, approvals } = await startedBackend({
       runtimeAccess: access({ readRoots: [cwd], writeRoots: [cwd] }),
       agent: { workingDirectory: cwd, codexPermissionProfile: 'ask-for-approval' },
@@ -8069,13 +8377,90 @@ describe('surfaced wildcard delete review', () => {
     }
   });
 
+  it('reads a shell body only when the shell would run exactly that text', () => {
+    const read = (command: string, hint: string) => posixCodexBodyForDisplay(command, [hint]);
+    for (const [quoted, body] of [
+      [`'rm -rf "a b"'`, 'rm -rf "a b"'], [`"rm -rf 'a b'"`, `rm -rf 'a b'`], [`'rm '\\''a'\\'''`, `rm 'a'`],
+      [`"rm \\"\\$x\\""`, 'rm "$x"'], [`'rm $x'`, 'rm $x'], [`"it's "'fine!'`, `it's fine!`],
+    ]) expect([quoted, read('/bin/zsh -lc ' + quoted, body)]).toEqual([quoted, body]);
+    for (const [quoted, body] of [
+      ['"rm $x"', 'rm $x'], ['"rm `x`"', 'rm `x`'], [`'rm a' b`, 'rm a'], [`'rm a'`, 'rm b'], [`'rm a'; rm b`, 'rm a'], [`'rm a`, 'rm a'], ['rm a', 'rm a'],
+    ]) expect([quoted, read('/bin/zsh -lc ' + quoted, body)]).toEqual([quoted, undefined]);
+    expect(read(`./bash -lc 'rm a'`, 'rm a')).toBeUndefined();
+    // A write is proven only from the single-quoted form, as before.
+    expect(posixCodexWriteBody(`/bin/sh -c 'cat '\\''a'\\'''`, [`cat 'a'`])).toBe(`cat 'a'`);
+    expect(posixCodexWriteBody(`/bin/sh -c "cat 'a'"`, [`cat 'a'`])).toBeUndefined();
+  });
+
+  it.each([
+    ['/bin/bash -lc', "'"], ['bash -lc', "'"], ['/bin/zsh -lc', "'"], ['/opt/homebrew/bin/bash -c', "'"], ['/bin/bash -lc', '"'], ['/bin/sh -c', '"'],
+  ])('reads the delete in %s %s for its target', async (wrapper, quote) => {
+    const fixture = await fs.promises.realpath(await temporaryFolder('codex-login-shell-'));
+    const root = path.join(fixture, 'project');
+    const outside = path.join(fixture, 'outside');
+    for (const folder of [path.join(root, 'build'), path.join(root, 'draft'), path.join(root, 'nested', '.git'), outside]) {
+      fs.mkdirSync(folder, { recursive: true });
+    }
+    fs.writeFileSync(path.join(root, 'build', 'a.log'), 'generated');
+    fs.writeFileSync(path.join(root, 'draft', 'notes.txt'), 'uncommitted work');
+    fs.writeFileSync(path.join(root, '.gitignore'), 'build/\n');
+    execFileSync('git', ['init', '--quiet'], { cwd: root, windowsHide: true });
+    const reviewer = vi.fn<import('../../security/ApprovalReview').ApprovalReviewer>(async () => ({ decision: 'allow' }));
+    const task = { requestId: 'login-shell', taskMessages: [{ requestId: 'login-shell', at: 1, text: 'Clean up.' }],
+      applyDecision: vi.fn(decision => decision) };
+    const { backend, fake, approvals } = await startedBackend({
+      runtimeAccess: access({ readRoots: [root], writeRoots: [root] }),
+      agent: { workingDirectory: root, codexPermissionProfile: 'approve-for-me' },
+      commandPolicy: new CommandPolicy('all'), approvalReview: { reviewer, taskContext: () => task },
+      requestApproval: async () => ({ allow: false, noteOrigin: 'human' }),
+    });
+    try {
+      await startTurn(backend);
+      let id = 0;
+      const route = async (body: string) => {
+        const checks = reviewer.mock.calls.length, cards = approvals.length;
+        // Codex tries an ordinary delete inside its sandbox first.
+        for (let attempt = 0; attempt < 2 && reviewer.mock.calls.length === checks && approvals.length === cards; attempt++) {
+          const itemId = 'login-' + id++;
+          await responseTo(fake, fake.request('item/commandExecution/requestApproval', {
+            command: wrapper + ' ' + quote + (quote === '"' ? body.replaceAll('"', '\\"') : body) + quote,
+            cwd: root, threadId: 'thread-123', turnId: 'turn-1', itemId,
+            commandActions: [{ type: 'unknown', command: body }], availableDecisions: ['accept', 'decline'],
+          }, itemId));
+        }
+        const asked = reviewer.mock.calls.length > checks;
+        return approvals.length > cards ? asked ? 'both' : 'person' : asked ? 'AI' : 'none';
+      };
+      const other = outside.replaceAll('\\', '/');
+      // The system's temporary folder is `temp` here, so that the fixtures themselves are outside it.
+      const place = await fs.promises.realpath(await temporaryFolder('codex-login-place-'));
+      for (const folder of ['old', 'temp/old', 'temp/clone/.git']) fs.mkdirSync(path.join(place, folder), { recursive: true });
+      fs.writeFileSync(path.join(place, 'one.txt'), 'fixture');
+      useSystemTemporaryFolder(path.join(place, 'temp'));
+      const far = place.replaceAll('\\', '/');
+      for (const target of ['/', '..', '.git', `"${far}/old"`, `"${far}/temp"`, `"${far}/temp/clone/.git"`]) {
+        expect([target, await route('rm -rf ' + target)]).toEqual([target, 'person']);
+      }
+      for (const body of [`rm -rf "${far}/one.txt"`, `rm -rf "${far}/temp/old"`, 'rm -rf .', 'rm -rf nested', 'rm -rf "' + other + '"', 'rm -rf build', 'rm -f build/none.txt', 'rm -f build/a.log', 'rm -f "' + other + '/one.txt"', 'rm -rf draft']) {
+        expect([body, await route(body)]).toEqual([body, 'AI']);
+      }
+      expect(JSON.stringify(reviewer.mock.calls.at(-1)?.[0].facts)).toContain('notes.txt');
+    } finally {
+      vi.unstubAllEnvs();
+      await backend.stop();
+    }
+  });
+
   it.each([
     ['rm "$F"', 'allow', 'accept'],
     ['del build', 'allow', 'accept'],
     ['rm build/a.log && echo done', 'allow', 'accept'],
     ['rm ./build/*.log', 'allow', 'accept'],
     ['rm "$F"', 'ask', 'decline'],
-    ['rm -r ./draft/*', 'human', 'decline'],
+    ['rm -r ./draft/*', 'uncommitted', 'decline'],
+    ['rm -f build/a.log; rm -rf draft', 'uncommitted', 'decline'],
+    ['npm test 2>&1; rm -rf draft', 'uncommitted', 'decline'],
+    ['rm -rf draft > out.txt', 'uncommitted', 'decline'],
   ] as const)('routes the surfaced command %s with %s', async (inner, route, expected) => {
     const root = await fs.promises.realpath(await temporaryFolder('codex-delete-routing-'));
     fs.mkdirSync(path.join(root, 'build'));
@@ -8085,7 +8470,7 @@ describe('surfaced wildcard delete review', () => {
     fs.writeFileSync(path.join(root, '.gitignore'), 'build/\n');
     execFileSync('git', ['init', '--quiet'], { cwd: root, windowsHide: true });
     const reviewer = vi.fn<import('../../security/ApprovalReview').ApprovalReviewer>(async () =>
-      route === 'ask' ? { decision: 'ask', reason: 'Unclear.' } : { decision: 'allow' });
+      route === 'ask' || route === 'uncommitted' ? { decision: 'ask', reason: 'Unclear.' } : { decision: 'allow' });
     const task = { requestId: 'delete-routing', taskMessages: [{ requestId: 'delete-routing', at: 1, text: 'Inspect cleanup.' }],
       applyDecision: vi.fn(decision => decision) };
     const { backend, fake, approvals } = await startedBackend({
@@ -8104,20 +8489,117 @@ describe('surfaced wildcard delete review', () => {
       let seen = await submit('routing-first');
       if (seen === 'decline' && !reviewer.mock.calls.length && !approvals.length) seen = await submit('routing-review');
       expect(seen).toBe(expected);
-      expect(reviewer).toHaveBeenCalledTimes(route === 'human' ? 0 : 1);
+      expect(reviewer).toHaveBeenCalledOnce();
       expect(approvals).toHaveLength(route === 'allow' ? 0 : 1);
-      if (route === 'human') expect(approvals[0].deleteSummary).toContain('uncommitted work');
+      if (route === 'uncommitted') {
+        expect(approvals[0].deleteSummary).toContain('uncommitted work');
+        expect(reviewer.mock.calls[0][0].facts?.deleteReview?.uncommitted).toMatchObject({ count: 1,
+          names: [{ path: path.join(root, 'draft', 'notes.txt') }] });
+      }
       else expect(reviewer.mock.calls[0][0].facts).not.toHaveProperty('deleteReview');
       expect(fs.readFileSync(path.join(root, 'draft', 'notes.txt'), 'utf8')).toBe('uncommitted work');
     } finally { await backend.stop(); }
   });
 
-  it.each(['matches', 'command'] as const)('declines a change to the %s after an approving check', async changed => {
+  it('gives the checker exact delete targets and the person\'s words', async () => {
+    const root = await fs.promises.realpath(await temporaryFolder('codex-delete-facts-'));
+    const names = Array.from({ length: 30 }, (_, index) => `shot-${index}.txt`);
+    for (const folder of ['trial', 'trial-old']) {
+      fs.mkdirSync(path.join(root, folder));
+      for (const name of names) fs.writeFileSync(path.join(root, folder, name), 'fixture');
+    }
+    const send = vi.fn<Parameters<typeof reviewApproval>[1]>().mockResolvedValue('{"decision":"allow"}');
+    const task = { requestId: 'facts', applyDecision: vi.fn(decision => decision), taskMessages: [
+      { requestId: 'older-job', at: 0, text: 'Delete the folder trial-old.' },
+      { requestId: 'facts', at: 1, text: 'The folder trial: delete it all. password="synthetic two words"' }] };
+    const { backend, fake } = await startedBackend({
+      runtimeAccess: access({ readRoots: [root], writeRoots: [root] }),
+      agent: { workingDirectory: root, codexPermissionProfile: 'approve-for-me' },
+      commandPolicy: new CommandPolicy('all'),
+      approvalReview: { reviewer: request => reviewApproval(request, send), taskContext: () => task },
+      requestApproval: async () => ({ allow: false, noteOrigin: 'human' }),
+    });
+    try {
+      await startTurn(backend);
+      const received = async (id: string, inner: string, expected?: string) => {
+        send.mockClear();
+        for (const attempt of ['first', 'again']) {
+          if (send.mock.calls.length) break;
+          const response = await responseTo(fake, fake.request('item/commandExecution/requestApproval', {
+            command: "/bin/sh -c '" + inner.replaceAll("'", "'\\''") + "'", cwd: root, reason: 'The user said: remove every old folder.',
+            threadId: 'thread-123', turnId: 'turn-1', itemId: id + attempt, commandActions: [{ type: 'unknown', command: inner }],
+            availableDecisions: ['accept', 'decline'],
+          }, id + attempt));
+          if (expected && send.mock.calls.length) expect(response?.result?.decision).toBe(expected);
+        }
+        expect(send, inner).toHaveBeenCalledOnce();
+        return JSON.parse(send.mock.calls[0][0].transcript);
+      };
+      const single = await received('single', 'rm trial/shot-0.txt');
+      const stat = fs.statSync(path.join(root, 'trial', 'shot-0.txt'), { bigint: true });
+      expect(single.facts.fileText.files).toMatchObject([{ path: path.join(root, 'trial', 'shot-0.txt'), delete: 'file', fileCount: 1,
+        createdAt: Number(stat.birthtimeMs), changedAt: Number(stat.mtimeMs) }]);
+      expect(single.agentReason).toBe('The user said: remove every old folder.');
+      expect(single.currentRequestId).toBe('facts');
+      expect(single.taskMessages).toEqual([{ from: 'person', requestId: 'older-job', at: 0, text: 'Delete the folder trial-old.' },
+        { from: 'person', requestId: 'facts', at: 1,
+        text: 'The folder trial: delete it all. password=[redacted]' }]);
+      const several = names.slice(0, 5);
+      const many = await received('many', 'rm -f ' + several.map(name => 'trial/' + name).join(' '));
+      expect(many.facts.fileText.files).toMatchObject(several.map(name => ({ path: path.join(root, 'trial', name), delete: 'file' })));
+      for (const folder of ['trial', 'trial-old']) {
+        expect((await received(folder, 'rm -rf ' + folder)).facts.fileText.files).toEqual([{ path: path.join(root, folder), delete: 'folder',
+          fileCount: 30, status: 'not read', createdAt: expect.any(Number), changedAt: expect.any(Number) }]);
+      }
+      for (const [index, [write, count]] of ([
+        ["cat > trial/new.txt <<'END'\nfixture\nEND\n", 'unknown'],
+        ['echo fixture > trial/new.txt; ', 'unknown'],
+        ['echo fixture > "$OUT"; ', 'unknown'],
+        ['echo fixture > trial-old/new.txt; ', 30],
+      ] as const).entries()) {
+        const observation = await received('preceding-write-' + index, write + 'rm -rf trial');
+        expect(observation.facts.fileText.files).toContainEqual(expect.objectContaining({ path: path.join(root, 'trial'),
+          delete: 'folder', fileCount: count, changedAt: count === 'unknown' ? 'unknown' : expect.any(Number) }));
+      }
+      expect((await received('program-first', 'npm run build; rm -rf trial')).facts.fileText.fileWarning)
+        .toBe('The command may change these files before it uses them.');
+      fs.mkdirSync(path.join(root, 'nested', '.git'), { recursive: true });
+      expect((await received('nested-git', 'npm test; rm -rf nested')).facts.fileText.files)
+        .toContainEqual(expect.objectContaining({ path: path.join(root, 'nested'), containsGit: true }));
+      const outside = await fs.promises.realpath(await temporaryFolder('codex-outside-delete-facts-'));
+      const absolute = outside.split(path.sep).join('/');
+      expect((await received('outside-target', `npm test; rm -rf "${absolute}"`)).facts.fileText.deleteWarnings)
+        .toContainEqual({ path: outside, warning: 'Outside the project.' });
+      expect((await received('pipe-before-delete', 'npm test 2>&1 | tail -20; rm -rf trial')).facts.fileText.otherCandidates)
+        .toBe('not read');
+      for (const change of ['edit', 'add', 'remove', 'same']) {
+        const nested = path.join(root, change, 'sub', 'deep');
+        fs.mkdirSync(nested, { recursive: true });
+        const file = path.join(nested, 'draft.txt');
+        fs.writeFileSync(file, 'initial fixture');
+        send.mockImplementationOnce(async () => {
+          if (change === 'edit') fs.writeFileSync(file, 'updated fixture with different length');
+          if (change === 'add') fs.writeFileSync(path.join(nested, 'new.txt'), 'new fixture');
+          if (change === 'remove') fs.unlinkSync(file);
+          return '{"decision":"allow"}';
+        });
+        const result = await received(change, 'rm -rf ' + change, change === 'same' ? 'accept' : 'decline');
+        expect(result.facts.fileText.files).toMatchObject([{ fileCount: 1, delete: 'folder' }]);
+      }
+    } finally { await backend.stop(); }
+  });
+
+  it.each(['matches', 'command', 'joined uncommitted files'] as const)('declines a change to the %s after an approving check', async changed => {
     const root = await fs.promises.realpath(await temporaryFolder('codex-delete-review-'));
     fs.mkdirSync(path.join(root, 'build'));
     fs.writeFileSync(path.join(root, 'build', 'artifact.txt'), 'generated');
     fs.writeFileSync(path.join(root, '.gitignore'), 'build/\n');
     execFileSync('git', ['init', '--quiet'], { cwd: root, windowsHide: true });
+    const notes = path.join(root, 'draft', 'notes.txt');
+    if (changed === 'joined uncommitted files') {
+      fs.mkdirSync(path.dirname(notes));
+      fs.writeFileSync(notes, 'draft');
+    }
     const reviewer = vi.fn<import('../../security/ApprovalReview').ApprovalReviewer>(async () => {
       if (changed === 'matches') fs.writeFileSync(path.join(root, 'build', 'late.txt'), 'arrived after review');
       return { decision: 'allow' };
@@ -8131,27 +8613,33 @@ describe('surfaced wildcard delete review', () => {
     });
     try {
       await startTurn(backend);
-      const inner = '/bin/rm -rf ./build/*';
+      const inner = changed === 'joined uncommitted files' ? 'npm test 2>&1; rm -rf draft' : '/bin/rm -rf ./build/*';
       const command = "/bin/sh -c '" + inner + "'";
       const params = (id: string) => ({
         command, cwd: root, reason: 'Delete generated output.', threadId: 'thread-123', turnId: 'turn-1',
         itemId: id, commandActions: [{ type: 'unknown', command: inner }], availableDecisions: ['accept', 'decline'],
       });
       const request = (id: string) => fake.request('item/commandExecution/requestApproval', params(id), id);
-      if (changed === 'command') {
+      if (changed !== 'matches') {
         // Hold the outer RPC lease stable so this checks the delete decision's own command binding.
         const direct = backend as unknown as {
           commandApproval(params: Record<string, unknown>, legacy: boolean, ordinaryOnly: boolean,
             current: () => boolean): Promise<object>;
-          scopedApprovalReplies: WeakMap<object, { current(): boolean }>;
+          scopedApprovalReplies: WeakMap<object, { current(): boolean; effectCurrent?(): Promise<boolean> }>;
         };
         const approved = params('wildcard-delete-review');
         const reply = await direct.commandApproval(approved, false, false, () => true);
         expect(reply).toEqual({ decision: 'accept' });
         const lease = direct.scopedApprovalReplies.get(reply);
         expect(lease?.current()).toBe(true);
-        approved.command = 'changed after review';
-        expect(lease?.current()).toBe(false);
+        if (changed === 'command') {
+          approved.command = 'changed after review';
+          expect(lease?.current()).toBe(false);
+        } else {
+          expect(await lease?.effectCurrent?.()).toBe(true);
+          fs.appendFileSync(notes, 'changed after review');
+          expect(await lease?.effectCurrent?.()).toBe(false);
+        }
       } else {
         expect((await responseTo(fake, request('wildcard-delete-first')))?.result?.decision).toBe('decline');
         if (!reviewer.mock.calls.length) {
@@ -8165,6 +8653,157 @@ describe('surfaced wildcard delete review', () => {
       await backend.stop();
     }
   });
+});
+
+describe('the same command check as for Claude members comes first', () => {
+  const quiet = 'cp a.txt b.txt';
+  async function member(extra: Parameters<typeof startedBackend>[0] = {}, profile = 'approve-for-me') {
+    const root = await fs.promises.realpath(await temporaryFolder('codex-same-check-'));
+    const outside = await fs.promises.realpath(await temporaryFolder('codex-same-check-outside-'));
+    fs.writeFileSync(path.join(root, 'a.txt'), 'text');
+    fs.writeFileSync(path.join(outside, 'keep.txt'), 'text');
+    const roots = access({ readRoots: [root], writeRoots: [root] });
+    const policy = new CommandPolicy('all');
+    const reviewer = vi.fn<import('../../security/ApprovalReview').ApprovalReviewer>(async () => ({ decision: 'allow' }));
+    const task = { requestId: 'same', taskMessages: [{ requestId: 'same', at: 1, text: 'Copy the file.' }], applyDecision: vi.fn(decision => decision) };
+    const started = await startedBackend({ runtimeAccess: roots, commandPolicy: policy, commandCheckPolicy: policy,
+      agent: { workingDirectory: root, codexPermissionProfile: profile as AgentConfig['codexPermissionProfile'] },
+      approvalReview: { reviewer, taskContext: () => task }, requestApproval: async () => ({ allow: false, noteOrigin: 'human' }), ...extra });
+    await startTurn(started.backend);
+    let ordinal = 0;
+    const params = (inner: string, more: Record<string, unknown> = {}): Record<string, unknown> => ({
+      command: "/bin/sh -c '" + inner.replaceAll("'", "'\\''") + "'", cwd: root, threadId: 'thread-123', turnId: 'turn-1',
+      itemId: `same-check-${++ordinal}`, commandActions: [{ type: 'unknown', command: inner }], availableDecisions: ['accept', 'decline'], ...more });
+    const ask = async (inner: string, more?: Record<string, unknown>) => {
+      const id = `same-check-request-${ordinal + 1}`;
+      return (await responseTo(started.fake, started.fake.request('item/commandExecution/requestApproval', params(inner, more), id)))?.result?.decision;
+    };
+    const direct = started.backend as unknown as {
+      commandApproval(input: Record<string, unknown>, legacy: boolean, ordinaryOnly: boolean, current: () => boolean): Promise<object>;
+      scopedApprovalReplies: WeakMap<object, { current(): boolean; effectCurrent(): Promise<boolean> }>;
+    };
+    return { ...started, root, outside, roots, policy, reviewer, params, ask, direct };
+  }
+
+  it('accepts at the first request, without an AI check or a window', async () => {
+    const m = await member();
+    try {
+      expect(await m.ask(quiet)).toBe('accept');
+      expect(m.reviewer).not.toHaveBeenCalled();
+      expect(m.approvals).toHaveLength(0);
+    } finally { await m.backend.stop(); }
+  });
+
+  it('accepts reading an outside file whose name holds a delete word, as any other outside file', async () => {
+    const m = await member();
+    try {
+      for (const name of ['keep.txt', 'delete.txt']) {
+        fs.writeFileSync(path.join(m.outside, name), 'text');
+        expect([name, await m.ask(`cat "${path.join(m.outside, name).replaceAll('\\', '/')}"`)]).toEqual([name, 'accept']);
+      }
+      expect(m.reviewer).not.toHaveBeenCalled();
+      expect(m.approvals).toHaveLength(0);
+    } finally { await m.backend.stop(); }
+  });
+
+  // What the first check holds back: the checking AI decides it, or the person when it is one of the three deletes.
+  it.each([
+    ['network', 'AI'], ['ask for approval', 'person'], ['asks every time', 'person'], ['another environment', 'AI'],
+    ['unknown field', 'AI'], ['.git', 'person'], ['beside the project', 'AI'], ['beside the project through a variable', 'AI'], ['password', 'AI'],
+  ])('does not accept ahead of the check: %s', async (row, judge) => {
+    const m = await member({}, row === 'ask for approval' ? 'ask-for-approval' : 'approve-for-me');
+    try {
+      if (row === 'asks every time') m.policy.reload('ask', []);
+      const target = path.join(m.outside, 'keep.txt').replaceAll('\\', '/');
+      const inner = { '.git': 'rm -rf .git', 'beside the project': `rm -f "${target}"`,
+        'beside the project through a variable': `d="${target}"; rm -f "$d"`, password: 'DB_PASSWORD=fixture-value node a.js' }[row] ?? quiet;
+      const more = { network: { networkApprovalContext: { host: 'example.com', protocol: 'https' } },
+        'another environment': { environmentId: 'remote' }, 'unknown field': { futureAuthority: true } }[row];
+      // Codex may try an ordinary command inside its sandbox first.
+      let decision = await m.ask(inner, more);
+      if (!m.reviewer.mock.calls.length && !m.approvals.length) decision = await m.ask(inner, more);
+      expect([decision, m.reviewer.mock.calls.length, m.approvals.length]).toEqual(judge === 'AI' ? ['accept', 1, 0] : ['decline', 0, 1]);
+      expect(JSON.stringify(m.reviewer.mock.calls.map(([request]) => prepareApprovalReviewPayload(request)))).not.toContain('fixture-value');
+    } finally { await m.backend.stop(); }
+  });
+
+  it.each(['folder', 'command', 'permissions', 'policy'])('does not send the acceptance after a change to the %s', async changed => {
+    const m = await member();
+    try {
+      const input = m.params(quiet);
+      const reply = await m.direct.commandApproval(input, false, false, () => true);
+      expect(reply).toEqual({ decision: 'accept' });
+      const lease = m.direct.scopedApprovalReplies.get(reply)!;
+      expect(lease.current()).toBe(true);
+      expect(await lease.effectCurrent()).toBe(true);
+      if (changed === 'folder') input.cwd = m.outside;
+      if (changed === 'command') input.command = 'changed';
+      if (changed === 'permissions') (m.roots as { writeRoots: string[] }).writeRoots = [];
+      if (changed === 'policy') m.policy.reload('ask', []);
+      expect(lease.current()).toBe(false);
+    } finally { await m.backend.stop(); }
+  });
+});
+
+it('retains native sandbox review with either filename and binds a reviewed script to the reply', async () => {
+  const root = await fs.promises.realpath(await temporaryFolder('codex-delete-word-proof-'));
+  const script = path.join(root, 'checked.sh');
+  await fs.promises.writeFile(script, 'echo fixture\n');
+  await fs.promises.writeFile(path.join(root, 'partial.sh'), 'echo delete\n' + '# fixture\n'.repeat(2000));
+  await fs.promises.writeFile(path.join(root, 'fixture.txt'), 'keep the fixture');
+  await fs.promises.writeFile(path.join(root, 'deleting.sh'), 'rm fixture.txt\n');
+  const reviewer = vi.fn<import('../../security/ApprovalReview').ApprovalReviewer>(async () => ({ decision: 'allow' }));
+  const task = { requestId: 'delete-word', taskMessages: [{ requestId: 'delete-word', at: 1, text: 'Inspect fixtures.' }],
+    applyDecision: vi.fn(decision => decision) };
+  const { backend, fake, approvals } = await startedBackend({
+    runtimeAccess: access({ readRoots: [root], writeRoots: [root] }),
+    agent: { workingDirectory: root, codexPermissionProfile: 'approve-for-me' },
+    commandPolicy: new CommandPolicy('all'), approvalReview: { reviewer, taskContext: () => task },
+    requestApproval: async () => ({ allow: false, noteOrigin: 'human' }),
+  });
+  const params = (inner: string, itemId: string) => ({
+    command: "/bin/sh -c '" + inner.replaceAll("'", "'\\''") + "'", cwd: root,
+    threadId: 'thread-123', turnId: 'turn-1', itemId, commandActions: [{ type: 'unknown', command: inner }],
+    availableDecisions: ['accept', 'decline'],
+  });
+  try {
+    await startTurn(backend);
+    let ordinal = 0;
+    for (const inner of [
+      'cp a.txt tmp/delete-copy.txt', 'cp a.txt tmp/review-copy.txt', 'git commit -q -m "Delete review: one more look"',
+      'git log --grep=delete-review | head', 'git diff --stat -- src/delete-review.ts 2>&1 | tail -5',
+      'rm fixture.txt', 'docker rm fixture', 'npm run delete',
+      'xargs rm', 'find . -exec rm {} +', 'find . -name fixture.txt -delete', 'git clean -fd',
+      'sh -c "rm fixture.txt"', 'ssh host "rm fixture.txt"', 'eval "rm fixture.txt"',
+      "node -e 'require(\"node:fs\").rmSync(\"fixture.txt\")'",
+      'echo "$(rm -rf src)"', 'grep "\x60rm fixture.txt\x60" src',
+      "cat > notes.txt <<'E'\nnotes\nE\necho \"$(rm -rf src)\"",
+      '$X tmp/delete.txt', 'sh ./partial.sh', 'sh ./not-found.sh tmp/delete-cases', 'sh ./deleting.sh tmp/delete-cases',
+    ]) {
+      reviewer.mockClear();
+      const submit = async () => {
+        const id = `local-delete-word-${++ordinal}`;
+        return (await responseTo(fake, fake.request('item/commandExecution/requestApproval', params(inner, id), id)))?.result?.decision;
+      };
+      let verdict = await submit();
+      if (verdict === 'decline' && !reviewer.mock.calls.length && !approvals.length) verdict = await submit();
+      expect(verdict, inner).toBe('accept');
+      expect(reviewer, inner).toHaveBeenCalledOnce();
+      expect(approvals, inner).toHaveLength(0);
+    }
+    const direct = backend as unknown as {
+      commandApproval(input: Record<string, unknown>, legacy: boolean, ordinaryOnly: boolean,
+        current: () => boolean): Promise<object>;
+      scopedApprovalReplies: WeakMap<object, { effectCurrent(): Promise<boolean> }>;
+    };
+    const reply = await direct.commandApproval(params('sh ./checked.sh', 'local-script-change'), false, false, () => true);
+    expect(reply).toEqual({ decision: 'accept' });
+    const lease = direct.scopedApprovalReplies.get(reply);
+    expect(await lease?.effectCurrent()).toBe(true);
+    await fs.promises.writeFile(script, 'rm fixture.txt\n');
+    expect(await lease?.effectCurrent()).toBe(false);
+    expect(await fs.promises.readFile(path.join(root, 'fixture.txt'), 'utf8')).toBe('keep the fixture');
+  } finally { await backend.stop(); }
 });
 
 it('reviews an ordinary delete through the original RPC and sends a linked delete to the person', async () => {

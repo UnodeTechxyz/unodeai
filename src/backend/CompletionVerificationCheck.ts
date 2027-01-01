@@ -187,7 +187,7 @@ export function prepareCompletionVerificationCheck(options: CompletionVerificati
     const liveAuthority = (): CommandPreparationFailure | undefined => {
       const stale = refusal() ?? unauthorized();
       return stale && stale.kind === 'not-run' ? { ok: false, reason: signal.aborted ? 'disposed' : 'policy-changed',
-        message: `Command not run: ${stale.detail}` } : undefined;
+        message: `Command not run: ${stale.detail}`, detail: undefined } : undefined;
     };
     try {
       const result = await prepared.execute(command, {

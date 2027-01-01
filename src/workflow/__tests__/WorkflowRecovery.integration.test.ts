@@ -462,7 +462,7 @@ describe('v0.9.112 W2 activation and durable recovery', () => {
     const run = await host.engine.run(savedTemplate());
     const assignment = host.bus.query({ type: 'task.assign' })[0];
     host.bus.send('architect', 'senior-dev', 'task.assign', assignment.payload, 'normal', run.id);
-    host.bus.send('user', 'senior-dev', 'ask.question', { instruction: 'Unrelated work after the held queue item' });
+    host.bus.send('user', 'senior-dev', 'ask.question', { instruction: 'Unrelated personal work' });
     // The duplicate is admitted to the real inbox while the first turn is busy.
     host.bus.send('senior-dev', 'workflow', 'task.partial', {
       instruction: 'Retained progress', metadata: {
@@ -474,6 +474,9 @@ describe('v0.9.112 W2 activation and durable recovery', () => {
     expect(host.workers.get('senior-dev')!.turns).toHaveLength(2);
     expect(host.workers.get('senior-dev')!.turns[1]?.workflowDispatch).toBeUndefined();
     expect(host.workers.get('tester')!.turns).toHaveLength(0);
+    expect(host.logs).not.toHaveBeenCalled();
+    host.workers.get('senior-dev')!.end('Personal reply'); await tick();
+    expect(host.workers.get('senior-dev')!.turns).toHaveLength(2);
     expect(host.logs).toHaveBeenCalledExactlyOnceWith('[workflow] Dropped task.assign at delivery: workflow admission denied.');
   });
 

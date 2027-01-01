@@ -8,7 +8,7 @@ import type { CliSpawn, ResolvedCliStart } from '../host/cliRuntimeResolver';
 import { SUGGESTION_SYSTEM_PROMPT } from './ReplySuggestionInput';
 import type { TurnUsage } from '../backend/AgentBackend';
 import { latestFamilyModel, type FamilyModel } from '../models/ModelFamily';
-import { COMMAND_REVIEW_PROCESS_MS, markReviewRateLimit, ReviewAttemptError } from '../backend/CodexReview';
+import { COMMAND_REVIEW_PROCESS_MS, markReviewRateLimit, ReviewAttemptError, ReviewStartError } from '../backend/CodexReview';
 
 const CODEX_DISABLED_FEATURES = [
   'shell_tool', 'unified_exec', 'view_image', 'apps', 'plugins', 'hooks', 'computer_use', 'browser_use',
@@ -161,6 +161,7 @@ export async function runReplySuggestionCli(request: CliSuggestionRun, host: Cli
   const startedAt = performance.now();
   const totalMs = request.commandReview ? COMMAND_REVIEW_PROCESS_MS : 20_000;
   let spawnedAt: number | undefined;
+  let admissionFailure: ReviewAttemptError | undefined;
   let rateLimitSeen = false;
   const noteRateLimit = () => {
     if (rateLimitSeen) return;
@@ -168,7 +169,8 @@ export async function runReplySuggestionCli(request: CliSuggestionRun, host: Cli
     if (request.commandReview) markReviewRateLimit(request.signal);
     request.onRateLimit?.();
   };
-  const timeout = () => new ReviewAttemptError(rateLimitSeen ? 'rate-limited' : 'timeout');
+  const timeout = () => new ReviewAttemptError(rateLimitSeen ? 'rate-limited'
+    : request.commandReview && spawnedAt === undefined ? 'preparation-timeout' : 'timeout', undefined, true);
   const controller = new AbortController();
   const { signal } = controller;
   const abort = () => controller.abort(request.signal.reason);
@@ -197,7 +199,7 @@ export async function runReplySuggestionCli(request: CliSuggestionRun, host: Cli
       assertOutsideGit(parent);
       cwd = mkdtempSync(path.join(parent, 'reply-'));
       const env = replySuggestionCliEnvironment(request.provider, host.env);
-      started = await host.start(async program => {
+      const spawn = async (program: Parameters<CliSpawn>[0]) => {
         if (program.shell) throw new Error('CLI suggestions require a native launch');
         signal.throwIfAborted();
         const codexVersion = program.managed?.entry.version ?? program.codexLaunch?.version ?? request.codexVersion;
@@ -223,7 +225,10 @@ export async function runReplySuggestionCli(request: CliSuggestionRun, host: Cli
           request.onModel, noteRateLimit);
         output.catch(() => undefined);
         // Node assigns the pid only when the OS accepted the spawn. Charge it before a cancellation can close the unit.
-        if (child.pid !== undefined) request.onSpawn();
+        if (child.pid !== undefined) {
+          spawnedAt = performance.now();
+          request.onSpawn();
+        }
         await new Promise<void>((resolve, reject) => {
           child.once('error', reject);
           child.once('spawn', () => {
@@ -233,7 +238,12 @@ export async function runReplySuggestionCli(request: CliSuggestionRun, host: Cli
           });
         });
         return child;
-      });
+      };
+      started = await host.start(program => spawn(program).catch(error => {
+        // The managed launcher wraps callback failures as spawn failures. Preserve the admission reason.
+        if (error instanceof ReviewAttemptError) admissionFailure = error;
+        throw error;
+      }));
       const text = await output!;
       signal.throwIfAborted();
       return text;
@@ -255,13 +265,16 @@ export async function runReplySuggestionCli(request: CliSuggestionRun, host: Cli
     if (!request.commandReview && request.provider === 'codex-cli') logSuggestion('success');
     return text;
   } catch (error) {
-    const failure = rateLimitSeen && error instanceof ReviewAttemptError && error.reason === 'exit-code'
-      ? new ReviewAttemptError('rate-limited', error.exitCode) : error;
+    const failure = admissionFailure ?? (rateLimitSeen && error instanceof ReviewAttemptError && error.reason === 'exit-code'
+      ? new ReviewAttemptError('rate-limited', error.exitCode) : error);
     if (!request.commandReview && !request.signal.aborted) {
       const reason = failure instanceof ReviewAttemptError ? failure.reason
         : spawnedAt === undefined ? 'refused-before-start' : 'transport-failed';
       const exitCode = failure instanceof ReviewAttemptError ? failure.exitCode : undefined;
       logSuggestion(reason, exitCode);
+    }
+    if (request.commandReview && spawnedAt === undefined && !(failure instanceof ReviewAttemptError) && !signal.aborted) {
+      throw new ReviewStartError('start-failed');
     }
     throw failure;
   } finally {

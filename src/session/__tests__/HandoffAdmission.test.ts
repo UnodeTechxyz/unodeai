@@ -160,6 +160,7 @@ describe('S1b central handoff admission, fake transport only', () => {
     await service.refreshHandoff(agentId);
     expect(store.handoffState(agentId).repair).toBe(true);
     const env = harness();
+    expect(mgr!.handoffDisplayStatus(agentId)).toMatchObject({ text: expect.stringContaining('needs repair'), blocked: true });
     await mgr!.newModelConversation(agentId);
     env.backend.emit({ kind: 'ready' });
     expect(store.handoffState(agentId).repair).toBe(false);
@@ -186,6 +187,7 @@ describe('S1b central handoff admission, fake transport only', () => {
       snapshot = { ...snapshot!, conversationIdentity: { ...target, conversation } };
       editingHarness();
       expect(mgr!.handoffStatus(agentId)).toContain('may have been sent to a discarded conversation');
+      expect(mgr!.handoffDisplayStatus(agentId)?.blocked).toBe(false);
       expect(mgr!.handoffReviewAvailable(agentId)).toBe(false);
       expect(mgr!.handoffAdmissionReason(agentId)).toBeUndefined();
     } finally { await reader.dispose(); }
@@ -260,12 +262,18 @@ describe('S1b central handoff admission, fake transport only', () => {
     expect(created).not.toHaveBeenCalled();
     expect(await mgr.stageExternalHandoff(agentId, 'settings')).toBe(true);
     expect(store.handoffState(agentId).current).toMatchObject({ state: 'choice-required', configured: true, require: { path: 'settings' } });
+    expect(mgr.handoffDisplayStatus(agentId)).toEqual({
+      text: 'Choose Send earlier conversation or Start fresh before work can start.', blocked: false,
+    });
     const generation = snapshot?.conversationIdentity;
     expect(await mgr.reviewConversationDestination(agentId, async preview => {
       expect(preview.block).toContain('Old dialogue');
       expect(preview.block).not.toContain('Held request');
       return 'approve';
     })).toBe(true);
+    expect(mgr.handoffDisplayStatus(agentId)).toEqual({
+      text: 'Prior conversation context is approved for your next new message.', blocked: false,
+    });
     expect(snapshot?.conversationIdentity).toEqual(generation);
     expect(store.handoffState(agentId).current).toMatchObject({ state: 'approved', configured: true });
     expect(created).not.toHaveBeenCalled();
@@ -882,7 +890,9 @@ describe('S1b central handoff admission, fake transport only', () => {
       expect(mgr!.handoffReviewAvailable(agentId)).toBe(false);
       expect(await mgr!.reviewConversationDestination(agentId, choose)).toBe(false);
       expect(choose).not.toHaveBeenCalled();
-      expect(notice).toHaveBeenCalledWith(expect.objectContaining({ data: { text: expect.stringContaining('still in progress') } }));
+      expect(notice).toHaveBeenCalledWith(expect.objectContaining({
+        data: { text: expect.stringContaining('still in progress'), notSent: true },
+      }));
     } finally { release(); }
     expect(await edit).toBe('configured');
     expect(mgr!.handoffReviewAvailable(agentId)).toBe(true);

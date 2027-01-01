@@ -178,7 +178,7 @@ describe('the PM strip buttons the host answers', () => {
     expect(vscode.executeCommand).toHaveBeenCalledWith('unode.reviewRun');
   });
 
-  it('moves Cancel beside Ask the PM on the existing quiet row once the activity threshold is reached', () => {
+  it('moves Cancel beside Ask the PM on the existing quiet row once the activity threshold is reached', async () => {
     const { chat } = provider(async () => undefined);
     const workbench = hostView();
     chat.restoreWorkbench(workbench.view as never);
@@ -192,9 +192,10 @@ describe('the PM strip buttons the host answers', () => {
       chat.setPmLive(new Map([['pm', strip!]]));
     };
     publish(Date.now());
-    expect(workbench.button('Cancel', "Dev's task")).toBeDefined();
+    await vi.waitFor(() => expect(workbench.button('Cancel', "Dev's task")).toBeDefined());
     expect(workbench.button('Cancel', "Dev's task", 'pmLiveQuiet')).toBeUndefined();
     publish(Date.now() - 3 * 60_000);
+    await vi.waitFor(() => expect(workbench.button('Cancel', "Dev's task", 'pmLiveQuiet')).toBeDefined());
     expect(workbench.rows()).toHaveLength(2);
     expect(workbench.button('Cancel', "Dev's task")).toBeUndefined();
     expect(workbench.button('Ask the PM', '', 'pmLiveQuiet')).toBeDefined();
@@ -221,7 +222,7 @@ describe('the PM strip buttons the host answers', () => {
       ]),
     });
     chat.setPmLive(new Map([['pm', strip!]]));
-    expect(workbench.rows()).toHaveLength(1);
+    await vi.waitFor(() => expect(workbench.rows()).toHaveLength(1));
     expect((workbench.rows()[0].children as WebviewElement[]).map((node) => node.textContent))
       .toEqual(['First and Second finished, but the PM has not reported on them.', 'Continue', 'Show all', 'Dismiss', '⧉']);
     vscode.showQuickPick.mockImplementationOnce(async (

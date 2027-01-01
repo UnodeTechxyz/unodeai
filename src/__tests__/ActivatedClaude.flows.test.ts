@@ -798,6 +798,13 @@ describe.runIf(process.platform === 'win32')('v0.9.103 Claude mid-turn messages 
     cliResult(cli, 'Second follow-up done.', 0.03);
     await until(() => replies('queue-b').includes('Second follow-up done.'), 'its reply is kept');
     expect(notices('queue-b').filter((text) => text === STEER_QUEUED_NOTICE)).toHaveLength(2);
+    const requestIdOf = (text: string) =>
+      history('queue-b').find(message => message.role === 'user' && message.text === text)?.requestId;
+    const firstRequestId = requestIdOf('First follow-up.');
+    const secondRequestId = requestIdOf('Second follow-up.');
+    expect(firstRequestId).toEqual(expect.stringMatching(/\S/));
+    expect(secondRequestId).toEqual(expect.stringMatching(/\S/));
+    expect(secondRequestId).not.toBe(firstRequestId);
   });
 
   it('(b2) a follow-up queued in a Plan conversation runs as a Plan turn', async () => {

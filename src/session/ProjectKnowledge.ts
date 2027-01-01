@@ -11,6 +11,7 @@ import * as fs from 'fs/promises';
 import type { Dirent } from 'fs';
 import * as path from 'path';
 import { resolveInsideRootPhysical } from '../backend/workspacePath';
+import { isTaskTemporaryPath } from '../backend/taskTemporaryPath';
 
 export interface ProjectKnowledgeEntry {
   relativePath: string;
@@ -62,7 +63,9 @@ export class ProjectKnowledge {
     const docsResolution = await resolveInsideRootPhysical(this.workspaceRoot, 'docs');
     if (docsResolution.status === 'resolved') {
       const root = await fs.realpath(this.workspaceRoot).catch(() => undefined);
-      if (root) await this.collect(root, docsResolution.path, entries, previews);
+      if (root && !isTaskTemporaryPath(root, docsResolution.path)) {
+        await this.collect(root, docsResolution.path, entries, previews);
+      }
     }
     entries.sort((left, right) => left.relativePath.localeCompare(right.relativePath));
     const prompt = formatProjectKnowledgeIndex(entries);
@@ -122,6 +125,7 @@ export class ProjectKnowledge {
         continue;
       }
       const candidate = path.join(directory, child.name);
+      if (isTaskTemporaryPath(root, candidate)) continue;
       if (child.isDirectory()) {
         await this.collect(root, candidate, entries, previews);
         continue;
@@ -139,6 +143,7 @@ export class ProjectKnowledge {
         continue;
       }
       const resolved = resolution.path;
+      if (isTaskTemporaryPath(root, resolved)) continue;
       try {
         const stat = await fs.stat(resolved);
         if (!stat.isFile()) {

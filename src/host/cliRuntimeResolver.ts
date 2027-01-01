@@ -6,8 +6,8 @@
  *
  *  - A start the user asked for (`take`) resolves afresh and saves the session's new pin before the process starts.
  *    Managed Codex is used when it is set up and selected; otherwise the external program.
- *  - Every other start (`reuse`) checks the session's pin. An observed external update is repinned automatically;
- *    external diagnostics run in the background.
+ *  - Every other start (`reuse`) checks the session's pin. A readable pin for another provider uses the
+ *    first-start checks. An observed external update is repinned automatically.
  *  - External files are hashed at each start. Known-bad and managed-runtime rules stay distinct from this
  *    background check. A program inside UnodeAi's own CLI store is never started as external.
  *--------------------------------------------------------------------------------------------*/
@@ -196,16 +196,17 @@ export class CliRuntimeResolver {
   }
 
   async start(request: CliStartRequest, spawn: CliSpawn): Promise<ResolvedCliStart> {
-    if (request.pin === 'reuse') {
-      const saved = this.deps.pins.load(request.sessionId);
-      if (saved !== undefined) {
-        const parsed = parseSessionRuntimePin(saved);
-        if (!parsed.ok) throw new CliStartRefused(parsed.reason, PINNED_START_REFUSAL_TEXT[parsed.reason]);
-        if (parsed.pin.provider !== request.provider) throw new CliStartRefused('identity-changed', PINNED_START_REFUSAL_TEXT['identity-changed']);
-        return this.startPinned(request, parsed.pin, spawn);
-      }
-    }
-    return this.startFresh(request, spawn);
+    const pin = this.pinForReuse(request);
+    return pin ? this.startPinned(request, pin, spawn) : this.startFresh(request, spawn);
+  }
+
+  private pinForReuse(request: CliStartRequest): SessionRuntimePin | undefined {
+    if (request.pin !== 'reuse') return undefined;
+    const saved = this.deps.pins.load(request.sessionId);
+    if (saved === undefined) return undefined;
+    const parsed = parseSessionRuntimePin(saved);
+    if (!parsed.ok) throw new CliStartRefused(parsed.reason, PINNED_START_REFUSAL_TEXT[parsed.reason]);
+    return parsed.pin.provider === request.provider ? parsed.pin : undefined;
   }
 
   private async startPinned(request: CliStartRequest, pin: SessionRuntimePin, spawn: CliSpawn): Promise<ResolvedCliStart> {
@@ -223,23 +224,14 @@ export class CliRuntimeResolver {
   }
 
   /**
-   * The external program of a start, checked now: for `reuse`, the session's pinned program and nothing else; for
-   * `take`, the configured program, with the new pin
-   * saved. Managed Codex is not resolved here (see `start`).
+   * Check the matching external pin on reuse. A fresh resolution checks the configured program and saves its pin.
+   * Managed Codex is resolved through `start`.
    */
   async resolveExternal(request: CliStartRequest): Promise<ResolvedExternalProgram> {
-    if (request.pin === 'reuse') {
-      const saved = this.deps.pins.load(request.sessionId);
-      if (saved !== undefined) {
-        const parsed = parseSessionRuntimePin(saved);
-        if (!parsed.ok) throw new CliStartRefused(parsed.reason, PINNED_START_REFUSAL_TEXT[parsed.reason]);
-        if (parsed.pin.provider !== request.provider || parsed.pin.mode !== 'external') {
-          throw new CliStartRefused('identity-changed', PINNED_START_REFUSAL_TEXT['identity-changed']);
-        }
-        return this.pinnedExternal(request, parsed.pin);
-      }
-    }
-    return this.freshExternal(request);
+    const pin = this.pinForReuse(request);
+    if (!pin) return this.freshExternal(request);
+    if (pin.mode !== 'external') throw new CliStartRefused('identity-changed', PINNED_START_REFUSAL_TEXT['identity-changed']);
+    return this.pinnedExternal(request, pin);
   }
 
   private async pinnedExternal(request: CliStartRequest, pin: Extract<SessionRuntimePin, { mode: 'external' }>): Promise<ResolvedExternalProgram> {

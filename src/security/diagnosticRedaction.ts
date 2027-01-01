@@ -8,11 +8,13 @@ export function redactDiagnosticText(value: string): string {
   return redactSecretText(value).trim().slice(0, 4000);
 }
 
+export const redactPrivateKeys = (value: string, preserveLines = false): string => value
+  .replace(/-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----[\s\S]*?-----END (?:RSA |EC |OPENSSH )?PRIVATE KEY-----/g,
+    (key) => '[redacted private key]' + (preserveLines ? '\n'.repeat((key.match(/\n/g) ?? []).length) : ''));
+
 /** The same vocabulary for model-bound file text, without diagnostic truncation or whitespace changes. */
 export function redactSecretText(value: string, preserveLines = false): string {
-  let redacted = value
-    .replace(/-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----[\s\S]*?-----END (?:RSA |EC |OPENSSH )?PRIVATE KEY-----/g,
-      (key) => '[redacted private key]' + (preserveLines ? '\n'.repeat((key.match(/\n/g) ?? []).length) : ''))
+  let redacted = redactPrivateKeys(value, preserveLines)
     .replace(/:\/\/[^\s/@:]+:[^\s/@]+@/g, '://[redacted]@')
     .replace(/\bBearer\s+[^\s,;]+/gi, 'Bearer [redacted]')
     .replace(/([?&]key=)[^\s&#]*/gi, '$1[redacted]')

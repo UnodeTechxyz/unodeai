@@ -49,7 +49,7 @@ import { ToolProtocol, type ParsedToolCall } from './toolProtocol/ToolProtocol';
 import { NativeToolProtocol } from './toolProtocol/NativeToolProtocol';
 import { XmlToolProtocol } from './toolProtocol/XmlToolProtocol';
 import { stripToolCallMarkup } from './toolProtocol/leakedToolCalls';
-import { findMalformedKnownToolCall, findMalformedKnownToolCalls } from './toolProtocol/malformedToolCall';
+import { findMalformedKnownToolCall, scanMalformedToolLine } from './toolProtocol/malformedToolCall';
 import { SkillRegistry } from '../skills/SkillRegistry';
 import { RUN_SKILL_ACTION_TOOL, type ExecutableSkillHost } from '../skills/ExecutableSkillHost';
 import { COORDINATOR_SELF_DO_REMINDER, coordinatorSelfDo } from './CoordinatorSelfDo';
@@ -1276,6 +1276,7 @@ export class OpenAICompatBackend implements AgentBackend {
       requestContext: duringTurn ? this.responsesTurn?.context ?? this.requestContext() : [
         projectContextBlock(attachments?.projectContext ?? '').trim(),
         formatWorkspaceContext(attachments?.workspaceContext),
+        attachments?.taskTemporaryFolderNote,
         this.restoreNotePending ? RESTORE_STALENESS_NOTE : '',
       ].filter(Boolean).join('\n\n'),
       queuedImage: this.queuedImageContent(),
@@ -1819,6 +1820,9 @@ export class OpenAICompatBackend implements AgentBackend {
     // Keeping this volatile state out of the system prefix protects provider prompt caching. Capped as a
     // backstop even though the host also caps.
     this.currentWorkspaceContext = formatWorkspaceContext(attachments?.workspaceContext);
+    if (attachments?.taskTemporaryFolderNote) {
+      this.currentWorkspaceContext = [this.currentWorkspaceContext, attachments.taskTemporaryFolderNote].filter(Boolean).join('\n\n');
+    }
     this.activeTurnEvidence = { hadToolActions: false, changedFiles: new Set<string>() };
     this.activeVerificationPlan = attachments?.verificationPlan;
     const localPdfReceipts = await this.tools.importUserAttachedPdfs(attachments?.userAttachments);
@@ -5583,11 +5587,13 @@ class ThinkingContentFilter {
  * OpenAIStreamReconstructor for protocol parsing; this filter affects presentation only. Without it, a
  * recovered `<read_file>...</read_file>` call flashes into chat before stripToolCallMarkup can remove it.
  */
-class ToolCallMarkupFilter {
+export class ToolCallMarkupFilter {
   private readonly markers: Array<{ open: string; close: string }>;
   private readonly toolNames: string[];
   private readonly knownToolNames: ReadonlySet<string>;
-  private rawContent = '';
+  private unfinishedLine = '';
+  private fence: '`' | '~' | undefined;
+  private readonly malformedOpenings = new Map<string, string>();
   private pending = '';
   private closeMarker: string | undefined;
 
@@ -5606,7 +5612,16 @@ class ToolCallMarkupFilter {
   }
 
   push(delta: string): string {
-    this.rawContent += delta;
+    let start = 0;
+    for (let end = delta.indexOf('\n'); end >= 0; end = delta.indexOf('\n', start)) {
+      const { fence, call } = scanMalformedToolLine(this.unfinishedLine + delta.slice(start, end + 1), this.knownToolNames, this.fence);
+      this.fence = fence;
+      if (call) this.malformedOpenings.set(call.markup, call.name.toLowerCase());
+      this.unfinishedLine = '';
+      start = end + 1;
+    }
+    this.unfinishedLine += delta.slice(start);
+    const partial = scanMalformedToolLine(this.unfinishedLine, this.knownToolNames, this.fence).call;
     this.pending += delta;
     let visible = '';
     for (;;) {
@@ -5631,13 +5646,9 @@ class ToolCallMarkupFilter {
           match = { index, ...marker };
         }
       }
-      const malformed = findMalformedKnownToolCalls(this.rawContent, this.knownToolNames)
-        .map((candidate) => ({ candidate, index: this.pending.lastIndexOf(candidate.markup) }))
-        .filter(({ index }) => index >= 0)
-        .sort((a, b) => a.index - b.index)[0];
+      const malformed = this.findPendingMalformedOpening(partial);
       if (malformed && (!match || malformed.index < match.index)) {
-        const name = malformed.candidate.name.toLowerCase();
-        match = { index: malformed.index, open: malformed.candidate.markup, close: `</${name}>` };
+        match = malformed;
       }
       if (match) {
         visible += this.pending.slice(0, match.index);
@@ -5655,6 +5666,26 @@ class ToolCallMarkupFilter {
       this.pending = this.pending.slice(this.pending.length - keep);
       return visible;
     }
+  }
+
+  private findPendingMalformedOpening(partial: ReturnType<typeof scanMalformedToolLine>['call']) {
+    if (!partial && this.malformedOpenings.size === 0) return undefined;
+    // The old filter chose the earliest among the last occurrences of each known opening,
+    // even when that occurrence was inline or fenced. Look up those spellings in pending text.
+    const lastMatches = new Map<string, { index: number; open: string; close: string }>();
+    let end = -1;
+    for (const { index } of this.pending.matchAll(/<(?=[^\S\n])/g)) {
+      if (index > end) end = this.pending.indexOf('>', index);
+      if (end < 0) break;
+      const open = this.pending.slice(index, end + 1);
+      const name = this.malformedOpenings.get(open) ?? (open === partial?.markup ? partial.name.toLowerCase() : undefined);
+      if (name) lastMatches.set(open, { index, open, close: `</${name}>` });
+    }
+    let first: { index: number; open: string; close: string } | undefined;
+    for (const match of lastMatches.values()) {
+      if (!first || match.index < first.index) first = match;
+    }
+    return first;
   }
 
   finish(): string {

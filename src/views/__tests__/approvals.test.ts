@@ -747,11 +747,15 @@ describe('extension approval call sites', () => {
     // v0.9.99 (A8): the start's Retry / Start without integrations dialog is gone, so one call fewer than before.
     expect(calls.length).toBeGreaterThanOrEqual(8);
     expect(paused.length + untimed.length + mount.length + privateTest.length).toBe(calls.length);
-    // The read-scope prompt pauses nothing itself: each agent's own gate pauses that agent's clock. It is the only
-    // one. The request limit decision (v0.9.94) is no blocking prompt: it is a card in Chat, covered above.
-    expect(untimed).toEqual([
+    // The read-scope prompt pauses nothing itself: each agent's own gate pauses that agent's clock. The folder window
+    // for deletes runs inside timedApproval, which pauses it. There is no other one. The request limit decision
+    // (v0.9.94) is no blocking prompt: it is a card in Chat, covered above.
+    expect([...untimed].sort()).toEqual([
       expect.stringContaining('Several agents can wait on this one prompt'),
+      'The broker times this approval.',
     ]);
+    const folder = source.slice(source.indexOf('async function requestDeleteFolderApproval('));
+    expect(folder.slice(0, folder.indexOf('await blockingPrompt('))).toContain('= await timedApproval(origin, () => {');
     expect(source).toContain('personWait: (id, wait) => sessionManager.timeApproval(id, wait).then(({ outcome }) => outcome),');
     expect(source).toContain('ensure: (root) => localReadScopeConsent.ensure(root, pausingTurnClock(approvalOrigin), allowsImpliedFolderRead()),');
     expect(source.match(/localReadScopeConsent: localReadConsentForAgent,/g)).toHaveLength(2);
@@ -777,11 +781,11 @@ describe('extension approval call sites', () => {
   });
 });
 
-// v0.9.92: the host's turn facts reach their two consumers. The ledger keeps every ended turn; the chat shows the phase.
+// The ledger and Edit history receive ended turns. Chat receives their live phases.
 describe('extension turn fact wiring', () => {
-  it('hands each ended turn to the run ledger and each live phase to the chat', () => {
+  it('hands ended turns to the ledger and Edit history and live phases to Chat', () => {
     const source = readFileSync(join(process.cwd(), 'src/extension.ts'), 'utf8');
-    expect(source).toMatch(/sessionManager\.on\('session\.turnEnded', \(e\) => \{\s+if \(e\.sessionId && e\.data\) \{\s+runLedger\.recordTurn\(e\.sessionId, e\.data\);/);
+    expect(source).toMatch(/sessionManager\.on\('session\.turnEnded', \(e\) => \{\s+if \(e\.sessionId && e\.data\) \{\s+checkpointSaves\.turnEnded\(e\.data\.turnId\);\s+runLedger\.recordTurn\(e\.sessionId, e\.data\);/);
     expect(source).toMatch(/sessionManager\.on\('session\.turnPhase', \(e\) => \{\s+if \(e\.sessionId && e\.data\) \{\s+chatViewProvider\?\.setTurnPhase\(e\.sessionId, e\.data\.phase, e\.data\.epoch\);/);
   });
 });

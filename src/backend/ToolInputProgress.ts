@@ -24,12 +24,18 @@ export function partialArgumentTarget(partialArguments: string): string | undefi
   return name ? name.slice(0, 120) : undefined;
 }
 
-export function toolInputProgress(tool: string | undefined, partialArguments: string): ToolInputProgress {
+export function appendedArgumentBytes(bytes: number, previous: string, piece: string): number {
+  // Two unpaired surrogates count as six bytes separately and four once joined.
+  const joinsPair = /^[\uDC00-\uDFFF]/.test(piece) && /[\uD800-\uDBFF]$/.test(previous);
+  return bytes + Buffer.byteLength(piece, 'utf8') - (joinsPair ? 2 : 0);
+}
+
+export function toolInputProgress(tool: string | undefined, partialArguments: string, bytes = Buffer.byteLength(partialArguments, 'utf8')): ToolInputProgress {
   const target = partialArgumentTarget(partialArguments);
   return {
     ...(tool ? { tool: tool.slice(0, 80) } : {}),
     ...(target ? { target } : {}),
-    bytes: Buffer.byteLength(partialArguments, 'utf8'),
+    bytes,
   };
 }
 

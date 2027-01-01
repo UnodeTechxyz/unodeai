@@ -7,7 +7,7 @@ export default defineConfig({
   // can still reserve their own directory through the environment override.
   cacheDir: process.env.UNODE_VITEST_CACHE_DIR ?? join('node_modules', '.vite', `unode-vitest-${process.pid}`),
   test: {
-    setupFiles: ['src/__tests__/support/adminPolicyFixtureSetup.ts'],
+    setupFiles: ['src/__tests__/support/adminPolicyFixtureSetup.ts', 'src/__tests__/support/runLedgerChangeChecks.ts'],
     // Only run TypeScript unit sources; never the compiled copies in out/ or the VS Code E2E suite.
     include: ['src/**/*.test.ts', 'tools/**/*.test.mjs', 'scripts/**/*.test.mjs'],
     exclude: ['out/**', 'out-e2e/**', 'test-e2e/**', 'node_modules/**'],

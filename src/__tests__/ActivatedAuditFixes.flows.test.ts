@@ -13,6 +13,9 @@ import { SessionManager } from '../session/SessionManager';
 import { OpenAICompatBackend } from '../backend/OpenAICompatBackend';
 import { PersistenceManager } from '../state/PersistenceManager';
 import { RootScopedWorkspaceState } from '../state/RootScopedWorkspaceState';
+import { RunFileStore } from '../state/RunFileStore';
+import { RunHistoryFiles } from '../state/RunHistoryFiles';
+import { MessageBus } from '../bus/MessageBus';
 
 vi.setConfig({ testTimeout: 30000 });
 const name = 'UNODE_API_KEY';
@@ -270,5 +273,84 @@ it('clears the stored key on reset and uses the environment key after reload', a
     await host.commands.get('unode.stopAllAgents')!();
     vi.unstubAllEnvs();
     vi.stubGlobal('fetch', fakeFetch);
+  }
+});
+
+it('keeps file history authoritative when the first start after Reset cannot open the folder', async () => {
+  const warning = host.overrides['vscode.window.showWarningMessage'];
+  const execute = host.overrides['vscode.commands.executeCommand'];
+  host.overrides['vscode.window.showWarningMessage'] = async () => 'Reset';
+  const executeCommand = vi.fn();
+  host.overrides['vscode.commands.executeCommand'] = executeCommand;
+  const open = vi.spyOn(RunFileStore, 'open');
+  const upgrade = vi.spyOn(RunHistoryFiles.prototype, 'upgrade');
+  const unavailable = Object.assign(new Error('Synthetic unreadable run history folder'), { code: 'EACCES' });
+  try {
+    await host.commands.get('unode.resetWorkspaceState')!();
+    expect(executeCommand).toHaveBeenCalledWith('workbench.action.reloadWindow');
+    open.mockRejectedValueOnce(unavailable);
+    await reloadFixture();
+    expect(upgrade).toHaveBeenCalledOnce();
+    expect(await upgrade.mock.results[0].value).toMatchObject({ mode: 'files', error: unavailable });
+  } finally {
+    open.mockRestore();
+    upgrade.mockRestore();
+    host.overrides['vscode.window.showWarningMessage'] = warning;
+    host.overrides['vscode.commands.executeCommand'] = execute;
+  }
+});
+
+it('keeps cleared messages out of storage after deleting team.json fails', async () => {
+  const restoreMessages = vi.spyOn(MessageBus.prototype, 'importMessages');
+  const remove = vi.spyOn(PersistenceManager.prototype, 'deleteTeamFile')
+    .mockRejectedValueOnce(Object.assign(new Error('Synthetic team.json failure'), { code: 'EACCES' }));
+  const warning = host.overrides['vscode.window.showWarningMessage'];
+  const execute = host.overrides['vscode.commands.executeCommand'];
+  host.overrides['vscode.window.showWarningMessage'] = async () => 'Reset';
+  host.overrides['vscode.commands.executeCommand'] = vi.fn(async () => undefined);
+  const persistence = new PersistenceManager(context as never, undefined, () => workspace, undefined, undefined,
+    new RootScopedWorkspaceState(context.workspaceState as never, workspace));
+  try {
+    await reloadFixture();
+    const bus = restoreMessages.mock.contexts[0] as MessageBus;
+    const before = 'Reset fixture old message';
+    const after = 'Reset fixture new message';
+    bus.send('fixture', 'user', 'system.error', { instruction: before });
+    await vi.waitFor(() => expect(JSON.stringify(persistence.loadMessages())).toContain(before));
+    await host.commands.get('unode.resetWorkspaceState')!();
+    expect(remove).toHaveBeenCalledOnce();
+    expect(persistence.loadMessages()).toEqual([]);
+    bus.send('fixture', 'user', 'system.error', { instruction: after });
+    await vi.waitFor(() => expect(JSON.stringify(persistence.loadMessages())).toContain(after));
+    expect(JSON.stringify(persistence.loadMessages())).not.toContain(before);
+  } finally {
+    restoreMessages.mockRestore();
+    remove.mockRestore();
+    host.overrides['vscode.window.showWarningMessage'] = warning;
+    host.overrides['vscode.commands.executeCommand'] = execute;
+  }
+});
+
+it('reports each Reset whose run-folder completion fails', async () => {
+  const warning = host.overrides['vscode.window.showWarningMessage'];
+  host.overrides['vscode.window.showWarningMessage'] = async (message: string) => {
+    if (message.startsWith('Reset this workspace?')) return 'Reset';
+    host.warnings.push(message);
+    return undefined;
+  };
+  const failure = Object.assign(new Error('Synthetic Reset completion failure'), { code: 'EIO' });
+  const complete = vi.spyOn(RunFileStore.prototype, 'completeReset').mockRejectedValue(failure);
+  const pendingNotices = () => host.warnings.filter(text => text.includes('because Reset is pending')).length;
+  const reset = host.commands.get('unode.resetWorkspaceState')!;
+  const before = pendingNotices();
+  try {
+    await reset();
+    expect(pendingNotices()).toBe(before + 1);
+    await reset();
+    expect(complete).toHaveBeenCalledTimes(2);
+    expect(pendingNotices()).toBe(before + 2);
+  } finally {
+    complete.mockRestore();
+    host.overrides['vscode.window.showWarningMessage'] = warning;
   }
 });

@@ -78,11 +78,12 @@ export class RootScopedWorkspaceState implements KeyedWorkspaceMemento {
    * One-time compatibility import for hosts whose old bucket was already workspace-local. Values
    * are moved, not read through: a reused bucket can never fall back to another root's raw state.
    */
-  async importLegacyWorkspaceLocalState(host: LegacyWorkspaceStateHost): Promise<readonly string[]> {
+  async importLegacyWorkspaceLocalState(host: LegacyWorkspaceStateHost,
+    exclude?: (key: string) => boolean): Promise<readonly string[]> {
     if (!this.prefix || !this.isAvailable() || host === 'other') return [];
     const imported: string[] = [];
     for (const key of this.backing.keys()) {
-      if (key.startsWith(ROOT_STATE_PREFIX) || GLOBAL_WORKSPACE_STATE_KEYS.has(key)) continue;
+      if (key.startsWith(ROOT_STATE_PREFIX) || GLOBAL_WORKSPACE_STATE_KEYS.has(key) || exclude?.(key)) continue;
       const value = this.backing.get<unknown>(key);
       if (value !== undefined && this.backing.get<unknown>(this.scopedKey(key)) === undefined) {
         await this.backing.update(this.scopedKey(key), value);
@@ -94,7 +95,7 @@ export class RootScopedWorkspaceState implements KeyedWorkspaceMemento {
   }
 
   /** Copy only a proven legacy namespace, once. The original remains immutable, even after Reset. */
-  async importProvenRootState(): Promise<void> {
+  async importProvenRootState(exclude?: (key: string) => boolean): Promise<void> {
     if (!this.prefix || !this.migrationKey || !this.isAvailable()
       || this.backing.get(this.migrationKey) === true) return;
     // Mark before copying: a partially completed import must never resurrect revoked/reset state.
@@ -102,10 +103,39 @@ export class RootScopedWorkspaceState implements KeyedWorkspaceMemento {
     if (!this.legacyPrefix) return;
     for (const key of this.backing.keys()) {
       if (!key.startsWith(this.legacyPrefix)) continue;
-      const target = this.scopedKey(key.slice(this.legacyPrefix.length));
+      const logicalKey = key.slice(this.legacyPrefix.length);
+      if (exclude?.(logicalKey)) continue;
+      const target = this.scopedKey(logicalKey);
       const value = this.backing.get<unknown>(key);
       if (value !== undefined && this.backing.get(target) === undefined) await this.backing.update(target, structuredClone(value));
     }
+  }
+
+  /** Expose only the requested keys of earlier namespaces whose ownership is proven. */
+  provenEarlierState(host: LegacyWorkspaceStateHost, includes: (key: string) => boolean):
+    { id: string; state: KeyedWorkspaceMemento }[] {
+    if (!this.prefix || !this.isAvailable()) return [];
+    const backing = this.backing;
+    const view = (prefix: string): KeyedWorkspaceMemento => {
+      const permitted = (key: string) => this.isAvailable() && includes(key);
+      function get<T>(key: string): T | undefined;
+      function get<T>(key: string, fallback: T): T;
+      function get<T>(key: string, fallback?: T): T | undefined {
+        if (!permitted(key)) return fallback;
+        return fallback === undefined ? backing.get<T>(prefix + key) : backing.get<T>(prefix + key, fallback);
+      }
+      return {
+        keys: () => backing.keys().filter(key => key.startsWith(prefix)).map(key => key.slice(prefix.length)).filter(permitted),
+        get,
+        update: (key, value) => permitted(key) && (value === undefined || Array.isArray(value))
+          ? backing.update(prefix + key, value)
+          : Promise.reject(new Error('Earlier workspace state is available only for history migration and Reset')),
+      };
+    };
+    const earlier = [];
+    if (this.legacyPrefix) earlier.push({ id: this.legacyPrefix, state: view(this.legacyPrefix) });
+    if (host !== 'other') earlier.push({ id: 'unscoped', state: view('') });
+    return earlier;
   }
 
   private scopedKey(key: string): string {

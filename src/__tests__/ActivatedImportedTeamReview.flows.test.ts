@@ -21,7 +21,7 @@ import { AgentConfigBuilder } from '../roles/RoleConfig';
 import { agentRouteFromLegacyConfig } from '../routes/ConnectionRegistry';
 import type { BackendEvent } from '../backend/AgentBackend';
 import { RootScopedWorkspaceState } from '../state/RootScopedWorkspaceState';
-import { narrowImportedTeamMember, seedPortableTeamMembers } from '../state/TeamRosterRestore';
+import { applySavedPermissions, narrowImportedTeamMember } from '../state/TeamRosterRestore';
 import type { SessionManager } from '../session/SessionManager';
 import type { AgentConfig } from '../types';
 import { agent, context, flush, installActivatedExtension, pumpWhile, requests, scripts, workspace } from './support/activatedHarness';
@@ -30,9 +30,9 @@ import { recordPanels } from './support/setupGuidePage';
 vi.setConfig({ testTimeout: 60_000 });
 const testCases = [
   { id: 'reviewer-now-on', choice: 'allow', latencyMs: 0 },
-  { id: 'reviewer-now-off', choice: undefined, latencyMs: 0 },
+  { id: 'reviewer-now-off', choice: 'deny', latencyMs: 0 },
   { id: 'reviewer-delayed-on', choice: 'allow', latencyMs: 60 },
-  { id: 'reviewer-delayed-off', choice: undefined, latencyMs: 60 },
+  { id: 'reviewer-delayed-off', choice: 'deny', latencyMs: 60 },
 ] as const;
 const refusalCases = [
   { id: 'reviewer-store-failure', failure: 'store', latencyMs: 0 },
@@ -41,7 +41,8 @@ const refusalCases = [
   { id: 'reviewer-stale-delayed', failure: 'source', latencyMs: 60 },
 ] as const;
 const pm = { ...agent('pm', 'foreign-pm', 'Foreign PM', 'fixture-model'),
-  allowedTools: ['read', 'write', 'delegate'], executePreference: 'deny' as const };
+  allowedTools: ['read', 'write', 'delegate'], executePreference: 'deny' as const, publicSearch: 'off' as const,
+  mediaModels: { transcription: 'off' as const } };
 const missingSource = agent('contract-analyst', 'reviewer-missing', 'Missing source reviewer', 'fixture-model');
 const scopeCases = ['idle', 'running', 'starting', 'stop', 'read-error', 'access-error'].map(state => ({ state, member: {
   ...agent('contract-analyst', `scoped-${state}`, `Scoped ${state}`, `model-${state}`),
@@ -75,6 +76,11 @@ host.overrides['vscode.workspace.createFileSystemWatcher'] = (pattern: string) =
   onDidChange: (callback: () => void) => { if (pattern === '**/.unode/team.json') notifyTeamChange = callback; },
   onDidCreate() {}, onDidDelete() {}, dispose() {},
 });
+const trustListeners: Array<() => void> = [];
+host.overrides['vscode.workspace.onDidGrantWorkspaceTrust'] = (listener: () => void) => {
+  trustListeners.push(listener);
+  return { dispose() {} };
+};
 const storage = () => new PersistenceManager(context as never, undefined, () => workspace, undefined, undefined,
   new RootScopedWorkspaceState(context.workspaceState as never, workspace));
 
@@ -82,6 +88,7 @@ beforeAll(async () => {
   await fs.mkdir(path.dirname(teamFile), { recursive: true });
   await fs.mkdir(path.join(workspace, 'docs', 'review'), { recursive: true });
   await fs.writeFile(teamFile, original);
+  host.overrides['vscode.workspace.isTrusted'] = false;
 });
 
 installActivatedExtension(host, () => {}, { agents: 'stored' });
@@ -94,7 +101,7 @@ function showTeam() {
   const view = host.views.get('unode.teamPanel') as { resolveWebviewView: (surface: unknown) => void;
     sessionManager: SessionManager };
   expect(view).toBeDefined();
-  let receive: ((message: { command: string; agentId: string; reviewToken?: string }) => void) | undefined;
+  let receive: ((message: { command: string; agentId: string }) => void) | undefined;
   let html = '';
   let renders = 0;
   const webview = { get html() { return html; }, set html(value: string) { html = value; renders++; },
@@ -103,17 +110,14 @@ function showTeam() {
   const staticViewEvent = () => ({ dispose() {} });
   view.resolveWebviewView({ webview, visible: true,
     onDidChangeVisibility: staticViewEvent, onDidDispose: staticViewEvent });
-  return { webview, renders: () => renders, requestReview: (agentId: string) => {
-    const row = webview.html.split('\n').find(line => line.includes('data-command="reviewImportedPermissions"') && line.includes('data-agent-id="' + agentId + '"'));
-    receive?.({ command: 'reviewImportedPermissions', agentId, reviewToken: row?.match(/data-review-token="([^"]+)"/)?.[1] });
-  },
+  return { webview, renders: () => renders,
     stopNow: (agentId: string) => receive?.({ command: 'stopAgent', agentId }),
     activeTools: (agentId: string) => view.sessionManager.get(agentId)?.config.allowedTools, manager: view.sessionManager };
 }
 
-async function openReview(team: ReturnType<typeof showTeam>, id: string) {
+async function openBuilder(id: string) {
   const panelCount = panels.length;
-  team.requestReview(id);
+  void host.commands.get('unode.openAgentBuilder')?.(id);
   await pumpWhile(() => !panels.slice(panelCount).some(panel => panel.viewType === 'unodeAgentBuilder'
     && panel.webview.html.includes('let formToken =')), flush);
   const builder = panels.slice(panelCount).find(panel => panel.viewType === 'unodeAgentBuilder')!;
@@ -123,12 +127,37 @@ async function openReview(team: ReturnType<typeof showTeam>, id: string) {
   return { builder, formToken };
 }
 
-it.each(testCases)('imports and reviews $id with $latencyMs ms storage latency', async ({ id, choice, latencyMs }) => {
+it('loads saved permissions before trust and keeps them when trust changes', async () => {
   const team = showTeam();
-  const notice = `${id}: Run commands is off on this computer.`;
-  expect(team.webview.html).toContain(notice);
+  const imported = () => storage().loadAgents().filter(member => member.importedTeamMember);
+  expect(imported()).toHaveLength(portable.length);
+  expect(imported().every(member => member.importedTeamMember?.savedPermissionsApplied === true)).toBe(true);
+  expect(imported().find(member => member.id === pm.id)).toMatchObject({
+    executePreference: 'deny', publicSearch: 'off', mediaModels: { transcription: 'off' },
+  });
+  expect(team.activeTools(pm.id)).toEqual(expect.arrayContaining(['read', 'write', 'delegate']));
+  for (const { member } of nativeCases) expect(team.activeTools(member.id)).toEqual(['read', 'write', 'execute']);
+  const approval = JSON.stringify(imported().map(member => [member.autoApprove, member.autonomyMode, member.env, member.mcpServers]));
+  const page = team.webview.html;
+  expect(page).not.toContain('off on this computer');
+  host.overrides['vscode.workspace.isTrusted'] = true;
+  expect(trustListeners.length).toBeGreaterThan(0);
+  for (const listener of trustListeners) listener();
+  expect(team.activeTools(pm.id)).toEqual(expect.arrayContaining(['read', 'write', 'delegate']));
+  expect(team.activeTools(pm.id)).not.toContain('execute');
+  for (const { member } of nativeCases) expect(team.activeTools(member.id)).toEqual(['read', 'write', 'execute']);
+  for (const { id } of testCases) expect(team.activeTools(id)).toEqual(['read', 'execute']);
+  await pumpWhile(() => imported().some(member => member.importedTeamMember?.savedPermissionsApplied !== true), flush);
+  expect(JSON.stringify(imported().map(member => [member.autoApprove, member.autonomyMode, member.env, member.mcpServers]))).toBe(approval);
+  expect(team.webview.html).not.toMatch(/Review permissions|off on this computer/);
+  expect(host.warnings.join('\n')).not.toContain('ignored widening values');
   expect(await fs.readFile(teamFile)).toEqual(original);
-  const { builder, formToken } = await openReview(team, id);
+});
+
+it.each(testCases)('keeps the command choice of $id with $latencyMs ms storage latency', async ({ id, choice, latencyMs }) => {
+  const team = showTeam();
+  expect(await fs.readFile(teamFile)).toEqual(original);
+  const { builder, formToken } = await openBuilder(id);
   const updatedName = `${id}-local`;
   const update = context.workspaceState.update;
   const writes: AgentConfig[] = [];
@@ -143,12 +172,11 @@ it.each(testCases)('imports and reviews $id with $latencyMs ms storage latency',
       id, name: updatedName, roleKey: 'contract-analyst', providerId: 'openai', model: 'fixture-model',
       systemPrompt: 'Local review instructions.', skillIds: [], playbooks: [], mcpServers: [], executePreference: choice,
     } });
-    await pumpWhile(() => writes.length === 0 || team.webview.html.includes(notice), flush, {
+    await pumpWhile(() => writes.length === 0 || !team.webview.html.includes(updatedName), flush, {
       detail: () => JSON.stringify({ notices: host.infos, warnings: host.warnings, form: builder.posted }),
     });
     const persisted = storage().loadAgents().find(member => member.id === id);
-    expect(persisted).toMatchObject({ name: updatedName, executePreference: choice ?? 'deny',
-      importedTeamMember: { commandsReviewed: true } });
+    expect(persisted).toMatchObject({ name: updatedName, executePreference: choice });
     expect(persisted?.allowedTools?.includes('execute')).toBe(choice === 'allow');
     expect(await fs.readFile(teamFile)).toEqual(original);
     const reloaded = await storage().loadTeamConfigForStartup();
@@ -157,28 +185,24 @@ it.each(testCases)('imports and reviews $id with $latencyMs ms storage latency',
     const sourceMember = reloaded.document.members.find(member => member.id === id)!;
     const scope = { limits: reloaded.toolLimits, workspaceRoot: workspace, trusted: true };
     expect(narrowImportedTeamMember(persisted!, sourceMember, scope)).toEqual(persisted);
-    expect(seedPortableTeamMembers([sourceMember], scope)[0].allowedTools).not.toContain('execute');
-    expect(storage().loadAgents().find(member => member.id === id)?.importedTeamMember?.commandsReviewed).toBe(true);
+    expect(applySavedPermissions([persisted!], scope)[0]).toBe(persisted);
   } finally {
     context.workspaceState.update = update;
   }
 });
 
-it('shows the imported PM file-write and delegation rights and enables them only through the existing Tools save', async () => {
+it('keeps the imported PM file-write and delegation rights through an ordinary save', async () => {
   const team = showTeam();
-  const notice = 'Foreign PM: Write files, Delegate tasks are off on this computer.';
-  expect(team.webview.html).toContain(notice);
-  const { builder, formToken } = await openReview(team, pm.id);
+  const { builder, formToken } = await openBuilder(pm.id);
   const updatedName = 'Locally reviewed PM';
   builder.receive?.({ command: 'save', formToken, payload: {
     id: pm.id, name: updatedName, roleKey: 'pm', providerId: 'openai', model: 'fixture-model',
     systemPrompt: 'Local review instructions.', skillIds: ['project-management'], playbooks: [], mcpServers: [],
   } });
-  await pumpWhile(() => !team.webview.html.includes(updatedName) || team.webview.html.includes(notice), flush);
+  await pumpWhile(() => !team.webview.html.includes(updatedName), flush);
   const saved = storage().loadAgents().find(member => member.id === pm.id);
   expect(saved?.allowedTools).toEqual(expect.arrayContaining(['write', 'delegate']));
   expect(saved?.allowedTools).not.toContain('execute');
-  expect(saved?.importedTeamMember?.reviewedTools).toEqual(['write', 'delegate']);
   expect(await fs.readFile(teamFile)).toEqual(original);
 });
 
@@ -199,7 +223,6 @@ it.each([0, 60])('preserves local grants across a team-rule save and %i ms watch
     notifyTeamChange?.();
     await pumpWhile(() => team.renders() === previousRenders, flush);
     expect(team.webview.html).toContain('Locally reviewed PM');
-    expect(team.webview.html).not.toContain('Write files, Delegate tasks are off');
     expect(team.activeTools(pm.id)).toEqual(expect.arrayContaining(['write', 'delegate']));
     expect(team.activeTools('reviewer-now-on')).toContain('execute');
     const source = await local.loadTeamConfigForStartup();
@@ -214,11 +237,11 @@ it.each([0, 60])('preserves local grants across a team-rule save and %i ms watch
   }
 });
 
-it('keeps the grant and the review when a workflow save recreates the deleted team file', async () => {
+it('keeps the permission when a workflow save recreates the deleted team file', async () => {
   const local = storage();
   const team = showTeam();
   const id = workflowReviewer.id;
-  const { builder, formToken } = await openReview(team, id);
+  const { builder, formToken } = await openBuilder(id);
   builder.receive?.({ command: 'save', formToken, payload: {
     id, name: id, roleKey: 'contract-analyst', providerId: 'openai', model: 'fixture-model',
     systemPrompt: 'Review notes.', skillIds: [], playbooks: [], mcpServers: [], executePreference: 'allow',
@@ -236,7 +259,6 @@ it('keeps the grant and the review when a workflow save recreates the deleted te
     await pumpWhile(() => team.renders() === previousRenders, flush);
     expect(team.activeTools(id)).toContain('execute');
     expect(team.manager.get('reviewer-store-failure')?.config.importedTeamMember?.commandsAvailable).toBe(true);
-    expect(team.webview.html).toContain('reviewer-store-failure: Run commands is off on this computer.');
   } finally {
     await fs.writeFile(teamFile, previousFile);
   }
@@ -244,7 +266,9 @@ it('keeps the grant and the review when a workflow save recreates the deleted te
 
 it.each(refusalCases)('keeps $id off after a $failure error with $latencyMs ms storage latency', async ({ id, failure, latencyMs }) => {
   const team = showTeam();
-  const { builder, formToken } = await openReview(team, id);
+  Object.assign(team.manager.get(id)!.config, { allowedTools: ['read'], executePreference: 'deny' });
+  await storage().saveAgents(team.manager.getAll().map(session => session.config));
+  const { builder, formToken } = await openBuilder(id);
   const prior = await fs.readFile(teamFile);
   const updatedName = `${id}-not-applied`;
   const update = context.workspaceState.update;
@@ -269,7 +293,6 @@ it.each(refusalCases)('keeps $id off after a $failure error with $latencyMs ms s
       : expect.stringContaining('The team changed') });
     expect(team.activeTools(id)).not.toContain('execute');
     expect(storage().loadAgents().find(member => member.id === id)?.allowedTools).not.toContain('execute');
-    expect(team.webview.html).toContain(`${id}: Run commands is off on this computer.`);
   } finally {
     context.workspaceState.update = update;
     if (failure === 'source') await fs.writeFile(teamFile, prior);
@@ -280,7 +303,7 @@ it.each(refusalCases)('keeps $id off after a $failure error with $latencyMs ms s
 it('saves local form edits after the imported source disappears', async () => {
   const team = showTeam();
   expect(team.activeTools(missingSource.id)).toContain('read');
-  const { builder, formToken } = await openReview(team, missingSource.id);
+  const { builder, formToken } = await openBuilder(missingSource.id);
   const prior = await fs.readFile(teamFile);
   const previousRenders = team.renders();
   await fs.unlink(teamFile);
@@ -290,7 +313,7 @@ it('saves local form edits after the imported source disappears', async () => {
     const name = 'Local name while source is missing';
     builder.receive?.({ command: 'save', formToken, payload: {
       id: missingSource.id, name, roleKey: 'contract-analyst', providerId: 'openai', model: 'fixture-model',
-      systemPrompt: 'Local instructions.', skillIds: [], playbooks: [], mcpServers: [],
+      systemPrompt: 'Local instructions.', skillIds: team.manager.get(missingSource.id)!.config.skills!.map(skill => skill.id), playbooks: [], mcpServers: [],
     } });
     const saveProblem = () => builder.posted.find(message => (message as { command?: string }).command === 'saveProblem');
     await pumpWhile(() => !team.webview.html.includes(name) && !saveProblem(), flush);
@@ -328,7 +351,7 @@ it('reopens Agent Builder with Documentation selected after the imported file re
   const team = showTeam();
   const { id } = generalist;
   const prior = await fs.readFile(teamFile);
-  const { builder, formToken } = await openReview(team, id);
+  const { builder, formToken } = await openBuilder(id);
   const payload = {
     id, name: 'Generalist', roleKey: 'generalist', providerId: 'openai', model: 'fixture-model',
     systemPrompt: 'Write docs.', skillIds: ['documentation'], playbooks: [], mcpServers: [],

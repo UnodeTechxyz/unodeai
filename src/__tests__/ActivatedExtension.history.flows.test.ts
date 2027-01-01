@@ -24,9 +24,7 @@ vi.mock('vscode', async () => (await import('./support/activatedVscode')).activa
 vi.mock('../host/postWriteDiagnosticsSettle', () => ({ POST_WRITE_DIAGNOSTICS_SETTLE_MS: 0 }));
 
 import type { AgentConfig } from '../types';
-import { PersistenceManager } from '../state/PersistenceManager';
 import { RootScopedWorkspaceState } from '../state/RootScopedWorkspaceState';
-import { RunLedger } from '../observability/RunLedger';
 import { pmLiveRelevant, pmLiveStrip } from '../session/PmLiveStrip';
 import { AgentConfigBuilder } from '../roles/RoleConfig';
 import { bootWebviewScript, type WebviewBootResult } from '../views/__tests__/support/webviewBoot';
@@ -38,7 +36,7 @@ import { FileSpendLedger } from '../state/SpendStore';
 import { SpendHost } from '../host/SpendHost';
 
 import {
-  endFakeTimers, flush, memento, scripts, requests, textOf, latestUser, lastToolResult, chatScreen, base, workspace, sibling, elsewhere, context, agent, reloadedStrip, readReloadedStrip, storedDelegations, storedDelegationIn, replies, installActivatedExtension, type ModelRequest, type ModelAnswer, pumpWhile, storedStateQuiet,
+  endFakeTimers, flush, memento, scripts, requests, textOf, latestUser, lastToolResult, chatScreen, base, workspace, sibling, elsewhere, context, agent, reloadedStrip, readReloadedStrip, readStoredRunLedger, storedDelegations, storedDelegationIn, replies, installActivatedExtension, type ModelRequest, type ModelAnswer, pumpWhile, storedStateQuiet,
 } from './support/activatedHarness';
 
 vi.setConfig({ testTimeout: 60_000, hookTimeout: 60_000 });
@@ -412,7 +410,7 @@ describe('v0.9.103 6.2 the extension through activate(): a long chat crosses eve
         requestCloseouts: (agentId: string) => closeouts.list(agentId),
       });
       const hostId = { hostInstanceId: 'activated-flows-window', epoch: `reloaded-${Date.now()}` };
-      const ledger = new RunLedger(await new PersistenceManager(context as never, undefined, () => workspace, hostId, undefined, reloadedState).loadRuns(), { host: hostId });
+      const ledger = await readStoredRunLedger(hostId);
       ledger.reconcileRestoredActiveDelegations();
       const tracker = new OrchestrationProgressTracker((id: string) => ({ dev: 'Dev', pm: 'PM', writer: 'Writer' } as Record<string, string>)[id] ?? id);
       tracker.hydrate(ledger.snapshot());
@@ -526,17 +524,19 @@ describe('v0.9.103 6.1 the extension through activate(): one request, one result
     const requestB = cardB.requestId as string;
     expect(requestB).not.toBe(requestA);
     // A's result lands after B. Every state the page is given from now on is kept, to read what A's card said in each.
-    const statesSeen: any[] = [];
+    const publications: any[][] = [];
     (screen.page().listeners.message as Array<(event: { data: any }) => void>).push((event) => {
-      if (isProjectionState(event.data?.command)) statesSeen.push({ ...event.data.state, rows: publishedRows(event.data) });
+      if (isProjectionState(event.data?.command)) publications.push(publishedRows(event.data));
     });
     // Publish a notice after the closeout record exists and before the real bus delivers the reply.
     const notice = 'A result recovery notice.';
+    const beforeReply: any[][] = [];
     const send = MessageBus.prototype.send;
     const terminal = vi.spyOn(MessageBus.prototype, 'send').mockImplementation(function (this: MessageBus, ...args) {
       if (args[0] === 'pm' && args[2] === 'task.complete' && args[3].instruction === 'plan.txt is written.') {
-        vi.setSystemTime(Date.now() + 1);
-        try { chatProvider.postRuntimeNotice('pm', notice); } finally { vi.useRealTimers(); }
+        const firstPublication = publications.length;
+        chatProvider.postRuntimeNotice('pm', notice, undefined, 'now');
+        beforeReply.push(...publications.slice(firstPublication));
       }
       return Reflect.apply(send, this, args);
     });
@@ -547,6 +547,7 @@ describe('v0.9.103 6.1 the extension through activate(): one request, one result
       terminal.mockRestore();
     }
     expect(replies('pm')).toContain(notice);
+    expect(beforeReply.flat()).toContainEqual(expect.objectContaining({ kind: 'message', text: notice }));
     expect(fs.readFileSync(path.join(workspace, 'plan.txt'), 'utf8')).toBe('The plan.');
     const ofRequest = (requestId: string) => items().filter((item) => item.requestId === requestId);
     await waitFor(() => ofRequest(requestA).length === 1 && cardAfter('plan.txt is written.')?.requestId === requestA
@@ -556,8 +557,8 @@ describe('v0.9.103 6.1 the extension through activate(): one request, one result
     // Host projection: one card per request, after its own latest reply; never merged.
     const resultA = cardAfter('plan.txt is written.');
     expect(resultA.requestId).toBe(requestA);
-    const saidOfA = statesSeen.flatMap((state) => (state.rows ?? []).filter((item: any) => item.requestId === requestA)
-      .map((item: any) => `${item.kind}: ${item.view.headline.map((segment: any) => segment.text).join(' · ')}`));
+    const saidOfA = publications.flat().filter((item) => item.requestId === requestA)
+      .map((item) => `${item.kind}: ${item.view.headline.map((segment: any) => segment.text).join(' · ')}`);
     // In no state the page was given did A's card say that its job had not concluded, or point at a Job outcome to follow:
     // it went from In progress to its Job outcome in one state (the reply, its records and the Job outcome together).
     expect(saidOfA.filter((said: string) => /No conclusion recorded|its Job outcome follows/.test(said)), saidOfA.join(' | ')).toEqual([]);

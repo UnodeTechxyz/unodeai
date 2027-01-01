@@ -5,6 +5,11 @@ import * as path from 'path';
 import { intersectTaskWorkspaceAccess, resolveEffectiveRoots } from '../folderAccess';
 import { searchDigestOf } from '../ReviewEvidence';
 import { WorkspaceTools } from '../WorkspaceTools';
+import { CommandPolicy } from '../CommandPolicy';
+import { listTaskTemporaryFolders, prepareTaskTemporaryFolder, taskTemporaryContents, taskTemporarySize, verifyTaskTemporaryTarget } from '../TaskTemporaryFolder';
+import * as taskTemporaryFolder from '../TaskTemporaryFolder';
+import { installAdminPolicy } from '../../settings/AuthoritySettings';
+import { AdminPolicyLoader } from '../../settings/AdminPolicyLoader';
 import type { FolderGrant } from '../../types';
 
 async function tmp(prefix: string): Promise<string> {
@@ -44,6 +49,60 @@ describe('WorkspaceTools.delete_file', () => {
 });
 
 describe('WorkspaceTools.delete_dir', () => {
+  it('does not transfer folder authority to a different directory at the same path', async () => {
+    const root = await tmp('unode-task-identity-');
+    const own = prepareTaskTemporaryFolder(root, 'mine', [root])!;
+    const other = prepareTaskTemporaryFolder(root, 'other', [root])!;
+    await fs.rename(own.root, own.root + '-original');
+    await fs.rename(other.root, own.root);
+    expect(await verifyTaskTemporaryTarget(own, own.root)).toBe(false);
+    expect(prepareTaskTemporaryFolder(root, 'mine', [root], own)).toBeUndefined();
+  });
+
+  it.each(['member', 'organization'])('honors the %s write approval for an own-folder tool delete', async policy => {
+    const root = await tmp('unode-task-write-approval-');
+    const own = prepareTaskTemporaryFolder(root, 'mine', [root])!;
+    const target = path.join(own.root, 'keep.txt');
+    await fs.writeFile(target, 'keep');
+    const approval = Object.assign(vi.fn(async () => ({ allow: false })), { taskTemporaryFolder: () => own });
+    const writeApproval = vi.fn(async () => ({ allow: false }));
+    const tools = new WorkspaceTools(root, new Set(['write']), 'member', undefined, new CommandPolicy('all'),
+      undefined, approval, undefined, undefined, undefined, undefined, () => policy === 'member', writeApproval);
+    const stop = policy === 'organization' ? await installAdminPolicy(new AdminPolicyLoader({ read: async () => ({
+      kind: 'bytes', bytes: Buffer.from(JSON.stringify({ schemaVersion: 1, revision: 'test', writes: 'ask' })),
+    }) }), () => undefined) : undefined;
+    const proof = vi.spyOn(taskTemporaryFolder, 'verifyTaskTemporaryTarget');
+    try {
+      await tools.run('delete_file', { path: path.relative(root, target) });
+      expect(writeApproval).toHaveBeenCalledOnce();
+      expect(proof).not.toHaveBeenCalled();
+      expect(await fs.readFile(target, 'utf8')).toBe('keep');
+    } finally { proof.mockRestore(); stop?.(); }
+  });
+
+  it('uses only the current task folder through API file tools and keeps task contents out of search', async () => {
+    const root = await tmp('unode-task-owned-api-');
+    const own = prepareTaskTemporaryFolder(root, 'mine', [root])!;
+    const other = prepareTaskTemporaryFolder(root, 'other', [root])!;
+    expect(await taskTemporaryContents(own)).toBe(false);
+    expect(prepareTaskTemporaryFolder(root, 'mine', [root], own)).toEqual(own);
+    const relative = path.relative(root, own.root);
+    const commandAsk = Object.assign(vi.fn(async () => ({ allow: false })), { taskTemporaryFolder: () => own });
+    const tools = new WorkspaceTools(root, new Set(['write', 'read']), 'member', undefined, new CommandPolicy('all'), undefined, commandAsk);
+    await fs.writeFile(path.join(own.root, 'scratch.txt'), 'find-me-never');
+    await fs.writeFile(path.join(other.root, 'keep.txt'), 'keep');
+    expect(await taskTemporaryContents(own)).toBe(true);
+    expect(await listTaskTemporaryFolders(root)).toEqual(expect.arrayContaining([expect.objectContaining({ root: own.root })]));
+    expect(await taskTemporarySize(own, new AbortController().signal)).toBe(15);
+    expect(await tools.runText('search_files', { query: 'find-me-never', path: relative })).not.toContain('scratch.txt:1');
+    expect(await tools.run('delete_file', { path: path.join(relative, 'scratch.txt') })).toMatchObject({ status: 'success' });
+    expect(await tools.run('delete_dir', { path: path.relative(root, other.root) })).toMatchObject({ status: 'failed' });
+    expect(await tools.run('delete_dir', { path: relative })).toMatchObject({ status: 'success' });
+    expect(await taskTemporaryContents(own)).toBe(false);
+    expect(await fs.readFile(path.join(other.root, 'keep.txt'), 'utf8')).toBe('keep');
+    expect(commandAsk).not.toHaveBeenCalled();
+  });
+
   it('deletes a nested directory through the sandboxed tool', async () => {
     const root = await tmp('roam-deldir-');
     await fs.mkdir(path.join(root, 'scratch', 'nested'), { recursive: true });

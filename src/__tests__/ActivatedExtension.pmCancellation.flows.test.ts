@@ -5,15 +5,14 @@ vi.mock('vscode', async () => (await import('./support/activatedVscode')).activa
 
 import { ChatViewProvider } from '../views/ChatViewProvider';
 import { WorkspaceTools } from '../backend/WorkspaceTools';
-import { PersistenceManager } from '../state/PersistenceManager';
 import { RootScopedWorkspaceState } from '../state/RootScopedWorkspaceState';
 import { RequestCloseoutStore } from '../observability/RequestCloseoutStore';
 import { projectRequestSummary } from '../observability/RequestCloseout';
-import { RunLedger, RUN_OWNER_LEASE_MS, type RunRecord } from '../observability/RunLedger';
+import { RunLedger, RUN_OWNER_LEASE_MS } from '../observability/RunLedger';
 import { jobOutcomeView, projectJobOutcome } from '../observability/JobOutcome';
 import {
   chatScreen, context, fakeFetch, installActivatedExtension, lastToolResult, latestUser,
-  pumpWhile, replies, requests, scripts, storedStateQuiet, workspace,
+  pumpWhile, readStoredRunLedger, replies, requests, scripts, storedStateQuiet, workspace,
 } from './support/activatedHarness';
 
 vi.setConfig({ testTimeout: 40_000, hookTimeout: 60_000 });
@@ -24,7 +23,6 @@ installActivatedExtension(host, (ready) => { screen = ready.screen; chat = ready
 
 it('keeps both provider-wait cancellations user-attributed through activation and reload', async () => {
   const state = new RootScopedWorkspaceState(context.workspaceState as never, workspace);
-  const storage = new PersistenceManager(context as never, undefined, () => workspace, undefined, undefined, state);
   const handles = new Map<string, string>();
   const inspections = new Map<string, string>();
   const signals: AbortSignal[] = [];
@@ -57,7 +55,7 @@ it('keeps both provider-wait cancellations user-attributed through activation an
     } }] };
   });
 
-  const readRuns = async () => await storage.loadRuns() as RunRecord[];
+  const readRuns = async () => (await readStoredRunLedger()).snapshot();
   const readSummaries = () => new RequestCloseoutStore(state, { retainedTurnIds: () => chat.retainedTurnIds('pm') }).list('pm');
   const assertRow = async (label: string, verified: boolean) => {
     const handle = handles.get(label);
@@ -136,9 +134,10 @@ it('keeps both provider-wait cancellations user-attributed through activation an
   stopFallback.mockRestore();
   await extension.deactivate();
   for (const sub of context.subscriptions.splice(0)) sub.dispose();
-  const unverified = (await readRuns()).flatMap(run => run.delegations).find(row => row.handle === handles.get('Unverified'));
+  const priorLedger = await readStoredRunLedger();
+  const unverified = priorLedger.snapshot().flatMap(run => run.delegations).find(row => row.handle === handles.get('Unverified'));
   expect(unverified?.owner?.heartbeatAt).toEqual(expect.any(String));
-  const heartbeat = Date.parse(unverified!.owner!.heartbeatAt);
+  const heartbeat = priorLedger.ownerHeartbeat(unverified!.owner!);
   vi.resetModules();
   const reloadedChatType = (await import('../views/ChatViewProvider')).ChatViewProvider;
   const restoredProgress = vi.spyOn(reloadedChatType.prototype, 'setDelegationProgress');

@@ -2,6 +2,52 @@
 
 All notable changes to UnodeAi are documented here.
 
+## [1.0.11] - 2027-01-01
+
+### Chat and teamwork
+
+- When a member is ready for new work, your queued messages go before waiting teammate messages. The Project Manager can take several waiting messages from the same request in one turn when they fit.
+- If the Project Manager has to retry an approved command, it takes that continuation first, on its own. It receives the retry instruction from UnodeAi and still sends an answer to each teammate whose message it handled in the earlier turn.
+- Chat groups routine progress updates. Approval changes, errors, notices about unsent messages, and your actions can update the visible Chat separately from the group.
+- When no Chat view is visible, work continues in the background. Chat catches up when you show it again.
+- The Project Manager’s Chat removes task buttons when their actions become unavailable, including when you remove the member they belong to.
+- **While you were away** records when UnodeAi stopped the Project Manager and successfully resumed the request. When the summary lists a request on its own, it can use the opening line of your queued message as its title.
+- Pictures and files you send to a member who is working are no longer dropped. The message waits with its files and is sent when the current turn ends. If you press **Stop** or reload the window while it waits, send it again.
+- After switching a teammate between Codex and Claude Code, the next message can start the teammate without a separate **Start**.
+- In **Build an Agent**, a connection you chose stays selected when you choose the role afterwards.
+- Chat shows approved conversation context and choices awaiting your answer in the normal text color. If UnodeAi cannot confirm which AI service the earlier conversation used, Chat still shows an error.
+
+### Run history and edits
+
+- UnodeAi saves changed requests individually when the editor provides workspace storage as files. It shows **Copying earlier history** in the status bar during migration and keeps a safety copy. The copy expires after 30 days and is removed during startup cleanup, or sooner if you reset the workspace in 1.0.11.
+- If you go back to 1.0.10, it cannot show run history that 1.0.11 has moved. When you return to 1.0.11 in the same workspace, UnodeAi loads the history still saved there and can import requests saved while you used 1.0.10, subject to the usual history limits.
+- To clear run history already moved to 1.0.11, open UnodeAi’s **Settings → More** in 1.0.11 and choose **Reset workspace state…**. Reset in 1.0.10 leaves the newer run history and its safety copy in place.
+- If UnodeAi briefly cannot check another open window, it no longer ends live work or closes a pending access request early. If Reset fails partway, chat messages it already cleared do not come back.
+- UnodeAi saves pending **Edit history** when an editing turn ends and before UnodeAi’s **Reload Window** action reloads the window.
+- Once UnodeAi records the result of **Revert**, **Undo revert** or **Redo revert**, Chat removes Revert buttons that no longer apply, even if you switched to another member’s chat during the operation.
+
+### Saved teams and task folders
+
+- When you open a saved project team, UnodeAi loads the permissions recorded in the file, including if it was copied or edited. There is no separate permission review. Recorded choices such as **Run commands** Off, **Public search** Off, and media models are used within the limits of the role and connection. You may still see a notice that the team opened or that a setting was ignored. A project team, including your own, and an automatic snapshot do not bring **Full access** for a Codex member. The member follows your own **Autonomy** default. That is **Approve for me**, unless you chose **Ask for approval** or confirmed **Full access** as your default. To use **Full access** for one member, choose it under **Autonomy** in Chat and confirm it. Teams in your personal library keep **Full access**. While VS Code keeps the folder restricted, members can chat and use permitted read tools. VS Code’s workspace trust still limits commands and writes. You do not have to reopen the team after trusting the folder. A member started in Restricted Mode may need to be stopped and restarted to use the trusted folder. On startup, an older loaded team can regain saved permissions once. Choices the older version recorded as yours stay in effect. A permission you turned off can return if the older version did not record your choice.
+- In a trusted project, a task with write access can use its own temporary folder. Members can clear their own task folders within their current permissions, and this can run without asking you. In eligible cases, UnodeAi skips the AI check as well. UnodeAi leaves task files on disk until a member or you remove them. If files remain when a task finishes, its result card can show **Temporary folder still has files** with a **Show** button. Open **Temporary folders** in UnodeAi Settings to see what remains. Folders with files from running tasks appear as **Running**, including at the end of the list. The list cannot move a running task’s folder to the Recycle Bin.
+
+### Command approvals
+
+- With **Approve for me** and **Commands** set to **Automatic**, a recognized delete targeting the filesystem root, a whole drive, or `.git` can go straight to you if the command is eligible to ask. A directly named folder outside the parent of every project folder can also go straight to you when it needs review. This can include the system temporary folder itself.
+- Other deletes that need review can go to the checking AI first. This includes individually named local files, missing local paths, and items inside the system temporary folder that fall outside the direct approval rules.
+- A delete that needs review and directly names a target on another computer can open the window right away in Bash or PowerShell, even for a single file.
+- An ordinary file delete can still run without asking when no approval is needed.
+- For other commands that need review, the checking AI can allow the command, send it back to the member with advice, or ask you to decide. An approval card can also appear if AI checking is off or unavailable, you decline AI checks, the check fails, you choose **Commands → Ask**, or your organization’s policy requires it.
+- With **Approve for me** and **Commands** set to **Automatic**, eligible requests to run outside the Codex sandbox use the same command check as Claude. Everyday commands can run without an AI check or a question. This includes ordinary deletes in a project folder, reads and writes outside the project, and network use. Commands accepted this way run outside the Codex sandbox with your account’s rights. Some deletes outside the project can also run without a question or an AI check when UnodeAi cannot identify the target. Commands UnodeAi cannot analyze can run automatically when other checks and permissions allow them. The command check uses limited heuristics. It provides no sandboxing.
+- A command that contains a recognized secret can go to the checking AI with the value hidden when it is eligible for AI review. In 1.0.10 it came to you and was not sent. Screening can miss secrets, including parts of a password split across lines. It can also miss a password written with escapes, doubled quotes or percent codes and repeated in plain form elsewhere, or a value mistaken for a variable reference or the `[redacted]` mark.
+- When files change after command review and the command is stopped before it runs, an API-connected teammate receives the reason.
+- For a command that is checked, the AI can see your own task messages from this conversation, including follow-ups and corrections. The checking AI can receive screened text from a readable project script the command starts, within the same 16 KB total for file text. When UnodeAi can identify the exact files or folders, it can also send their paths, file counts, and file times. Before sending a command, file text or task messages, UnodeAi masks recognized secret values, including values under longer names that identify passwords, tokens, or keys. Screening can miss secrets. After the update, Chat shows the notice about what is sent once more for each connection in each project.
+- As in 1.0.9, some commands can delete uncommitted files without a question when no other approval applies. A script written and run in the same command does not trigger an AI check just because of the script’s text.
+- If a delete needs your approval, the card can offer **Allow once**, **Allow for this folder**, and **Deny**. **Allow for this folder** covers eligible deletes of files directly in that folder by the same member until the task ends. A Codex command that still needs review and combines a covered delete with another action can go to the AI with the earlier approval shown.
+- A recognized delete of a project folder with uncommitted work can go to the AI. It can receive the file count, names, and whether the files were created before the task.
+- The checking AI is told to ask only when the evidence shows a risk of serious, irreversible harm you did not ask for. Missing facts alone do not trigger a question from the checking AI.
+- UnodeAi can retry once if the check fails to start, loses its connection, stops with an error, or returns an unreadable answer. It skips the retry if time runs out, the request stops or changes, or the check cannot start because a requirement is missing, such as consent or enough room for the request. If the check cannot finish, an action that is still pending goes to the ordinary approval card. If a known target changes while you decide, UnodeAi can ask you to decide again.
+
 ## [1.0.10] - 2026-12-29
 
 ### Startup and large projects

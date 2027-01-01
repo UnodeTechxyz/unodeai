@@ -22,6 +22,19 @@ vi.mock('vscode', async () => (await import('./support/activatedVscode')).activa
 // v0.9.105 S8: the stub editor runs no language server, so the 800 ms wait after each write for its errors only
 // slowed every write here. The post-write diagnostics path itself still runs.
 vi.mock('../host/postWriteDiagnosticsSettle', () => ({ POST_WRITE_DIAGNOSTICS_SETTLE_MS: 0 }));
+vi.mock('../observability/HostGapWatch', async importOriginal => {
+  const { startHostGapWatch } = await importOriginal<typeof import('../observability/HostGapWatch')>();
+  return { startHostGapWatch: (log: (line: string) => void) => startHostGapWatch(log, {
+    now: () => performance.now(),
+    cpuUsage: () => ({ user: 0, system: 0 }),
+    schedule: (sample, intervalMs) => {
+      sampleHostGap = sample;
+      const timer = setInterval(() => { if (!gapClock) sample(); }, intervalMs);
+      timer.unref();
+      return () => clearInterval(timer);
+    },
+  }) };
+});
 
 import type { AgentConfig } from '../types';
 import { PersistenceManager } from '../state/PersistenceManager';
@@ -42,7 +55,7 @@ import { RulesFile } from '../session/RulesFile';
 import { ProjectKnowledge } from '../session/ProjectKnowledge';
 
 import {
-  endFakeTimers, flush, memento, scripts, requests, textOf, latestUser, lastToolResult, chatScreen, base, workspace, sibling, elsewhere, context, agent, reloadedStrip, readReloadedStrip, storedDelegations, storedDelegationIn, replies, installActivatedExtension, type ModelRequest, type ModelAnswer, untilCurrent, pumpWhile, wallDeadline, beforeDeadline,
+  endFakeTimers, flush, memento, scripts, requests, textOf, latestUser, lastToolResult, chatScreen, base, workspace, sibling, elsewhere, context, agent, reloadedStrip, readReloadedStrip, openActivatedRunStore, storedDelegations, storedDelegationIn, replies, installActivatedExtension, type ModelRequest, type ModelAnswer, untilCurrent, pumpWhile, wallDeadline, beforeDeadline,
 } from './support/activatedHarness';
 
 vi.setConfig({ testTimeout: 60_000, hookTimeout: 60_000 });
@@ -51,21 +64,36 @@ let screen: ReturnType<typeof chatScreen>;
 let chatProvider: any;
 const startupLogs: string[] = [];
 const hostGaps: string[] = [];
-let forcedStartupGaps: string[] = [];
 const forcedStallMs = 1300;
 const sleepCell = new Int32Array(new SharedArrayBuffer(4));
+const realNow = performance.now.bind(performance);
+let sampleHostGap: () => void;
+let gapClock: ReturnType<typeof vi.spyOn<Performance, 'now'>> | undefined;
+let reconciliationGaps: string[] = [];
 const reconcileContinuations = RunLedger.prototype.reconcileRestoredContinuations;
 vi.spyOn(RunLedger.prototype, 'reconcileRestoredContinuations').mockImplementationOnce(function (this: RunLedger, ...args) {
-  const beforeStall = hostGaps.length;
-  Atomics.wait(sleepCell, 0, 0, forcedStallMs);
-  // The missed sample is already due. Capture its output before later startup work can add gaps.
-  setTimeout(() => { forcedStartupGaps = hostGaps.slice(beforeStall); }, 0);
+  gapClock!.mockReturnValue(performance.now() + forcedStallMs);
   return reconcileContinuations.apply(this, args);
 });
 host.overrides['vscode.window.createOutputChannel'] = () => ({
   info: (line: string) => {
     if (line.startsWith('[startup]')) startupLogs.push(line);
     if (line.startsWith('[host-gap]')) hostGaps.push(line);
+    if (line.startsWith('[startup] ledger-upgrade ')) {
+      // Both surrounding waits will span the missed sample. Sample after they finish to test attribution.
+      gapClock = vi.spyOn(performance, 'now').mockReturnValue(performance.now());
+      sampleHostGap();
+    }
+    if (line.startsWith('[startup] reconciliation ')) {
+      const beforeSample = hostGaps.length;
+      sampleHostGap();
+      reconciliationGaps = hostGaps.slice(beforeSample);
+      gapClock!.mockImplementation(() => realNow() + forcedStallMs);
+    }
+    if (line.startsWith('[startup] activation ')) {
+      gapClock?.mockRestore();
+      gapClock = undefined;
+    }
   },
   warn() {}, error() {}, debug() {}, dispose() {}, show() {},
 });
@@ -133,22 +161,23 @@ const reportContract = (file: string) => ({
   execution_strategy: 'delegate-required' });
 
 describe('v0.9.102 the extension through activate(): a PM and its teammate on scripted models', () => {
-  it('logs elapsed and process CPU time once per startup stage, through the first chat view', () => {
+  it('logs elapsed and process CPU time once per startup stage, through the first chat view', async () => {
+    await vi.waitFor(() => expect(startupLogs.filter(line => line.startsWith('[startup] checkpoint-prune '))).toHaveLength(1));
     const timings = startupLogs.map(line => line.match(/^\[startup\] ([a-z-]+) elapsedMs=(\d+\.\d{2}) cpuMs=(\d+\.\d{2})$/));
-    expect(timings.map(match => match?.[1])).toEqual([
-      'ledger-read', 'ledger-merge', 'ledger-write', 'second-ledger', 'reconciliation',
-      'view-registration', 'members', 'activation', 'first-view',
+    expect(timings.map(match => match?.[1]).filter(stage => stage !== 'checkpoint-prune')).toEqual([
+      'activation-setup', 'terminal-cleanup', 'admin-policy', 'proven-root-import', 'legacy-workspace-import',
+      'workspace-authority-notice', 'settings-migration', 'workspace-folder-migration', 'migrated-authority-notice',
+      'staging-recovery', 'connection-registry', 'ledger-upgrade', 'reconcile', 'ledger-files-restore', 'reconciliation',
+      'result-delivery-open', 'rules-ensure', 'rules-load', 'project-knowledge', 'shared-memory', 'project-conventions',
+      'task-history-open', 'view-registration', 'mcp-migration', 'provider-split-migration',
+      'singleton-gateway-migration', 'stale-base-url-correction', 'members', 'first-use-recovery', 'activation', 'first-view',
     ]);
     const elapsed = (stage: string) => Number(timings.find(match => match?.[1] === stage)?.[2]);
     expect(elapsed('activation')).toBeGreaterThan(elapsed('reconciliation'));
   });
 
-  it('logs a host gap after a forced startup stall', async () => {
-    await new Promise<void>(resolve => setTimeout(resolve, 0));
-    const gapFormat = /^\[host-gap\] elapsedMs=(\d+\.\d{2}) cpuMs=(\d+\.\d{2})(?: stage=[a-z-]+)?$/;
-    const gaps = forcedStartupGaps.map(line => line.match(gapFormat));
-    expect(gaps.some(gap => gap && Number(gap[1]) >= forcedStallMs && Number(gap[2]) < Number(gap[1])))
-      .toBe(true);
+  it('attributes the missed host sample to reconcile even when the surrounding waits span it', () => {
+    expect(reconciliationGaps).toEqual([`[host-gap] elapsedMs=${forcedStallMs.toFixed(2)} cpuMs=0.00 stage=reconcile`]);
   });
 
   it('a message to the PM, typed and sent in the chat, reaches its model and its reply is kept in the PM\'s chat', async () => {
@@ -465,8 +494,9 @@ describe('v0.9.102 the extension through activate(): a PM and its teammate on sc
     expect(identity, 'the older task holds a result reservation').toBeDefined();
     older.recordResultSettlement(identity!, 'ready');
     older.resultRecovery('pm', 'older-review', 'body-unavailable');
-    const stored = new RootScopedWorkspaceState(context.workspaceState as never, workspace);
-    await stored.update('roam.runs.merged.v8', [...(stored.get<unknown[]>('roam.runs.merged.v8') ?? []), ...older.snapshot()]);
+    const earlierWriter = await openActivatedRunStore();
+    await earlierWriter.save(older.snapshot());
+    await earlierWriter.retire();
 
     let release!: () => void;
     const devMayAnswer = new Promise<void>((resolve) => { release = resolve; });
@@ -484,15 +514,17 @@ describe('v0.9.102 the extension through activate(): a PM and its teammate on sc
       await devMayAnswer;
       return { calls: [{ name: 'write_file', args: { path: 'review.txt', content: 'The review.' } }] };
     });
-    await screen.select('pm');
-    await screen.send('Please review the contract again.');
-    // While Dev works, the run-ownership tick merges the stored older record; the strip then shows it (before v0.9.102's
-    // field corrections, it said Dev might still be running).
     const older$ = (line: string) => line.includes('needs the PM’s attention.');
-    const deadline = Date.now() + 40_000;
-    while (Date.now() < deadline && !screen.strip().some(older$)) await screen.pump();
-    expect(screen.strip().some(older$), JSON.stringify(screen.strip())).toBe(true);
-    release();
+    try {
+      await screen.select('pm');
+      await screen.send('Please review the contract again.');
+      // While Dev works, the run-ownership tick merges the stored older record and the strip shows it.
+      const deadline = Date.now() + 40_000;
+      while (Date.now() < deadline && !screen.strip().some(older$)) await screen.pump();
+      expect(screen.strip().some(older$), JSON.stringify(screen.strip())).toBe(true);
+    } finally {
+      release();
+    }
     await pumpWhile(() => !replies('pm').includes('The revised review is delivered.'), screen.pump);
     expect(replies('pm')).toContain('The revised review is delivered.');
     expect(fs.readFileSync(path.join(workspace, 'review.txt'), 'utf8')).toBe('The review.');
@@ -1271,6 +1303,8 @@ it('adds a teammate without a PM model request and carries the update in the nex
     const delivered = requests.slice(before);
     expect(delivered).toHaveLength(1);
     expect(latestUser(delivered[0])).toBe('Who is on the team now?');
+    expect(delivered[0].messages.some(message => message.role === 'system'
+      && /Use \.unode\/tmp\/[a-f0-9]+ for temporary files\./.test(textOf(message.content)))).toBe(true);
     const note = delivered[0].messages.filter(message => textOf(message.content).includes('Team roster changed.'));
     expect(note).toHaveLength(1);
     expect(note[0].role).toBe('system');

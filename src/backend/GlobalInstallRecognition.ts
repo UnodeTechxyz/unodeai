@@ -49,8 +49,9 @@ export interface GlobalInstallContext {
   readonly platform?: NodeJS.Platform;
   /** Injectable for tests; resolves `undefined` for a file that cannot be read. */
   readonly readFile?: (file: string) => Promise<string | undefined>;
-  /** The time the file reads may take together. Past it, every open question is answered "outside". */
+  /** The time the file reads may take together. */
   readonly budgetMs?: number;
+  readonly onIncomplete?: () => void;
 }
 
 const SIZE_UNKNOWN = 'size unknown';
@@ -161,6 +162,7 @@ function commandStart(argv: readonly string[]): number {
 
 interface Reader {
   read(file: string): Promise<string | undefined>;
+  readonly timeouts: number;
 }
 
 function budgetedReader(context: GlobalInstallContext): Reader {
@@ -168,13 +170,20 @@ function budgetedReader(context: GlobalInstallContext): Reader {
   const read = context.readFile ?? (async (file: string) => {
     try { return await fs.readFile(file, 'utf8'); } catch { return undefined; }
   });
+  const expired = Symbol('install-read-timeout');
+  let timeouts = 0;
   return {
+    get timeouts() { return timeouts; },
     async read(file: string): Promise<string | undefined> {
       const remaining = deadline - Date.now();
-      if (remaining <= 0) return undefined;
+      if (remaining <= 0) { timeouts++; return undefined; }
       let timer: NodeJS.Timeout | undefined;
-      const timeout = new Promise<undefined>((resolve) => { timer = setTimeout(() => resolve(undefined), remaining); timer.unref?.(); });
-      try { return await Promise.race([read(file), timeout]); } finally { if (timer) clearTimeout(timer); }
+      const timeout = new Promise<typeof expired>((resolve) => { timer = setTimeout(() => resolve(expired), remaining); timer.unref?.(); });
+      try {
+        const value = await Promise.race([read(file), timeout]);
+        if (value === expired || Date.now() >= deadline) { timeouts++; return undefined; }
+        return value;
+      } finally { if (timer) clearTimeout(timer); }
     },
   };
 }
@@ -434,9 +443,10 @@ async function declaredPackages(context: GlobalInstallContext, reader: Reader): 
 }
 
 /** Whether running this exec target can fetch a package the project does not declare. */
-async function execFetchesUndeclared(target: ExecTarget, context: GlobalInstallContext, reader: Reader,
-  declared: () => Promise<Declared>): Promise<boolean> {
+async function execFetchesUndeclared(target: ExecTarget, reader: Reader,
+  declared: () => Promise<Declared>): Promise<boolean | undefined> {
   if (target.unreadable || target.packages.length === 0) return true;
+  let incomplete = false;
   for (const specifier of target.packages) {
     const parsed = packageName(specifier);
     if (parsed.local) continue;
@@ -444,9 +454,10 @@ async function execFetchesUndeclared(target: ExecTarget, context: GlobalInstallC
     const known = await declared();
     if (known.names.has(parsed.name)) continue;
     if (!target.fromPackageOption && known.bins.has(parsed.name)) continue;
-    return true;
+    if (!reader.timeouts) return true;
+    incomplete = true;
   }
-  return false;
+  return incomplete ? undefined : false;
 }
 
 /**
@@ -466,12 +477,15 @@ export async function recognizeGlobalInstalls(
   const declared = () => (declaredCache ??= declaredPackages(context, reader));
   const found: RecognizedGlobalInstall[] = [];
   let venvActive = venvFromEnvironment(context);
+  let activationUncertain = false;
   for (const segment of installSegments(text, shell)) {
     const start = commandStart(segment);
     const argv = segment.slice(start);
     const verb = executableName(argv[0]);
     const add = (family: GlobalInstallFamily, where: string, size = SIZE_UNKNOWN) => found.push({ family, argv: segment, where, size });
+    const beforeActivation = reader.timeouts;
     if (await activatesProjectVenv(argv, context, reader)) { venvActive = true; continue; }
+    activationUncertain ||= reader.timeouts !== beforeActivation;
 
     // npm / pnpm / yarn global installs, and a project install that a destination option sends outside the project.
     const assignments = assignmentsOf(segment.slice(0, start));
@@ -559,9 +573,11 @@ export async function recognizeGlobalInstalls(
         }
       } else {
         const hasPath = /[\\/]/.test(interpreter);
+        const beforeProbe = reader.timeouts;
         const projectLocal = hasPath ? await isProjectVenvExecutable(interpreter, context, reader) : venvActive;
         if (!projectLocal) {
-          add('pip-outside-venv', "the Python environment this pip belongs to (system or user site-packages), not a project virtual environment");
+          if (hasPath ? reader.timeouts !== beforeProbe : activationUncertain) context.onIncomplete?.();
+          else add('pip-outside-venv', "the Python environment this pip belongs to (system or user site-packages), not a project virtual environment");
         }
       }
       continue;
@@ -574,7 +590,9 @@ export async function recognizeGlobalInstalls(
       const trailingNpmOptions = verb === 'npm' && target.commandIndex !== undefined && !beforeTool.includes('--')
         && beforeTool.includes('--offline') && beforeTool.includes('--no')
         && argv.slice(target.commandIndex + 1).some(word => word.startsWith('-'));
-      if (trailingNpmOptions || await execFetchesUndeclared(target, context, reader, declared)) {
+      const fetches = trailingNpmOptions || await execFetchesUndeclared(target, reader, declared);
+      if (fetches === undefined) context.onIncomplete?.();
+      if (fetches) {
         add('npx-undeclared', "npm's cache folder (the _npx folder under `npm config get cache`), outside the project");
       }
     }

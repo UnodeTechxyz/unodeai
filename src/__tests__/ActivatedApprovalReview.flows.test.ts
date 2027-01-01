@@ -1,7 +1,10 @@
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { RequestCeilingGate } from '../host/RequestCeiling';
+import { connectionProfile } from '../routes/ConnectionRegistry';
+import { canonicalDestination } from '../security/ModelEgressAuthority';
 import { RootScopedWorkspaceState } from '../state/RootScopedWorkspaceState';
 import { agent, chatScreen, context, elsewhere, fakeFetch, installActivatedExtension, lastToolResult, pumpWhile,
   replies, requests, scripts, workspace } from './support/activatedHarness';
@@ -14,6 +17,10 @@ const reviewerModel = 'approval-review-fixture';
 const workerModel = 'worker-review-fixture';
 const readTarget = path.join(elsewhere, 'fixture.txt');
 const consent = vi.fn(async (text: string) => text.startsWith('Allow this AI to check commands?') ? 'Allow AI checks' : undefined);
+const consentPrompts = () => consent.mock.calls.filter(([text]) => text.startsWith('Allow this AI to check commands?'));
+const noticeKey = 'unode.codexReview.fileTextNoticeShown';
+const apiDisclosure = (connection: string, model: string) =>
+  `${connection} (${model}) receives the proposed action, facts about it, text from files it uses, and your task messages. This provider can be different from the one running the agent. Usage is billed to your API key.`;
 let screen: Parameters<Parameters<typeof installActivatedExtension>[1]>[0]['screen'];
 let chat: Parameters<Parameters<typeof installActivatedExtension>[1]>[0]['chatProvider'];
 const ordering: string[] = [];
@@ -25,6 +32,18 @@ beforeAll(async () => {
   await state.update('unode.codexReview.noticeShown', true);
 });
 
+async function reloadReviewWindow(): Promise<void> {
+  const before = await import('../extension');
+  await before.deactivate();
+  for (const subscription of context.subscriptions.splice(0)) subscription.dispose();
+  vi.resetModules();
+  const reloaded = await import('../extension');
+  await reloaded.activate(context as never);
+  chat = host.views.get('unode.chat');
+  screen = chatScreen(chat);
+  await screen.pump();
+}
+
 async function verifyReviewAfterReload(): Promise<void> {
   host.overrides['vscode.window.showWarningMessage'] = consent;
   scripts.set(reviewerModel, () => ({ text: '{"decision":"allow"}' }));
@@ -33,22 +52,35 @@ async function verifyReviewAfterReload(): Promise<void> {
   await screen.select('dev');
   await screen.send('Read the fixture outside this project.');
   await pumpWhile(() => !replies('dev').includes('Ready to continue after reload.'), screen.pump);
-  const before = await import('../extension');
-  await before.deactivate();
-  for (const subscription of context.subscriptions.splice(0)) subscription.dispose();
   const state = new RootScopedWorkspaceState(context.workspaceState as never, workspace);
+  const connection = connectionProfile('openrouter')!;
   const switchedModel = 'openai/gpt-4o';
-  const noticeKey = 'unode.codexReview.taskMessagesNoticeShown';
+  const destination = canonicalDestination(connection.presentation.endpointDefault!)!.destination;
+  const key = await context.secrets.get();
+  const binding = createHash('sha256').update(JSON.stringify([connection.id, connection.revision, destination, key])).digest('hex');
+  const consentState = 'unode.approvalReview.apiConsent.v1';
+  const switchConsentKey = JSON.stringify([binding, switchedModel]);
+  const savedConsents = state.get<[string, boolean][]>(consentState) ?? [];
+  const oldNotice = 'codex-review:task-messages:openrouter';
+  const newNotice = 'codex-review:file-text:openrouter';
+  const notices = () => chat.loadHistory('dev').filter((entry: { noticeKey?: string }) => entry.noticeKey === newNotice);
   expect(state.get(noticeKey)).toEqual(['openai']);
+  await state.update('unode.codexReview.taskMessagesNoticeShown', ['openrouter']);
+  expect(chat.postRuntimeNoticeOnce('dev', oldNotice, 'Earlier command-check notice.')).toBe(true);
   await state.update('unode.codexReview.preference', { model: { connectionId: 'openrouter', modelId: switchedModel } });
-  vi.resetModules();
-  const reloaded = await import('../extension');
-  await reloaded.activate(context as never);
-  chat = host.views.get('unode.chat');
-  screen = chatScreen(chat);
-  await screen.pump();
-  await screen.select('dev');
+  const promptsBefore = consentPrompts().length;
   const requestCount = requests.filter(row => row.model === switchedModel).length;
+  await state.update(consentState, [...savedConsents, [switchConsentKey, false]]);
+  await reloadReviewWindow();
+  expect(await runFixtureRead('saved refusal after update')).not.toContain('fixture read');
+  expect(requests.filter(row => row.model === switchedModel)).toHaveLength(requestCount);
+  expect(consentPrompts()).toHaveLength(promptsBefore);
+  expect(notices()).toHaveLength(0);
+  expect(state.get(noticeKey)).toEqual(['openai']);
+
+  await state.update(consentState, [...savedConsents, [switchConsentKey, true]]);
+  await reloadReviewWindow();
+  await screen.select('dev');
   scripts.set(switchedModel, () => {
     expect(state.get(noticeKey)).toEqual(['openai', 'openrouter']);
     return { text: '{"decision":"allow"}' };
@@ -65,6 +97,14 @@ async function verifyReviewAfterReload(): Promise<void> {
     expect.objectContaining({ text: 'Read the fixture outside this project.', requestId: expect.any(String) }),
     expect.objectContaining({ text: '继续', requestId: payload.currentRequestId }),
   ]));
+  expect(notices()).toEqual([expect.objectContaining({ text: apiDisclosure('OpenRouter', switchedModel) })]);
+  expect(consentPrompts()).toHaveLength(promptsBefore);
+
+  await reloadReviewWindow();
+  expect(await runFixtureRead('same connection after restart')).toContain('fixture read');
+  expect(requests.filter(row => row.model === switchedModel)).toHaveLength(requestCount + 2);
+  expect(notices()).toHaveLength(1);
+  expect(consentPrompts()).toHaveLength(promptsBefore);
 }
 
 installActivatedExtension(host, ready => {
@@ -81,7 +121,7 @@ it('posts the task notice and requires one named API consent before two offline 
   const ask = 'Read the fixture outside this project.';
   const original = chat.postRuntimeNoticeOnce.bind(chat);
   const post = vi.spyOn(chat, 'postRuntimeNoticeOnce').mockImplementation((...args: unknown[]) => {
-    if (args[1] === 'codex-review:task-messages:openai') ordering.push('notice');
+    if (args[1] === 'codex-review:file-text:openai') ordering.push('notice');
     return original(...args);
   });
   try {
@@ -95,10 +135,13 @@ it('posts the task notice and requires one named API consent before two offline 
       await pumpWhile(() => !replies('dev').includes(`Fixture attempt ${index} complete.`), screen.pump,
         { detail: () => JSON.stringify({ ordering, replies: replies('dev'), warnings: host.warnings, models: requests.map(row => row.model) }) });
     }
-    expect(consent.mock.calls.filter(([text]) => text.startsWith('Allow this AI to check commands?'))).toEqual([
-      [expect.stringContaining(`${reviewerModel}) receives the proposed action`), expect.anything(), 'Do not allow', 'Allow AI checks'],
+    expect(consentPrompts()).toEqual([
+      [`Allow this AI to check commands?\n\n${apiDisclosure('OpenAI', reviewerModel)}`,
+        expect.anything(), 'Do not allow', 'Allow AI checks'],
     ]);
     expect(ordering).toEqual(['notice', 'send', 'send']);
+    expect(chat.loadHistory('dev').filter((entry: { noticeKey?: string }) => entry.noticeKey === 'codex-review:file-text:openai'))
+      .toEqual([expect.objectContaining({ text: apiDisclosure('OpenAI', reviewerModel) })]);
     const reviewerRequests = requests.filter(row => row.model === reviewerModel);
     expect(reviewerRequests).toHaveLength(2);
     expect(JSON.parse(String(reviewerRequests[0].messages.at(-1)?.content))).toMatchObject({
@@ -256,9 +299,17 @@ it.each([
     });
     expect(sent()).toHaveLength(0);
     deadline.mockRestore();
-    const next = await runFixtureRead(`after late ${answer}`);
-    if (allow) expect(next).toContain('fixture read');
-    else expect(next).not.toContain('fixture read');
+    const post = vi.spyOn(chat, 'postRuntimeNoticeOnce');
+    try {
+      const next = await runFixtureRead(`after late ${answer}`);
+      if (allow) expect(next).toContain('fixture read');
+      else {
+        expect(next).not.toContain('fixture read');
+        expect(post.mock.calls.some(([, key]) => key === 'codex-review:file-text:openai')).toBe(false);
+      }
+    } finally {
+      post.mockRestore();
+    }
     expect(sent()).toHaveLength(allow ? 1 : 0);
     expect(prompts()).toHaveLength(1);
   } finally {

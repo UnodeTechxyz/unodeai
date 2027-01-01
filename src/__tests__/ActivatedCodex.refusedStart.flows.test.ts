@@ -15,14 +15,11 @@ const host = await vi.hoisted(async () => (await import('./support/activatedVsco
 vi.mock('vscode', async () => (await import('./support/activatedVscode')).activatedVscodeModule(host));
 
 import {
-  scripts, requests, lastToolResult, replies, installActivatedExtension, pumpWhile, agent, workspace, context,
+  scripts, requests, lastToolResult, replies, installActivatedExtension, pumpWhile, agent, readStoredRunLedger,
   storedStateQuiet, readReloadedStrip, type chatScreen, type ModelRequest,
 } from './support/activatedHarness';
 import { AgentConfigBuilder } from '../roles/RoleConfig';
 import { NO_PROGRAM_TEXT } from '../host/cliRuntimeResolver';
-import { RunLedger } from '../observability/RunLedger';
-import { PersistenceManager } from '../state/PersistenceManager';
-import { RootScopedWorkspaceState } from '../state/RootScopedWorkspaceState';
 import { buildPortableRunEvidence } from '../observability/PortableRunEvidence';
 import { jobOutcomeView, projectJobOutcome } from '../observability/JobOutcome';
 import { TeamViewProvider } from '../views/TeamViewProvider';
@@ -147,8 +144,7 @@ it('a refused start reaches the PM as a refused dispatch; a later accepted resul
 
   // Nothing was decided for the PM: the refused task has no delegation row, and the later task has the PM's acceptance.
   await storedStateQuiet();
-  const ledger = new RunLedger(await new PersistenceManager(context as never, undefined, () => workspace, undefined, undefined,
-    new RootScopedWorkspaceState(context.workspaceState as never, workspace)).loadRuns());
+  const ledger = await readStoredRunLedger();
   const delegations = ledger.snapshot().flatMap((run) => run.delegations);
   expect(delegations.filter((row) => row.agentId === 'reviewer')).toEqual([]);
   expect(delegations.find((row) => row.handle === laterHandle)?.dispositions?.map((event) => event.disposition)).toEqual(['accepted']);

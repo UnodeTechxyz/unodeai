@@ -90,6 +90,12 @@ const PUBLIC_WEB_DOCS = [
   'docs/wiki/index.html',
 ] as const;
 
+/** The text of each paragraph or list item, without bold marks, HTML tags and line wraps. */
+function plainParagraphs(text: string): string[] {
+  return text.split(/\r?\n[ \t]*\r?\n|\r?\n(?=[ \t]*(?:[-*]|\d+\.)[ \t])|<\/(?:p|li|td)>/i)
+    .map(paragraph => paragraph.replace(/<[^>]*>|\*\*/g, '').replace(/\s+/g, ' '));
+}
+
 function codexDisclosureViolations(text: string): string[] {
   const violations: string[] = [];
   if (!/\bCodex CLI\b/i.test(text)) violations.push('missing Codex CLI route');
@@ -106,8 +112,10 @@ function codexDisclosureViolations(text: string): string[] {
   if (!/Ask for approval/i.test(text) || !/workspace-write|workspace write/i.test(text) || !/on-request/i.test(text)) {
     violations.push('missing native Ask for approval profile');
   }
-  // v0.9.102 (the Owner, 2026-11-12): Approve for me no longer uses Codex's reviewer; the docs say what it does now.
-  if (!/Approve for me/i.test(text) || !/inside (?:its|the) sandbox first|try inside its sandbox/i.test(text)) {
+  // v1.0.11: with Commands on Automatic, Approve for me uses Claude's command check, and accepted commands run outside
+  // the Codex sandbox. One paragraph has to say both; the phrases also occur apart, about other things.
+  if (!plainParagraphs(text).some(paragraph =>
+    /Approve for me and Commands (?:set to|on) Automatic, Codex uses the same command check as Claude\b.*\baccepted this way run outside the Codex sandbox/i.test(paragraph))) {
     violations.push('missing native Approve for me profile');
   }
   if (!/Full access \(unsafe\)/i.test(text) || !/(?:removes|no|without)[\s\S]{0,80}(?:the )?sandbox/i.test(text)) {
@@ -153,10 +161,23 @@ describe('E3 product documentation vocabulary', () => {
       'missing read-confinement boundary',
       'missing read-only runtime boundary',
       'missing native Ask for approval profile',
+      'missing native Approve for me profile',
       'missing automatic in-boundary behavior',
       'missing Codex checkpoint limitation',
       'missing separate permission-card boundary',
     ]));
+  });
+
+  it('accepts only the current Approve for me disclosure, complete and in one paragraph', () => {
+    const missing = 'missing native Approve for me profile';
+    const check = 'With **Approve for me** and **Commands** set to **Automatic**, Codex uses the same command check as Claude.';
+    const outside = 'Commands accepted this way run outside the Codex sandbox with your account’s rights.';
+    expect(codexDisclosureViolations(`${check} ${outside}`)).not.toContain(missing);
+    expect(codexDisclosureViolations('Under **Approve for me**, UnodeAi can ask Codex to try inside its sandbox first.')).toContain(missing);
+    expect(codexDisclosureViolations(check)).toContain(missing);
+    expect(codexDisclosureViolations(`With **Approve for me**, commands can run. ${outside}`)).toContain(missing);
+    expect(codexDisclosureViolations(`${check}\n\n${outside}`)).toContain(missing);
+    expect(codexDisclosureViolations(`${check.replace('Commands', 'Public search')} ${outside}`)).toContain(missing);
   });
 
   it('keeps SECURITY.md explicit about the route boundary and the evidence that establishes it', () => {

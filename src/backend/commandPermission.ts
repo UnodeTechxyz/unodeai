@@ -127,8 +127,9 @@ export async function decideCommandPermission(
   if (!SHELL_TOOLS.has(tool)) {
     return { behavior: 'allow', updatedInput: input };
   }
-  const command = typeof input?.command === 'string' ? input.command.trim() : '';
-  if (!command) {
+  const proposedCommand = input?.command;
+  const command = typeof proposedCommand === 'string' ? proposedCommand : '';
+  if (!command.trim()) {
     return { behavior: 'allow', updatedInput: input };
   }
   if (deps.isTrusted === false) {
@@ -158,6 +159,9 @@ export async function decideCommandPermission(
   }
   const boundary = currentNativeBoundary(deps);
   if (boundary) return boundary;
+  if (input.command !== proposedCommand || (deps.cwd ?? process.cwd()) !== cwd) {
+    return { behavior: 'deny', reason: 'scope', message: 'The command or its working folder changed while it was waiting. Ask again for the current command.' };
+  }
   return { behavior: 'allow', updatedInput: input };
 }
 
@@ -176,15 +180,16 @@ function nativeEffectRefusal(refusal: CommandPreparationFailure): ClaudePermissi
   if (refusal.reason === 'disposed') return { behavior: 'deny', reason: 'consent',
     message: 'Command not run: its approval was withdrawn because the agent was stopped, restarted or removed.' };
   if (refusal.reason === 'policy-changed') return { behavior: 'deny', reason: 'capability',
-    message: 'Command not run: the current command policy no longer permits this action. Respect the user\'s command settings.' };
+    message: refusal.message || 'Command not run: the current command policy no longer permits this action. Respect the user\'s command settings.' };
   return { behavior: 'deny', reason: 'safety-limit',
-    message: 'Command not run: the approved destination or proposed content changed while waiting. Review the changed action in a new request; this approval cannot be reused.' };
+    message: refusal.message || 'Command not run: the approved destination or proposed content changed while waiting. Review the changed action in a new request; this approval cannot be reused.' };
 }
 
 function nativeGateRefusal(gate: Extract<ShellCommandGateResult, { ok: false }>, deps: CommandPermissionDeps): ClaudePermissionDecision {
   if (gate.reason === 'skill-resource-changed') return { behavior: 'deny', reason: 'scope', message: SKILL_RESOURCE_CHANGED_MESSAGE };
   if (gate.reason === 'approval-withdrawn') return nativeEffectRefusal({ ok: false, reason: 'disposed', message: '' });
-  if (gate.reason === 'effect-changed') return nativeEffectRefusal({ ok: false, reason: 'effect-changed', message: '' });
+  if (gate.reason === 'effect-changed') return nativeEffectRefusal({ ok: false, reason: 'effect-changed', message: gate.message });
+  if (gate.reason === 'policy-changed') return nativeEffectRefusal({ ok: false, reason: 'policy-changed', message: gate.message, detail: gate.detail });
   // An install outside the project (v0.9.106 D1): the gate's own words tell the agent to report the gap and go on.
   if (gate.reason === 'global-install-unapproved') return { behavior: 'deny', reason: 'consent', message: gate.message,
     ...(gate.userNote ? { userNote: gate.userNote } : {}) };
@@ -192,7 +197,7 @@ function nativeGateRefusal(gate: Extract<ShellCommandGateResult, { ok: false }>,
   if (gate.kind === 'outside-unattended') return { behavior: 'deny', reason: 'scope', message: gate.message };
   if (gate.reviewerAdvice) return { behavior: 'deny', reason: 'consent', message: gate.message };
   if (gate.kind === 'approval') return { behavior: 'deny', reason: 'consent', message: gate.reason === 'dangerous-delete'
-    ? 'The user did not confirm this delete.' : 'Command not approved by the user. It was not run; do not retry it unchanged.',
+    ? gate.message : 'Command not approved by the user. It was not run; do not retry it unchanged.',
     ...(gate.userNote ? { userNote: gate.userNote } : {}) };
   if (gate.reason === 'outward-environment') return { behavior: 'deny', reason: 'safety-limit',
     message: 'Outward action not run: this native shell environment cannot be verified. Use the UnodeAi host run_command tool for this action as a separate command.' };

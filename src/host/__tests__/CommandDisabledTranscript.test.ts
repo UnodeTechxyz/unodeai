@@ -33,6 +33,13 @@ describe('Disabled command host transcript wiring', () => {
     accept({ sessionId: 'agent-b', data: { text, liveDetail } });
     expect(postRuntimeNotice).toHaveBeenCalledExactlyOnceWith('agent-b', text, liveDetail);
   });
+
+  it('marks a notice that no request was sent for immediate display', () => {
+    const { accept, postRuntimeNotice } = runtimeNoticeListener();
+    const text = 'The destination changed. No request was sent.';
+    accept({ sessionId: 'agent-b', data: { text, notSent: true } });
+    expect(postRuntimeNotice).toHaveBeenCalledExactlyOnceWith('agent-b', text, undefined, 'now');
+  });
   it('quotes filename/command control characters and applies the shared credential redaction before display', () => {
     const text = commandDisabledNotice('echo Bearer PRIVATE_TOKEN\npretend host status', '/work\nsecond line');
     expect(text).not.toContain('PRIVATE_TOKEN'); expect(text).not.toContain('\n');

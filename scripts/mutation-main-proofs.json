@@ -18,8 +18,6 @@
       "main-v0984-codex-tmp-writable",
       "main-v0984-codex-environments-disabled",
       "main-v0984-codex-trust-cwd",
-      "main-v0987-fingerprint-location",
-      "main-v0987-unrecognised-project-review",
       "main-v0987-rework-cap",
       "main-v0988-segment-conclusion",
       "main-v0988-receipt-not-on-reply",
@@ -1866,23 +1864,33 @@
       }
     },
     {
-      "id": "main-v0987-fingerprint-location",
-      "boundary": "fingerprint match ignores location",
-      "sourceFile": "src/state/PersistenceManager.ts",
+      "id": "main-v1011-saved-team-commands-off",
+      "boundary": "reading a saved member drops its explicit Run commands Off",
+      "sourceFile": "src/state/TeamFileSchema.ts",
       "proof": {
         "kind": "vitest",
-        "testFile": "src/state/__tests__/TeamLibraryPersistence.test.ts",
-        "testName": "saving a team and bringing it back recognises only the exact project save at its original path (PelagoWebsite two-folder case)"
+        "testFile": "src/state/__tests__/SavedTeamLoad.activation.test.ts",
+        "testName": "v0.9.102 R3: a saved team through the real Create/Save/Load a Team command (audit F1, F2) a copy opens without restoring Full access or asking a question, even in Restricted Mode"
       }
     },
     {
-      "id": "main-v0987-unrecognised-project-review",
-      "boundary": "an unrecognised project file restores without review",
-      "sourceFile": "src/state/SavedPermissionReview.ts",
+      "id": "main-v1011-saved-team-public-search-off",
+      "boundary": "opening a saved copy drops its Public search selection",
+      "sourceFile": "src/extension.ts",
       "proof": {
         "kind": "vitest",
-        "testFile": "src/state/__tests__/SavedPermissionReview.test.ts",
-        "testName": "pre-0.9.87 saved permission review requires an unticked review for every unrecognised project save, never for the personal library"
+        "testFile": "src/state/__tests__/SavedTeamLoad.activation.test.ts",
+        "testName": "v0.9.102 R3: a saved team through the real Create/Save/Load a Team command (audit F1, F2) a copy opens without restoring Full access or asking a question, even in Restricted Mode"
+      }
+    },
+    {
+      "id": "main-v1011-copied-team-saved-permissions",
+      "boundary": "opening a copied project team skips restoration of its saved tools",
+      "sourceFile": "src/extension.ts",
+      "proof": {
+        "kind": "vitest",
+        "testFile": "src/state/__tests__/SavedTeamLoad.activation.test.ts",
+        "testName": "v0.9.102 R3: a saved team through the real Create/Save/Load a Team command (audit F1, F2) a copy opens without restoring Full access or asking a question, even in Restricted Mode"
       }
     },
     {
@@ -19675,8 +19683,8 @@
       "sourceFile": "src/state/SavedPermissionRestore.ts",
       "proof": {
         "kind": "vitest",
-        "testFile": "src/state/__tests__/RoleEntryRoundTrip.test.ts",
-        "testName": "v0.9.102 R3 T102-4: a project file cannot widen an agent; recognised and global saves keep their own source ticking a capability in the unticked review adds only what was ticked and keeps the Run commands the agent loaded with"
+        "testFile": "src/state/__tests__/SavedPermissionRestore.test.ts",
+        "testName": "v0.9.102 R3: a restore keeps the Run commands a loaded built-in holds (design 3.2) keeps On and template only where the agent holds execute, never for a custom role, and Off still wins"
       }
     },
     {
@@ -19715,28 +19723,8 @@
       "sourceFile": "src/state/TeamFileSchema.ts",
       "proof": {
         "kind": "vitest",
-        "testFile": "src/state/__tests__/RoleEntryRoundTrip.test.ts",
-        "testName": "v0.9.102 R3 T102-4: a project file cannot widen an agent; recognised and global saves keep their own source an unrecognised project save with forged fields loads read, search and message, and Run commands only by the built-in rule, for all 53 templates"
-      }
-    },
-    {
-      "id": "main-v09102-r3-unrecognised-restored-without-review",
-      "boundary": "an unrecognised project save restores its declared permissions without the unticked review",
-      "sourceFile": "src/extension.ts",
-      "proof": {
-        "kind": "vitest",
-        "testFile": "src/state/__tests__/RoleEntryRoundTrip.test.ts",
-        "testName": "v0.9.102 R3 T102-4: a project file cannot widen an agent; recognised and global saves keep their own source an unrecognised project save with forged fields loads read, search and message, and Run commands only by the built-in rule, for all 53 templates"
-      }
-    },
-    {
-      "id": "main-v09102-r3-copied-file-supplies-codex-profile",
-      "boundary": "a copied project save supplies its own Codex permission profile",
-      "sourceFile": "src/extension.ts",
-      "proof": {
-        "kind": "vitest",
-        "testFile": "src/state/__tests__/RoleEntryRoundTrip.test.ts",
-        "testName": "v0.9.102 R3 T102-4: a project file cannot widen an agent; recognised and global saves keep their own source an unrecognised project save with forged fields loads read, search and message, and Run commands only by the built-in rule, for all 53 templates"
+        "testFile": "src/state/__tests__/TeamFileSchema.test.ts",
+        "testName": "validateTeamFile removes every host-only field and only accepts proven permission narrowing"
       }
     },
     {
@@ -19771,12 +19759,12 @@
     },
     {
       "id": "main-v09102-r3-restore-resets-codex-profile",
-      "boundary": "restoring a recognised save resets its Codex Full access to Approve for me",
+      "boundary": "restoring saved tools resets the Codex approval profile to Approve for me",
       "sourceFile": "src/extension.ts",
       "proof": {
         "kind": "vitest",
         "testFile": "src/state/__tests__/SavedTeamLoad.activation.test.ts",
-        "testName": "v0.9.102 R3: a saved team through the real Create/Save/Load a Team command (audit F1, F2) a recognised project save keeps Codex Full access, Run commands Off and an old agent's Run commands, live and stored, and again after Save"
+        "testName": "v0.9.102 R3: a saved team through the real Create/Save/Load a Team command (audit F1, F2) opens and resaves project settings with Codex Full access reset, Ask for approval kept, and Run commands choices kept"
       }
     },
     {
@@ -19786,7 +19774,7 @@
       "proof": {
         "kind": "vitest",
         "testFile": "src/state/__tests__/SavedTeamLoad.activation.test.ts",
-        "testName": "v0.9.102 R3: a saved team through the real Create/Save/Load a Team command (audit F1, F2) a recognised project save keeps Codex Full access, Run commands Off and an old agent's Run commands, live and stored, and again after Save"
+        "testName": "v0.9.102 R3: a saved team through the real Create/Save/Load a Team command (audit F1, F2) opens and resaves project settings with Codex Full access reset, Ask for approval kept, and Run commands choices kept"
       }
     },
     {
@@ -19796,27 +19784,7 @@
       "proof": {
         "kind": "vitest",
         "testFile": "src/state/__tests__/SavedTeamLoad.activation.test.ts",
-        "testName": "v0.9.102 R3: a saved team through the real Create/Save/Load a Team command (audit F1, F2) a recognised project save keeps Codex Full access, Run commands Off and an old agent's Run commands, live and stored, and again after Save"
-      }
-    },
-    {
-      "id": "main-v09102-r3-entry-copy-gets-saved-codex-profile",
-      "boundary": "an unrecognised copy loaded through the real command supplies its saved Codex Full access",
-      "sourceFile": "src/extension.ts",
-      "proof": {
-        "kind": "vitest",
-        "testFile": "src/state/__tests__/SavedTeamLoad.activation.test.ts",
-        "testName": "v0.9.102 R3: a saved team through the real Create/Save/Load a Team command (audit F1, F2) an unrecognised copy never supplies Full access; ticking every offered capability keeps Off and keeps the Run commands an agent loaded with"
-      }
-    },
-    {
-      "id": "main-v09102-r3-entry-copy-restored-as-recognised",
-      "boundary": "an unrecognised copy loaded through the real command is restored as if recognised",
-      "sourceFile": "src/extension.ts",
-      "proof": {
-        "kind": "vitest",
-        "testFile": "src/state/__tests__/SavedTeamLoad.activation.test.ts",
-        "testName": "v0.9.102 R3: a saved team through the real Create/Save/Load a Team command (audit F1, F2) an unrecognised copy never supplies Full access; ticking every offered capability keeps Off and keeps the Run commands an agent loaded with"
+        "testName": "v0.9.102 R3: a saved team through the real Create/Save/Load a Team command (audit F1, F2) opens and resaves project settings with Codex Full access reset, Ask for approval kept, and Run commands choices kept"
       }
     },
     {
@@ -19826,17 +19794,17 @@
       "proof": {
         "kind": "vitest",
         "testFile": "src/state/__tests__/SavedTeamLoad.activation.test.ts",
-        "testName": "v0.9.102 R3: a saved team through the real Create/Save/Load a Team command (audit F1, F2) a recognised project save keeps Codex Full access, Run commands Off and an old agent's Run commands, live and stored, and again after Save"
+        "testName": "v0.9.102 R3: a saved team through the real Create/Save/Load a Team command (audit F1, F2) opens and resaves project settings with Codex Full access reset, Ask for approval kept, and Run commands choices kept"
       }
     },
     {
       "id": "main-v09102-r3-entry-review-drops-held-commands",
-      "boundary": "ticking a capability in the real review removes the Run commands the agent loaded with",
+      "boundary": "opening a copied save removes the Run commands the agent loaded with",
       "sourceFile": "src/state/SavedPermissionRestore.ts",
       "proof": {
         "kind": "vitest",
         "testFile": "src/state/__tests__/SavedTeamLoad.activation.test.ts",
-        "testName": "v0.9.102 R3: a saved team through the real Create/Save/Load a Team command (audit F1, F2) an unrecognised copy never supplies Full access; ticking every offered capability keeps Off and keeps the Run commands an agent loaded with"
+        "testName": "v0.9.102 R3: a saved team through the real Create/Save/Load a Team command (audit F1, F2) a copy opens without restoring Full access or asking a question, even in Restricted Mode"
       }
     },
     {
@@ -19846,7 +19814,7 @@
       "proof": {
         "kind": "vitest",
         "testFile": "src/state/__tests__/SavedTeamLoad.activation.test.ts",
-        "testName": "v0.9.102 R3: a saved team through the real Create/Save/Load a Team command (audit F1, F2) a recognised project save keeps Codex Full access, Run commands Off and an old agent's Run commands, live and stored, and again after Save"
+        "testName": "v0.9.102 R3: a saved team through the real Create/Save/Load a Team command (audit F1, F2) opens and resaves project settings with Codex Full access reset, Ask for approval kept, and Run commands choices kept"
       }
     },
     {
@@ -23822,7 +23790,7 @@
     {
       "id": "main-v09114-s3-journal-progress",
       "boundary": "progress-only journal changes become immediate barriers",
-      "sourceFile": "src/state/PersistenceManager.ts",
+      "sourceFile": "src/state/RunPersistence.ts",
       "proof": {
         "kind": "vitest",
         "testFile": "src/state/__tests__/PersistenceManager.test.ts",

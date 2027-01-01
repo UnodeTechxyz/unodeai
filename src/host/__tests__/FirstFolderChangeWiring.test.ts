@@ -39,6 +39,8 @@ function host(choice: string | undefined) {
     editorFirstWorkspaceRoot: () => editorFirst,
     firstWorkspaceRoot: () => workspaceBinding.root(),
     outputChannel: { info: vi.fn(), warn: vi.fn() },
+    checkpointSaves: { flush: vi.fn(async () => undefined) },
+    reportEditHistorySaveError: vi.fn(),
     vscode: {
       window: { showInformationMessage: vi.fn(async (..._args: unknown[]) => choice), showWarningMessage: vi.fn() },
       commands: { executeCommand: vi.fn(async () => undefined) },
@@ -81,6 +83,7 @@ describe('a change of the first workspace folder (v0.9.99)', () => {
     setEditorFirst(path.resolve('workspace-two'));
     handler(); await flush();
     expect(h.vscode.commands.executeCommand).toHaveBeenCalledWith('workbench.action.reloadWindow');
+    expect(h.checkpointSaves.flush).toHaveBeenCalledOnce();
   });
 
   it('an unchanged first folder does nothing', async () => {

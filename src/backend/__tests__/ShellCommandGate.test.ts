@@ -1,12 +1,130 @@
 import * as path from 'path';
+import * as fs from 'node:fs/promises';
+import * as os from 'node:os';
 import { describe, expect, it, vi } from 'vitest';
 import { CommandPolicy } from '../CommandPolicy';
 import { AgentCommandPolicy } from '../AgentCommandPolicy';
 import { commandShellIdentity } from '../CommandShell';
-import { type CommandApprovalContext, detectOutsideRootPath, gateShellCommand, msysDrivePath } from '../ShellCommandGate';
+import { type CommandApprovalContext, detectOutsideRootPath, gateShellCommand, msysDrivePath, prepareDeleteReview, prepareTaskFolderDelete } from '../ShellCommandGate';
 import { BASH_SHELL, CMD_SHELL, PWSH_SHELL, WINDOWS_POWERSHELL_SHELL } from './shellFixtures';
+import * as taskTemporaryFolder from '../TaskTemporaryFolder';
 
 const ROOT = process.platform === 'win32' ? 'C:\\work\\project' : '/work/project';
+
+describe('task-owned shell deletes', () => {
+  const approveProven = async (_command: string, context: CommandApprovalContext) => {
+    const evidence = await context.prepareDeleteReview?.();
+    return evidence?.kind === 'task-folder-delete' ? { allow: true, deleteEffectCurrent: evidence.current } : { allow: false };
+  };
+  async function ownFolderGate() {
+    const project = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'unode-task-join-')));
+    const folder = taskTemporaryFolder.prepareTaskTemporaryFolder(project, 'join-task', [project])!;
+    const relative = path.relative(project, folder.root).split(path.sep).join('/');
+    const target = path.join(folder.root, 'draft');
+    await fs.mkdir(target);
+    const requestApproval = Object.assign(vi.fn(approveProven), {
+      taskTemporaryFolder: () => folder, canVerifyTextWrite: () => true,
+    });
+    const options = { roots: project, cwd: project, source: 'model' as const, shell: BASH_SHELL,
+      commandPolicy: new CommandPolicy('all'), ordinaryDeleteScope: { workspaceRoots: [project], writeRoots: [project] },
+      requestApproval };
+    return { options, relative, target };
+  }
+
+  it('checks a command that writes text and deletes inside the task folder', async () => {
+    const { options, relative, target } = await ownFolderGate();
+    const command = `cat > report.txt <<'END' && rm -rf ./${relative}/draft\nfile text\nEND`;
+    const deadline = vi.fn(() => Date.now() + 10_000);
+    const requestApproval = Object.assign(options.requestApproval, { reviewWindow: () => ({ deadline, current: () => true }) });
+    expect(await prepareTaskFolderDelete(command, options.cwd, options.shell, options.ordinaryDeleteScope,
+      undefined, options.commandPolicy, options.requestApproval.taskTemporaryFolder)).toBeUndefined();
+    expect(await gateShellCommand({ ...options, command, requestApproval })).toMatchObject({ ok: false });
+    expect(options.requestApproval).toHaveBeenCalledWith(command, expect.anything());
+    expect(deadline).toHaveBeenCalledOnce();
+    expect((await fs.stat(target)).isDirectory()).toBe(true);
+  });
+
+  it('distinguishes an echo from a program that could change a relative delete target', async () => {
+    const { options, relative } = await ownFolderGate();
+    const prove = (prefix: string) => prepareTaskFolderDelete(`${prefix}; rm -rf ./${relative}/draft`, options.cwd, options.shell,
+      options.ordinaryDeleteScope, undefined, options.commandPolicy, options.requestApproval.taskTemporaryFolder);
+    expect(await prove('echo ready')).toMatchObject({ kind: 'task-folder-delete' });
+    expect(await prove('npm test')).toMatchObject({ kind: 'unknown', programBeforeDelete: true });
+    expect(await prove(`mkdir -p ./${relative}/other`)).toMatchObject({ kind: 'unknown', programBeforeDelete: true });
+  });
+
+  it('checks a task-folder delete on the same line as a PowerShell here-string terminator', async () => {
+    const { options, relative } = await ownFolderGate();
+    const command = `@'\n# Remove-Item fixture\n'@ > report.txt; Remove-Item -Recurse -LiteralPath ./${relative}/draft`;
+    expect(await prepareTaskFolderDelete(command, options.cwd, PWSH_SHELL, options.ordinaryDeleteScope,
+      undefined, options.commandPolicy, options.requestApproval.taskTemporaryFolder)).toBeUndefined();
+  });
+
+  it('starts a fresh task-folder check in the original review window after the target changes', async () => {
+    const { options, relative, target } = await ownFolderGate();
+    const moved = target + '-moved';
+    const reviewWindow = vi.fn(() => ({ deadline: () => Date.now() + 10_000, current: () => true }));
+    const requestApproval = Object.assign(options.requestApproval, { reviewWindow });
+    requestApproval.mockImplementationOnce(async (command, context) => {
+      const decision = await approveProven(command, context);
+      expect(decision.allow).toBe(true);
+      await fs.rename(target, moved);
+      await fs.mkdir(target);
+      return decision;
+    });
+    expect(await gateShellCommand({ ...options, requestApproval, command: `rm -rf ./${relative}/draft` }))
+      .toMatchObject({ ok: true });
+    expect(reviewWindow).toHaveBeenCalledOnce();
+    expect(requestApproval).toHaveBeenCalledTimes(2);
+  });
+
+  it('expires a held task-folder proof when its task ends', async () => {
+    const { options, relative } = await ownFolderGate();
+    let current: ReturnType<typeof options.requestApproval.taskTemporaryFolder> | undefined = options.requestApproval.taskTemporaryFolder();
+    const held = await prepareTaskFolderDelete(`rm -rf ./${relative}/draft`, options.cwd, options.shell,
+      options.ordinaryDeleteScope, undefined, options.commandPolicy, () => current);
+    expect(await held?.current()).toBe(true);
+    current = undefined;
+    expect(await held?.current()).toBe(false);
+  });
+
+  it('silently proves literal deletes within the current task and rechecks the held folder before start', async () => {
+    const project = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'unode-task-delete-')));
+    const folder = taskTemporaryFolder.prepareTaskTemporaryFolder(project, 'current-task', [project])!;
+    const other = taskTemporaryFolder.prepareTaskTemporaryFolder(project, 'different-task', [project])!;
+    const relative = path.relative(project, folder.root).split(path.sep).join('/');
+    await fs.mkdir(path.join(folder.root, 'test-repo', '.git'), { recursive: true });
+    await fs.mkdir(path.join(folder.root, 'replaced'));
+    await Promise.all(Array.from({ length: 40 }, (_, i) => fs.writeFile(path.join(folder.root, 'test-repo', `file-${i}`), 'test')));
+    const requestApproval = Object.assign(vi.fn(approveProven), { taskTemporaryFolder: () => folder });
+    const commandPolicy = new CommandPolicy('all');
+    const options = { roots: project, cwd: project, source: 'model' as const, shell: BASH_SHELL, commandPolicy,
+      ordinaryDeleteScope: { workspaceRoots: [project], writeRoots: [project] }, requestApproval };
+    expect(await gateShellCommand({ ...options, command: `rm -rf ${relative}/test-repo` })).toMatchObject({ ok: true });
+    expect(await gateShellCommand({ ...options, command: `cd ./${relative} && rm -rf test-repo` })).toMatchObject({ ok: true });
+    expect(await gateShellCommand({ ...options, command: `Remove-Item -Recurse -LiteralPath ${relative}`, shell: PWSH_SHELL }))
+      .toMatchObject({ ok: true });
+    const held = await gateShellCommand({ ...options, command: `rm -rf ${relative}/replaced` });
+    expect(held.ok).toBe(true);
+    expect(requestApproval.mock.calls.every(([, context]) => context.ownTemporaryDeleteTargets)).toBe(true);
+    await fs.rename(path.join(folder.root, 'replaced'), path.join(folder.root, 'previous'));
+    await fs.symlink(other.root, path.join(folder.root, 'replaced'), process.platform === 'win32' ? 'junction' : 'dir');
+    if (held.ok) expect(await held.revalidate?.()).toMatchObject({ reason: 'effect-changed' });
+    expect(await gateShellCommand({ ...options, command: `rm -rf ${relative}/test-repo; npm test` })).toMatchObject({ ok: true });
+    expect(requestApproval).toHaveBeenLastCalledWith(expect.any(String), expect.objectContaining({ ownTemporaryDeleteTargets: true }));
+    expect(await gateShellCommand({ ...options, command: `rm -rf ${relative}/../${path.basename(other.root)}` })).toMatchObject({ ok: false });
+    expect(await gateShellCommand({ ...options, command: `rm -rf ${relative}/test-repo`, commandPolicy: new CommandPolicy('ask') }))
+      .toMatchObject({ ok: false });
+  });
+});
+
+it('gives evidence for a missing directory in the project and beside it', async () => {
+  const { realpath } = await import('node:fs/promises');
+  const cwd = await realpath(process.cwd());
+  const scope = { workspaceRoots: [cwd], writeRoots: [cwd] };
+  await expect(prepareDeleteReview('rm -rf tmp/step12-missing-fixture', cwd, BASH_SHELL, scope)).resolves.toMatchObject({ kind: 'unknown' });
+  await expect(prepareDeleteReview('rm -rf ../step12-outside-fixture', cwd, BASH_SHELL, scope)).resolves.toMatchObject({ kind: 'unknown' });
+});
 
 describe('gateShellCommand under the prepared shell (v0.9.96)', () => {
   it('gives cmd syntax guidance before an allowlist denial while explicit Off still wins without metadata or asking', async () => {
@@ -95,6 +213,7 @@ describe('gateShellCommand under the prepared shell (v0.9.96)', () => {
     expect(seen).toEqual([{
       shell: CMD_SHELL,
       cwd: ROOT,
+      askMode: true,
       reviewScope: { writeRoots: [ROOT], sandbox: 'No filesystem sandbox' },
       warning: 'The selected terminal profile could not prove shell integration and cwd. This invocation will use the declared direct fallback: cmd.exe.',
       signal,

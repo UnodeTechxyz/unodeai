@@ -334,7 +334,7 @@ describe('Request summary card placement', () => {
       expect(jobCards(h)[0].view.sections.map((section: any) => section.title)).toEqual(['Outcome']);
     });
 
-    it('shows the facts as the record has them after it was brought up to date, and renders the card again', () => {
+    it('shows the facts as the record has them after it was brought up to date, and renders the card again', async () => {
       const h = harness(new Map(), [limitedRecordOf('turn-close', 40, continued)]);
       h.reply('turn-close', 'Dispatched. I will report back.');
       closeAt(h, 'turn-close');
@@ -348,6 +348,7 @@ describe('Request summary card placement', () => {
       h.records[0] = reviseForLimits(h.records[0], stopped)!;
       // The extension's pass: the records first, then the cards are read again.
       h.chat.refreshJobOutcomes();
+      await vi.waitFor(() => expect(delivered.flatMap(publishedRows).some(row => row.kind === 'jobOutcome')).toBe(true));
       const refreshed = delivered.flatMap(publishedRows).find(row => row.kind === 'jobOutcome');
       expect(refreshed).toBeDefined();
       expect(limitSection(refreshed).rows).toContainEqual({ label: 'Limit reached', value: '2 times; continued 1 time; then stopped', tone: 'caution' });
@@ -483,30 +484,40 @@ describe('Request summary card placement', () => {
   });
 
   it('projects a card once per revision, and again when the facts behind it may have changed', () => {
+    vi.useFakeTimers();
     const records = [recordOf('turn-1', 10)];
     const h = harness(new Map(), records);
-    h.reply('turn-1');
-    const projected = h.viewCalls();
-    expect(projected).toBeGreaterThan(0);
-    const first = h.chat.projectionForTests();
-    expect(h.chat.projectionForTests()).toEqual(first);
-    expect(h.chat.projectionForTests().revision).toBe(first.revision);
-    const afterReads = h.viewCalls();
-    // A refresh reads the facts again: a spend unit may have settled.
-    h.chat.refreshRequestSummaries();
-    expect(h.viewCalls()).toBeGreaterThan(afterReads);
-    expect(h.chat.projectionForTests().revision).toBe(first.revision);
-    // A new record revision with changed visible facts advances the projection exactly once.
-    const afterRefresh = h.viewCalls();
-    records[0] = { ...records[0], revision: 2, terminal: { kind: 'tool-only' } };
-    const revised = h.chat.projectionForTests();
-    expect(h.viewCalls()).toBe(afterRefresh + 1);
-    expect(revised.revision).toBe(first.revision + 1);
-    const beforeCard = first.orderedItems.find(item => item.row.kind === 'requestSummary')!;
-    const afterCard = revised.orderedItems.find(item => item.row.kind === 'requestSummary')!;
-    expect(afterCard.id).toBe(beforeCard.id);
-    expect(afterCard.version).toBe(beforeCard.version + 1);
-    expect(h.chat.projectionForTests()).toEqual(revised);
+    (h.chat as any).sidebarView = { visible: true };
+    try {
+      h.reply('turn-1');
+      vi.runOnlyPendingTimers();
+      const projected = h.viewCalls();
+      expect(projected).toBeGreaterThan(0);
+      const first = h.chat.projectionForTests();
+      expect(h.chat.projectionForTests()).toEqual(first);
+      expect(h.chat.projectionForTests().revision).toBe(first.revision);
+      const afterReads = h.viewCalls();
+      // A refresh reads the facts again: a spend unit may have settled.
+      h.chat.refreshRequestSummaries();
+      expect(h.viewCalls()).toBe(afterReads);
+      vi.runOnlyPendingTimers();
+      expect(h.viewCalls()).toBeGreaterThan(afterReads);
+      expect(h.chat.projectionForTests().revision).toBe(first.revision);
+      // A new record revision with changed visible facts advances the projection exactly once.
+      const afterRefresh = h.viewCalls();
+      records[0] = { ...records[0], revision: 2, terminal: { kind: 'tool-only' } };
+      const revised = h.chat.projectionForTests();
+      expect(h.viewCalls()).toBe(afterRefresh + 1);
+      expect(revised.revision).toBe(first.revision + 1);
+      const beforeCard = first.orderedItems.find(item => item.row.kind === 'requestSummary')!;
+      const afterCard = revised.orderedItems.find(item => item.row.kind === 'requestSummary')!;
+      expect(afterCard.id).toBe(beforeCard.id);
+      expect(afterCard.version).toBe(beforeCard.version + 1);
+      expect(h.chat.projectionForTests()).toEqual(revised);
+    } finally {
+      h.chat.dispose();
+      vi.useRealTimers();
+    }
   });
 
   it('leaves the card out and the conversation whole when the view cannot be produced', () => {

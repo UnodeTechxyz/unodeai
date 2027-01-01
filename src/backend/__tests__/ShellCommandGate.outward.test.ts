@@ -210,7 +210,8 @@ describe('the shared shell gate binds outward decisions to exact effects', () =>
     h.policy.reload('all', []);
     const ready = await gateShellCommand({ ...h.options, requestApproval: async () => ({ allow: true }) });
     expect(ready.ok).toBe(true); if (!ready.ok) throw new Error('expected outward admission');
-    h.policy.reload('none', []); expect(await ready.revalidate!()).toMatchObject({ reason: 'policy-changed' });
+    h.policy.reload('none', []); expect(await ready.revalidate!()).toMatchObject({ reason: 'policy-changed',
+      message: 'Command not run: command execution was revoked while this action was waiting. A later enable cannot reuse this approval.' });
     h.policy.reload('all', []);
     const narrowed = await gateShellCommand({ ...h.options, requestApproval: async () => ({ allow: true }) });
     expect(narrowed.ok).toBe(true); if (!narrowed.ok) throw new Error('expected current-policy admission');

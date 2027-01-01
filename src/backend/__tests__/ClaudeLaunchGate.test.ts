@@ -221,6 +221,50 @@ async function accepted(h: Harness, detail = 'fixture', name = 'Read') {
   })), { timeout: 10_000 });
   noStop(h);
 }
+
+it('reads one large Claude tool result with framing work proportional to its size', async () => {
+  for (const size of [1024 * 1024, 4 * 1024 * 1024]) {
+    const h = await fixtureLaunch({ commandPermission: { policy: new CommandPolicy('all') } }, ['read', 'write', 'execute']);
+    const input = { command: 'echo fixture' };
+    fixtureUse(h, 'Bash', fixtureId, input);
+    expect(await h.routes.at(-1)!.handler({ session_id: fixtureSession, tool_use_id: fixtureId, tool_name: 'Bash', tool_input: input }))
+      .toMatchObject({ allow: true });
+    const detail = 'x'.repeat(size - 1) + '終';
+    const line = JSON.stringify({
+      type: 'user', session_id: fixtureSession, parent_tool_use_id: null, tool_result_meta: fixtureMeta(permission('Bash', 'accept')),
+      message: { content: [{ type: 'tool_result', tool_use_id: fixtureId, content: detail }] },
+    });
+    const indexOf = String.prototype.indexOf;
+    const parse = JSON.parse;
+    let searched = 0;
+    let decoded = 0;
+    String.prototype.indexOf = function (needle: string, start = 0) {
+      if (needle === '\n') searched += this.length - start;
+      return indexOf.call(this, needle, start);
+    };
+    JSON.parse = function (source, reviver) {
+      if (source.length >= size) decoded += source.length;
+      return parse(source, reviver);
+    };
+    try {
+      for (let at = 0; at < line.length; at += 4096) {
+        h.proc().stdout!.emit('data', line.slice(at, at + 4096));
+      }
+      h.proc().stdout!.emit('data', '\n');
+    } finally {
+      String.prototype.indexOf = indexOf;
+      JSON.parse = parse;
+    }
+    expect(searched).toBe(line.length + 1);
+    expect(decoded).toBe(line.length);
+    await (h.backend as any).eventChain;
+    const results = h.events.filter(event => event.kind === 'tool_result');
+    expect(results).toHaveLength(1);
+    expect(results[0]).toMatchObject({ name: 'Bash', detail, outcome: { status: 'success' } });
+    noStop(h);
+  }
+});
+
 async function followingCall(h: Harness) {
   const id = 'toolu_following';
   const input = { file_path: 'fixture.txt' };

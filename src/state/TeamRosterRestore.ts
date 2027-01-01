@@ -1,28 +1,17 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { canonicalJson } from '../models/spend/SpendTypes';
-import { ROLE_TEMPLATES } from '../roles/RoleConfig';
+import { AgentConfigBuilder, ROLE_TEMPLATES, SKILL_LIBRARY } from '../roles/RoleConfig';
+import { SkillResolver } from '../roles/SkillResolver';
+import { isCoordinator, resolveCoordinatorId } from '../session/CoordinatorIdentity';
 import { intersectTaskWorkspaceAccess, resolveEffectiveRoots } from '../backend/folderAccess';
 import type { AgentConfig, FolderGrant } from '../types';
 import { completionVerificationFields, type TeamFileDocument } from './TeamFileSchema';
-
-export type ImportedReviewTool = 'execute' | 'write' | 'delegate';
 
 export function importedTeamBlocksTool(binding: NonNullable<AgentConfig['importedTeamMember']>, tool: string): boolean {
   return (tool === 'execute' && binding.commandDeniedByFile === true)
     || (binding.toolLimit !== undefined && !binding.toolLimit.includes(tool));
 }
-
-export function importedPermissionsNeedingReview(member: AgentConfig, canDelegate: boolean): ImportedReviewTool[] {
-  const source = member.importedTeamMember;
-  if (!source) return [];
-  const needs: ImportedReviewTool[] = [];
-  if (source.commandsAvailable && !source.commandsReviewed && !member.allowedTools?.includes('execute')) needs.push('execute');
-  needs.push(...(source.requestedTools ?? []).filter(tool => (tool !== 'delegate' || canDelegate)
-    && !source.reviewedTools?.includes(tool) && !member.allowedTools?.includes(tool)));
-  return needs;
-}
-
 
 function sourceDigest(member: AgentConfig, limits: readonly string[] | undefined): string {
   return createHash('sha256').update(canonicalJson({ limits, folders: member.folderAccess,
@@ -44,7 +33,8 @@ function resolveFolders(grants: readonly FolderGrant[] | undefined, scope: Porta
 
 function intersectFolders(left: FolderGrant[] | undefined, right: FolderGrant[], scope: PortableTeamScope): FolderGrant[] {
   // Recheck project confinement even after trust. A declared path can be redirected after parsing the file.
-  const overlap = intersectTaskWorkspaceAccess(resolveFolders(left, scope), resolveFolders(right, scope, true), scope.trusted, scope.workspaceRoot);
+  // Store the declared overlap. The execution boundary applies Workspace Trust to it at use.
+  const overlap = intersectTaskWorkspaceAccess(resolveFolders(left, scope), resolveFolders(right, scope, true), true, scope.workspaceRoot);
   if (!overlap) return [];
   const writable = new Set([...overlap.writeRoots, ...(overlap.writeFiles ?? []).map(file => file.realPath)]);
   return [...new Set([...overlap.readRoots, ...(overlap.readFiles ?? []).map(file => file.realPath), ...writable])]
@@ -74,22 +64,50 @@ export function enforceImportedTeamScope(config: AgentConfig, scope: PortableTea
   };
 }
 
-/** Seed only an uninitialised workspace. The file supplies a roster and ceilings, never a local grant. */
+/** Seed only an uninitialised workspace, retaining the file's declared ceilings. */
 export function seedPortableTeamMembers(portable: readonly AgentConfig[], scope: PortableTeamScope, locallyAuthored = false): AgentConfig[] {
   return portable.map(member => {
     const toolLimit = scope.limits?.get(member.id);
-    const requestedTools = toolLimit && (['write', 'delegate'] as const).filter(tool => toolLimit.includes(tool));
     const builtin = !!member.roleTemplateKey && Object.hasOwn(ROLE_TEMPLATES, member.roleTemplateKey);
     const commandsAvailable = builtin && member.executePreference !== 'deny' && (!toolLimit || toolLimit.includes('execute'));
     return enforceImportedTeamScope({ ...member,
-      importedTeamMember: { source: sourceDigest(member, toolLimit), generation: randomUUID(), ...(locallyAuthored ? { locallyAuthored: true } : {}),
+      importedTeamMember: { source: sourceDigest(member, toolLimit), generation: randomUUID(), savedPermissionsApplied: false, ...(locallyAuthored ? { locallyAuthored: true } : {}),
         ...(toolLimit ? { toolLimit: [...toolLimit] } : {}), ...(member.folderAccess ? { folderLimit: structuredClone(member.folderAccess) } : {}),
         ...(member.executePreference === 'deny' ? { commandDeniedByFile: true } : {}),
         ...(member.disableNativeSubagents === true ? { subagentsDeniedByFile: true } : {}),
-        ...(commandsAvailable ? { commandsAvailable: true } : {}), ...(requestedTools?.length ? { requestedTools } : {}) },
+        ...(commandsAvailable ? { commandsAvailable: true } : {}) },
       allowedTools: (member.allowedTools ?? []).filter(tool => tool !== 'execute'),
       ...(builtin || member.executePreference === 'deny' ? { executePreference: 'deny' as const } : {}),
     }, scope);
+  });
+}
+
+const SAVED_TOOLS = ['read', 'search', 'message', 'write', 'execute', 'delegate'];
+const skillResolver = new SkillResolver(SKILL_LIBRARY);
+
+/** A member gets the permissions of its file once, or its role's where the file names no tools.
+ * That includes a team loaded by 1.0.10 or earlier. The marker is stored with the grant, so a later start or file change adds nothing. A tool the person set stays as set. */
+export function applySavedPermissions(members: readonly AgentConfig[], scope: PortableTeamScope): AgentConfig[] {
+  const coordinatorId = resolveCoordinatorId(members);
+  return members.map(member => {
+    const binding = member.importedTeamMember;
+    if (!binding || binding.savedPermissionsApplied) return member;
+    const roleKey = member.roleTemplateKey ?? member.role;
+    const role = Object.hasOwn(ROLE_TEMPLATES, roleKey) ? new AgentConfigBuilder().fromTemplate(roleKey).build() : undefined;
+    const held = member.allowedTools ?? [];
+    const saved = binding.toolLimit ?? role?.allowedTools ?? [];
+    // A switch the person used, with a record of it, stays as set.
+    const setByPerson = (tool: string) => tool === 'execute' && binding.commandsAvailable ? binding.commandsReviewed === true
+      : binding.reviewedTools?.includes(tool) === true;
+    const allowedTools = SAVED_TOOLS.filter(tool => held.includes(tool) || saved.includes(tool) && !setByPerson(tool)
+      && !(role && ROLE_TEMPLATES[roleKey].deniedTools?.includes(tool)) && (tool !== 'delegate' || isCoordinator(member, coordinatorId)));
+    const applied = enforceImportedTeamScope({ ...member, allowedTools,
+      ...(member.roleTemplateKey && role && allowedTools.includes('execute') && !held.includes('execute') ? { executePreference: 'allow' as const } : {}),
+      importedTeamMember: { ...binding, savedPermissionsApplied: true } }, scope);
+    // Agent Builder switches a tool off through the skill that brings it. A file cannot carry skills, and an ordinary save
+    // of such a member stored an empty list.
+    return member.skills && (member.skills.length > 0 || allowedTools.every(tool => held.includes(tool))) ? applied : { ...applied, skills: role?.skills?.filter(skill =>
+      skillResolver.resolveAllowedTools([skill]).every(tool => applied.allowedTools?.includes(tool))) };
   });
 }
 
@@ -109,13 +127,11 @@ export function narrowImportedTeamMember(current: AgentConfig, portable: AgentCo
   const additionalFolderLimits = hasNewFolderLimit
     ? [...previousLimits, structuredClone(incomingFolders)] : binding.additionalFolderLimits;
   const commandDeniedByFile = binding.commandDeniedByFile || portable.executePreference === 'deny' ? true : undefined;
-  const requestedTools = toolLimit && (['write', 'delegate'] as const).filter(tool => toolLimit.includes(tool));
   return enforceImportedTeamScope({ ...current,
     ...(portable.disableNativeSubagents === true ? { disableNativeSubagents: true } : {}),
     importedTeamMember: { ...binding, source, toolLimit: toolLimit && [...toolLimit], folderLimit, additionalFolderLimits, commandDeniedByFile,
       ...(portable.disableNativeSubagents === true ? { subagentsDeniedByFile: true } : {}),
-      ...(commandDeniedByFile || toolLimit && !toolLimit.includes('execute') ? { commandsAvailable: undefined } : {}),
-      requestedTools: requestedTools ?? binding.requestedTools },
+      ...(commandDeniedByFile || toolLimit && !toolLimit.includes('execute') ? { commandsAvailable: undefined } : {}) },
   }, scope);
 }
 

@@ -1,10 +1,14 @@
 import { attemptCommandReview, commandNamesCliHome, commandReviewNamedPaths, reviewWritesInScope, type CommandReviewer } from './CodexReview';
-import { commandReviewNeedsLocalDecision, PACKAGE_NETWORK_APPROVAL_NOTICE, prepareRememberedPush, resetDeleteClarification, reviewDeleteCommand, reviewPendingCommand, type ApprovalAskMemory, type ApprovalRoute, type OutsideReadReviewPorts } from '../security/ApprovalRouting';
+import { commandReviewSkip, decideCommandReview, PACKAGE_NETWORK_APPROVAL_NOTICE, prepareRememberedPush, type ApprovalAskMemory, type ApprovalRoute, type OutsideReadReviewPorts } from '../security/ApprovalRouting';
 import { prepareOutwardCommand } from './OutwardActionPreparation';
 import { commandReviewHasCredentials } from '../security/CodexAutomaticReview';
-import { describeDeleteOrWrite, ordinaryPackageNetwork, prepareDeleteReview, prepareUncommittedDelete, proveOrdinaryDelete } from './ShellCommandGate';
-import { posixCodexBodyForDisplay, posixScopedCodexBody, posixSystemRmArgv } from './PosixCodexCommandAdapter';
-import { windowsScopedCodexBody } from './WindowsCodexSandboxAdapter';
+import { hideNamedValues } from '../security/ApprovalReview';
+import { describeDeleteOrWrite, gateShellCommand, ordinaryPackageNetwork, personDecidesDelete, prepareDeleteFolder, prepareDeleteReview, prepareLiteralDirectoryDeleteReview, prepareQuotedTextWrite, prepareTaskFolderDelete, prepareUncommittedDelete, proveOrdinaryDelete, readDeleteTargets, REVIEWED_FILES_CHANGED, type DeleteFolderProof } from './ShellCommandGate';
+import { inspectQuotedWrites } from './QuotedHeredoc';
+import { prepareCommandReviewFiles } from '../security/CommandReviewFiles';
+import { captureCwdIdentity, commandReapprovalReason, cwdIdentityRefusal, REVIEWED_FILES_CHANGED_CARD } from './commandStartCheck';
+import { posixCodexBodyForDisplay, posixCodexWriteBody, posixNestedCommandBody, posixScopedCodexBody, posixSystemRmArgv } from './PosixCodexCommandAdapter';
+import { windowsCodexWriteBody, windowsNestedCommandBody, windowsScopedCodexBody } from './WindowsCodexSandboxAdapter';
 import { inspectCommand, literalDeleteProofTargets } from './CommandPolicy';
 import { isOrdinaryProjectCheck } from './AgentCommandPolicy';
 import { adminCommandMode, adminPolicyIdentity, adminPolicyInstalled, refreshAdminPolicy, watchNativeAdminRestrictions, effectiveAdminPermission } from '../settings/AuthoritySettings';
@@ -473,6 +477,7 @@ export interface CodexTurnWriteScope {
 }
 
 export interface CodexApprovalRequest {
+  deleteFolder?: DeleteFolderProof & { signal?: AbortSignal };
   reissue?: NativeCommandReissue;
   kind: 'command' | 'file-change' | 'permission' | 'mcp-tool' | 'guardian-denied' | 'computer-use';
   title: string;
@@ -515,6 +520,7 @@ export type CodexComputerUsePersist = 'session' | 'always';
 
 export interface CodexApprovalDecision {
   allow: boolean;
+  rememberDeleteFolder?: boolean;
   rememberCommand?: CodexCommandLifetime;
   readSite?: true;
   note?: string;
@@ -842,8 +848,10 @@ export interface CodexBackendDeps {
   namedTargets?: () => readonly string[];
   /** v0.9.102 (§15.3): whether Grant access could be offered for this agent now; a card offers no folder otherwise. */
   canOfferFolderGrant?: () => boolean;
-  /** Optional embedding policy for eligible escalation callbacks; production Codex does not use the composer Commands setting. */
+  /** Read for each request: the member's command policy while Commands is Automatic, otherwise none. */
   commandPolicy?: Pick<CommandPolicy, 'check' | 'approvalMode'> & Partial<Pick<CommandPolicy, 'approvalRevision' | 'revocationRevision'>>;
+  /** The policy Claude members' commands are checked with. Used only to accept what the shared check lets run without asking. */
+  commandCheckPolicy?: CommandPolicy;
   /** Review ordinary file callbacks surfaced by App Server. */
   writeApprovalAsk?: () => boolean;
   /** The project uses the new Ask rules and the host's command policy allows them. */
@@ -3003,15 +3011,16 @@ export class CodexBackend implements AgentBackend {
               candidate?.current() && (!candidate.effectCurrent || await candidate.effectCurrent() && candidate.current());
             let stillAllowed = await replyCurrent(reply);
             if (!rpcOwner.current()) return;
-            if (reply?.reissue && !stillAllowed) {
-              response = await this.commandApproval(params, false, false, rpcOwner.current, rpcOwner.deadline, rpcOwner.signal, true);
+            if (!stillAllowed && (reply?.renew || reply?.reissue)) {
+              response = reply.renew ? await reply.renew()
+                : await this.commandApproval(params, false, false, rpcOwner.current, rpcOwner.deadline, rpcOwner.signal, true);
               if (!rpcOwner.current()) return;
               reply = this.scopedApprovalReplies.get(response);
               stillAllowed = await replyCurrent(reply);
               if (!rpcOwner.current()) return;
             }
             if (!reply) answerEffect(response);
-            else if (stillAllowed) {
+            else if (stillAllowed && reply.consume?.() !== false) {
               this.acceptedEscapeItems.add(stringValue(params.itemId));
               approvalMayHaveBeenSent = !!reply.recordBeforeSend;
               reply.recordBeforeSend?.();
@@ -3020,7 +3029,7 @@ export class CodexBackend implements AgentBackend {
             } else if (reply.canReopen()) {
               if (!reply.automatic) this.emit({ kind: 'runtime_notice', text: 'This approval changed. Choose how to run the command.' });
               answerEffect(await this.commandApproval(params, false, true, rpcOwner.current, rpcOwner.deadline));
-            } else answerEffect(commandDecision(false, false));
+            } else answerEffect(commandDecision(false, false, reply.renew ? REVIEWED_FILES_CHANGED : undefined));
             return;
           } finally { rpcOwner.close(); }
         }
@@ -4346,6 +4355,8 @@ export class CodexBackend implements AgentBackend {
   private readonly scopedApprovalReplies = new WeakMap<JsonObject, {
     current: () => boolean; canReopen: () => boolean; record: () => void; recordBeforeSend?: () => void; automatic?: true; reissue?: true;
     effectCurrent?: () => Promise<boolean>;
+    consume?: () => boolean;
+    renew?: () => Promise<JsonObject>;
   }>();
   private readonly reviewedItems = new Map<string, import('./CodexReview').CodexReviewReceipt>();
   private readonly approvedOutwardResults = new Map<string, () => void>();
@@ -4419,8 +4430,10 @@ export class CodexBackend implements AgentBackend {
   }
 
   private async commandApproval(params: JsonObject, legacy: boolean, ordinaryOnly = false,
-    currentRpc?: () => boolean, deadline = Date.now() + this.approvalTimeoutMs(), ended?: AbortSignal, skipReissue = false): Promise<JsonObject> {
+    currentRpc?: () => boolean, deadline = Date.now() + this.approvalTimeoutMs(), ended?: AbortSignal, skipReissue = false,
+    approvalChanged?: string): Promise<JsonObject> {
     const noteScope = this.declineNoteScope();
+    if (noteScope.turnRun && this.closedTurnRun === noteScope.turnRun) return commandDecision(false, legacy);
     const transportedCommand = legacy
       ? stringArray(params.command).join(' ')
       : typeof params.command === 'string' ? params.command : '';
@@ -4441,7 +4454,7 @@ export class CodexBackend implements AgentBackend {
     const shell = codexPolicyShell(transportedCommand, actionCommands);
     const invocation = !legacy && !ordinaryOnly ? this.commandInvocation(params, transportedCommand, shell, currentRpc, ended) : undefined;
     let reissue: NativeCommandReissue | undefined;
-    let consume: (() => boolean) | undefined;
+    let consume: Awaited<ReturnType<NativeCommandReissue['prepare']>>;
     if (invocation && !skipReissue) {
       reissue = this.activeAttachments?.nativeCommandReissue;
       consume = await reissue?.prepare(invocation);
@@ -4456,10 +4469,32 @@ export class CodexBackend implements AgentBackend {
     // person's single-use card. No policy result accepts one by itself, the optional embedding policy's "allowed"
     // included: a command the guard can read is not thereby safe to run outside the sandbox.
     const cwd = typeof params.cwd === 'string' ? params.cwd : undefined;
+    const localEnvironment = params.environmentId == null || params.environmentId === 'local';
     const posixBody = shell.grammar === 'posix' ? posixScopedCodexBody(transportedCommand, actionCommands) : undefined;
-    const deleteCommand = posixBody ?? (shell.grammar === 'powershell'
-      ? windowsScopedCodexBody(transportedCommand, actionCommands) : undefined) ?? command;
+    const scopedDeleteBody = posixBody ?? (shell.grammar === 'powershell'
+      ? windowsScopedCodexBody(transportedCommand, actionCommands) : undefined);
+    const displayedPosixBody = shell.grammar === 'posix'
+      ? posixCodexBodyForDisplay(transportedCommand, actionCommands, Infinity) : undefined;
+    const boundedPosixBody = displayedPosixBody !== undefined && displayedPosixBody.length <= 16_384 ? displayedPosixBody : undefined;
+    // Any other shell body supplies target and review evidence without qualifying as a scoped invocation.
+    const bashBody = !legacy && localEnvironment && scopedDeleteBody === undefined ? boundedPosixBody : undefined;
+    const deleteCommand = scopedDeleteBody ?? bashBody ?? command;
+    const reviewBody = shell.grammar === 'powershell'
+      ? windowsNestedCommandBody(windowsCodexWriteBody(transportedCommand, actionCommands) ?? deleteCommand)
+      : shell.grammar === 'posix'
+        ? posixNestedCommandBody(posixCodexWriteBody(transportedCommand, actionCommands) ?? deleteCommand) : undefined;
+    const effectCommand = reviewBody ?? deleteCommand;
+    const writtenBody = !legacy && (reviewBody ?? (shell.grammar === 'posix'
+      ? displayedPosixBody
+      : windowsCodexWriteBody(transportedCommand, actionCommands)) ?? (command !== transportedCommand ? command : undefined));
+    const written = writtenBody ? inspectQuotedWrites(writtenBody, shell) : undefined;
+    const reviewedWrite = written?.writes.length ? written : undefined;
+    const inspectedProposal = reviewedWrite?.command ?? transportedCommand;
+    const inspectedEffect = reviewedWrite?.command ?? effectCommand;
+    const policyCommand = reviewedWrite?.command ?? command;
     const literalDelete = !!literalDeleteProofTargets(deleteCommand, shell)?.length;
+    // In such a body only a coarse delete, such as a recursive one, goes to the person without a proof.
+    const literalFloor = literalDelete && (!bashBody || inspectCommand(bashBody, shell).kind === 'blocked');
     const deleteScope = () => {
       const temp = this.sessionTempRoot();
       return { workspaceRoots: [this.repositoryLaunchApproval?.projectRoot ?? this.workspaceRoot, ...(temp ? [temp] : [])],
@@ -4471,7 +4506,7 @@ export class CodexBackend implements AgentBackend {
     const policy = this.deps?.commandPolicy;
     let ordinaryDelete: readonly string[] | undefined;
     if (!policy) {
-      let inspection = noPolicyVerdict(command, shell);
+      let inspection = noPolicyVerdict(policyCommand, shell);
       if ((inspection.dangerous || literalDelete) && !legacy && !inspection.organizationDenied) {
         ordinaryDelete = await proveDelete();
         if (ordinaryDelete) inspection = noPolicyVerdict(deleteCommand, shell, true);
@@ -4481,11 +4516,11 @@ export class CodexBackend implements AgentBackend {
         return commandDecision(false, legacy, inspection.reason || 'Blocked by UnodeAi command policy.');
       }
       // A recognised destructive command already needs the person's single-use confirmation: never redirected.
-      floor = inspection.dangerous === true || literalDelete && !ordinaryDelete;
+      floor = inspection.dangerous === true || literalFloor && !ordinaryDelete;
       opaque = inspection.opaque === true;
     } else {
       // An opaque command outside the allowlist stays refused.
-      let verdict = policy.check(command, { shell });
+      let verdict = policy.check(policyCommand, { shell });
       if ((verdict.dangerous || literalDelete) && !legacy && !verdict.organizationDenied && !verdict.disabled) {
         ordinaryDelete = await proveDelete();
         if (ordinaryDelete) verdict = policy.check(deleteCommand, { shell, ordinaryDelete: true });
@@ -4500,20 +4535,37 @@ export class CodexBackend implements AgentBackend {
         }
         floor = verdict.dangerous === true || /blocked destructive pattern/i.test(verdict.reason ?? '');
       }
-      floor ||= literalDelete && !ordinaryDelete;
+      floor ||= literalFloor && !ordinaryDelete;
       opaque = verdict.opaque === true;
     }
     // A verified shell wrapper can hide an already-blocked target (such as the working directory)
     // from the outer command verdict. It is ineligible for ordinary proof and for opaque review.
-    floor ||= deleteCommand !== command && inspectCommand(deleteCommand, shell, true).kind === 'blocked';
+    floor ||= deleteCommand !== command && inspectCommand(inspectedEffect, shell, true).kind === 'blocked';
     const deleteAuthority = () => JSON.stringify([this.currentAccess(), policy?.approvalRevision, adminPolicyIdentity()]);
     const heldDeleteAuthority = deleteAuthority();
-    const uncommitted = !legacy && cwd && (params.environmentId == null || params.environmentId === 'local')
+    const sharedReview = this.deps?.approvalReview;
+    const ownFolder = !legacy && !ordinaryOnly && cwd && (params.environmentId == null || params.environmentId === 'local')
+      && !codexEscapeNeedsCard(params, false) && params.proposedExecpolicyAmendment == null
+      && sharedReview?.taskTemporaryFolder?.();
+    const taskDelete = !reviewedWrite && !reviewBody && ownFolder && cwd
+      && (scopedDeleteBody !== undefined || deleteCommand === transportedCommand || unwrapMeasuredPowerShellCommand(transportedCommand) === deleteCommand)
+      && this.heldTurnProfile() === 'approve-for-me' && this.liveProfile() === 'approve-for-me'
+      && policy?.approvalMode === 'all' && effectiveAdminPermission('commands', 'allow') === 'allow'
+      ? await prepareTaskFolderDelete(effectCommand, cwd, shell, deleteScope(), sharedReview?.teamFileActivity?.(),
+        policy, sharedReview?.taskTemporaryFolder) : undefined;
+    const uncommitted = !taskDelete && !legacy && cwd && (params.environmentId == null || params.environmentId === 'local')
       && this.liveProfile() === 'approve-for-me' && this.heldTurnProfile() === 'approve-for-me'
-      ? await prepareUncommittedDelete(deleteCommand, cwd, shell, deleteScope()) : undefined;
+      ? await prepareUncommittedDelete(effectCommand, cwd, shell, deleteScope()) : undefined;
     const uncommittedSummary = uncommitted?.summary;
-    floor ||= !!uncommittedSummary;
-    const deleteProposalCurrent = () => params.command === transportedCommand && params.cwd === cwd;
+    const temporary = this.sessionTempRoot();
+    const personDelete = !!sharedReview && !taskDelete?.allInTaskFolder
+      && (shell.grammar === 'neutral' ? (['bash', 'windows-powershell'] as const).map(kind => commandShellIdentity(kind, 'native-provider-command')) : [shell])
+        .some(identity => personDecidesDelete(effectCommand, cwd ?? this.workspaceRoot, identity,
+          [this.repositoryLaunchApproval?.projectRoot ?? this.workspaceRoot, ...this.deps?.commandWorkspaceRoots?.() ?? []], true, temporary ? [temporary] : []));
+    floor ||= !!uncommittedSummary || personDelete;
+    const legacyArgv = legacy ? JSON.stringify(params.command) : undefined;
+    const deleteProposalCurrent = () => (legacy ? JSON.stringify(params.command) === legacyArgv
+      : params.command === transportedCommand) && params.cwd === cwd;
     const currentUncommittedAuthority = () => deleteProposalCurrent() && deleteAuthority() === heldDeleteAuthority;
     const uncommittedEffectCurrent = uncommitted && (async () => currentUncommittedAuthority() && await uncommitted.current()
       && currentUncommittedAuthority());
@@ -4527,21 +4579,22 @@ export class CodexBackend implements AgentBackend {
     const packageShell = shell.grammar === 'neutral' && portablePackage
       ? commandShellIdentity('bash', 'native-provider-command', { fingerprint: ['codex', 'literal-package-words'] }) : outwardShell;
     const packageNetwork = ordinaryPackageNetwork(outwardCommand, packageShell);
-    const outward = classifyOutwardCommand(outwardCommand, outwardShell).operations;
-    const sharedReview = this.deps?.approvalReview;
-    if (ordinaryDelete && sharedReview && !uncommittedSummary) resetDeleteClarification(sharedReview);
+    const outward = classifyOutwardCommand(reviewedWrite?.command ?? outwardCommand, outwardShell).operations;
     const outwardFloor = outward.length > 0;
     const reason = stringValue(params.reason);
     const posixReviewBody = process.platform === 'win32' ? undefined : posixBody;
-    const namedPaths = commandReviewNamedPaths(posixReviewBody ?? transportedCommand);
-    const credentialFloor = commandReviewHasCredentials(transportedCommand, cwd ?? '', reason, ...namedPaths);
-    const cliHomeFloor = !!cwd && !credentialFloor && commandNamesCliHome(transportedCommand, cwd);
+    const namedPathBody = process.platform === 'win32' ? undefined : posixReviewBody ?? bashBody;
+    const namedPaths = commandReviewNamedPaths(reviewedWrite?.command ?? namedPathBody ?? transportedCommand);
+    const credentialFloor = commandReviewHasCredentials(inspectedProposal, reviewedWrite?.command ?? deleteCommand, cwd ?? '', reason, ...namedPaths);
+    const cliHomeFloor = !!cwd && !credentialFloor && commandNamesCliHome(inspectedProposal, cwd);
     const reviewFloor = floor || outwardFloor || credentialFloor || cliHomeFloor;
     if (consume && reissue && !uncommittedSummary) {
       const claim = reissue;
       const response = commandDecision(true, false);
-      this.scopedApprovalReplies.set(response, { current: consume, effectCurrent: uncommittedEffectCurrent,
+      this.scopedApprovalReplies.set(response, { current: consume.current, consume, effectCurrent: () => claim.effectCurrent(),
         canReopen: () => false, record: () => undefined, reissue: true,
+        renew: async () => this.commandApproval(params, legacy, false, currentRpc, deadline, ended, true,
+          consume.current() && !await claim.effectCurrent() ? REVIEWED_FILES_CHANGED : undefined),
         recordBeforeSend: () => { this.sentCommandReissues.add(claim); } });
       return response;
     }
@@ -4560,10 +4613,78 @@ export class CodexBackend implements AgentBackend {
       networkRequested: !!stringValue(asObject(params.networkApprovalContext).host),
     });
     this.emit({ kind: 'log', stream: 'stderr', line: `Codex sandbox crossing ${JSON.stringify(sandboxDiagnostic)}` });
+    const networkOffer = this.cardOffersNetwork(params, transportedCommand);
+    const store = this.deps?.commandApprovals;
+    const conversation = this.commandConversation;
+    const launch = this.proc;
+    const item = stringValue(params.itemId);
+    const liveRequest = () => !!launch && this.proc === launch && !!item && !!this.turnRun
+      && params.threadId === this.threadId && params.turnId === this.turnId && !!this.turnId
+      && this.closedTurnRun !== this.turnRun && this.declineScopeCurrent(noteScope)
+      && !this.nativeTurnFenced(this.threadId!, this.turnId);
+    const prove = () => {
+      if (!store || legacy || floor || outwardFloor || !cwd || networkOffer || !localEnvironment
+        || codexEscapeNeedsCard(params, false) || !liveRequest()) return undefined;
+      if (params.availableDecisions != null && (!Array.isArray(params.availableDecisions) || !params.availableDecisions.includes('accept'))) return undefined;
+      const access = this.currentAccess();
+      return proveCodexCommand({ command: transportedCommand, actionCommands, shell, cwd,
+        readRoots: access.readRoots, writeRoots: access.writeRoots, proposal: params.proposedExecpolicyAmendment });
+    };
+    // The same command check as for Claude members comes first. What it lets run without asking is accepted here too;
+    // everything else, and anything that changed before the reply, goes the way below. So do a delete outside the
+    // project, a password and a CLI sign-in folder: outside the sandbox these were never accepted without a check.
+    const checkPolicy = this.deps?.commandCheckPolicy;
+    const checked = reviewedWrite?.command ?? (writtenBody || '');
+    const deletes = cwd ? [...literalDeleteProofTargets(checked, shell) ?? [],
+      ...readDeleteTargets(checked, cwd, shell, () => true)?.targets.flatMap(group => group.paths) ?? []] : [];
+    const projectRoots = deleteScope().workspaceRoots;
+    const deletesOutside = !!cwd && deletes.some(target => !projectRoots.some(root => isPathInsideOrEqual(root, path.resolve(cwd, target))));
+    if (checkPolicy && writtenBody && shell.grammar !== 'neutral' && cwd && path.isAbsolute(cwd) && !legacy && !ordinaryOnly
+      && !skipReissue && !approvalChanged && localEnvironment && !credentialFloor && !cliHomeFloor
+      && !deletesOutside && hideNamedValues(checked) === checked
+      && !(this.threadHasSiteRead() && codexCurlSite(transportedCommand, actionCommands, true))) {
+      const authority = () => JSON.stringify([deleteAuthority(), this.deps?.fullFileAccessRevision?.(), checkPolicy.approvalRevision, store?.revision]);
+      const heldAuthority = authority();
+      const current = () => currentRpc?.() === true && !ended?.aborted && liveRequest() && authority() === heldAuthority && deleteProposalCurrent()
+        && !this.hostCommandRefusal() && this.liveProfile() === 'approve-for-me' && this.heldTurnProfile() === 'approve-for-me'
+        && policy?.approvalMode !== 'ask' && checkPolicy.approvalMode !== 'ask' && effectiveAdminPermission('commands', 'allow') === 'allow'
+        && !codexEscapeNeedsCard(params, false) && !this.cardOffersNetwork(params, transportedCommand)
+        && (params.availableDecisions == null || Array.isArray(params.availableDecisions) && params.availableDecisions.includes('accept'));
+      const known = prove();
+      if (current() && !(known && store?.isDenied(this.config.id, JSON.stringify([known.scope.cwd, known.argv])))) {
+        let asked = false;
+        const gate = await gateShellCommand({ command: writtenBody, shell, cwd, roots: [...this.currentAccess().writeRoots], source: 'native',
+          deleteReviewCwd: cwd, ordinaryDeleteScope: deleteScope(), signal: ended, commandPolicy: checkPolicy,
+          resourceScopes: this.deps?.skillRegistry?.resourceScopes(() => this.config.playbooks),
+          requestApproval: Object.assign(async () => { asked = true; return { allow: false }; }, { canReviewUncommittedDelete: () => true,
+            taskTemporaryFolder: sharedReview?.taskTemporaryFolder, teamFileActivity: sharedReview?.teamFileActivity }) });
+        if (gate.ok && !asked && current()) {
+          const response = commandDecision(true, false);
+          this.cardedEscapeItems.add(item);
+          this.scopedApprovalReplies.set(response, { automatic: true, current, effectCurrent: async () => {
+            if (adminPolicyInstalled()) await refreshAdminPolicy();
+            return !await gate.revalidate?.();
+          }, canReopen: () => false, record: () => undefined,
+            renew: () => this.commandApproval(params, legacy, false, currentRpc, deadline, ended, true) });
+          return response;
+        }
+      }
+    }
     const askSandboxFirst = this.heldTurnProfile() === 'ask-for-approval' && !packageNetwork && !credentialFloor && !cliHomeFloor
       && (ordinaryDelete !== undefined || inspectCommand(outwardCommand, packageShell).kind === 'opaque'
         || isOrdinaryProjectCheck(outwardCommand, { shell: packageShell }));
-    if (this.redirectsEscape(params, legacy, floor || outwardFloor, askSandboxFirst)) {
+    const ownRedirect = taskDelete?.kind === 'task-folder-delete'
+      && cwd && ownFolder && sharedReview?.taskTemporaryFolder?.() === ownFolder
+      && currentRpc?.() === true && !ended?.aborted && !this.hostCommandRefusal() && this.hostAnswersApprovals()
+      && heldPolicy && heldPolicy.type !== 'dangerFullAccess'
+      && taskDelete.taskTargets.every(target => writableRootsOf(heldPolicy).some(root => isPathInsideOrEqual(root, target)))
+      && !credentialFloor && !cliHomeFloor && !outwardFloor
+      && this.heldTurnProfile() === 'approve-for-me' && this.liveProfile() === 'approve-for-me'
+      && policy?.approvalMode === 'all' && !policy.check(policyCommand, { shell }).organizationDenied
+      && this.sandboxAttempt(params, transportedCommand, cwd);
+    const ownRetry = !approvalChanged && ownRedirect && sandboxDiagnostic.origin !== 'same-attempt-failure'
+      && this.reserveOwnFolderRedirect(transportedCommand, cwd);
+    if (ownRetry || !ownRedirect && this.redirectsEscape(params, legacy, floor || outwardFloor, askSandboxFirst)) {
       // The host kept it inside the boundary; nobody declined it. `scope`, not `consent`, so no receipt says the
       // person said no.
       // The network this redirect was decided under, read before anything else runs.
@@ -4578,28 +4699,10 @@ export class CodexBackend implements AgentBackend {
     const programLabel = codexProgramLabel(transportedCommand);
     const cardedItem = stringValue(params.itemId);
     if (cardedItem) this.cardedEscapeItems.add(cardedItem);
-    const networkOffer = this.cardOffersNetwork(params, transportedCommand);
-    const store = this.deps?.commandApprovals;
-    const conversation = this.commandConversation;
-    const launch = this.proc;
-    const item = stringValue(params.itemId);
-    const liveRequest = () => !!launch && this.proc === launch && !!item && !!this.turnRun
-      && params.threadId === this.threadId && params.turnId === this.turnId && !!this.turnId
-      && this.closedTurnRun !== this.turnRun && this.declineScopeCurrent(noteScope)
-      && !this.nativeTurnFenced(this.threadId!, this.turnId);
-    const localEnvironment = params.environmentId == null || params.environmentId === 'local';
-    const prove = () => {
-      if (!store || legacy || floor || outwardFloor || !cwd || networkOffer || !localEnvironment
-        || codexEscapeNeedsCard(params, false) || !liveRequest()) return undefined;
-      if (params.availableDecisions != null && (!Array.isArray(params.availableDecisions) || !params.availableDecisions.includes('accept'))) return undefined;
-      const access = this.currentAccess();
-      return proveCodexCommand({ command: transportedCommand, actionCommands, shell, cwd,
-        readRoots: access.readRoots, writeRoots: access.writeRoots, proposal: params.proposedExecpolicyAmendment });
-    };
     const policyAllowsRule = () => {
       if (this.hostCommandRefusal() || this.liveProfile() !== 'approve-for-me' || this.heldTurnProfile() !== 'approve-for-me') return false;
       if (policy?.approvalMode === 'ask') return false;
-      const verdict = policy?.check(command, { shell }) ?? noPolicyVerdict(command, shell);
+      const verdict = policy?.check(policyCommand, { shell }) ?? noPolicyVerdict(policyCommand, shell);
       if (!verdict.allowed && !verdict.ask && !verdict.opaque && policy?.approvalMode !== 'allowlist') return false;
       return !verdict.organizationDenied && !verdict.dangerous && !(verdict.ask && adminPolicyInstalled());
     };
@@ -4622,11 +4725,11 @@ export class CodexBackend implements AgentBackend {
       });
       return response;
     };
-    if (!ordinaryOnly && proof && store && !store.isDenied(this.config.id, key!) && policyAllowsRule()) {
+    if (!approvalChanged && !ordinaryOnly && proof && store && !store.isDenied(this.config.id, key!) && policyAllowsRule()) {
       const match = store.match(this.config.id, conversation, proof);
       if (match) return acceptScoped(store.revision, match.lifetime);
     }
-    const ruleOffers = !ordinaryOnly && proof && policyAllowsRule() ? {
+    const ruleOffers = !approvalChanged && !ordinaryOnly && proof && policyAllowsRule() ? {
       conversation: codexCommandRuleHelp(proof.scope),
       ...(proof.prefix ? { project: codexCommandRuleHelp(proof.prefix) } : {}),
     } : undefined;
@@ -4638,43 +4741,57 @@ export class CodexBackend implements AgentBackend {
     const conversationKey = askMemory?.currentConversation();
     const pushProfile = this.heldTurnProfile();
     const commandRevocation = policy?.revocationRevision;
-    const humanRefusal = () => {
-      if (currentRpc?.() !== true || !(legacy
+    const heldTask = sharedReview?.taskContext();
+    const humanAuthority = () => JSON.stringify([adminCommandMode(), this.liveProfile(), policy?.approvalMode]);
+    const fileAuthority = (access: CodexRuntimeAccess) => JSON.stringify([access, this.deps?.fullFileAccessRevision?.()]);
+    const heldHumanAuthority = humanAuthority();
+    const heldAccess = this.currentAccess();
+    const heldFileAuthority = fileAuthority(heldAccess);
+    const humanRefusal = (grantedFolder = false) => {
+      if (!deleteProposalCurrent()) return 'The command or its working folder changed while it was waiting. Ask again for the current command.';
+      if (sharedReview?.taskContext() !== heldTask || currentRpc?.() !== true || !(legacy
         ? this.declineScopeCurrent(noteScope) && !!this.turnRun && this.closedTurnRun !== this.turnRun : liveRequest())) {
         return 'The request ended or changed before the command could run. Nothing was run.';
       }
-      const verdict = policy?.check(command, { shell }) ?? noPolicyVerdict(command, shell);
+      const verdict = policy?.check(policyCommand, { shell }) ?? noPolicyVerdict(policyCommand, shell);
       if (verdict.organizationDenied || effectiveAdminPermission('commands', 'allow') === 'deny') {
         return 'Organization command policy no longer permits this command.';
       }
       if (verdict.disabled || policy?.revocationRevision !== commandRevocation) {
         return 'Commands were turned off before the command could run. Nothing was run.';
       }
-      if (this.hostCommandRefusal() || !this.hostAnswersApprovals()) {
+      const access = this.currentAccess();
+      const retained = (key: 'readRoots' | 'writeRoots') => heldAccess[key].every(root =>
+        access[key].some(current => isPathInsideOrEqual(current, root)));
+      // The card's own confirmed grant can add access. It cannot stand in for another root that was revoked.
+      const fileScopeChanged = grantedFolder ? !retained('readRoots') || !retained('writeRoots') : fileAuthority(access) !== heldFileAuthority;
+      if (humanAuthority() !== heldHumanAuthority || fileScopeChanged
+          || this.hostCommandRefusal() || !this.hostAnswersApprovals()) {
         return 'The current Autonomy, Folder Access or Workspace Trust no longer permits this command. Nothing was run.';
       }
       return undefined;
     };
-    const memoryCurrent = () => !humanRefusal() && effectiveAdminPermission('commands', 'allow') === 'allow' && this.liveProfile() === pushProfile
-      && sharedReview?.requiresHuman?.(transportedCommand, cwd) !== true;
+    const memoryCurrent = () => !humanRefusal() && effectiveAdminPermission('commands', 'allow') === 'allow' && this.liveProfile() === pushProfile;
     const pushCurrent = () => memoryCurrent() && !!conversationKey && askMemory?.currentConversation() === conversationKey
       && (askMemory?.remembersPushes?.() ?? askMemory?.asking()) === true;
     const eligiblePush = !ordinaryOnly && !floor && localEnvironment && (!params.availableDecisions
       || Array.isArray(params.availableDecisions) && params.availableDecisions.includes('accept'));
     const recordOutward = sharedReview?.captureOutwardResult?.();
-    const preparedOutward = cwd && eligiblePush && outwardFloor && !commandReviewNeedsLocalDecision(transportedCommand, cwd)
-      && (sharedReview || pushCurrent()) ? await prepareOutwardCommand({ command: outwardCommand, shell: outwardShell, cwd, signal: ended }) : undefined;
+    const preparedOutward = cwd && eligiblePush && outwardFloor && (sharedReview || pushCurrent()) ? await prepareOutwardCommand({ command: outwardCommand, shell: outwardShell, cwd, signal: ended }) : undefined;
     const preparedRequestCurrent = () => currentRpc?.() === true && this.declineScopeCurrent(noteScope)
       && !this.hostCommandRefusal() && this.hostAnswersApprovals();
     if (preparedOutward && !preparedRequestCurrent()) return commandDecision(false, legacy);
-    const displayOnlyDeleteBody = floor && shell.grammar === 'posix' && !posixBody
-      ? posixCodexBodyForDisplay(transportedCommand, actionCommands) : undefined;
-    const rememberedPush = pushCurrent() && preparedOutward?.status === 'ready' ? prepareRememberedPush(preparedOutward.effects) : undefined;
+    const displayOnlyDeleteBody = floor && !posixBody && !bashBody ? boundedPosixBody : undefined;
+    const windowsWriteBody = !legacy && localEnvironment && windowsCodexWriteBody(transportedCommand, actionCommands);
+    const writeBody = !legacy && localEnvironment
+      ? windowsWriteBody || posixCodexWriteBody(transportedCommand, actionCommands) : undefined;
+    const writeShell = writeBody && commandShellIdentity(windowsWriteBody ? 'windows-powershell' : 'bash', 'native-provider-command');
+    const rememberedPush = !approvalChanged && pushCurrent() && preparedOutward?.status === 'ready' ? prepareRememberedPush(preparedOutward.effects) : undefined;
     const pushKey = rememberedPush && JSON.stringify([conversationKey, rememberedPush.key]);
     const network = this.sessionNetworkState();
     const packageCurrent = () => memoryCurrent() && pushProfile === 'ask-for-approval' && askMemory?.asking() === true
       && (network.allowed || network.revision === 0) && this.sessionNetworkState().revision === network.revision;
-    const packageDecision = eligiblePush && !reviewFloor && !legacy && networkOffer && cwd && askMemory?.packageSession && packageCurrent()
+    const packageDecision = !approvalChanged && eligiblePush && !reviewFloor && !legacy && networkOffer && cwd && askMemory?.packageSession && packageCurrent()
       && !codexEscapeNeedsCard({ ...params, networkApprovalContext: undefined }, false)
       && packageNetwork;
     const recordPreparedOutward = () => {
@@ -4711,113 +4828,140 @@ export class CodexBackend implements AgentBackend {
       ...(proof ? { provenLocalEffect: proof.scope.effect } : {}),
       ...(ruleOffers ? { commandRules: ruleOffers } : {}),
       ...(site ? { siteReadHost: site.hostname } : {}),
-      ...(cwd && floor ? { deleteSummary: uncommittedSummary
-        ?? describeDeleteOrWrite(displayOnlyDeleteBody ?? deleteCommand, cwd, shell, adminCommandMode() === 'ask') } : {}),
+      ...(cwd && (floor || writeBody) ? { deleteSummary: uncommittedSummary
+        ?? describeDeleteOrWrite(writeBody ?? displayOnlyDeleteBody ?? deleteCommand, cwd, writeShell || shell, adminCommandMode() === 'ask') } : {}),
     };
-    // The newer delete reviewer can reduce an existing floor. An unrecognized non-floor command keeps its
-    // previous approval route. Positive Git evidence of uncommitted work always needs a person.
-    const unresolvedDelete = !ordinaryDelete && floor && !uncommittedSummary;
-    let deleteSettledByPerson: (() => void) | undefined;
+    const askMode = policy?.approvalMode === 'ask' || this.liveProfile() === 'ask-for-approval';
     let deleteEffectCurrent = uncommittedEffectCurrent;
-    if (unresolvedDelete && sharedReview && !ordinaryOnly && !legacy && cwd && localEnvironment
-        && !outwardFloor && !credentialFloor && !cliHomeFloor
-        && !codexEscapeNeedsCard(params, false) && !networkOffer && !grantFolder) {
-      const authority = JSON.stringify([this.currentAccess(), policy?.approvalRevision, adminPolicyIdentity()]);
-      const current = () => currentRpc?.() === true && liveRequest() && !this.hostCommandRefusal() && this.hostAnswersApprovals()
-        && !ended?.aborted
-        && this.liveProfile() === 'approve-for-me' && this.heldTurnProfile() === 'approve-for-me'
-        && policy?.approvalMode === 'all' && adminCommandMode() !== 'ask'
-        && policy.check(command, { shell }).organizationDenied !== true
-        && (params.availableDecisions == null || Array.isArray(params.availableDecisions) && params.availableDecisions.includes('accept'))
-        && sharedReview.requiresHuman?.(transportedCommand, cwd) !== true
-        && JSON.stringify([this.currentAccess(), policy.approvalRevision, adminPolicyIdentity()]) === authority;
-      const scoped = deleteScope();
-      const reviewed = await reviewDeleteCommand({ route: sharedReview, command: transportedCommand, cwd, current,
-        liveProposal: () => ({ command: params.command, cwd: params.cwd }),
-        facts: { route: 'codex', runsOutsideSandbox: true, writableRoots: scoped.writeRoots },
-        agentReason: reason, deadline, signal: ended, mayCallReviewer: current,
-        prepare: () => prepareDeleteReview(deleteCommand, cwd, shell, scoped) });
-      if (!liveRequest() || currentRpc?.() !== true) return commandDecision(false, legacy);
-      if (!displayOnlyDeleteBody || !card.deleteSummary) card.deleteSummary = reviewed.summary ?? card.deleteSummary;
-      deleteSettledByPerson = reviewed.settledByPerson;
-      const reviewedEffectCurrent = reviewed.effectCurrent;
-      const uncommittedCurrent = deleteEffectCurrent;
-      deleteEffectCurrent = reviewedEffectCurrent && uncommittedCurrent
-        ? async () => await reviewedEffectCurrent() && await uncommittedCurrent()
-        : reviewedEffectCurrent ?? uncommittedCurrent;
-      if (reviewed.advice && current()) {
-        this.refuseItem(params, 'consent');
-        const advice = 'Command not run. Approval reviewer advice: ' + reviewed.advice;
-        const response = commandDecision(false, false, advice);
-        this.declineNotes.set(response, { ...noteScope, text: advice });
-        return response;
+    let knownEffect = !!uncommittedEffectCurrent || !!ordinaryDelete;
+    const heldCwd = sharedReview && localEnvironment && cwd && !credentialFloor && !cliHomeFloor && !uncommittedSummary
+      ? await captureCwdIdentity(cwd) : undefined;
+    const folderProof = sharedReview?.deleteFolder && cwd && !ordinaryOnly && !approvalChanged
+      && !legacy && localEnvironment && !reviewedWrite && !outwardFloor && !credentialFloor && !cliHomeFloor && !site
+      && !grantFolder && !networkOffer && !codexEscapeNeedsCard(params, false) && policy?.approvalMode === 'all'
+      && (scopedDeleteBody !== undefined || deleteCommand === transportedCommand || unwrapMeasuredPowerShellCommand(transportedCommand) === deleteCommand)
+      && !askMode && memoryCurrent() && (!key || !store?.isDenied(this.config.id, key))
+      && (params.availableDecisions == null || Array.isArray(params.availableDecisions) && params.availableDecisions.includes('accept'))
+      ? await prepareDeleteFolder(deleteCommand, cwd, shell, deleteScope(), policy) : undefined;
+    const folderGrant = folderProof && sharedReview?.deleteFolder?.(folderProof.key);
+    const folderCurrent = () => !!folderGrant && folderGrant.current() && memoryCurrent() && !ended?.aborted;
+    const folderRemembered = async () => !!folderProof && !!folderGrant?.remembered() && folderCurrent()
+      && await folderProof.current() && folderCurrent();
+    const reviewedWithFolderGrant = folderProof?.hasRemainder && await folderRemembered();
+    const refuseFolder = (reason: string) => {
+      const response = commandDecision(false, legacy, reason);
+      if (this.declineScopeCurrent(noteScope)) {
+        this.emit({ kind: 'runtime_notice', text: reason });
+        this.declineNotes.set(response, { ...noteScope, text: reason });
       }
-      if (reviewed.allow && current()) {
-        const allow = reviewed.allow;
-        const response = commandDecision(true, false);
-        this.scopedApprovalReplies.set(response, { automatic: true, current: allow.current,
-          effectCurrent: async () => {
-            if (adminPolicyInstalled()) await refreshAdminPolicy();
-            return allow.current() && await (deleteEffectCurrent ?? allow.effectCurrent)();
-          }, canReopen: () => false, record: () => undefined });
-        return response;
-      }
-    }
-    if (sharedReview && !ordinaryOnly && !floor && !credentialFloor && !cliHomeFloor && !site && localEnvironment) {
-      const live = () => currentRpc?.() === true && (legacy
+      return response;
+    };
+    const reuseFolder = async () => {
+      if (!folderProof || folderProof.hasRemainder || !await folderRemembered()) return;
+      const response = commandDecision(true, legacy);
+      this.scopedApprovalReplies.set(response, { current: folderCurrent, effectCurrent: async () => {
+        if (adminPolicyInstalled()) await refreshAdminPolicy();
+        return folderCurrent() && (!deleteEffectCurrent || await deleteEffectCurrent()) && await folderProof.current();
+      },
+      canReopen: () => false, record: () => undefined,
+      renew: async () => refuseFolder(humanRefusal() ?? REVIEWED_FILES_CHANGED) });
+      return response;
+    };
+    const reused = folderGrant && await reuseFolder();
+    if (reused) return reused;
+    if (sharedReview && !ordinaryOnly && !personDelete) {
+      const canAnswer = () => currentRpc?.() === true && !ended?.aborted
+        && !this.hostCommandRefusal() && this.hostAnswersApprovals();
+      const live = () => canAnswer() && (legacy
         ? !!this.turnRun && this.closedTurnRun !== this.turnRun && this.declineScopeCurrent(noteScope)
           && (!params.conversationId || params.conversationId === this.threadId)
-        : liveRequest()) && !this.hostCommandRefusal() && this.hostAnswersApprovals();
+        : liveRequest());
+      // Before turn/start returns its ID, a live RPC can reach the person but cannot be auto-approved.
+      const awaitingTurnId = !legacy && !this.turnId && !!this.turnRun && this.closedTurnRun !== this.turnRun
+        && params.threadId === this.threadId && this.declineScopeCurrent(noteScope);
+      if (currentRpc && !live() && !(awaitingTurnId && canAnswer())) return commandDecision(false, legacy);
       const authority = () => JSON.stringify([this.currentAccess(), this.deps?.fullFileAccessRevision?.(),
         policy?.approvalRevision, adminPolicyIdentity(), store?.revision, sharedReview.workBranch?.()]);
       const originalAuthority = authority();
       const mayAccept = () => legacy || params.availableDecisions == null
         || Array.isArray(params.availableDecisions) && params.availableDecisions.includes('accept');
-      const current = () => live() && authority() === originalAuthority && mayAccept()
+      const current = () => live() && authority() === originalAuthority && deleteProposalCurrent() && mayAccept()
+        && (!reviewedWithFolderGrant || folderCurrent())
         && (!uncommitted || currentUncommittedAuthority())
-        && sharedReview.requiresHuman?.(transportedCommand, cwd) !== true
         && this.liveProfile() === 'approve-for-me' && this.heldTurnProfile() === 'approve-for-me'
+        && (!floor || policy?.approvalMode === 'all')
         && policy?.approvalMode !== 'ask' && policy?.approvalMode !== 'none'
-        && effectiveAdminPermission('commands', 'allow') === 'allow' && (!key || !store?.isDenied(this.config.id, key));
-      if (current() && !commandReviewNeedsLocalDecision(transportedCommand, cwd)) {
-        const result = await reviewPendingCommand({ route: sharedReview, command: transportedCommand, cwd,
+        && effectiveAdminPermission('commands', 'allow') === 'allow'
+        && !(policy?.check(policyCommand, { shell }) ?? noPolicyVerdict(policyCommand, shell)).organizationDenied
+        && (!key || !store?.isDenied(this.config.id, key));
+      if (live() || awaitingTurnId && canAnswer()) {
+        const scoped = deleteScope();
+        // Accept covers this one command. A lasting folder, site or network permission stays with the person.
+        const reviewed = await decideCommandReview({ route: sharedReview, command: transportedCommand, cwd, written: reviewedWrite,
+          files: !localEnvironment || legacy || displayOnlyDeleteBody && !reviewBody && !reviewedWrite ? undefined : { shell, command: effectCommand,
+            projectRoots: scoped.workspaceRoots, readRoots: this.currentAccess().readRoots },
+          prepare: cwd && localEnvironment && !legacy ? async () => {
+            if (taskDelete) return { ...taskDelete, kind: 'unknown' };
+            if (uncommitted?.evidence) return uncommitted.evidence;
+            const write = writeBody && writeShell && await prepareQuotedTextWrite(writeBody, cwd, writeShell, scoped);
+            if (write) return write;
+            if (floor && !ordinaryDelete) return prepareDeleteReview(effectCommand, cwd, shell, scoped);
+            return prepareLiteralDirectoryDeleteReview(effectCommand, cwd, shell, scoped,
+              effectCommand === deleteCommand ? ordinaryDelete : undefined);
+          } : undefined,
           facts: { route: 'codex', runsOutsideSandbox: true, filesystemWritesMayExtendOutsideProject: true,
+            ...(localEnvironment ? {} : { runsInAnotherEnvironment: true }),
             ...(sandboxDiagnostic.origin === 'same-attempt-failure' ? { sameCommandFailedInSandbox: true } : {}),
             networkDestination: stringValue(asObject(params.networkApprovalContext).host) || undefined,
-            writableRoots: deleteScope().writeRoots, verifiedDeleteTargets: ordinaryDelete, namedPaths,
+            writableRoots: scoped.writeRoots, verifiedDeleteTargets: ordinaryDelete, namedPaths,
+            ...(reviewedWithFolderGrant ? { userAllowedDirectDeletesInFolder: folderProof?.folder } : {}),
+            ...(taskDelete?.allInTaskFolder && sharedReview.taskTemporaryFolder?.() === ownFolder ? { ownTemporaryDeleteTargets: true } : {}),
             folderSuggestion: grantFolder, unreadable: opaque, assignedBranch: sharedReview.workBranch?.()?.ref,
             outwardEffects: preparedOutward?.status === 'ready' ? preparedOutward.effects : undefined,
             outwardUncertainty: outwardFloor ? preparedOutward?.reason ?? 'The host prepared local Git effects where available. Native runtime settings may differ.' : undefined },
-          agentReason: reason, current, deadline, signal: ended });
+          agentReason: reason, current, humanCurrent: () => canAnswer() && deleteProposalCurrent() && sharedReview.taskContext() === heldTask,
+          mayCallReviewer: () => !approvalChanged && current(), mayAutoAllow: () => !approvalChanged, askMode, deadline, signal: ended });
         if (adminPolicyInstalled()) await refreshAdminPolicy();
-        const deleteCurrent = !ordinaryDelete || JSON.stringify(ordinaryDelete) === JSON.stringify(await proveDelete());
-        const outwardCurrent = !preparedOutward || await preparedOutward.revalidate();
-        if (!live()) return commandDecision(false, legacy);
-        const decision = deleteCurrent && outwardCurrent ? result?.apply() : undefined;
-        if (result && decision) {
-          if (decision.decision === 'ask') card.reviewReason = decision.reason;
-          else if (decision.decision === 'return-to-agent') {
-            this.refuseItem(params, 'consent');
-            const advice = `Command not run. Approval reviewer advice: ${decision.advice}`;
-            const response = commandDecision(false, legacy, advice);
-            if (!legacy) this.declineNotes.set(response, { ...noteScope, text: advice });
-            return response;
-          } else {
-            if (deleteEffectCurrent && !await deleteEffectCurrent()) {
-              this.refuseItem(params, 'scope');
-              return commandDecision(false, legacy, 'Command not run: the files changed after review.');
-            }
-            const response = commandDecision(true, legacy);
-            recordPreparedOutward();
-            this.scopedApprovalReplies.set(response, {
-              automatic: true, current: result.current, canReopen: () => !deleteEffectCurrent && live(), record: () => undefined,
-              effectCurrent: deleteEffectCurrent,
-            });
-            return response;
+        if (!live() && !(awaitingTurnId && canAnswer())) return commandDecision(false, legacy);
+        if (!card.deleteSummary) card.deleteSummary = reviewed.summary;
+        if (reviewed.reason) card.reviewReason = reviewed.reason;
+        const previousDeleteEffect = deleteEffectCurrent;
+        const reviewedDeleteEffect = reviewed.effectCurrent;
+        knownEffect ||= reviewed.knownEffect === true;
+        deleteEffectCurrent = reviewedDeleteEffect && previousDeleteEffect ? async () =>
+          await previousDeleteEffect() && await reviewedDeleteEffect() : reviewedDeleteEffect ?? previousDeleteEffect;
+        if (reviewed.advice && current() && !approvalChanged) {
+          this.refuseItem(params, 'consent');
+          const advice = 'Command not run. Approval reviewer advice: ' + reviewed.advice;
+          const response = commandDecision(false, legacy, advice);
+          if (!legacy) this.declineNotes.set(response, { ...noteScope, text: advice });
+          return response;
+        }
+        const allow = reviewed.allow;
+        if (allow?.current()) {
+          const checkEffects = async () => (!allow.effectCurrent || await allow.effectCurrent())
+            && (!reviewedWithFolderGrant || await folderRemembered())
+            && (!previousDeleteEffect || await previousDeleteEffect())
+            && (!ordinaryDelete || JSON.stringify(ordinaryDelete) === JSON.stringify(await proveDelete()))
+            && (!preparedOutward || await preparedOutward.revalidate());
+          if (!await checkEffects() || !allow.current()) {
+            this.refuseItem(params, 'scope');
+            return commandDecision(false, legacy, 'Command not run: the command or its files changed after review.');
           }
+          const response = commandDecision(true, legacy);
+          recordPreparedOutward();
+          this.scopedApprovalReplies.set(response, { automatic: true, current: allow.current,
+            effectCurrent: async () => {
+              if (adminPolicyInstalled()) await refreshAdminPolicy();
+              return allow.current() && await checkEffects();
+            }, canReopen: () => false, record: () => undefined });
+          return response;
         }
       }
+    } else if (sharedReview && !ordinaryOnly && !approvalChanged) {
+      card.reviewReason = commandReviewSkip(sharedReview, 'human-only', askMode) ?? card.reviewReason;
     }
+    if (approvalChanged) card.reviewReason = approvalChanged;
     const review = sharedReview || floor ? undefined : this.deps?.automaticReview;
     const allowedChoice = Array.isArray(params.availableDecisions) && params.availableDecisions.includes('accept');
     const deleteReview = !!ordinaryDelete && !floor && localEnvironment && !legacy && !networkOffer
@@ -4831,7 +4975,7 @@ export class CodexBackend implements AgentBackend {
       && this.liveProfile() === 'approve-for-me' && this.heldTurnProfile() === 'approve-for-me'
       && policy?.approvalMode !== 'ask' && policy?.approvalMode !== 'none'
       && effectiveAdminPermission('commands', 'allow') === 'allow'
-      && (policy?.check(command, { shell }) ?? noPolicyVerdict(command, shell)).opaque === true;
+      && (policy?.check(policyCommand, { shell }) ?? noPolicyVerdict(policyCommand, shell)).opaque === true;
     const eligibleForReview = () => !reviewFloor && currentRpc?.() === true && (currentProof() || reviewPolicyCurrent() || opaquePolicyCurrent())
       && store?.revision === revision && (!key || !store?.isDenied(this.config.id, key)) && (!grantFolder || opaqueReview) && !site
       && Date.now() < deadline && this.deps?.automaticReviewAllowed?.(deleteReview ? deleteCommand : command, shell, deleteReview, opaqueReview) !== false;
@@ -4850,7 +4994,8 @@ export class CodexBackend implements AgentBackend {
       const reviewedAuthority = authority();
       const reviewCurrent = () => eligibleForReview() && authority() === reviewedAuthority;
       const verifiedTargets = ordinaryDelete ?? (proof ? [proof.target] : []);
-      const reviewed = await attemptCommandReview({ command: transportedCommand, cwd, reason,
+      const writtenFacts = reviewedWrite && await prepareCommandReviewFiles(effectCommand, cwd, shell, [], [], reviewCurrent, reviewedWrite);
+      const reviewed = await attemptCommandReview({ command: inspectedProposal, cwd, reason, fileText: writtenFacts?.facts,
         current: reviewCurrent, scope: { writableRoots: deleteScope().writeRoots, ...(opaqueReview ? { reviewWriteRoots: reviewWriteRoots() } : {}),
           sandbox: 'Requested outside the Codex sandbox (' + sandboxDiagnostic.profile + ')', namedPaths, verifiedTargets },
       }, review, deadline, this.managedToolAbortController?.signal);
@@ -4886,16 +5031,36 @@ export class CodexBackend implements AgentBackend {
         return commandDecision(false, legacy);
       }
     }
-    const pendingReissue = invocation && await NativeCommandReissue.capture(invocation, deadline);
+    if (folderGrant && ended) {
+      if (!await folderGrant.wait(ended, () => folderCurrent() && Date.now() < deadline)) {
+        return refuseFolder(humanRefusal() ?? (Date.now() >= deadline
+          ? 'Command not run: the approval request expired before its window opened.'
+          : 'Command not run: the request or its permissions changed while waiting for approval.'));
+      }
+      const reusedWhileWaiting = await reuseFolder();
+      if (reusedWhileWaiting) return reusedWhileWaiting;
+      if (folderProof?.hasRemainder && !reviewedWithFolderGrant && await folderRemembered() && Date.now() < deadline) {
+        return this.commandApproval(params, legacy, ordinaryOnly, currentRpc, deadline, ended, skipReissue);
+      }
+    }
+    if (folderProof && folderCurrent()) {
+      card.deleteFolder = { ...folderProof, signal: ended };
+      const previous = deleteEffectCurrent;
+      deleteEffectCurrent = async () => folderCurrent() && (!previous || await previous()) && await folderProof.current();
+    }
+    const heldEffect = deleteEffectCurrent;
+    if (sharedReview && (heldEffect || heldCwd || ordinaryDelete)) deleteEffectCurrent = async () =>
+      (!heldEffect || await heldEffect()) && (!heldCwd || !await cwdIdentityRefusal(heldCwd))
+      && (!ordinaryDelete || JSON.stringify(ordinaryDelete) === JSON.stringify(await proveDelete()));
+    const pendingReissue = invocation && await NativeCommandReissue.capture(invocation, deadline, deleteEffectCurrent);
     let asked = Date.now() < deadline ? await this.askUser({ ...card, ...(pendingReissue ? { reissue: pendingReissue } : {}),
       timeoutMs: deadline - Date.now() })
       : { allow: false, noteOrigin: 'host' as const };
-    if (asked.allow || asked.noteOrigin === 'human') deleteSettledByPerson?.();
     if (asked.readSite) {
       if (adminPolicyInstalled()) await refreshAdminPolicy();
       if (site && store && revision !== undefined && liveRequest() && this.threadHasSiteRead()
         && !this.hostCommandRefusal() && this.hostAnswersApprovals()
-        && !(policy?.check(command, { shell }) ?? noPolicyVerdict(command, shell)).organizationDenied
+        && !(policy?.check(policyCommand, { shell }) ?? noPolicyVerdict(policyCommand, shell)).organizationDenied
         && store.grantSite(this.config.id, conversation, site.origin, revision)) {
         this.refuseItem(params, 'scope');
         const response = commandDecision(false, false);
@@ -4937,14 +5102,24 @@ export class CodexBackend implements AgentBackend {
     if (key && !asked.allow && asked.noteOrigin === 'human') store?.deny(this.config.id, key);
     if (adminPolicyInstalled()) {
       await refreshAdminPolicy();
-      if ((policy?.check(command, { shell }) ?? noPolicyVerdict(command, shell)).organizationDenied) {
+      if ((policy?.check(policyCommand, { shell }) ?? noPolicyVerdict(policyCommand, shell)).organizationDenied) {
         this.refuseItem(params, 'capability');
         return commandDecision(false, legacy, 'Organization command policy no longer permits this command.');
       }
     }
     let approvalRefusal: string | undefined;
-    if (asked.allow && deleteEffectCurrent) {
-      approvalRefusal = humanRefusal() ?? (!await deleteEffectCurrent() ? 'Command not run: the files changed after review.' : humanRefusal());
+    const grantedFolder = asked.granted?.kind === 'folder' && !!grantFolder;
+    if (asked.allow && (deleteEffectCurrent || grantedFolder)) {
+      const stale = humanRefusal(grantedFolder);
+      const moved = !stale && heldCwd ? await cwdIdentityRefusal(heldCwd) : undefined;
+      const changed = !stale && (moved?.message ?? (deleteEffectCurrent && !await deleteEffectCurrent() ? REVIEWED_FILES_CHANGED : undefined));
+      approvalRefusal = stale ?? humanRefusal(grantedFolder);
+      if (!approvalRefusal && changed && (knownEffect || moved) && !asked.granted && deleteProposalCurrent() && Date.now() < deadline) {
+        pendingReissue?.cancel();
+        return this.commandApproval(params, legacy, false, currentRpc, deadline, ended, true,
+          moved ? commandReapprovalReason(moved) : REVIEWED_FILES_CHANGED_CARD);
+      }
+      approvalRefusal ??= changed || undefined;
       if (approvalRefusal) asked = { allow: false, noteOrigin: 'host', note: approvalRefusal };
     }
     if (asked.allow && (rememberedPush || packageDecision)) {
@@ -4968,7 +5143,7 @@ export class CodexBackend implements AgentBackend {
     if (this.declineScopeCurrent(noteScope)) {
       // A lasting choice that could not be put in place is the person's decline, with its reason in the chat.
       if (decision.lastingFailed && decision.note) this.emit({ kind: 'runtime_notice', text: decision.note });
-      if (approvalRefusal) this.emit({ kind: 'runtime_notice', text: approvalRefusal });
+      if (approvalRefusal && !card.deleteFolder) this.emit({ kind: 'runtime_notice', text: approvalRefusal });
       const choice = !decision.allow ? (decision.noteOrigin === 'host' && !decision.lastingFailed ? 'expired' : 'declined')
         : decision.granted?.kind === 'folder' ? 'grant folder, then run once'
           : decision.granted?.kind === 'network' ? 'allow network, then run once' : 'run once';
@@ -4978,17 +5153,31 @@ export class CodexBackend implements AgentBackend {
     if (decision.allow && itemId) this.acceptedEscapeItems.add(itemId);
     if (!decision.allow) this.refuseItem(params, 'consent');
     const userNote = !decision.allow && decision.noteOrigin !== 'host' ? decision.note : undefined;
-    const response = this.nativeDeclineResponse(commandDecision(decision.allow, legacy,
+    const response = card.deleteFolder && !decision.allow && decision.noteOrigin === 'host' && decision.note
+      ? refuseFolder(decision.note) : this.nativeDeclineResponse(commandDecision(decision.allow, legacy,
       userNote && this.declineScopeCurrent(noteScope) ? quotedHumanDeclineNote(userNote) : decision.noteOrigin === 'host' ? decision.note : undefined),
       legacy, userNote, noteScope, decision);
+    const renew = knownEffect && !decision.granted ? async () => {
+      const refusal = humanRefusal();
+      if (refusal || Date.now() >= deadline) return card.deleteFolder
+        ? refuseFolder(refusal ?? APPROVAL_EXPIRED_NOTE) : commandDecision(false, legacy, refusal ?? REVIEWED_FILES_CHANGED);
+      const moved = heldCwd && await cwdIdentityRefusal(heldCwd);
+      pendingReissue?.cancel();
+      return this.commandApproval(params, legacy, false, currentRpc, deadline, ended, true,
+        moved ? commandReapprovalReason(moved) : REVIEWED_FILES_CHANGED_CARD);
+    } : undefined;
     if (pendingReissue && decision.allow && decision.noteOrigin === 'human' && !decision.granted) {
-      this.scopedApprovalReplies.set(response, { current: pendingReissue.prepareOriginal(), canReopen: () => false, effectCurrent: deleteEffectCurrent,
-        record: () => undefined, recordBeforeSend: () => { this.sentCommandReissues.add(pendingReissue); } });
+      const commit = pendingReissue.prepareOriginal();
+      this.scopedApprovalReplies.set(response, { current: () => commit.current() && !humanRefusal(), consume: commit,
+        canReopen: () => false, effectCurrent: () => pendingReissue.effectCurrent(), renew,
+        record: () => { if (asked.rememberDeleteFolder && folderCurrent()) folderGrant?.remember(); },
+        recordBeforeSend: () => { this.sentCommandReissues.add(pendingReissue); } });
     } else {
       pendingReissue?.finishWait();
       if (decision.allow && deleteEffectCurrent) this.scopedApprovalReplies.set(response, {
-        current: () => deleteProposalCurrent() && !humanRefusal(), effectCurrent: deleteEffectCurrent,
-        canReopen: () => false, record: () => undefined,
+        current: () => deleteProposalCurrent() && !humanRefusal(grantedFolder)
+          && this.lastingChoiceStillHolds(decision, grantFolder, networkOffer, noteScope).allow, effectCurrent: deleteEffectCurrent,
+        canReopen: () => false, record: () => { if (asked.rememberDeleteFolder && folderCurrent()) folderGrant?.remember(); }, renew,
       });
     }
     return response;
@@ -5082,6 +5271,24 @@ export class CodexBackend implements AgentBackend {
     const state = this.turnRedirectState();
     if (state.reserved || state.sandboxFailureSeen) return false;
     state.reserved = true;
+    return true;
+  }
+
+  private ownFolderRetry = { turn: undefined as object | undefined,
+    redirected: new Set<string>(), failed: new Set<string>() };
+
+  private ownFolderRetryState() {
+    if (this.ownFolderRetry.turn !== this.turnRun) {
+      this.ownFolderRetry = { turn: this.turnRun, redirected: new Set(), failed: new Set() };
+    }
+    return this.ownFolderRetry;
+  }
+
+  private reserveOwnFolderRedirect(command: string, cwd: string): boolean {
+    const { redirected, failed } = this.ownFolderRetryState();
+    const key = JSON.stringify([command, cwd]);
+    if (redirected.has(key) || failed.has(key) || failed.has(JSON.stringify([command, null]))) return false;
+    redirected.add(key);
     return true;
   }
 
@@ -5878,6 +6085,10 @@ export class CodexBackend implements AgentBackend {
         if (item.status === 'failed' && !(itemId && this.acceptedEscapeItems.has(itemId))) {
           this.turnRedirectState().sandboxFailureSeen = true;
           const command = stringValue(item.command);
+          if (command && itemId && !this.cardedEscapeItems.has(itemId)) {
+            const cwd = typeof item.cwd === 'string' ? item.cwd : null;
+            this.ownFolderRetryState().failed.add(JSON.stringify([command, cwd]));
+          }
           this.lastSandboxFailure = { turnRun: this.turnRun, command,
             diagnosticAttempt: itemId && !this.cardedEscapeItems.has(itemId)
               ? this.sandboxAttempt(identity, command, typeof item.cwd === 'string' ? item.cwd : undefined) : undefined,
@@ -5921,6 +6132,7 @@ export class CodexBackend implements AgentBackend {
     if (attachments?.handoff) { parts.unshift(attachments.handoff.preview); categories.unshift('history_text'); }
     if (attachments?.inlineHandoffRecovery) { parts.unshift(attachments.inlineHandoffRecovery); categories.unshift('host_context'); }
     if (attachments?.projectContext) parts.push(`<project_context>\n${attachments.projectContext}\n</project_context>`);
+    if (attachments?.taskTemporaryFolderNote) parts.push(attachments.taskTemporaryFolderNote);
     if (attachments?.workspaceContext) parts.push(attachments.workspaceContext);
     if (attachments?.mode === 'plan') {
       parts.push(this.offersHostReadFile()

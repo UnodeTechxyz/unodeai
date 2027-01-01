@@ -1,5 +1,5 @@
 import * as path from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { globalInstallNote, recognizeGlobalInstalls, type GlobalInstallContext } from '../GlobalInstallRecognition';
 import { BASH_SHELL, CMD_SHELL, PWSH_SHELL, WINDOWS_POWERSHELL_SHELL } from './shellFixtures';
 
@@ -246,10 +246,13 @@ describe('project-local and ordinary commands that it leaves alone', () => {
     expect(await families('npx tsc --noEmit', BASH_SHELL, { readFile: async () => undefined })).toEqual(['npx-undeclared']);
   });
 
-  it('asks when the reads run out of time, instead of waiting for them', async () => {
-    const never = () => new Promise<string | undefined>(() => undefined);
-    expect(await families('npx tsc', BASH_SHELL, { readFile: never, budgetMs: 20 })).toEqual(['npx-undeclared']);
-  });
+  it.each(['npx tsc', './custom-venv/bin/pip install requests', 'source ./custom-venv/bin/activate && pip install requests'])(
+    'reports an incomplete check for %s when the metadata read runs out of time', async command => {
+      const never = () => new Promise<string | undefined>(() => undefined);
+      const onIncomplete = vi.fn();
+      expect(await families(command, BASH_SHELL, { readFile: never, budgetMs: 20, onIncomplete })).toEqual([]);
+      expect(onIncomplete).toHaveBeenCalledOnce();
+    });
 });
 
 describe('a project folder whose name starts with two dots', () => {

@@ -37,7 +37,7 @@ import { legacyMigrationRosterSignature } from '../../connections/LegacyMigratio
 import { AgentRosterEdits } from '../../host/AgentRosterEdits';
 import { migrateLegacyCommandTools, legacyCommandMigrationNotice } from '../../host/LegacyCommandTools';
 import { hasUnavailableConnectionRepair } from '../../routes/RouteMigration';
-import { seedPortableTeamMembers, narrowImportedTeamMember } from '../TeamRosterRestore';
+import { applySavedPermissions, seedPortableTeamMembers, narrowImportedTeamMember } from '../TeamRosterRestore';
 
 const TEAM = '/workspace/.unode/team.json';
 const JOURNAL = 'unode.migration.legacyCustomGateway.v1';
@@ -63,7 +63,7 @@ function startupFunctions(persistence: PersistenceManager) {
     && !!node.name && wanted.includes(node.name.text));
   expect(bodies.map((node) => node.name!.text).sort()).toEqual([...wanted].sort());
   const host = {
-    migrateLegacyCommandTools, legacyCommandMigrationNotice, seedPortableTeamMembers, narrowImportedTeamMember,
+    migrateLegacyCommandTools, legacyCommandMigrationNotice, applySavedPermissions, seedPortableTeamMembers, narrowImportedTeamMember,
     portableTeamScope: (source?: { toolLimits?: ReadonlyMap<string, readonly string[]> }) => ({ limits: source?.toolLimits, workspaceRoot: process.cwd(), trusted: true }),
     portableTeamRow: (source: { document?: { members: AgentConfig[] } }, id: string) => source.document?.members.find(member => member.id === id),
     persistence, vscode, completionVerificationFields, teamCompactionOverrides: undefined, mcpRegistry: new Map(),
@@ -159,7 +159,7 @@ describe('T1a I1: invalid policy cannot abort the live startup restore path', ()
     expect(effective.importedTeamMember).toBeUndefined();
   });
 
-  it('restores the locally approved tools after an unrelated edit of the imported team file', async () => {
+  it('restores every saved permission of the team after an unrelated edit of the imported team file', async () => {
     const extensionContext = context();
     extensionContext.globalState = extensionContext.workspaceState;
     const manager = new PersistenceManager(extensionContext);
@@ -168,8 +168,8 @@ describe('T1a I1: invalid policy cannot abort the live startup restore path', ()
     const read = await manager.loadTeamConfigForStartup();
     if (read.kind !== 'ready' || !read.document || !read.imported) throw new Error('Expected an imported roster');
     const [initial] = seedPortableTeamMembers(read.document.members, { workspaceRoot: process.cwd(), trusted: true, limits: read.toolLimits });
-    const reviewed: AgentConfig = { ...initial, allowedTools: ['read', 'write', 'execute'], executePreference: 'allow',
-      importedTeamMember: { ...initial.importedTeamMember!, commandsReviewed: true, reviewedTools: ['write'] } };
+    const reviewed: AgentConfig = { ...initial, skills: [], allowedTools: ['read', 'write', 'execute'], executePreference: 'allow',
+      importedTeamMember: { ...initial.importedTeamMember!, commandsReviewed: true, reviewedTools: ['write'], savedPermissionsApplied: undefined } };
     await manager.saveAgents([reviewed]);
     await manager.saveSmartCompactionProfiles({ balanced: { windowPercent: 60 } });
     const written = state.files.get(TEAM);
@@ -177,22 +177,67 @@ describe('T1a I1: invalid policy cannot abort the live startup restore path', ()
     const { host, functions } = startupFunctions(restarted);
     await expect(functions.restoreRoster()).resolves.toBe(true);
     expect(host.sessionManager.create).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
-      id: source.id, allowedTools: ['read', 'write', 'execute'], executePreference: 'allow',
+      id: source.id, allowedTools: ['read', 'search', 'message', 'write', 'execute'], executePreference: 'allow',
     }), { restoring: true });
     expect(state.files.get(TEAM)).toEqual(written);
   });
 
-  it('opens a foreign Reviewer without restoring legacy command rights or rewriting the file', async () => {
+  it.each(['same', 'wider', 'narrower'] as const)('gives a team loaded by 1.0.10 its permissions back once (file now: %s)', async file => {
+    const extensionContext = context();
+    extensionContext.globalState = extensionContext.workspaceState;
+    const manager = new PersistenceManager(extensionContext);
+    const source = new AgentConfigBuilder().fromTemplate('senior-dev').setId('loaded-developer').build();
+    const write = (allowedTools: string[]) => state.files.set(TEAM, Buffer.from(JSON.stringify({ members: [{ ...source, allowedTools }], workflows: [], mcpServers: [] })));
+    write(['read', 'write']);
+    const read = await manager.loadTeamConfigForStartup();
+    if (read.kind !== 'ready' || !read.document) throw new Error('Expected a roster');
+    const [seeded] = seedPortableTeamMembers(read.document.members, { workspaceRoot: process.cwd(), trusted: true, limits: read.toolLimits });
+    const { savedPermissionsApplied: _marker, ...binding } = seeded.importedTeamMember!;
+    await manager.saveAgents([{ ...seeded, importedTeamMember: { ...binding, requestedTools: ['write'] } as AgentConfig['importedTeamMember'] }]);
+    expect(manager.loadAgents()[0].allowedTools).toEqual(['read']);
+    if (file !== 'same') write(file === 'wider' ? ['read', 'write', 'execute'] : ['read']);
+    const expected = file === 'narrower' ? ['read'] : ['read', 'write'];
+    const first = startupFunctions(new PersistenceManager(extensionContext));
+    await expect(first.functions.restoreRoster()).resolves.toBe(true);
+    expect(first.host.sessionManager.create.mock.calls[0][0].allowedTools).toEqual(expected);
+    const [stored] = manager.loadAgents();
+    expect(stored).toMatchObject({ allowedTools: expected, importedTeamMember: { savedPermissionsApplied: true } });
+    // Switched off by the person after that: the next start leaves it off.
+    await manager.saveAgents([{ ...stored, allowedTools: ['read'] }]);
+    const next = startupFunctions(new PersistenceManager(extensionContext));
+    await expect(next.functions.restoreRoster()).resolves.toBe(true);
+    expect(next.host.sessionManager.create.mock.calls[0][0].allowedTools).toEqual(['read']);
+  });
+
+  it.each(['named', 'silent'] as const)('a file that begins to name more tools adds nothing to a team loaded by 1.0.10 from a %s file', async kind => {
+    const manager = new PersistenceManager(context());
+    // Every built-in role includes Write files, so a silent file adds nothing only for a role of the person's own.
+    const { roleTemplateKey: _role, allowedTools: _tools, ...silent } = { ...new AgentConfigBuilder().fromTemplate('reviewer').setId('loaded-reviewer').build(), role: 'archivist' };
+    const write = (member: object) => state.files.set(TEAM, Buffer.from(JSON.stringify({ members: [member], workflows: [], mcpServers: [] })));
+    write(kind === 'named' ? { ...silent, allowedTools: ['read'] } : silent);
+    const read = await manager.loadTeamConfigForStartup();
+    if (read.kind !== 'ready' || !read.document) throw new Error('Expected a roster');
+    const [seeded] = seedPortableTeamMembers(read.document.members, { workspaceRoot: process.cwd(), trusted: true, limits: read.toolLimits });
+    await manager.saveAgents([{ ...seeded, importedTeamMember: { ...seeded.importedTeamMember!, savedPermissionsApplied: undefined } }]);
+    write({ ...silent, allowedTools: ['read', 'search', 'message', 'write', 'execute', 'delegate'] });
+    const { host, functions } = startupFunctions(manager);
+    await expect(functions.restoreRoster()).resolves.toBe(true);
+    expect(host.sessionManager.create.mock.calls[0][0].allowedTools).toEqual(seeded.allowedTools);
+  });
+
+  it.each([true, false])('loads the foreign Reviewer’s saved permissions with workspace trust %s, without rewriting the file', async trusted => {
     const manager = new PersistenceManager(context());
     const reviewer = new AgentConfigBuilder().fromTemplate('business-analyst').setName('Reviewer').setId('foreign-reviewer').build();
     const foreignReviewer = { ...reviewer, executePreference: undefined, allowedTools: ['read', 'execute'] };
     const original = Buffer.from(JSON.stringify({ members: [foreignReviewer], mcpServers: [], workflows: [] }));
     state.files.set(TEAM, original);
     const { host, functions } = startupFunctions(manager);
+    const scope = host.portableTeamScope;
+    host.portableTeamScope = source => ({ ...scope(source), trusted });
     await expect(functions.restoreRoster()).resolves.toBe(true);
     expect(host.sessionManager.create).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
-      id: reviewer.id, allowedTools: ['read'], executePreference: 'deny',
-      importedTeamMember: expect.objectContaining({ source: expect.any(String), commandsAvailable: true }),
+      id: reviewer.id, allowedTools: ['read', 'execute'], executePreference: 'allow',
+      importedTeamMember: expect.objectContaining({ source: expect.any(String), commandsAvailable: true, savedPermissionsApplied: true }),
     }), { restoring: true });
     expect(state.files.get(TEAM)).toEqual(original);
     expect(vscode.workspace.fs.writeFile).not.toHaveBeenCalled();

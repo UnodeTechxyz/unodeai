@@ -18,6 +18,12 @@ export function isOrdinaryNativeRequest(message: Message): boolean {
   return (!metadata?.steer || message.from === 'user') && !metadata?.autoWake && !metadata?.taskContinuation;
 }
 
+export function isOrdinaryMemberNote(message: Message): boolean {
+  return message.type === 'agent.message' && message.from !== 'user' && message.from !== 'unode'
+    && Object.keys(message.payload).every(key => key === 'message' || key === 'instruction' || key === 'metadata')
+    && !Object.keys(message.payload.metadata ?? {}).length;
+}
+
 export function queuedReturnText(message: Message, reason: string, original?: string): string {
   const { contextManifestSources, delegationContentSources, userAttachments, instruction } = message.payload;
   const wording = original ?? (contextManifestSources?.length || delegationContentSources?.length || userAttachments?.length ? '' : instruction);
@@ -74,6 +80,7 @@ export interface SchedulerFacts<M, W extends { kind: Continuation } = { kind: Co
   recovery?: 'stop' | 'start' | 'ready' | 'receipt';
   ingress?: M;
   carried?: M;
+  continuing?: M;
   person?: M;
   ordinary?: M;
   enforcement: boolean;
@@ -109,8 +116,11 @@ export function nextAgentAction<M, W extends { kind: Continuation }>(facts: Sche
   }
   if (facts.orphanedDirected) return { kind: 'return directed' } as const;
   if (!facts.idle) return { kind: 'wait', event: 'ready, turn end or exit' } as const;
-  if (facts.carried !== undefined) return { kind: 'send', message: facts.carried } as const;
-  if (facts.ingress !== undefined) return { kind: 'send', message: facts.ingress } as const;
+  if (facts.continuing !== undefined) return { kind: 'send', message: facts.continuing } as const;
+  if (facts.person === undefined) {
+    if (facts.carried !== undefined) return { kind: 'send', message: facts.carried } as const;
+    if (facts.ingress !== undefined) return { kind: 'send', message: facts.ingress } as const;
+  }
   if (facts.deferred && facts.person === undefined) return { kind: 'deferred' } as const;
   if (facts.refreshTrust) return { kind: 'refresh trust' } as const;
   if (facts.enforcement && facts.person !== undefined) return { kind: 'send', message: facts.person } as const;
@@ -121,6 +131,7 @@ export function nextAgentAction<M, W extends { kind: Continuation }>(facts: Sche
       if (work) return { kind: 'continuation', work } as const;
     }
   }
+  if (facts.person !== undefined) return { kind: 'send', message: facts.person } as const;
   if (facts.ordinary !== undefined) return { kind: 'send', message: facts.ordinary } as const;
   if (!facts.nativeResume) {
     for (const kind of idleContinuations) {

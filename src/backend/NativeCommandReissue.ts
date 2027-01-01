@@ -31,6 +31,7 @@ export interface NativeCommandInvocation {
 export const NATIVE_COMMAND_OUTCOME_UNKNOWN = 'UnodeAi did not receive the command result. The command may have run. Check its effects before trying again.';
 
 type State = 'waiting' | 'queued' | 'sent' | 'finished' | 'cancelled' | 'unknown';
+type ApprovalCommit = (() => boolean) & { current(): boolean };
 
 function localDirectory(cwd: string): boolean {
   return path.isAbsolute(cwd) && !fileToolReachesAnotherComputer(cwd) && !fileToolReachesAnotherComputer(path.resolve(cwd));
@@ -47,17 +48,25 @@ export class NativeCommandReissue {
     private readonly directory: CwdIdentityResult,
     private readonly deadline: number,
     private readonly authority: string,
+    private heldEffect?: () => Promise<boolean>,
   ) {}
 
-  static async capture(invocation: NativeCommandInvocation, deadline: number): Promise<NativeCommandReissue | undefined> {
+  static async capture(invocation: NativeCommandInvocation, deadline: number,
+    effectCurrent?: () => Promise<boolean>): Promise<NativeCommandReissue | undefined> {
     if (!invocation.command || !invocation.shell || !invocation.itemId || !localDirectory(invocation.cwd)) return undefined;
     const authority = NativeCommandReissue.authorityOf(invocation);
     const directory = await captureCwdIdentity(invocation.cwd);
     if (directory.kind !== 'physical' || !invocation.live() || NativeCommandReissue.authorityOf(invocation) !== authority) return undefined;
-    return new NativeCommandReissue(invocation, directory, deadline, authority);
+    return new NativeCommandReissue(invocation, directory, deadline, authority, effectCurrent);
   }
 
   originalLive(): boolean { return this.original.live(); }
+
+  holdEffect(check: (() => Promise<boolean>) | undefined): void { this.heldEffect = check; }
+
+  async effectCurrent(): Promise<boolean> {
+    return await sameCwdIdentity(this.directory) === 'same' && (!this.heldEffect || await this.heldEffect());
+  }
 
   onOriginalEnd(paused: () => void): () => void {
     const signal = this.original.ended;
@@ -106,12 +115,16 @@ export class NativeCommandReissue {
   }
 
   /** The original reply and the resumed reply draw on the same decision. */
-  prepareOriginal(): () => boolean {
-    return () => {
-      if (this.state !== 'waiting' || !this.original.live()) return false;
-      this.markSent(this.original);
+  prepareOriginal(): ApprovalCommit {
+    return this.commit(this.original, () => this.state === 'waiting' && this.original.live());
+  }
+
+  private commit(invocation: NativeCommandInvocation, current: () => boolean): ApprovalCommit {
+    return Object.assign(() => {
+      if (!current()) return false;
+      this.markSent(invocation);
       return true;
-    };
+    }, { current });
   }
 
   queue(): boolean {
@@ -130,17 +143,13 @@ export class NativeCommandReissue {
   }
 
   /** Check the directory asynchronously, then return a synchronous, one-use commit for the reply boundary. */
-  async prepare(invocation: NativeCommandInvocation): Promise<(() => boolean) | undefined> {
+  async prepare(invocation: NativeCommandInvocation): Promise<ApprovalCommit | undefined> {
     if (invocation.command !== this.original.command || invocation.shell !== this.original.shell || !localDirectory(invocation.cwd)) return undefined;
     const same = await sameCwdIdentity(this.directory, invocation.cwd) === 'same';
     const usable = () => same && this.state === 'queued' && invocation.turn !== this.original.turn
       && invocation.itemId !== this.original.itemId && invocation.live() && this.current(invocation);
     if (!usable()) return undefined;
-    return () => {
-      if (!usable()) return false;
-      this.markSent(invocation);
-      return true;
-    };
+    return this.commit(invocation, usable);
   }
 
   observe(turn: object | undefined, itemId: string): void {

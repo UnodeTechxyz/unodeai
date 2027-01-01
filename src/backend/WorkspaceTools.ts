@@ -179,6 +179,8 @@ import {
   type OverwriteDecision,
 } from './fileWritePolicy';
 import { isPathInsideOrEqual } from './pathContainment';
+import { isTaskTemporaryPath } from './taskTemporaryPath';
+import { verifyTaskTemporaryTarget } from './TaskTemporaryFolder';
 import { fileToolReachesAnotherComputer, heldBySpelling } from '../host/namedOutsidePaths';
 import { reviewPendingApproval, type ApprovalRoute, type OutsideReadReviewPorts } from '../security/ApprovalRouting';
 import type { PreparedOutwardEffect } from './OutwardActionPreparation';
@@ -197,7 +199,7 @@ import { commandDisabledNotice } from './commandDisabledNotice';
 import { classifyOutwardCommand } from './OutwardActionClassification';
 import { isOutwardPreview } from './OutwardActionPreparation';
 import type { CommandShellIdentity } from './CommandShell';
-import type { BeforeCommandEffect, CommandExecResult, CommandExecutionProvider, CommandPreparationFailure, PreparedDirectCommand, UnconfirmedBackgroundStop, ContinuingCommand } from './CommandExecution';
+import { policyChanged, type BeforeCommandEffect, type CommandExecResult, type CommandExecutionProvider, type CommandPreparationFailure, type PreparedDirectCommand, type UnconfirmedBackgroundStop, type ContinuingCommand } from './CommandExecution';
 import { captureCwdIdentity, composeCommandStartCheck, type CwdIdentityResult } from './commandStartCheck';
 import { createDirectCommandPreparer, createDirectExecutionProvider } from './DirectCommandExecution';
 import {
@@ -1185,8 +1187,8 @@ export class WorkspaceTools {
     if (signal?.aborted || this.retired || this.backgroundShutdown.started) return { ok: false, reason: 'disposed',
       message: 'Command not run: the request ended before it started.' };
     if (!this.isTrustedWorkspace() || !this.allowed.has('execute') || this.fileScopeWithholdsCommands
-      || this.commandPolicy?.approvalMode === 'none' || this.commandScopeChanged(cwd, access)) return {
-      ok: false, reason: 'policy-changed', message: 'Command not run: its command permission, workspace trust or task scope changed while waiting. Respect the current settings and task scope.' };
+      || this.commandPolicy?.approvalMode === 'none' || this.commandScopeChanged(cwd, access)) return policyChanged(
+      hostToolRefusalDetail('Command not run: its command permission, workspace trust or task scope changed while waiting. Respect the current settings and task scope.'));
     return undefined;
   }
 
@@ -7281,6 +7283,16 @@ export class WorkspaceTools {
 
   /** Delete a single file (sandboxed + checkpointed for undo). Destructive, so it goes through the same
    *  write-approval gate as a write. Refuses directories and missing files with a clear message. */
+  private async ownTaskDelete(target: string, signal?: AbortSignal): Promise<(() => Promise<boolean>) | undefined> {
+    const folder = this.requestApproval?.taskTemporaryFolder?.();
+    if (!folder || !isPathInsideOrEqual(folder.root, target)) return undefined;
+    const allowed = () => !signal?.aborted && this.requestApproval?.taskTemporaryFolder?.() === folder
+      && this.commandPolicy?.approvalMode === 'all' && !this.writeApprovalAsk()
+      && effectiveAdminPermission('writes', 'allow') === 'allow';
+    const current = async () => allowed() && await verifyTaskTemporaryTarget(folder, target) && allowed();
+    return await current() ? current : undefined;
+  }
+
   private async deleteFile(p: string, signal?: AbortSignal): Promise<HostToolOutcome> {
     const relPath = String(p ?? '');
     if (!this.allowed.has('write')) {
@@ -7296,6 +7308,7 @@ export class WorkspaceTools {
     }
     const { abs, physical, access } = await this.writableFileTarget(p);
     if (!await this.deleteNameAllowed(abs)) return this.deleteAliasRefusal();
+    const ownDelete = await this.ownTaskDelete(abs, signal);
     // P2-N1: a delete removes the NAMED object, so its evidence must describe that object. A symbolic link
     // canonicalizes to its referent in `physical`; deleting it under referent evidence would unlink the link on
     // evidence about a different file and wrongly record the referent as gone. A link is a non-regular target —
@@ -7333,7 +7346,7 @@ export class WorkspaceTools {
     const controls = await this.fileWrites.authorizeSecurityControlChange({ physical, display: relPath,
       observed: observed.state, before: observed.bytes, effect: 'remove', signal });
     if (controls.status === 'refused') return this.securityControlRefusal(controls.reason, controls.userNote);
-    const undecided = !controls.required
+    const undecided = !controls.required && !ownDelete
       ? await this.askBoundDecision(evidence, { path: relPath, operation: 'delete', before, after: '' }, 'Delete', signal) : undefined;
     if (undecided) {
       this.lastResult = { name: 'delete_file', kind: 'write', path: relPath, output: undecided.output };
@@ -7366,7 +7379,8 @@ export class WorkspaceTools {
         ?? await this.recheckTarget(p, physical, () => this.writableFileTarget(p), signal, access)
         ?? (!await this.deleteNameAllowed(abs) ? 'The named entry itself is outside the writable file scope. Nothing was deleted.' : undefined)
         ?? await controls.recheck()
-        ?? await this.fileWrites.recheck(physical, observed.state, relPath, 'delete');
+        ?? await this.fileWrites.recheck(physical, observed.state, relPath, 'delete')
+        ?? (ownDelete && !await ownDelete() ? 'Temporary folder access changed. Nothing was deleted.' : undefined);
       const blocked = await recheck();
       if (blocked) return stop(blocked);
       // What the file holds is kept, complete on disk, before it is removed. v0.9.99: when it cannot be kept, the file
@@ -7432,7 +7446,8 @@ export class WorkspaceTools {
       this.lastResult = { name: 'delete_dir', kind: 'write', path: relPath, output: msg };
       return failed(msg);
     };
-    if (relPath === '.' || relPath === './' || protectedDeletePath(relPath)) {
+    const ownDelete = await this.ownTaskDelete(this.resolve(p), signal);
+    if (relPath === '.' || relPath === './' || protectedDeletePath(relPath) && !ownDelete) {
       return protectedRefusal();
     }
     const nameProblem = windowsNameProblem(String(p));
@@ -7449,7 +7464,7 @@ export class WorkspaceTools {
     if (!await this.deleteNameAllowed(abs)) return this.deleteAliasRefusal();
     // The written spelling was judged above; this judges what it names. An 8.3 short name, another case or a
     // link reaches .git or .unode under a name the lexical check cannot read, and so does a root itself.
-    if (await this.isProtectedPhysicalDeleteTarget(physical)) {
+    if (!ownDelete && await this.isProtectedPhysicalDeleteTarget(physical)) {
       return protectedRefusal();
     }
     let stat;
@@ -7470,6 +7485,23 @@ export class WorkspaceTools {
       this.lastResult = { name: 'delete_dir', kind: 'write', path: relPath, output: msg };
       return failed(msg);
     }
+    if (ownDelete && (await this.fileWrites.securityControlPathsUnder(physical)).length === 0) {
+      return this.fileWrites.serialize(physical, async () => {
+        const blocked = await this.adminWriteChangeRefusal(false)
+          ?? await this.recheckTarget(p, physical, async () => ({ physical: await this.assertWritablePathInsideSandbox(this.resolve(p), p) }), signal, access)
+          ?? ((await this.fileWrites.securityControlPathsUnder(physical)).length ? 'This directory contains security controls.' : undefined);
+        if (blocked || !await ownDelete()) return failed(blocked ?? 'Temporary folder access changed. Nothing was deleted.');
+        await fs.rm(abs, { recursive: true, force: false });
+        const gone = await fs.lstat(abs).then(() => false, isNotFound);
+        const by = this.fileWrites.attribution();
+        if (gone) this.fileWrites.noteGone(physical, true, 'host-verified', by);
+        else this.fileWrites.noteUncertain(physical, 'delete-directory', by, true);
+        const output = gone ? `Deleted ${relPath}.` : `The delete of ${relPath} could not be confirmed.`;
+        this.lastResult = { name: 'delete_dir', kind: 'write', path: relPath, output };
+        return gone ? succeeded(output) : failed(output);
+      }, signal);
+    }
+    if (ownDelete && protectedDeletePath(relPath)) return protectedRefusal();
 
     // Removing a junction/symlink removes its own entry, not the directory it leads to. Capture that name and
     // its identity before asking; the referent check alone cannot notice a replacement link to the same target.
@@ -7739,15 +7771,16 @@ export class WorkspaceTools {
       return stop !== undefined;
     };
 
-    const walk = async (root: ReadRoot, dir: string): Promise<void> => {
+    const walk = async (root: ReadRoot, physicalRoot: string, dir: string): Promise<void> => {
       if (stopped()) { return; }
-      await this.assertExistingPathInsideSandbox(dir, subdir ?? '.', root.root);
+      const physicalDir = await this.assertExistingPathInsideSandbox(dir, subdir ?? '.', root.root);
+      if (isTaskTemporaryPath(root.root, dir) || isTaskTemporaryPath(physicalRoot, physicalDir)) return;
       const entries = await fs.readdir(dir, { withFileTypes: true }).catch(() => []);
       for (const e of entries) {
         if (stopped()) { return; }
         const full = path.join(dir, e.name);
         if (e.isDirectory()) {
-          if (!IGNORE.has(e.name)) { await walk(root, full); }
+          if (!IGNORE.has(e.name)) { await walk(root, physicalRoot, full); }
           continue;
         }
         if (!e.isFile()) { continue; }
@@ -7762,6 +7795,7 @@ export class WorkspaceTools {
         try {
           if ((await fs.stat(full)).size > 1_000_000) { continue; }
           const physical = await this.assertExistingPathInsideSandbox(full, subdir ?? '.', root.root);
+          if (isTaskTemporaryPath(physicalRoot, physical)) continue;
           content = await fs.readFile(physical, 'utf8');
         } catch { continue; }
         if (content.indexOf(String.fromCharCode(0)) !== -1) { continue; }
@@ -7782,7 +7816,7 @@ export class WorkspaceTools {
         const stat = await fs.stat(candidate.abs);
         if (!stat.isDirectory()) { continue; }
         anySearchRoot = true;
-        await walk(candidate, candidate.abs);
+        await walk(candidate, this.canonicalReadRoot(candidate.root), candidate.abs);
       } catch (err) {
         if (!isNotFound(err)) { throw err; }
       }
@@ -8225,7 +8259,7 @@ export class WorkspaceTools {
             ? 'shell-compatibility'
             : gate.kind === 'safety' ? 'safety-limit' : 'capability';
       const detail = gate.reason === 'policy-changed'
-        ? hostToolRefusalDetail('Command permissions changed before this action started. Any earlier approval has expired.')
+        ? gate.detail
         : gate.reason === 'outward-unapproved'
             ? hostToolRefusalDetail('The user did not approve this outward action. It was not run; do not retry it unchanged.')
             : gate.reason === 'skill-resource-changed'
@@ -8233,7 +8267,7 @@ export class WorkspaceTools {
             // v0.9.101 (audit R2): the gate's own message names what changed (the working folder, or the destination or
             // content) and says nothing ran; it names no path.
             : gate.reason === 'effect-changed'
-              ? changedEffectDetail(gate.changed)
+              ? gate.detail ?? changedEffectDetail(gate.changed)
               // v0.9.106 (D1): an install outside the project that was not run. The agent reports it and goes on.
               : gate.reason === 'global-install-unapproved' || gate.reason === 'global-install-unattended'
                 ? hostToolRefusalDetail('It installs outside the project, so it was not run. Tell the user what is missing and the exact command, and continue with the work that does not need it.')
@@ -10185,9 +10219,8 @@ function commandPreparationRefusal(failure: CommandPreparationFailure): HostTool
     ? failed(failure.message, { failureKind: 'cancelled' })
     // v0.9.101 (audit R2): the start check's own message says what changed (the working folder, or the destination or
     // content), and that nothing ran; it names no path.
-    : failure.reason === 'effect-changed' ? refused(failure.message, 'safety-limit', changedEffectDetail(failure.changed))
-      : failure.reason === 'policy-changed' ? refused(failure.message, 'capability',
-        hostToolRefusalDetail('The command permission, workspace trust or task scope changed while waiting. Nothing was run. Respect the current settings and task scope.'))
+    : failure.reason === 'effect-changed' ? refused(failure.message, 'safety-limit', failure.detail ?? changedEffectDetail(failure.changed))
+      : failure.reason === 'policy-changed' ? refused(failure.message, 'capability', failure.detail)
         : refused(failure.message, 'shell-compatibility');
 }
 
@@ -10242,7 +10275,7 @@ function commandResultOutcome(r: CommandExecResult, timeoutMs: number, notes: re
       if (r.reason === 'disposed') return failed(`${lead}${r.output}`, { failureKind: 'cancelled' });
       if (r.reason === 'spawn-failed') return failed(`${lead}Error: ${r.output}`, { contentSource: 'mixed-external' });
       if (r.reason === 'effect-changed' || r.reason === 'policy-changed') {
-        return commandPreparationRefusal({ ok: false, reason: r.reason, message: r.output, ...(r.changed ? { changed: r.changed } : {}) });
+        return commandPreparationRefusal({ ok: false, reason: r.reason, message: r.output, detail: r.detail, ...(r.changed ? { changed: r.changed } : {}) });
       }
       return refused(`${lead}${r.output}`, 'shell-compatibility');
     case 'exited': {

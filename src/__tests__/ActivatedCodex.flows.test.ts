@@ -10,7 +10,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import * as fs from 'fs';
 import * as path from 'path';
 import { once } from 'node:events';
-import type { ChildProcess } from 'node:child_process';
+import { execFileSync, type ChildProcess } from 'node:child_process';
 import { samePath } from '../backend/folderAccess';
 import { ResultDeliveryHost } from '../host/orchestration/ResultDeliveryHost';
 
@@ -61,7 +61,8 @@ const host = vi.hoisted(() => {
   const control = nodePath.join(binFolder, 'control.json');
   const fakeScript = nodePath.join(process.cwd(), 'src', '__tests__', 'fixtures', 'fakeCodexAppServer.cjs');
   const panels = new Map<string, { webview: { html: string }; receive?: (message: unknown) => void }>();
-  return { overrides, commands, views, panels, warnings, infos, stub, codexExe, control, fakeScript, binFolder, root, fixtureAncestors };
+  const configurationListeners: Array<(event: { affectsConfiguration(key: string): boolean }) => void> = [];
+  return { configurationListeners, overrides, commands, views, panels, warnings, infos, stub, codexExe, control, fakeScript, binFolder, root, fixtureAncestors };
 });
 
 const blockedProjectRead = vi.hoisted(() => ({ path: '', attempts: 0 }));
@@ -149,6 +150,9 @@ vi.mock('vscode', async () => {
       return panel;
     },
     'vscode.workspace.onDidGrantWorkspaceTrust': () => new Disposable(),
+    'vscode.workspace.onDidChangeConfiguration': (listener: (typeof host.configurationListeners)[number]) => {
+      host.configurationListeners.push(listener); return new Disposable();
+    },
     'vscode.workspace.isTrusted': true,
     'vscode.env.appName': 'Visual Studio Code',
     // VS Code always gives a window a session id; the run ledger's owner of a delegation is that window. Without it,
@@ -212,7 +216,7 @@ function setScenario(scenario: { escapes: string[]; sandboxAttemptBetween: boole
   effectiveLayers?: Array<{ name: { type: 'project' }; disabledReason?: string }>;
   aliasReadback?: { projectRoot: string; userHome: string; mode: 'disabled' | 'active' | 'missing-key' };
   computerUse?: { app: string; persist: string[] }; readFile?: { path: string };
-  commandReview?: { inner: string; result: string };
+  commandReview?: { inner?: string; inners?: string[]; result: string };
   waitForReviewerAdvice?: boolean;
   failedTurn?: string;
   pauseNative?: 'waiting' | 'end';
@@ -406,6 +410,7 @@ beforeAll(async () => {
   setScenario({ escapes: [], sandboxAttemptBetween: false, reply: '' });
   const projectState = new RootScopedWorkspaceState(context.workspaceState as never, workspace);
   await projectState.update('unode.codexReview.noticeShown', true);
+  await projectState.update('unode.codexReview.taskMessagesNoticeShown', ['codex-cli']);
   await projectState.update('unode.codexReview.preference', { model: { connectionId: 'codex-cli', modelId: 'gpt-test' } });
   await new PersistenceManager(context as never, undefined, () => workspace, undefined, undefined,
     projectState).saveAgents([
@@ -414,6 +419,8 @@ beforeAll(async () => {
     { ...codexSolo('doc-codex-older', 'Existing document worker'), role: 'senior-dev' },
     codexSolo('solo', 'Solo'),
     codexSolo('review-demo', 'Automatic review fixture'),
+    codexSolo('deleter', 'Deleter'),
+    codexSolo('own-folder', 'Own folder'),
     codexSolo('context-codex-a', 'Shared context A'),
     { ...codexSolo('context-codex-b', 'Shared context B'), workingDirectory: sharedContextFixture.nested },
     codexSolo('asker', 'Asker', 'ask-for-approval'),
@@ -827,18 +834,24 @@ it('keeps the Codex error in Chat when the person presses Stop during the failed
 
 it('reviews automatically through the granted tools-off Codex CLI, shows notice once, and turns off from chat', async () => {
   fs.writeFileSync(path.join(workspace, 'review.txt'), 'fixture');
-  const inner = process.platform === 'win32'
+  // A delete outside the project is never accepted ahead of the check, so the reviewer is asked. Nothing here runs it.
+  const outsideItem = path.join(base, 'review-item.txt');
+  fs.writeFileSync(outsideItem, 'fixture');
+  const fileInfo = process.platform === 'win32'
     ? 'Microsoft.PowerShell.Management\\Get-Item -LiteralPath FileSystem::review.txt' : '/usr/bin/stat -- review.txt';
+  const inner = `${fileInfo}; ` + (process.platform === 'win32' ? `Remove-Item -LiteralPath ${outsideItem}` : `/bin/rm -- ${outsideItem}`);
   const shell = path.join(process.env.SystemRoot ?? '', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
-  const command = process.platform === 'win32'
-    ? '"' + shell + '" -NoProfile -Command ' + "'" + inner + "'" : "/bin/sh -c '" + inner + "'";
+  const wrap = (body: string) => process.platform === 'win32'
+    ? '"' + shell + '" -NoProfile -Command ' + "'" + body + "'" : "/bin/sh -c '" + body + "'";
+  const command = wrap(inner);
   const before = fakeLog().length;
   const reviews = () => fakeLog().slice(before).filter(entry => entry.event === 'review');
-  const notice = 'receives the proposed action, available facts and your task messages.';
+  const notice = 'Codex CLI (gpt-test) receives the proposed action, facts about it, text from files it uses, and your task messages. This provider can be different from the one running the agent. This uses your ChatGPT plan quota.';
+  expect(chatProvider.postRuntimeNoticeOnce('review-demo', 'codex-review:task-messages:codex-cli', 'Earlier command-check notice.')).toBe(true);
   const postNotice = chatProvider.postRuntimeNoticeOnce.bind(chatProvider);
   const noticeOrder: number[] = [];
   const posting = vi.spyOn(chatProvider, 'postRuntimeNoticeOnce').mockImplementation((...args: unknown[]) => {
-    if (args[1] === 'codex-review:task-messages:codex-cli') noticeOrder.push(reviews().length);
+    if (args[1] === 'codex-review:file-text:codex-cli') noticeOrder.push(reviews().length);
     return postNotice(...args);
   });
   try {
@@ -865,9 +878,10 @@ it('reviews automatically through the granted tools-off Codex CLI, shows notice 
       taskMessages: [expect.objectContaining({ text: 'Inspect review.txt in the project.' })],
     });
     expect(noticeOrder).toEqual([0]);
-    expect(history('review-demo').filter(entry => entry.text.includes(notice))).toHaveLength(1);
+    expect(history('review-demo').filter(entry => entry.text === notice)).toHaveLength(1);
+    expect(host.warnings.filter(message => message.startsWith('Allow this AI to check commands?'))).toEqual([]);
     expect(new RootScopedWorkspaceState(context.workspaceState as never, workspace)
-      .get('unode.codexReview.taskMessagesNoticeShown')).toEqual(['codex-cli']);
+      .get('unode.codexReview.fileTextNoticeShown')).toEqual(['codex-cli']);
     expect(fakeLog().slice(before).filter(entry => entry.event === 'answer').map(entry => entry.decision))
       .toEqual(['decline', 'accept', 'decline', 'accept']);
     await host.commands.get('unode.showDashboard')!();
@@ -915,11 +929,117 @@ it('reviews automatically through the granted tools-off Codex CLI, shows notice 
     await vi.waitFor(() => expect(security.webview.html).toContain('Automatic review is off'));
     security.receive?.({ command: 'setCodexReviewEnabled', enabled: true });
     await vi.waitFor(() => expect(security.webview.html).toContain('Automatic review is on'));
+    // What a Claude member may run without being asked is accepted at the first request here too.
+    const quietStart = fakeLog().length;
+    setScenario({ escapes: [wrap(fileInfo)], sandboxAttemptBetween: false, reply: 'No check was needed.' });
+    await screen.send('Inspect the file in the project.');
+    await until(() => historyText('review-demo').includes('No check was needed.'));
+    expect(fakeLog().slice(quietStart).filter(entry => entry.event === 'answer').map(entry => entry.decision)).toEqual(['accept']);
+    expect(reviews()).toHaveLength(4);
+    expect(screen.cards()).toHaveLength(0);
   } finally {
     posting.mockRestore();
     setScenario({ escapes: [], sandboxAttemptBetween: false, reply: '' });
     await host.commands.get('unode.stopAllAgents')!();
   }
+});
+
+/** What a Codex member gets from the activated extension while Commands is Automatic: the checks of every other member. */
+describe.runIf(process.platform === 'win32')('Codex deletes through activate()', () => {
+  const shell = path.join(process.env.SystemRoot ?? '', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe').replaceAll('\\', '\\\\');
+  const wrap = (inner: string) => '"' + shell + '" -Command ' + "'" + inner + "'";
+  const windowKey = 'vscode.window.showWarningMessage';
+  /** One turn that asks for each command in order. */
+  const turn = async (inners: string[], result: string, reply: string, sandboxAttemptBetween = false) => {
+    const before = fakeLog().length;
+    setScenario({ escapes: inners.map(wrap), sandboxAttemptBetween, reply, commandReview: { inners, result } });
+    await screen.select('deleter');
+    await screen.send('Clean up the drafts of this task.');
+    await until(() => historyText('deleter').includes(reply) || screen.cards().length > 0);
+    const log = fakeLog().slice(before);
+    return { decisions: log.filter(entry => entry.event === 'answer').map(entry => entry.decision),
+      reviews: log.filter(entry => entry.event === 'review').map(entry => JSON.parse(entry.message.input.split('\n\n').at(-1))),
+      cards: screen.cards().map((card: { text: string }) => card.text) };
+  };
+  const setCommands = async (value: string | undefined) => {
+    await (host.overrides['vscode.workspace.getConfiguration'] as (section: string) => { update(key: string, value: unknown): Promise<void> })('unode')
+      .update('commandApproval', value);
+    for (const listener of host.configurationListeners) {
+      listener({ affectsConfiguration: (key: string) => key === 'unode' || key === 'unode.commandApproval' });
+    }
+    await flush();
+  };
+  const draftRepository = (name: string) => {
+    const repository = path.join(workspace, name);
+    fs.mkdirSync(path.join(repository, 'drafts'), { recursive: true });
+    execFileSync('git', ['init', '-q', repository]);
+    fs.writeFileSync(path.join(repository, 'drafts', 'new.txt'), 'never committed');
+    return 'Remove-Item -LiteralPath ' + name + '/drafts -Recurse -Force';
+  };
+
+  it('sends a folder with uncommitted work to the checking AI first', async () => {
+    const seen = await turn([draftRepository('draft-repository')], '{"decision":"allow"}', 'The uncommitted drafts were checked.');
+    expect(seen).toMatchObject({ decisions: ['accept'], cards: [] });
+    expect(seen.reviews).toHaveLength(1);
+    expect(JSON.stringify(seen.reviews[0].facts)).toContain('new.txt');
+  });
+
+  it('deletes direct files of a project folder without a question, as for a Claude member', async () => {
+    const folder = path.join(workspace, 'older-notes');
+    fs.mkdirSync(folder);
+    for (const name of ['a.txt', 'b.txt', 'c.txt']) fs.writeFileSync(path.join(folder, name), 'keep');
+    const previous = host.overrides[windowKey] as (...args: unknown[]) => unknown;
+    const windows: string[] = [];
+    host.overrides[windowKey] = async (...args: unknown[]) => {
+      if (!String(args[0]).startsWith('Deleter wants to delete files in older-notes.')) return previous(...args);
+      windows.push(String(args[0]));
+      return undefined;
+    };
+    try {
+      const seen = await turn(['a.txt', 'b.txt', 'c.txt'].map(name => 'Remove-Item -LiteralPath older-notes/' + name + ' -Force'),
+        '{"decision":"ask","reason":"These notes may be needed."}', 'The notes were handled.');
+      expect(seen).toMatchObject({ decisions: ['accept', 'accept', 'accept'], reviews: [], cards: [] });
+      expect(windows).toEqual([]);
+    } finally { host.overrides[windowKey] = previous; }
+  });
+
+  it('tells the checking AI that a member deletes in the temporary folder of its own task', async () => {
+    const folders = path.join(workspace, '.unode', 'tmp');
+    const earlier = new Set(fs.existsSync(folders) ? fs.readdirSync(folders) : []);
+    await screen.select('own-folder');
+    setScenario({ escapes: [], sandboxAttemptBetween: false, reply: 'The task folder is ready.' });
+    await screen.send('Prepare the archive.');
+    await until(() => historyText('own-folder').includes('The task folder is ready.'));
+    const [name] = fs.readdirSync(folders).filter(entry => !earlier.has(entry));
+    fs.mkdirSync(path.join(folders, name, 'unpacked'));
+    const command = 'Remove-Item -LiteralPath .unode/tmp/' + name + '/unpacked -Recurse -Force';
+    const before = fakeLog().length;
+    setScenario({ escapes: [wrap(command), wrap(command)], sandboxAttemptBetween: true, reply: 'The archive is cleaned up.',
+      commandReview: { inner: command, result: '{"decision":"allow"}' } });
+    await screen.send('Clean up the archive.');
+    await until(() => historyText('own-folder').includes('The archive is cleaned up.') || screen.cards().length > 0);
+    const log = fakeLog().slice(before);
+    expect(screen.cards()).toEqual([]);
+    expect(log.filter(entry => entry.event === 'answer').map(entry => entry.decision)).toEqual(['decline', 'accept']);
+    const reviews = log.filter(entry => entry.event === 'review');
+    expect(reviews).toHaveLength(1);
+    expect(JSON.parse(reviews[0].message.input.split('\n\n').at(-1)).facts).toMatchObject({ ownTemporaryDeleteTargets: true });
+  });
+
+  it('asks the person as before while Commands is not Automatic, from the next request on', async () => {
+    const command = draftRepository('asked-repository');
+    try {
+      await setCommands('allowlist');
+      const asked = await turn([command], '{"decision":"allow"}', 'The person was asked.');
+      expect(asked).toMatchObject({ decisions: [], reviews: [] });
+      expect(asked.cards).toHaveLength(1);
+      await screen.press('Deny');
+      await until(() => historyText('deleter').includes('The person was asked.'));
+    } finally { await setCommands(undefined); }
+    const checked = await turn([command], '{"decision":"allow"}', 'Automatic again.');
+    expect(checked).toMatchObject({ decisions: ['accept'], cards: [] });
+    expect(checked.reviews).toHaveLength(1);
+  });
 });
 
 describe.runIf(process.platform === 'win32')('v0.9.102 Codex sandbox crossings through activate(): sandbox first, then the person', () => {
@@ -1008,7 +1128,7 @@ describe.runIf(process.platform === 'win32')('v0.9.102 Codex sandbox crossings t
     // The second escape is a card on the page: the exact command, the outside-run warning, and two choices.
     const [card] = screen.cards();
     expect(card.body.startsWith(command)).toBe(true);
-    expect(card.warning).toBe(`The command may touch credentials.\n\n${CODEX_COMMAND_CARD_WARNING}`);
+    expect(card.warning).toBe(`${NO_AI_ANSWER}\n\n${CODEX_COMMAND_CARD_WARNING}`);
     expect(card.text).toContain('Codex asked to run outside its sandbox.');
     expect(card.text).toContain(`Locations named in the command: ${path.join(outside, 'cmd.txt')}.`);
     const summary = card.text.indexOf('Stated purpose: The folder is outside the writable workspace.');
@@ -1132,6 +1252,8 @@ describe.runIf(process.platform === 'win32')('v0.9.102 Codex sandbox crossings t
   });
 });
 
+/** The fake reviewer exits without an answer. The value in the command no longer keeps it from being asked. */
+const NO_AI_ANSWER = 'The AI check stopped before answering, so this one is yours to decide. If this keeps happening, check that Claude Code or Codex is signed in.';
 /** A shell write into a folder, as App Server 0.165 transports it from Windows PowerShell. */
 const writeInto = (folder: string, secret = 'token=privatevalue') => `"C:\\WINDOWS\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -Command "Set-Content -LiteralPath '${path.join(folder, 'cmd.txt')}' -Value hi; # ${secret}"`;
 /** A download, as App Server 0.165 transports it: no file path anywhere in it. */

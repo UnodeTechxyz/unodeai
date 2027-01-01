@@ -50,6 +50,22 @@ function readdirWith(tree: Record<string, DirectoryEntry[]>): DirectoryReader {
 }
 
 describe('expandContextMentions', () => {
+  it('skips task temporary folders, including file and folder aliases', async () => {
+    const temporary = path.join(root, '.unode', 'tmp', 'task');
+    const out = await expandContextMentions(
+      '@.unode @.unode/tmp/task @.unode/tmp/task/private.md @file-alias.md @folder-alias', root, {
+        readFile: reader({ '.unode/tmp/task/private.md': 'PRIVATE CONTENT' }),
+        realpath: realpathWith({ 'file-alias.md': path.join(temporary, 'private.md'), 'folder-alias': temporary }),
+        stat: statWith(['.unode', '.unode/tmp/task']),
+        readDir: readdirWith({ '.unode': [dirent('tmp', true), dirent('rules.md')],
+          '.unode/tmp/task': [dirent('private.md')] }),
+      },
+    );
+    expect(out.split('\n').slice(1).join('\n')).toContain('.unode/rules.md');
+    expect(out.split('\n').slice(1).join('\n')).not.toMatch(/private\.md|PRIVATE CONTENT|folder-alias/);
+    expect(out).not.toContain('<attached_files>');
+  });
+
   it('preserves @file behavior and adds a folder tree for @folder', async () => {
     const out = await expandContextMentions('check @src/a.ts and @src/views', root, {
       readFile: reader({ 'src/a.ts': 'export const x = 1;' }),

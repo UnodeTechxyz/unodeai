@@ -45,6 +45,8 @@ export class PersistenceLane<T> {
   constructor(private readonly write: (value: T) => void | PromiseLike<void>,
     private readonly degraded: (error: unknown) => void) {}
 
+  isIdle(): boolean { return !this.capture && !this.inFlight && !this.queued; }
+
   private report(error: unknown): void {
     try { this.degraded(error); } catch { /* Reporting cannot block the ordered lane. */ }
   }

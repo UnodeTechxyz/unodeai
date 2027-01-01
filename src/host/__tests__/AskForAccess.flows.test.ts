@@ -518,6 +518,8 @@ function chatScreen(chat: ChatViewProvider) {
   page = bootWebviewScript(view.webview.html);
   let sent = 0;
   const pump = async () => {
+    // Let a scheduled host publication reach this synthetic page before reading its rows.
+    await vi.waitFor(() => expect((chat as any).statePostTimer).toBeUndefined(), { timeout: 1500 });
     for (const message of queued.splice(0)) deliver(message);
     while (sent < page!.postedMessages.length) fromPage?.(page!.postedMessages[sent++]);
     await flush();
@@ -1712,6 +1714,13 @@ describe('v0.9.102 the PM live strip on screen', () => {
     await flush();
     await h.screen().pump();
   };
+  const replyAfterDelivery = async (h: Host, task: string) => {
+    const delivered = h.ledger().inspectTaskStatus('pm', [task])[0].delivery?.observedAt;
+    expect(delivered).toBeDefined();
+    // These scenarios test a reply later than delivery. The synthetic backend can finish in the same clock tick.
+    await vi.waitFor(() => expect(Date.now()).toBeGreaterThan(Date.parse(delivered!)), { interval: 1 });
+    await backendReply(h, 'The summary is saved.');
+  };
   const stripNow = async (h: Host) => { await flush(); await h.screen().pump(); return h.screen().strip(); };
   const RUNNING = /^Running: dev \((under 1 min|\d+ min)\)\.$/;
   const PROMISE = 'The PM reports here when results come back.';
@@ -1789,7 +1798,7 @@ describe('v0.9.102 the PM live strip on screen', () => {
     await h.finishPrepare();
     expect(h.pm.turns).toHaveLength(3);
     expect(await stripNow(h)).toEqual(['dev finished. The PM is reviewing it now.']);
-    await backendReply(h, 'The summary is saved.');
+    await replyAfterDelivery(h, task);
     // v0.9.102 (Codex's audit of 2ddf9c46, F1b): the reply reported the result; it did not decide it. No automatic review
     // turn is registered in this host, so the decision still owed is a reminder until the PM records one.
     const afterReply = await stripNow(h);
@@ -1809,12 +1818,12 @@ describe('v0.9.102 the PM live strip on screen', () => {
     await flush();
     await h.finishPrepare();
     expect(h.pm.turns).toHaveLength(3);
-    await backendReply(h, 'The summary is saved.');
+    await replyAfterDelivery(h, task);
     // The reply was kept where src/extension.ts keeps it, no earlier than the result was placed into that turn.
     const kept = h.pmReplies.get('pm')!;
     const delivered = h.ledger().inspectTaskStatus('pm', [task])[0].delivery?.observedAt;
     expect(delivered).toBeDefined();
-    expect(Date.parse(kept)).toBeGreaterThanOrEqual(Date.parse(delivered!));
+    expect(Date.parse(kept)).toBeGreaterThan(Date.parse(delivered!));
     // A second store over the same saved state, as after a reload, reads the same reply: nothing is owed.
     const reloaded = pmReplyStore({ get: <T>(key: string) => h.workspaceState.get(key) as T | undefined, update: async () => undefined });
     expect(reloaded.get('pm')).toBe(kept);

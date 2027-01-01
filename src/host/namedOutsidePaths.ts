@@ -42,6 +42,11 @@ export function fileToolReachesAnotherComputer(resolved: string): boolean {
 /** `\\?\UNC\server\share\x` and `\\.\UNC\server\share\x` name the share `\\server\share\x` does. */
 const shareForm = (target: string): string => target.replace(/^[\\/]{2}[?.][\\/]UNC[\\/]/i, '\\\\');
 
+/** The share or `/net` host that a resolved path lies on, for comparison. Any other path stands for itself. */
+export function shareOf(resolved: string): string {
+  return (/^(?:[\\/]{2}[^\\/]+[\\/][^\\/]+|\/net\/[^/]+)/i.exec(shareForm(resolved))?.[0] ?? resolved).toLowerCase();
+}
+
 /**
  * v0.9.101 (E2, named by the Owner 2026-11-03): whether authority already held names `target`, a path
  * `reachesAnotherComputer` judges, by its spelling alone: one of `folders` holds it, or one of `files` is it. Nothing is

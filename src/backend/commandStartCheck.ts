@@ -1,5 +1,6 @@
 import * as fs from 'node:fs/promises';
-import type { BeforeCommandEffect, CommandPreparationFailure, StartRefusal } from './CommandExecution';
+import { policyChanged, type BeforeCommandEffect, type CommandPreparationFailure, type StartRefusal } from './CommandExecution';
+import { hostToolRefusalDetail } from './toolSummary';
 
 /**
  * v0.9.101 S4.2: the physical working folder a command was approved for, and the one check every command start runs.
@@ -28,7 +29,15 @@ export interface CwdIdentityAuthority {
 export const CWD_CHANGED_MESSAGE = 'Command not run: the working folder bound to this approval changed. Review the action in its current folder in a new request; this approval cannot be reused.';
 
 /** A folder that could not be observed when the command was approved, but exists now, was not what was approved. */
-export const CWD_APPEARED_MESSAGE = 'Command not run: its working folder did not exist when this action was approved and exists now. Review the action in its current folder in a new request; this approval cannot be reused.';
+export const CWD_APPEARED_MESSAGE = hostToolRefusalDetail('Command not run: its working folder did not exist when this action was approved and exists now. Review the action in its current folder in a new request; this approval cannot be reused.');
+
+export const REVIEWED_FILES_CHANGED_CARD = 'The files changed since the earlier review. Check the current details before approving.';
+
+export function commandReapprovalReason(change: CommandPreparationFailure): string {
+  return change.changed === 'working-folder' || change.message === CWD_APPEARED_MESSAGE
+    ? 'The working folder changed while you were deciding.'
+    : change.reason === 'effect-changed' ? REVIEWED_FILES_CHANGED_CARD : change.message;
+}
 
 const DISPOSED: CommandPreparationFailure = { ok: false, reason: 'disposed',
   message: 'Command not run: its approval was withdrawn because the agent was stopped, restarted or removed.' };
@@ -70,7 +79,7 @@ export async function sameCwdIdentity(before: CwdIdentityResult, cwd: string = b
 export async function cwdIdentityRefusal(before: CwdIdentityResult, authority: CwdIdentityAuthority = {}): Promise<CommandPreparationFailure | undefined> {
   if (await sameCwdIdentity(before, before.cwd, authority) !== 'changed') return undefined;
   return before.kind === 'unavailable'
-    ? { ok: false, reason: 'policy-changed', message: CWD_APPEARED_MESSAGE }
+    ? policyChanged(CWD_APPEARED_MESSAGE)
     : { ok: false, reason: 'effect-changed', message: CWD_CHANGED_MESSAGE, changed: 'working-folder' };
 }
 

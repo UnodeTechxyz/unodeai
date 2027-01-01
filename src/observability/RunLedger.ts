@@ -22,6 +22,7 @@ import {
   type UndecidedReviewFinding,
 } from '../backend/TeamTools';
 import { projectReviewLoop } from './ReviewLoopProjection';
+import { RunRequestIndex } from './RunRequestIndex';
 import { presentDelegationEvidence, type DelegationEvidencePresentation } from './DelegationEvidencePresentation';
 import { sanitizeVerificationPlan, type VerificationPlan } from '../backend/VerificationPlan';
 import { parseResponseOutcome } from '../backend/emptyReplyOutcome';
@@ -512,24 +513,6 @@ export interface RunRecord extends StoredRunRecord {
   droppedTurns: number;
 }
 
-/** Ignore the activity log, lease renewals and progress details that the Job outcome never renders. */
-function jobOutcomeRecordFacts(run: RunRecord) {
-  const { activity: _activity, droppedActivityItems: _droppedActivity, outcomeRepairs: _repairs, contextReceipts: _context,
-    contentReceipts: _content, objective: _objective, reviewObservations: _reviewObservations,
-    continuationPending: _continuation, delegations, awaitingAccess, ...record } = run;
-  const { owner: _waitOwner, since: _since, updatedAt: _updatedAt, abandoned: _abandoned, ...access } = awaitingAccess ?? {};
-  return {
-    ...record,
-    ...(awaitingAccess ? { awaitingAccess: access } : {}),
-    delegations: delegations.map(({ owner: _owner, instruction: _instruction, pmWakes: _wakes, progress, ...delegation }) => ({
-      ...delegation,
-      observedWork: !!progress && progress.agentId === delegation.agentId && progress.correlationId === delegation.handle
-        && (progress.modelRequests > 0 || progress.toolCalls > 0),
-      reviewStopped: progress?.terminalState === 'stopped',
-    })),
-  };
-}
-
 type FieldPolicy = {
   /** Fields copied into RunSummary; derived summary fields live in RUN_SUMMARY_DERIVED. */
   summary?: true;
@@ -693,10 +676,14 @@ export interface RunCardCloseout {
   endedAt?: string;
 }
 
+/** A merge can change card ordering without changing any stored record. The ID set stays exact. */
+type RunChangeListener = (progressOnly: boolean, changed: ReadonlySet<string>, reordered?: boolean) => void;
+
 export class RunLedger {
   /** Independent of worker delegations: PM direct writes are evidence too. Host-private, not portable. */
   readonly fileCommits: HostFileCommits;
   private records: RunRecord[];
+  private requestIndex?: RunRequestIndex;
   private readonly host?: RunHostIdentity;
   /**
    * v0.9.102 (the PM strip, the Owner's decision: a restart resets it): the attempts this host started in this
@@ -707,7 +694,9 @@ export class RunLedger {
   private readonly terminalToolFacts = new WeakMap<RunDelegation, OutcomePresentationV1>();
   private readonly liveDispatchInstructions = new WeakMap<RunDelegation, string>();
   private attemptPresentationRevision = 0;
-  private changeBatch?: { progressOnly?: boolean };
+  private changeBatch?: { changed: Set<string>; progressOnly?: boolean; liveProgressOnly?: boolean; reordered?: boolean };
+  private initialChanges: Set<string> | undefined;
+  private constructingChanges?: Set<string>;
 
   get delegationPresentationRevision(): number { return this.attemptPresentationRevision; }
   /**
@@ -752,6 +741,7 @@ export class RunLedger {
    */
   private readonly stoppedThreadTurns = new Map<string, string>();
   private readonly ownerLeaseMs: number;
+  private fileHeartbeats = new Map<string, { at: number; unreadable?: true }>();
   private readonly activeTurnId?: (agentId: string) => string | undefined;
   /** User objectives and pre-dispatch refusals waiting for their exact originating turn to dispatch work. */
   private pending = new Map<string, PendingCoordinatorEvidence>();
@@ -766,17 +756,37 @@ export class RunLedger {
   private pendingProgressByHandle = new Map<string, { agentId: string; progress: WorkerTaskProgressRecord }>();
   /** A manifest can precede the TeamTools dispatch callback, but it still has the delegation's handle. */
   private latestManifests = new Map<string, RunContextReceipt>();
-  private listeners = new Set<(progressOnly: boolean) => void>();
+  private listeners = new Map<RunChangeListener, boolean>();
 
   constructor(records: readonly unknown[] = [], options: RunLedgerOptions = {}) {
     this.fileCommits = new HostFileCommits(options.fileCommitFacts, options.saveFileCommitFacts);
-    this.records = records.map(record => normalizeRun(record)).filter((record): record is RunRecord => !!record).slice(-RUN_HISTORY_LIMIT);
+    const restored = records.flatMap(source => {
+      const run = normalizeRun(source);
+      return run ? [{ source, run }] : [];
+    });
+    const cutoff = Math.max(0, restored.length - RUN_HISTORY_LIMIT);
+    const retained = restored.slice(cutoff);
+    this.records = retained.map(({ run }) => run);
+    const changed = new Set(restored.slice(0, cutoff).map(({ run }) => run.id));
+    for (const { source, run } of retained) {
+      if (!isDeepStrictEqual(source, run)) changed.add(run.id);
+    }
     this.host = sanitizeHostIdentity(options.host);
     this.activeTurnId = options.activeTurnId;
     this.ownerLeaseMs = Number.isFinite(options.ownerLeaseMs) && Number(options.ownerLeaseMs) > 0
       ? Number(options.ownerLeaseMs)
       : RUN_OWNER_LEASE_MS;
+    this.constructingChanges = changed;
     this.reconcilePmTaskClosures();
+    this.constructingChanges = undefined;
+    this.initialChanges = changed;
+  }
+
+  /** Take startup repairs once. Subsequent changes are delivered through onDidChange. */
+  takeInitialChanges(): ReadonlySet<string> {
+    const changed = this.initialChanges;
+    this.initialChanges = undefined;
+    return changed ?? new Set();
   }
 
   /** P1 host-only ledger boundary. Views and coordinator adapters are wired in P2. */
@@ -807,19 +817,21 @@ export class RunLedger {
     if (delegation.state !== 'active' || !owner || !this.host || sameHost(owner, this.host)) return false;
     // Closing follow-up after this window reloads changes no execution or ownership.
     if (owner.hostInstanceId === this.host.hostInstanceId && pmClosureOf(delegation)?.state === 'unconfirmed') return false;
-    return now - Date.parse(owner.heartbeatAt) < this.ownerLeaseMs;
+    return now - this.ownerHeartbeat(owner) < this.ownerLeaseMs;
   }
 
   recordPmPendingTask(event: { coordinatorId: string; handle: string; agentId: string; instruction: string;
     contract: EffectiveTaskContract; originCorrelationId?: string; originTurnId?: string; stage: 'queued' | 'access' }): void {
     if (this.findCoordinatorDelegation(event.coordinatorId, event.handle)) return;
     const at = new Date().toISOString();
-    const run = this.openRunFor(event.coordinatorId, event.originCorrelationId, at, event.originTurnId);
+    const changed = new Set<string>();
+    const run = this.openRunFor(changed, event.coordinatorId, event.originCorrelationId, at, event.originTurnId);
     run.delegations.push({ handle: event.handle, agentId: event.agentId, requestedAgent: event.agentId,
       instruction: redactEvidenceText(event.instruction), contract: structuredClone(event.contract), dispatchedAt: at,
       ...(this.host ? { owner: { ...this.host, heartbeatAt: at } } : {}),
       pmPending: event.stage, state: 'active', dispositions: [] });
-    this.emit();
+    changed.add(run.id);
+    this.emit(changed);
   }
 
   endPmPendingTask(coordinatorId: string, handle: string, reason: string, at = new Date().toISOString(), provenance?: CoordinatorCancellationProvenance): boolean {
@@ -848,7 +860,7 @@ export class RunLedger {
       if (kind === 'close-follow-up' && existing.state === 'unconfirmed') {
         existing.kind = kind; existing.state = 'confirmed'; existing.followUpClosed = true;
         existing.updatedAt = new Date().toISOString();
-        this.setPmWakeState(d, 'consumed'); this.emit();
+        this.setPmWakeState(d, 'consumed'); this.emit(new Set([located.run.id]));
       }
       return structuredClone(existing);
     }
@@ -857,7 +869,7 @@ export class RunLedger {
     const closure: PmTaskClosure = { actionId: uuidv4(), by: 'user', requestedAt: at, updatedAt: at,
       kind, state: 'requested', target: structuredClone(target), stop: 'unconfirmed', followUpClosed: false };
     d.pmClosures = [...(d.pmClosures ?? []), closure];
-    this.setPmWakeState(d, 'held'); this.emit();
+    this.setPmWakeState(d, 'held'); this.emit(new Set([located.run.id]));
     return structuredClone(closure);
   }
 
@@ -882,7 +894,7 @@ export class RunLedger {
         cancelledAt: c.updatedAt, reason: 'Cancelled by the user' });
       return structuredClone(c);
     }
-    this.emit(); return structuredClone(c);
+    this.emit(new Set([located.run.id])); return structuredClone(c);
   }
 
   async closeOfflinePmTask(target: PmTaskTarget, kind: PmTaskClosure['kind'], persist: () => Promise<void>): Promise<PmTaskClosure | undefined> {
@@ -908,7 +920,8 @@ export class RunLedger {
     for (const run of this.records) for (const d of run.delegations) {
       const c = pmClosureOf(d);
       if (c?.state === 'requested') this.settlePmTaskClosure(c.target, c.actionId, c.stopReceipt?.outcome ?? 'unconfirmed');
-      repairPmCancellation(d);
+      // This repair used to be silent. Keep its notification separate from a preceding settlement.
+      if (repairPmCancellation(d)) this.publishChange(false, new Set([run.id]));
     }
   }
 
@@ -921,27 +934,32 @@ export class RunLedger {
 
   /** One handle-specific part of an existing host wake; grouped wakes retain their other parts. */
   registerPmTaskWake(coordinatorId: string, handle: string, id: string): void {
-    const d = this.findCoordinatorDelegation(coordinatorId, handle)?.delegation;
-    if (!d || !id || id.length > 500) return;
+    const located = this.findCoordinatorDelegation(coordinatorId, handle);
+    if (!located || !id || id.length > 500) return;
+    const d = located.delegation;
     d.pmWakes ??= [];
     if (d.pmWakes.some(w => w.id === id && w.attempt === pmAttempt(d))) return;
     const c = pmClosureOf(d);
     d.pmWakes.push({ id, attempt: pmAttempt(d), state: c?.followUpClosed ? 'consumed' : pmFollowUpBlocked(d) ? 'held' : 'pending',
       ...(c ? { closureActionId: c.actionId } : {}) });
-    this.emit();
+    this.emit(new Set([located.run.id]));
   }
 
   claimPmTaskWake(coordinatorId: string, handle: string, id: string): boolean {
-    const d = this.findCoordinatorDelegation(coordinatorId, handle)?.delegation;
-    const w = d?.pmWakes?.find(wake => wake.id === id && wake.attempt === pmAttempt(d));
-    if (!d || pmFollowUpBlocked(d) || !w || w.state !== 'pending') return false;
-    w.state = 'queued'; this.emit(); return true;
+    const located = this.findCoordinatorDelegation(coordinatorId, handle);
+    if (!located || pmFollowUpBlocked(located.delegation)) return false;
+    const d = located.delegation;
+    const w = d.pmWakes?.find(wake => wake.id === id && wake.attempt === pmAttempt(d));
+    if (w?.state !== 'pending') return false;
+    w.state = 'queued'; this.emit(new Set([located.run.id])); return true;
   }
 
   releasePmTaskWake(coordinatorId: string, handle: string, id: string): void {
-    const d = this.findCoordinatorDelegation(coordinatorId, handle)?.delegation;
-    const w = d?.pmWakes?.find(wake => wake.id === id && wake.attempt === pmAttempt(d));
-    if (d && w?.state === 'queued') { w.state = 'pending'; this.emit(); }
+    const located = this.findCoordinatorDelegation(coordinatorId, handle);
+    if (!located) return;
+    const d = located.delegation;
+    const w = d.pmWakes?.find(wake => wake.id === id && wake.attempt === pmAttempt(d));
+    if (w?.state === 'queued') { w.state = 'pending'; this.emit(new Set([located.run.id])); }
   }
 
   private setPmWakeState(d: RunDelegation, state: PmTaskWake['state']): void {
@@ -956,14 +974,14 @@ export class RunLedger {
     observeDecision?: (decision: RunOwnershipReconciliationDecision) => void,
   ): DelegationInterruptionEvent[] {
     const events: DelegationInterruptionEvent[] = [];
-    let changed = false;
+    const changed = new Set<string>();
     for (const run of this.records) {
       for (const delegation of run.delegations) {
         if (delegation.state !== 'active' || pmFollowUpBlocked(delegation)) continue;
         const decision = this.reconciliationDecision(delegation, detectedAt);
         observeDecision?.(decision);
         if (decision.action !== 'interrupt') continue;
-        changed = true;
+        changed.add(run.id);
         const event: DelegationInterruptionEvent = {
           coordinatorId: run.coordinatorId,
           handle: delegation.handle,
@@ -977,7 +995,7 @@ export class RunLedger {
         events.push(event);
       }
     }
-    if (changed) this.emit();
+    if (changed.size) this.emit(changed);
     return events;
   }
 
@@ -988,15 +1006,15 @@ export class RunLedger {
    */
   reconcileRestoredContinuations(detectedAt = new Date().toISOString()): number {
     let closed = 0;
-    let changed = false;
+    const changed = new Set<string>();
     for (const run of this.records) {
       const pending = owedContinuation(run);
       if (!pending) continue;
       if (this.reconciliationDecision({ handle: run.id, owner: pending.owner }, detectedAt).action !== 'interrupt') continue;
-      changed = true;
+      changed.add(run.id);
       if (this.endInterruptedContinuation(run, detectedAt)) closed++;
     }
-    if (changed) this.emit(detectedAt);
+    if (changed.size) this.emit(changed, detectedAt);
     return closed;
   }
 
@@ -1007,16 +1025,16 @@ export class RunLedger {
    */
   reconcileRestoredAwaitingAccess(detectedAt = new Date().toISOString()): number {
     let closed = 0;
-    let changed = false;
+    const changed = new Set<string>();
     for (const run of this.records) {
       if (!awaitingAccessOpen(run)) continue;
       if (this.reconciliationDecision({ handle: run.id, owner: run.awaitingAccess!.owner }, detectedAt).action !== 'interrupt') continue;
       run.awaitingAccess!.ended = { at: detectedAt, reason: 'reload' };
       run.awaitingAccess!.updatedAt = detectedAt;
-      changed = true;
+      changed.add(run.id);
       if (this.closeEndedWait(run, detectedAt)) closed++;
     }
-    if (changed) this.emit(detectedAt);
+    if (changed.size) this.emit(changed, detectedAt);
     return closed;
   }
 
@@ -1034,6 +1052,8 @@ export class RunLedger {
   }, at = new Date().toISOString()): void {
     const run = this.openRunForCorrelation(change.coordinatorId, change.correlationId);
     if (!run) return;
+    const before = run.awaitingAccess && { ...run.awaitingAccess };
+    const status = run.status;
     if (change.ended) {
       // v0.9.101 (H2b): a wait that ends at a limit no grant can change names that limit, whatever waited before it.
       if (change.ended.reason === 'hard-limit' && change.needs.length && !run.awaitingAccess?.ended) this.markAwaitingAccess(run, change.needs, at);
@@ -1047,7 +1067,8 @@ export class RunLedger {
       this.markAwaitingAccess(run, change.needs, at);
       if (change.abandoned) run.awaitingAccess!.abandoned = (run.awaitingAccess!.abandoned ?? 0) + change.abandoned;
     }
-    this.emit(at);
+    const changed = status !== run.status || !isDeepStrictEqual(before, run.awaitingAccess);
+    this.emit(new Set(changed ? [run.id] : []), at);
   }
 
   private markAwaitingAccess(run: RunRecord, needs: readonly RunAccessNeedInput[], at: string): void {
@@ -1111,13 +1132,14 @@ export class RunLedger {
 
   /** v0.9.100: before the reply goes out. Only the runs that own this thread: the coordinator's other runs go on as before. */
   beginContinuation(coordinatorId: string, correlationId: string, at = new Date().toISOString()): void {
-    let changed = false;
+    const changed = new Set<string>();
     for (const run of this.records) {
       if (run.status !== 'open' || run.coordinatorId !== coordinatorId || !this.ownsCorrelation(run, correlationId)) continue;
-      run.continuationPending = { at, ...(this.host ? { owner: { ...this.host, heartbeatAt: at } } : {}) };
-      changed = true;
+      const next = { at, ...(this.host ? { owner: { ...this.host, heartbeatAt: at } } : {}) };
+      if (!isDeepStrictEqual(run.continuationPending, next)) changed.add(run.id);
+      run.continuationPending = next;
     }
-    if (changed) this.emit(at);
+    if (changed.size) this.emit(changed, at);
   }
 
   /**
@@ -1131,16 +1153,16 @@ export class RunLedger {
 
   /** v0.9.100: the continuation will not run (Stop, or the agent is gone). The reply it followed is the run's last word. */
   abandonContinuation(coordinatorId: string, correlationId: string, at = new Date().toISOString()): void {
-    let changed = false;
+    const changed = new Set<string>();
     for (const run of this.records) {
       const pending = owedContinuation(run);
       if (!pending || run.coordinatorId !== coordinatorId || !this.ownsCorrelation(run, correlationId)) continue;
       this.endContinuation(run, at);
-      changed = true;
+      changed.add(run.id);
       if (pending.reply) this.closeRunOnReply(run, pending.reply.type, at, pending.reply.turnId);
       if (run.status !== 'open') { delete run.continuationPending; this.forgetRunTurns(run); }
     }
-    if (changed) this.emit(at);
+    if (changed.size) this.emit(changed, at);
   }
 
   /** A coordinator's closing reply, when nothing of its run is still owed. */
@@ -1194,12 +1216,15 @@ export class RunLedger {
    * the rules of the close, from the closing reply's own verdict, so an explicit Partial reply stays Partial. Only a
    * run its coordinator's reply closed is recomputed; one closed before this release keeps its closeout.
    */
-  private recomputeClosedCloseouts(handle: string): void {
+  private recomputeClosedCloseouts(handle: string, changed: Set<string>): void {
     for (const run of this.records) {
       if (run.status !== 'closed' || typeof run.closingReplyPartial !== 'boolean' || run.closeoutBasis) continue;
       const touches = run.delegations.some((delegation) => delegation.handle === handle
         || delegation.dispositions.some((entry) => entry.disposition === 'superseded' && entry.replacementHandle === handle));
-      if (touches) this.applyReplyCloseout(run, run.closingReplyPartial ? 'task.partial' : 'task.complete');
+      if (!touches) continue;
+      const before = run.closeoutCompletionState;
+      this.applyReplyCloseout(run, run.closingReplyPartial ? 'task.partial' : 'task.complete');
+      if (run.closeoutCompletionState !== before) changed.add(run.id);
     }
   }
 
@@ -1207,25 +1232,79 @@ export class RunLedger {
   recordHostHeartbeat(heartbeatAt = new Date().toISOString()): number {
     if (!this.host || !Number.isFinite(Date.parse(heartbeatAt))) return 0;
     let renewed = 0;
+    const changed = new Set<string>();
+    for (const [id, work] of this.ownedWork()) {
+      if (!sameHost(work.owner, this.host)) continue;
+      if (work.owner?.heartbeatAt !== heartbeatAt) changed.add(id);
+      work.owner = { ...this.host, heartbeatAt };
+      renewed++;
+    }
+    if (renewed > 0) this.emit(changed);
+    return renewed;
+  }
+
+  private *ownedWork(): Iterable<[string, { owner?: RunDelegationOwner }]> {
     for (const run of this.records) {
       const pending = owedContinuation(run);
-      if (pending && sameHost(pending.owner, this.host)) {
-        pending.owner = { ...this.host, heartbeatAt };
-        renewed++;
-      }
-      if (awaitingAccessOpen(run) && sameHost(run.awaitingAccess!.owner, this.host)) {
-        run.awaitingAccess!.owner = { ...this.host, heartbeatAt };
-        renewed++;
-      }
-      for (const delegation of run.delegations) {
-        if ((delegation.state !== 'active' && !standingResultProjection(run, delegation)?.blocksComplete)
-          || !sameHost(delegation.owner, this.host)) continue;
-        delegation.owner = { ...this.host, heartbeatAt };
-        renewed++;
+      if (pending?.owner) yield [run.id, pending];
+      if (awaitingAccessOpen(run) && run.awaitingAccess?.owner) yield [run.id, run.awaitingAccess];
+      for (const row of run.delegations) {
+        if (row.owner && (row.state === 'active' || standingResultProjection(run, row)?.blocksComplete)) yield [run.id, row];
       }
     }
-    if (renewed > 0) this.emit();
-    return renewed;
+  }
+
+  hasLocallyOwnedWork(): boolean {
+    if (!this.host) return false;
+    for (const [, work] of this.ownedWork()) if (sameHost(work.owner, this.host)) return true;
+    return false;
+  }
+
+  openOwnerEpochs(): ReadonlySet<string> {
+    const epochs = new Set<string>();
+    for (const [, work] of this.ownedWork()) epochs.add(work.owner!.epoch);
+    return epochs;
+  }
+
+  observeFileHeartbeats(heartbeats: ReadonlyMap<string, number | null | undefined>): void {
+    const next = new Map<string, { at: number; unreadable?: true }>();
+    for (const [epoch, at] of heartbeats) {
+      const previous = this.fileHeartbeats.get(epoch);
+      if (typeof at === 'number') next.set(epoch, { at });
+      else if (previous && (!previous.unreadable || at === null)) next.set(epoch, previous);
+      // An unreadable first check delays takeover for one existing lease. Repeated failures keep that start time.
+      else if (at === null) next.set(epoch, { at: Date.now(), unreadable: true });
+    }
+    this.fileHeartbeats = next;
+  }
+
+  /** Drop the previous Reset generation from the shared ledger without replacing its subscribers. */
+  clearRunHistory(): void {
+    const ids = new Set(this.records.map(run => run.id));
+    this.records = [];
+    this.requestIndex = undefined;
+    this.fileHeartbeats = new Map();
+    this.attemptsStartedHere.clear();
+    this.attemptPresentationRevision++;
+    this.coordinatorLeftRuns.clear();
+    this.lastCoordinatorReplyTurns.clear();
+    this.stoppedCoordinatorTurns.clear();
+    this.unclaimedTurns.clear();
+    this.unclaimedReplyTurns.clear();
+    this.unclaimedReplies.clear();
+    this.stoppedThreadTurns.clear();
+    this.pending.clear();
+    this.pendingWithoutCorrelation.clear();
+    this.pendingScopeApplications.clear();
+    this.pendingProgressByHandle.clear();
+    this.latestManifests.clear();
+    if (ids.size) this.emit(ids);
+  }
+
+  ownerHeartbeat(owner: RunDelegationOwner): number {
+    const recorded = Date.parse(owner.heartbeatAt);
+    const observed = this.fileHeartbeats.get(owner.epoch)?.at;
+    return observed === undefined ? recorded : Number.isFinite(recorded) ? Math.max(observed, recorded) : observed;
   }
 
   /** A continuation somewhere is still owed, this host's to renew or another's to watch. */
@@ -1248,8 +1327,8 @@ export class RunLedger {
     const owner = located.delegation.owner;
     if (sameHost(owner, this.host)) return false;
     if (owner && owner.hostInstanceId !== this.host.hostInstanceId
-      && Date.parse(observedAt) - Date.parse(owner.heartbeatAt) < this.ownerLeaseMs) return false;
-    located.delegation.owner = { ...this.host, heartbeatAt: observedAt }; this.emit(); return true;
+      && Date.parse(observedAt) - this.ownerHeartbeat(owner) < this.ownerLeaseMs) return false;
+    located.delegation.owner = { ...this.host, heartbeatAt: observedAt }; this.emit(new Set([located.run.id])); return true;
   }
 
   /** Settle every active delegation owned by a worker that stopped without a terminal result. */
@@ -1259,6 +1338,7 @@ export class RunLedger {
     detectedAt = new Date().toISOString(),
   ): DelegationInterruptionEvent[] {
     const events: DelegationInterruptionEvent[] = [];
+    const changed = new Set<string>();
     for (const run of this.records) {
       for (const delegation of run.delegations) {
         if (delegation.agentId !== agentId || delegation.state !== 'active' || delegation.pmPending || pmFollowUpBlocked(delegation)) continue;
@@ -1272,28 +1352,33 @@ export class RunLedger {
           detectedAt,
         };
         this.applyInterruption(delegation, event);
+        changed.add(run.id);
         events.push(event);
       }
     }
-    if (events.length > 0) this.emit();
+    if (events.length > 0) this.emit(changed);
     return events;
   }
 
-  onDidChange(listener: (progressOnly: boolean) => void): () => void {
-    this.listeners.add(listener);
+  /** The whole-snapshot saver keeps its old triggers. A per-run saver also observes persisted merges. */
+  onDidChange(
+    listener: RunChangeListener,
+    { includePersistedMerges = false }: { includePersistedMerges?: boolean } = {},
+  ): () => void {
+    this.listeners.set(listener, includePersistedMerges);
     return () => this.listeners.delete(listener);
   }
 
   /** Publish a synchronous group of updates as one change. */
   batchChanges<T>(change: () => T): T {
     if (this.changeBatch) return change();
-    const batch: { progressOnly?: boolean } = {};
+    const batch: NonNullable<RunLedger['changeBatch']> = { changed: new Set() };
     this.changeBatch = batch;
     try {
       return change();
     } finally {
       this.changeBatch = undefined;
-      if (batch.progressOnly !== undefined) this.notifyChange(batch.progressOnly);
+      if (batch.progressOnly !== undefined) this.notifyChange(batch.progressOnly, batch.changed, batch.liveProgressOnly, batch.reordered);
     }
   }
 
@@ -1416,7 +1501,14 @@ export class RunLedger {
 
   /** Apply a persisted source without taking a snapshot of the entire live ledger. */
   mergePersistedRuns(latestPersisted: readonly unknown[]): void {
-    this.mergeNormalizedRuns(latestPersisted.map(record => normalizeRun(record)));
+    const liveActivity = new Map(this.records.map(run => [run.id, run.activity]));
+    this.mergeNormalizedRuns(latestPersisted.map(record => normalizeRun(record, (id, activity) => {
+      const live = liveActivity.get(id);
+      // The live entries already passed normalization with stable redaction. Reuse them only
+      // when the stored rows match exactly, including their field order.
+      return live && live.every(entry => activityWithStableRedaction.has(entry)) && sameStoredActivity(live, activity)
+        ? live : normalizeRunActivity(activity);
+    })));
   }
 
   /**
@@ -1444,7 +1536,9 @@ export class RunLedger {
   }
 
   private mergeNormalizedRuns(records: readonly (RunRecord | undefined)[], consolidation = false): void {
+    const changed = new Set<string>();
     const localById = new Map(this.records.map((run) => [run.id, run]));
+    const added = new Set<string>();
     for (const externalRun of records) {
       if (!externalRun) continue;
       const localRun = localById.get(externalRun.id);
@@ -1454,21 +1548,37 @@ export class RunLedger {
         const restored = consolidation
           ? { ...structuredClone({ ...externalRun, activity: [] }), activity: externalRun.activity }
           : structuredClone(externalRun);
-        this.records.push(restored);
+        this.addRun(restored);
         localById.set(restored.id, restored);
+        added.add(restored.id);
         continue;
       }
+      // The merge replaces or reuses every other field. Only delegations can be edited in place.
+      const { activity: oldActivity, ...before } = localRun;
+      before.delegations = structuredClone(before.delegations);
       mergeRunFromSharedSnapshot(localRun, externalRun, this.host);
+      const { activity, ...after } = localRun;
+      // Absent and undefined fields store the same value. Compare activity without encoding its text.
+      if (!isDeepStrictEqual(oldActivity, activity)
+        || (!isDeepStrictEqual(before, after)
+          && !isDeepStrictEqual(JSON.parse(JSON.stringify(before)), JSON.parse(JSON.stringify(after))))) {
+        changed.add(localRun.id);
+      }
     }
     this.records.sort((left, right) => left.startedAt.localeCompare(right.startedAt));
-    if (this.records.length > RUN_HISTORY_LIMIT) {
-      this.records.splice(0, this.records.length - RUN_HISTORY_LIMIT);
+    this.pruneRuns(changed);
+    const reordered = this.requestIndex?.reorder(this.records, added);
+    const retained = this.retainedRunIds();
+    for (const id of added) {
+      if (retained.has(id)) changed.add(id);
+      else changed.delete(id); // Inserted and pruned by the same merge.
     }
     // A merged disposition may complete a resolved run; the proof of leaving still comes only from this host.
     const at = new Date().toISOString();
     for (const run of this.records) {
-      this.maybeCloseResolvedInterruptedRun(run, at);
+      if (this.maybeCloseResolvedInterruptedRun(run, at)) changed.add(run.id);
     }
+    if (changed.size || reordered) this.publishChange(false, changed, true, reordered);
   }
 
   list(): RunSummary[] {
@@ -1480,34 +1590,32 @@ export class RunLedger {
     return record ? structuredClone(record) : undefined;
   }
 
-  /** The mutable ledger is never exposed to a card reader. Only presentation facts are compared on a hit. */
-  jobOutcomeFacts(id: string) {
-    const run = this.records.find(candidate => candidate.id === id);
-    if (!run) return undefined;
-    const chain = this.requestRunsOf({ ...run });
-    const runs = [run, ...chain];
-    return {
-      signature: JSON.stringify(runs.map(jobOutcomeRecordFacts)),
-      coordinatorId: run.coordinatorId,
-      closingTurnId: run.closingTurnId,
-      usageUnitIds: run.turns.flatMap(turn => turn.state === 'recorded' && turn.usageUnitId ? [turn.usageUnitId] : []),
-    };
+  /** The cards of the changed records and the requests they now belong to. */
+  jobOutcomeRelatedIds(changed: ReadonlySet<string>): ReadonlySet<string> {
+    return this.runRequestIndex().relatedIds(changed);
   }
 
   /** Read all records needed to build this card in one detached snapshot. Activity is a separate surface. */
-  jobOutcomeRuns(id: string): { run?: RunRecord; chain: RunRecord[] } {
-    const found = this.records.find(candidate => candidate.id === id);
+  jobOutcomeRuns(id: string, copies?: WeakMap<RunRecord, { run: RunRecord; chain: RunRecord[] }>): { run?: RunRecord; chain: RunRecord[] } {
+    const found = this.runRequestIndex().find(id);
     if (!found) return { chain: [] };
+    const before = copies?.get(found);
+    if (before) return before;
     const run = { ...found, activity: [] };
-    const chain = this.requestRunsOf(run).map(row => row === found ? run : { ...row, activity: [] });
-    return structuredClone({ run, chain });
+    const records = this.requestRunsOf(run);
+    const snapshot = structuredClone({ run, chain: records.map(row => row === found ? run : { ...row, activity: [] }) });
+    if (copies) {
+      records.forEach((row, index) => copies.set(row, { run: snapshot.chain[index], chain: snapshot.chain }));
+      copies.set(found, snapshot);
+    }
+    return snapshot;
   }
 
   observeMessage(message: Message): void {
     if (message.from === 'user' && message.type === 'ask.question' && message.to !== '*') {
       const pending = this.pendingFor(message.correlationId ?? message.id);
       pending.objective = redactEvidenceText(String(message.payload.instruction ?? ''));
-      this.emit();
+      this.emit(new Set());
       return;
     }
 
@@ -1518,6 +1626,7 @@ export class RunLedger {
     }
 
     const affected = this.records.filter((run) => run.status === 'open' && this.messageBelongsToRun(run, message));
+    const changed = new Set(affected.map(run => run.id));
     for (const run of affected) {
       this.appendActivity(run, message);
     }
@@ -1527,10 +1636,11 @@ export class RunLedger {
     const provenance = cancellation?.cancellationProvenance;
     if (message.type === 'system.error' && cancellation?.cancelled === true
       && provenance?.kind === 'coordinator-tool' && provenance.actorId === message.to) {
-      this.recordDelegationCancelled({
+      const cancelled = this.cancelDelegation({
         coordinatorId: message.to, agentId: message.from, handle: message.correlationId,
         reason: String(message.payload.instruction ?? ''), cancelledAt: message.timestamp, provenance,
       });
+      if (cancelled) changed.add(cancelled.id);
     }
     const recordedOutcome = this.recordTurnOutcome(affected, message);
 
@@ -1606,13 +1716,13 @@ export class RunLedger {
         }
       }
     }
-    if (affected.length > 0 || latched || recordedOutcome) {
+    if (changed.size || latched || recordedOutcome) {
       // A run this reply lets the host close was left by the turn that sent the reply: that is the coordinator
       // turn active at the close.
       this.hostCloseTurn = latched ? { coordinatorId: message.from, turnId: turnIdOf(message) } : undefined;
       try {
         // The exact progress shape cannot enter the terminal reply, continuation or stop branches above.
-        this.emit(message.timestamp, ordinaryLogMessage(message) && !latched && !recordedOutcome);
+        this.emit(changed, message.timestamp, ordinaryLogMessage(message) && !latched && !recordedOutcome);
       } finally {
         this.hostCloseTurn = undefined;
       }
@@ -1678,14 +1788,16 @@ export class RunLedger {
     const entry = parseRunTurnEntry({ state: 'recorded', agentId, ...event });
     if (!entry) {
       // The host named this run for the turn but the entry is not one it could have built: counted, not kept.
-      run.droppedTurns = Math.min(MAX_TURN_OUTCOME_COUNT, run.droppedTurns + 1);
-      this.emit();
+      const dropped = Math.min(MAX_TURN_OUTCOME_COUNT, run.droppedTurns + 1);
+      const changed = new Set(dropped === run.droppedTurns ? [] : [run.id]);
+      run.droppedTurns = dropped;
+      this.emit(changed);
       return true;
     }
     const merged = mergeRunTurnEntries(run.turns, [entry]);
     if (JSON.stringify(merged) === JSON.stringify(run.turns)) return false;
     run.turns = merged;
-    this.emit(entry.state === 'recorded' ? entry.timing.settledAt : undefined);
+    this.emit(new Set([run.id]), entry.state === 'recorded' ? entry.timing.settledAt : undefined);
     return true;
   }
 
@@ -1696,7 +1808,7 @@ export class RunLedger {
       const turn = runs[0].turns.find(entry => entry.turnId === turnId);
       if (turn?.state !== 'recorded' || turn.agentId !== agentId || turn.work?.confirmedFileWrite) return;
       turn.work = { categories: turn.work?.categories ?? [], confirmedFileWrite: true };
-      this.emit();
+      this.emit(new Set([runs[0].id]));
     } else if (!runs.length) {
       for (const [key, turn] of this.unclaimedTurns) {
         if (turn.turnId === turnId && key === unclaimedKey(agentId, turn.correlationId)) {
@@ -1797,14 +1909,16 @@ export class RunLedger {
     const resumed = preparation?.delegation.pmPending === 'access' && preparation.delegation.state === 'active'
       ? preparation : undefined;
     const pendingRun = pending?.delegation.pmPending ? pending.run : resumed?.run;
+    const changed = new Set<string>();
     const run = pendingRun ?? (parentRun && linkInParentRun && !linkInParentRun.retryLinkGap
-      ? parentRun : this.openRunFor(event.coordinatorId, event.originCorrelationId, dispatchedAt, event.originTurnId));
+      ? parentRun : this.openRunFor(changed, event.coordinatorId, event.originCorrelationId, dispatchedAt, event.originTurnId));
     const requestedScope = scopeSummary(event.scope);
     const route = event.route ? sanitizeRouteReceipt(event.route) : undefined;
     const routing = event.routing ? sanitizeRoutingReceipt(event.routing) : undefined;
     const index = run.delegations.findIndex(candidate => candidate.handle === event.handle);
     let delegation = run.delegations[index];
     if (delegation?.pmPending && (delegation.state !== 'active' || pmFollowUpBlocked(delegation))) return run.id;
+    changed.add(run.id);
     if (!delegation || delegation.pmPending) {
       delegation = {
         handle: event.handle,
@@ -1876,6 +1990,7 @@ export class RunLedger {
       timestamp: dispatchedAt,
     });
     if (resumed) {
+      changed.add(resumed.run.id);
       const original = resumed.delegation;
       const reason = 'Resumed after access was granted.';
       applyCancellation(original, dispatchedAt, reason);
@@ -1883,7 +1998,8 @@ export class RunLedger {
         reason, replacementHandle: delegation.handle, recordedAt: dispatchedAt, outcome: 'no-evidence' });
     }
     if (event.replacesHandle && event.replacementReason && event.replacesHandle !== delegation.handle) {
-      const original = this.findCoordinatorDelegation(event.coordinatorId, event.replacesHandle)?.delegation;
+      const replaced = this.findCoordinatorDelegation(event.coordinatorId, event.replacesHandle);
+      const original = replaced?.delegation;
       // v0.9.101 (G3): a retry by resume_ref replaces a settled task that did not finish, in this same step, and only
       // one that nothing has superseded or abandoned yet. An interrupted task is replaced as before.
       const settledReplacement = event.replacementBasis === 'resume-ref' || event.replacementBasis === 'continuation';
@@ -1908,10 +2024,11 @@ export class RunLedger {
           const result = original.resultHistory?.find((row) => row.ref.revision === original.currentResultRevision);
           if (result) result.decision = { value: 'superseded', recordedAt: dispatchedAt, reason };
         }
-        this.recomputeClosedCloseouts(original.handle);
+        changed.add(replaced.run.id);
+        this.recomputeClosedCloseouts(original.handle, changed);
       }
     }
-    this.emit(dispatchedAt);
+    this.emit(changed, dispatchedAt);
     return run.id;
   }
 
@@ -1967,20 +2084,24 @@ export class RunLedger {
     // v0.9.106 (Codex's audit of 63658176, RC-1): a refusal that comes after its request ended (a start refused once the
     // coordinator had replied) belongs to that request's run, which is closed. Before, it waited in memory for a run
     // that would never open, and neither the saved runs nor the evidence pack had it.
+    const changed = new Set<string>();
     const ended = !run && event.taskState !== 'needs-access' && event.originCorrelationId
-      ? this.endedRunForThread(event.coordinatorId, event.originCorrelationId, receipt.recordedAt, event.originTurnId)
+      ? this.endedRunForThread(changed, event.coordinatorId, event.originCorrelationId, receipt.recordedAt, event.originTurnId)
       : undefined;
     // v0.9.101 (H2a): work kept waiting has a run, as a policy refusal does, and the run is marked waiting in this write.
     if (event.taskState === 'needs-access') {
-      const waiting = run ?? this.openRunFor(event.coordinatorId, event.originCorrelationId, receipt.recordedAt, event.originTurnId);
+      const waiting = run ?? this.openRunFor(changed, event.coordinatorId, event.originCorrelationId, receipt.recordedAt, event.originTurnId);
+      changed.add(waiting.id);
       waiting.refusedDispatches.push(receipt);
       const before = waiting.awaitingAccess && !waiting.awaitingAccess.ended ? waiting.awaitingAccess.needs : [];
       this.markAwaitingAccess(waiting, [...before, ...(event.awaitingAccess ?? [])], receipt.recordedAt);
     } else if (run) {
+      changed.add(run.id);
       run.refusedDispatches.push(receipt);
     } else if (ended) {
       // Recorded once: the same refusal recorded again adds nothing.
       if (!ended.refusedDispatches.some((entry) => refusalKey(entry) === refusalKey(receipt))) {
+        changed.add(ended.id);
         ended.refusedDispatches.push(receipt);
         // v0.9.106 (retest 3): the close was decided without it. Computed again by the rules of that close, so a
         // request whose only dispatch never started is not left Complete.
@@ -1989,11 +2110,11 @@ export class RunLedger {
         }
       }
     } else if (event.taskState === 'policy-refused') {
-      this.openRunFor(event.coordinatorId, event.originCorrelationId, receipt.recordedAt, event.originTurnId).refusedDispatches.push(receipt);
+      this.openRunFor(changed, event.coordinatorId, event.originCorrelationId, receipt.recordedAt, event.originTurnId).refusedDispatches.push(receipt);
     } else {
       this.pendingFor(event.originCorrelationId, event.coordinatorId).refusedDispatches.push(receipt);
     }
-    this.emit();
+    this.emit(changed);
   }
 
   recordReviewObservation(observation: ArtifactReviewObservation): void {
@@ -2005,7 +2126,7 @@ export class RunLedger {
     if (!run) return;
     if (run.reviewObservations.some((entry) => entry.reviewerAttemptId === sanitized.reviewerAttemptId)) return;
     run.reviewObservations.push(sanitized);
-    this.emit();
+    this.emit(new Set([run.id]));
   }
 
   recordDelegationEvidence(event: {
@@ -2029,10 +2150,13 @@ export class RunLedger {
     }
     if (event.executionEnded === false) {
       if (located.delegation.state !== 'active') return;
-      located.delegation.evidence = sanitizeEvidence(event.evidence);
-      this.emit();
+      const evidence = sanitizeEvidence(event.evidence);
+      const changed = !isDeepStrictEqual(located.delegation.evidence, evidence);
+      located.delegation.evidence = evidence;
+      this.emit(new Set(changed ? [located.run.id] : []));
       return;
     }
+    let before = structuredClone(located.delegation);
     located.delegation.state = 'settled';
     located.delegation.settledAt ??= located.delegation.progress?.settledAt ?? new Date().toISOString();
     const evidence = sanitizeEvidence(event.evidence);
@@ -2040,7 +2164,9 @@ export class RunLedger {
     evidence.changedFiles = [...new Set([...evidence.changedFiles, ...observedPaths])];
     located.delegation.evidence = evidence;
     const closure = pmClosureOf(located.delegation);
-    if (closure && closure.state !== 'failed') this.settlePmTaskClosure(closure.target, closure.actionId, 'settled');
+    if (closure && closure.state !== 'failed' && this.settlePmTaskClosure(closure.target, closure.actionId, 'settled')) {
+      before = structuredClone(located.delegation);
+    }
     if (evidence.unrecordedWrites) {
       located.delegation.diffDigest = undefined;
       located.delegation.diffDigestUnavailable = 'unrecorded-write';
@@ -2053,8 +2179,9 @@ export class RunLedger {
       }
     }
     // v0.9.101 (G3): a replacement that finishes after its original's run closed.
-    this.recomputeClosedCloseouts(event.handle);
-    this.emit();
+    const changed = new Set(isDeepStrictEqual(before, located.delegation) ? [] : [located.run.id]);
+    this.recomputeClosedCloseouts(event.handle, changed);
+    this.emit(changed);
   }
 
   /** Mark a settled async result as still owned by the delivery mailbox. */
@@ -2088,9 +2215,15 @@ export class RunLedger {
     const history = normalizeDelegationResults(located.delegation).resultHistory;
     if (!history || history.length !== 1 || history[0].conflict || history[0].delivery !== 'pending') return undefined;
     const row = history[0];
-    located.delegation.resultReservation ??= { coordinatorId, ref: row.ref, attemptId: row.attemptId, settledEventId: row.settledEventId };
-    located.delegation.resultHistory = history; located.delegation.currentResultRevision = row.ref.revision;
-    this.emit(); return this.resultIdentity(coordinatorId, handle);
+    const { delegation, run } = located;
+    const changed = delegation.resultReservation === undefined
+      || delegation.currentResultRevision !== row.ref.revision
+      || !isDeepStrictEqual(delegation.resultHistory, history);
+    delegation.resultReservation ??= { coordinatorId, ref: row.ref, attemptId: row.attemptId, settledEventId: row.settledEventId };
+    delegation.resultHistory = history;
+    delegation.currentResultRevision = row.ref.revision;
+    this.emit(new Set(changed ? [run.id] : []));
+    return this.resultIdentity(coordinatorId, handle);
   }
 
   beginResultRework(coordinatorId: string, handle: string): void {
@@ -2108,7 +2241,7 @@ export class RunLedger {
     this.terminalToolFacts.delete(located.delegation);
     this.liveDispatchInstructions.delete(located.delegation);
     this.attemptsStartedHere.add(attemptKey(handle, located.delegation.resultReservation.ref.revision));
-    delete located.delegation.delivery; this.emit();
+    delete located.delegation.delivery; this.emit(new Set([located.run.id]));
   }
 
   recordResultSettlement(identity: ResultCompletionIdentity, state: 'ready' | 'failed'): void {
@@ -2126,21 +2259,25 @@ export class RunLedger {
     this.terminalToolFacts.delete(located.delegation);
     if (presentation?.settledEventId === identity.settledEventId) located.delegation.outcomePresentationV1 = presentation;
     const closure = pmClosureOf(located.delegation);
-    if (closure && closure.state !== 'failed') this.settlePmTaskClosure(closure.target, closure.actionId, 'settled');
+    const published = closure && closure.state !== 'failed' && this.settlePmTaskClosure(closure.target, closure.actionId, 'settled');
+    const changed = new Set(!published || located.delegation.resultRecovery !== undefined ? [located.run.id] : []);
     delete located.delegation.resultRecovery;
-    this.recomputeClosedCloseouts(identity.ref.handle);
-    this.emit();
+    this.recomputeClosedCloseouts(identity.ref.handle, changed);
+    this.emit(changed);
   }
 
   resultScope(coordinatorId: string, handle: string, event: ResultScopeEvent): void {
     const located = this.findCoordinatorDelegation(coordinatorId, handle);
     if (!located) return;
+    const changed = new Set<string>();
     for (const result of located.delegation.resultHistory ?? []) {
       if (result.decisionScopes?.at(-1)?.state === 'closed' || event.state === 'reopened'
         && result.decisionScopes?.at(-1)?.state !== 'suspended') continue;
-      result.decisionScopes = [...(result.decisionScopes ?? []), structuredClone(event)].slice(-256);
+      const scopes = [...(result.decisionScopes ?? []), structuredClone(event)].slice(-256);
+      if (!isDeepStrictEqual(scopes, result.decisionScopes)) changed.add(located.run.id);
+      result.decisionScopes = scopes;
     }
-    this.emit();
+    this.emit(changed);
   }
 
   /**
@@ -2153,7 +2290,7 @@ export class RunLedger {
       ? located.delegation.resultHistory?.find(row => row.ref.revision === ref.revision) : undefined;
     if (!result || pmFollowUpBlocked(located!.delegation) || result.reviewContinuation === 'consumed' || result.reviewContinuation === state) return false;
     result.reviewContinuation = state;
-    this.emit();
+    this.emit(new Set([located!.run.id]));
     return true;
   }
 
@@ -2164,7 +2301,7 @@ export class RunLedger {
       ? located.delegation.resultHistory?.find(row => row.ref.revision === ref.revision) : undefined;
     if (result?.reviewContinuation !== 'consumed' || pmClosureOf(located!.delegation)?.followUpClosed) return false;
     result.reviewContinuation = 'scheduled';
-    this.emit();
+    this.emit(new Set([located!.run.id]));
     return true;
   }
 
@@ -2182,6 +2319,7 @@ export class RunLedger {
    */
   closeUnavailableResults(coordinatorId: string, cause: ResultScopeEvent['cause'], at = new Date().toISOString()): number {
     let closed = 0;
+    const ids = new Set<string>();
     for (const run of this.records) {
       if (run.status !== 'open' || run.coordinatorId !== coordinatorId) continue;
       let changed = false;
@@ -2193,16 +2331,19 @@ export class RunLedger {
         changed = true;
         closed++;
       }
-      if (changed) this.closeStoppedRunOfIdleCoordinator(run, at);
+      if (changed) {
+        ids.add(run.id);
+        this.closeStoppedRunOfIdleCoordinator(run, at);
+      }
     }
-    if (closed) this.emit(at);
+    if (closed) this.emit(ids, at);
     return closed;
   }
 
   resultRecovery(coordinatorId: string, handle: string, reason: ResultRecovery | undefined): void {
     const located = this.findCoordinatorDelegation(coordinatorId, handle);
     if (!located || located.delegation.resultRecovery === reason) return;
-    located.delegation.resultRecovery = reason; this.emit();
+    located.delegation.resultRecovery = reason; this.emit(new Set([located.run.id]));
   }
 
   recordDeliveryPending(handle: string, observedAt = new Date().toISOString()): void {
@@ -2210,8 +2351,10 @@ export class RunLedger {
     if (!located || located.delegation.state !== 'settled' || located.delegation.delivery?.state === 'delivered') {
       return;
     }
-    located.delegation.delivery = { state: 'pending', observedAt };
-    this.emit();
+    const delivery = { state: 'pending' as const, observedAt };
+    const changed = !isDeepStrictEqual(located.delegation.delivery, delivery);
+    located.delegation.delivery = delivery;
+    this.emit(new Set(changed ? [located.run.id] : []));
   }
 
   /** Record the exact host path that placed a result into a coordinator turn or tool result. */
@@ -2231,7 +2374,7 @@ export class RunLedger {
     if (located.delegation.delivery?.state === 'delivered') return;
     located.delegation.delivery = { state: 'delivered', observedAt, via };
     if (result) { result.delivery = 'delivered'; result.deliveredVia = via; }
-    this.emit();
+    this.emit(new Set([located.run.id]));
   }
 
   /**
@@ -2262,15 +2405,11 @@ export class RunLedger {
     }
     if (event.contentObserved === false || (event.afterSha256 !== undefined && !/^[a-f0-9]{64}$/.test(event.afterSha256))
       || (event.beforeSha256 !== undefined && event.beforeSha256 !== null && !/^[a-f0-9]{64}$/.test(event.beforeSha256))) {
-      located.delegation.diffDigest = undefined;
-      located.delegation.diffDigestUnavailable = 'file-content-not-observed';
-      this.emit();
+      this.recordUnobservedFileChange(located, 'file-content-not-observed');
       return;
     }
     if (event.operation === 'delete-directory') {
-      located.delegation.diffDigest = undefined;
-      located.delegation.diffDigestUnavailable = 'directory-tree-content-not-observed';
-      this.emit();
+      this.recordUnobservedFileChange(located, 'directory-tree-content-not-observed');
       return;
     }
     if (located.delegation.diffDigestUnavailable) {
@@ -2285,8 +2424,20 @@ export class RunLedger {
     } else {
       files.push({ path: event.path, beforeContentHash, afterContentHash });
     }
-    located.delegation.diffDigest = makeRunDiffDigest(files);
-    this.emit();
+    const digest = makeRunDiffDigest(files);
+    const changed = !isDeepStrictEqual(located.delegation.diffDigest, digest);
+    located.delegation.diffDigest = digest;
+    this.emit(new Set(changed ? [located.run.id] : []));
+  }
+
+  private recordUnobservedFileChange(
+    { run, delegation }: { run: RunRecord; delegation: RunDelegation },
+    reason: RunDelegation['diffDigestUnavailable'],
+  ): void {
+    const changed = !!delegation.diffDigest || delegation.diffDigestUnavailable !== reason;
+    delegation.diffDigest = undefined;
+    delegation.diffDigestUnavailable = reason;
+    this.emit(new Set(changed ? [run.id] : []));
   }
 
   /**
@@ -2294,12 +2445,14 @@ export class RunLedger {
    * progress timing without asking a model (or a human) to grade the worker's prose.
    */
   recordToolCheck(agentId: string, handle: string, attemptId: string, timing: ClaudeToolCheck): void {
-    const delegation = this.findDelegation(handle)?.delegation;
-    if (!delegation || delegation.state !== 'active' || delegation.agentId !== agentId || delegation.attemptId !== attemptId) return;
+    const located = this.findDelegation(handle);
+    if (!located) return;
+    const { run, delegation } = located;
+    if (delegation.state !== 'active' || delegation.agentId !== agentId || delegation.attemptId !== attemptId) return;
     const check = parseClaudeToolCheck(timing);
     if (!check || delegation.toolChecks?.some(prior => prior.correlation === check.correlation)) return;
     (delegation.toolChecks ??= []).push(check);
-    this.emit();
+    this.emit(new Set([run.id]));
   }
 
   inspectAssignedToolChecks(agentId: string, handles?: readonly string[]): Pick<CoordinatorTaskStatus, 'handle' | 'toolChecks'>[] {
@@ -2321,8 +2474,10 @@ export class RunLedger {
     if (located.delegation.state !== 'active') {
       return;
     }
-    located.delegation.progress = sanitizeProgress(event.progress);
-    this.emit(undefined, true);
+    const progress = sanitizeProgress(event.progress);
+    const changed = !isDeepStrictEqual(located.delegation.progress, progress);
+    located.delegation.progress = progress;
+    this.emit(new Set(changed ? [located.run.id] : []), undefined, true);
   }
 
   recordDelegationInterrupted(event: DelegationInterruptionEvent): boolean {
@@ -2341,19 +2496,24 @@ export class RunLedger {
       delegation.agentId = event.agentId;
     }
     this.applyInterruption(delegation, event);
-    this.emit(event.detectedAt);
+    this.emit(new Set([located.run.id]), event.detectedAt);
     return true;
   }
 
   /** Cancellation is a host receipt, not an evidence result or coordinator disposition. */
   recordDelegationCancelled(event: DelegationCancellationEvent): void {
+    const run = this.cancelDelegation(event);
+    if (run) this.emit(new Set([run.id]), event.cancelledAt);
+  }
+
+  private cancelDelegation(event: DelegationCancellationEvent): RunRecord | undefined {
     const located = this.findCoordinatorDelegation(event.coordinatorId, event.handle);
     if (!located || located.delegation.agentId !== event.agentId || located.delegation.state !== 'active') {
       return;
     }
     applyCancellation(located.delegation, event.cancelledAt, event.reason, event.provenance);
     this.closeStoppedRunOfIdleCoordinator(located.run, event.cancelledAt);
-    this.emit(event.cancelledAt);
+    return located.run;
   }
 
   /**
@@ -2405,9 +2565,12 @@ export class RunLedger {
       return;
     }
     if (located.delegation.requestedScopeNotEnforced) return;
-    located.delegation.temporaryScope = { ...summary, appliedAt };
+    const temporaryScope = { ...summary, appliedAt };
+    const changed = located.delegation.scopeMode !== 'per-turn-enforced'
+      || !isDeepStrictEqual(located.delegation.temporaryScope, temporaryScope);
+    located.delegation.temporaryScope = temporaryScope;
     located.delegation.scopeMode = 'per-turn-enforced';
-    this.emit();
+    this.emit(new Set(changed ? [located.run.id] : []));
   }
 
   /**
@@ -2433,7 +2596,7 @@ export class RunLedger {
     });
     located.delegation.reviewSets = [...sets, set].slice(-MAX_REVIEW_SETS_PER_DELEGATION);
     applyReviewTextBudget(located.run);
-    this.emit();
+    this.emit(new Set([located.run.id]));
     return true;
   }
 
@@ -2493,19 +2656,11 @@ export class RunLedger {
    * closed one among its correlation ids; the host's own links are followed, both ways, and nothing else.
    */
   requestRunsOf(run: RunRecord): RunRecord[] {
-    const found = new Set<RunRecord>([run]);
-    const queue = [run];
-    while (queue.length) {
-      const current = queue.pop()!;
-      for (const candidate of this.records) {
-        if (found.has(candidate) || candidate.coordinatorId !== current.coordinatorId) continue;
-        if (candidate.correlationIds.includes(current.id) || current.correlationIds.includes(candidate.id)) {
-          found.add(candidate);
-          queue.push(candidate);
-        }
-      }
-    }
-    return this.records.filter((candidate) => found.has(candidate));
+    return this.runRequestIndex().requestRunsOf(run);
+  }
+
+  private runRequestIndex(): RunRequestIndex {
+    return this.requestIndex ??= new RunRequestIndex(this.records);
   }
 
   /**
@@ -2523,7 +2678,7 @@ export class RunLedger {
       if (run.coordinatorId === effect.agentId) coordinators.add(run.coordinatorId);
       if (run.delegations.some((delegation) => delegation.agentId === effect.agentId && delegation.state === 'active')) coordinators.add(run.coordinatorId);
     }
-    let changed = false;
+    const changed = new Set<string>();
     for (const coordinatorId of coordinators) {
       const latest = this.records.filter((run) => run.coordinatorId === coordinatorId)
         .reduce<RunRecord | undefined>((found, run) => !found || run.startedAt >= found.startedAt ? run : found, undefined);
@@ -2551,12 +2706,12 @@ export class RunLedger {
             const kept = [...effects, record];
             if (kept.length > MAX_TARGET_EFFECTS_PER_DELEGATION) delegation.targetEffectsTruncated = true;
             delegation.targetEffects = kept.slice(-MAX_TARGET_EFFECTS_PER_DELEGATION);
-            changed = true;
+            changed.add(run.id);
           }
         }
       }
     }
-    if (changed) this.emit(at);
+    if (changed.size) this.emit(changed, at);
   }
 
   recordDisposition(event: DelegationDispositionEvent): void {
@@ -2601,8 +2756,9 @@ export class RunLedger {
       closeUnresolvedResultScope(located.delegation, event.disposition === 'superseded' ? 'handle-superseded' : 'handle-abandoned', event.recordedAt);
     }
     // v0.9.101 (G3, G0 repro D): a decision recorded after the close, about this task or about its replacement.
-    this.recomputeClosedCloseouts(event.handle);
-    this.emit(event.recordedAt);
+    const changed = new Set([located.run.id]);
+    this.recomputeClosedCloseouts(event.handle, changed);
+    this.emit(changed, event.recordedAt);
   }
 
   /**
@@ -2614,7 +2770,8 @@ export class RunLedger {
     event: DelegationInterruptionEvent,
     task: NonNullable<DelegationInterruptionEvent['notStarted']>,
   ): boolean {
-    const run = this.openRunFor(event.coordinatorId, task.originCorrelationId, task.queuedAt, task.originTurnId);
+    const changed = new Set<string>();
+    const run = this.openRunFor(changed, event.coordinatorId, task.originCorrelationId, task.queuedAt, task.originTurnId);
     const delegation: RunDelegation = {
       handle: event.handle,
       requestedAgent: redactEvidenceText(task.requestedAgent),
@@ -2628,7 +2785,8 @@ export class RunLedger {
     };
     this.applyInterruption(delegation, event);
     run.delegations.push(delegation);
-    this.emit(event.detectedAt);
+    changed.add(run.id);
+    this.emit(changed, event.detectedAt);
     return true;
   }
 
@@ -2659,7 +2817,7 @@ export class RunLedger {
         owner: structuredClone(owner),
       };
     }
-    const heartbeat = Date.parse(owner.heartbeatAt);
+    const heartbeat = this.ownerHeartbeat(owner);
     const detected = Date.parse(detectedAt);
     const heartbeatAgeMs = Number.isFinite(heartbeat) && Number.isFinite(detected)
       ? Math.max(0, detected - heartbeat)
@@ -2689,13 +2847,12 @@ export class RunLedger {
       entries: structuredClone(manifest.entries),
     };
     this.latestManifests.set(correlationId, receipt);
-    const runs = this.records.filter((run) => run.status === 'open' && this.ownsCorrelation(run, correlationId));
-    if (runs.length > 0) {
-      for (const run of runs) {
-        this.appendContextReceipt(run, receipt);
-      }
+    const changed = new Set<string>();
+    for (const run of this.records) {
+      if (run.status === 'open' && this.ownsCorrelation(run, correlationId)
+        && this.appendContextReceipt(run, receipt)) changed.add(run.id);
     }
-    this.emit();
+    this.emit(changed);
   }
 
   /**
@@ -2720,16 +2877,16 @@ export class RunLedger {
       recordedAt: event.recordedAt ?? new Date().toISOString(),
       ...content,
     };
-    let changed = false;
+    const changed = new Set<string>();
     for (const run of this.records) {
       if (run.status !== 'open' || !this.ownsCorrelation(run, event.correlationId)) {
         continue;
       }
       run.contentReceipts.push(receipt);
-      changed = true;
+      changed.add(run.id);
     }
-    if (changed) {
-      this.emit();
+    if (changed.size) {
+      this.emit(changed);
     }
   }
 
@@ -2755,15 +2912,15 @@ export class RunLedger {
         ? { approverId: event.approverId }
         : {}),
     };
-    let changed = false;
+    const changed = new Set<string>();
     for (const run of this.records) {
       if (run.status === 'open' && this.ownsCorrelation(run, event.correlationId)) {
         run.permissions.push(receipt);
-        changed = true;
+        changed.add(run.id);
       }
     }
-    if (changed) {
-      this.emit();
+    if (changed.size) {
+      this.emit(changed);
     }
   }
 
@@ -2784,15 +2941,15 @@ export class RunLedger {
       state: event.state,
       recordedAt: event.recordedAt ?? new Date().toISOString(),
     };
-    let changed = false;
+    const changed = new Set<string>();
     for (const run of this.records) {
       if (run.status === 'open' && this.ownsCorrelation(run, event.correlationId)) {
         run.outcomeRepairs.push(receipt);
-        changed = true;
+        changed.add(run.id);
       }
     }
-    if (changed) {
-      this.emit();
+    if (changed.size) {
+      this.emit(changed);
     }
   }
 
@@ -2824,7 +2981,7 @@ export class RunLedger {
       evidenceReviewedAt: event.evidenceReviewedAt,
       unresolvedItems,
     });
-    this.emit();
+    this.emit(new Set([run.id]));
     return true;
   }
 
@@ -2885,7 +3042,7 @@ export class RunLedger {
   resultCloseoutBlockers(coordinatorId: string) {
     return this.records.filter(run => run.coordinatorId === coordinatorId && run.status === 'open')
       .flatMap(run => run.delegations.filter(row => !this.host || !row.owner || row.owner.hostInstanceId === this.host.hostInstanceId
-        || Date.now() - Date.parse(row.owner.heartbeatAt) >= this.ownerLeaseMs).map(delegation => standingResultProjection(run, delegation)))
+        || Date.now() - this.ownerHeartbeat(row.owner) >= this.ownerLeaseMs).map(delegation => standingResultProjection(run, delegation)))
       .flatMap(result => result?.blocksComplete ? [result] : []).slice(0, 256);
   }
 
@@ -3039,7 +3196,7 @@ export class RunLedger {
       && run.delegations.some((delegation) => delegation.handle === handle));
   }
 
-  private openRunFor(coordinatorId: string, originCorrelationId?: string, startedAt?: string, openingTurnId?: string): RunRecord {
+  private openRunFor(changed: Set<string>, coordinatorId: string, originCorrelationId?: string, startedAt?: string, openingTurnId?: string): RunRecord {
     const existing = originCorrelationId ? this.openRunForCorrelation(coordinatorId, originCorrelationId) : undefined;
     if (existing) {
       return existing;
@@ -3080,12 +3237,25 @@ export class RunLedger {
     } else {
       this.pendingWithoutCorrelation.delete(coordinatorId);
     }
-    this.records.push(run);
-    if (this.records.length > RUN_HISTORY_LIMIT) {
-      this.records.splice(0, this.records.length - RUN_HISTORY_LIMIT);
-    }
+    this.addRun(run);
+    changed.add(run.id);
+    this.pruneRuns(changed);
     this.claimUnclaimed(run, originCorrelationId);
     return run;
+  }
+
+  private addRun(run: RunRecord): void {
+    this.records.push(run);
+    this.requestIndex?.add(run);
+  }
+
+  private pruneRuns(changed: Set<string>): void {
+    if (this.records.length > RUN_HISTORY_LIMIT) {
+      for (const run of this.records.splice(0, this.records.length - RUN_HISTORY_LIMIT)) {
+        this.requestIndex?.remove(run);
+        changed.add(run.id);
+      }
+    }
   }
 
   /**
@@ -3131,14 +3301,14 @@ export class RunLedger {
    * coordinator that holds the thread; or, when no run ever held it and the coordinator has replied on it, the run
    * opened for it now and closed as that reply would have closed it. Undefined while the request may still go on.
    */
-  private endedRunForThread(coordinatorId: string, correlationId: string, at: string, openingTurnId?: string): RunRecord | undefined {
+  private endedRunForThread(changed: Set<string>, coordinatorId: string, correlationId: string, at: string, openingTurnId?: string): RunRecord | undefined {
     const closed = this.records.slice().reverse().find((candidate) => candidate.coordinatorId === coordinatorId
       && candidate.status === 'closed' && this.ownsCorrelation(candidate, correlationId));
     if (closed) return closed;
     const key = unclaimedKey(coordinatorId, correlationId);
     const reply = this.unclaimedReplies.get(key);
     if (!reply) return undefined;
-    const run = this.openRunFor(coordinatorId, correlationId, reply.at, openingTurnId);
+    const run = this.openRunFor(changed, coordinatorId, correlationId, reply.at, openingTurnId);
     this.closeRunOnReply(run, reply.type, at, reply.turnId);
     if (run.status !== 'closed') return undefined;
     this.unclaimedReplies.delete(key);
@@ -3196,10 +3366,10 @@ export class RunLedger {
     return run.correlationIds.includes(correlationId) || run.delegations.some((delegation) => delegation.handle === correlationId);
   }
 
-  private appendContextReceipt(run: RunRecord, receipt: RunContextReceipt): void {
-    if (!run.contextReceipts.some((item) => item.agentId === receipt.agentId && item.recordedAt === receipt.recordedAt)) {
-      run.contextReceipts.push(structuredClone(receipt));
-    }
+  private appendContextReceipt(run: RunRecord, receipt: RunContextReceipt): boolean {
+    if (run.contextReceipts.some((item) => item.agentId === receipt.agentId && item.recordedAt === receipt.recordedAt)) return false;
+    run.contextReceipts.push(structuredClone(receipt));
+    return true;
   }
 
   private appendActivity(run: RunRecord, message: Message): void {
@@ -3221,22 +3391,39 @@ export class RunLedger {
    * Every state change ends here, so this is where a resolved interrupted run is closed (F7-23): after a dispatch or
    * replacement, a settlement, a cancellation, an interruption, a disposition or a coordinator terminal reply.
    */
-  private emit(at = new Date().toISOString(), progressOnly = false): void {
+  private emit(changed: ReadonlySet<string>, at = new Date().toISOString(), progressOnly = false): void {
+    const ids = new Set(changed);
     for (const run of this.records) {
       // Even a display-only event may trigger a host close; that close is an immediate safety fact.
-      if (this.maybeCloseResolvedInterruptedRun(run, at)) progressOnly = false;
+      if (this.maybeCloseResolvedInterruptedRun(run, at)) {
+        ids.add(run.id);
+        progressOnly = false;
+      }
     }
-    if (!progressOnly) this.attemptPresentationRevision++;
-    if (this.changeBatch) {
-      this.changeBatch.progressOnly = (this.changeBatch.progressOnly ?? true) && progressOnly;
-      return;
-    }
-    this.notifyChange(progressOnly);
+    this.publishChange(progressOnly, ids);
   }
 
-  private notifyChange(progressOnly: boolean): void {
-    for (const listener of this.listeners) {
-      listener(progressOnly);
+  private publishChange(progressOnly: boolean, ids: ReadonlySet<string>, fromMerge = false, reordered?: boolean): void {
+    this.requestIndex?.updateLinks(ids);
+    if (!progressOnly && !fromMerge) this.attemptPresentationRevision++;
+    if (this.constructingChanges) for (const id of ids) this.constructingChanges.add(id);
+    const liveProgressOnly = fromMerge ? undefined : progressOnly;
+    if (this.changeBatch) {
+      for (const id of ids) this.changeBatch.changed.add(id);
+      this.changeBatch.progressOnly = (this.changeBatch.progressOnly ?? true) && progressOnly;
+      this.changeBatch.reordered ||= reordered;
+      if (liveProgressOnly !== undefined) {
+        this.changeBatch.liveProgressOnly = (this.changeBatch.liveProgressOnly ?? true) && liveProgressOnly;
+      }
+      return;
+    }
+    this.notifyChange(progressOnly, ids, liveProgressOnly, reordered);
+  }
+
+  private notifyChange(progressOnly: boolean, changed: ReadonlySet<string>, liveProgressOnly: boolean | undefined, reordered?: boolean): void {
+    for (const [listener, includeMerges] of this.listeners) {
+      const mode = includeMerges ? progressOnly : liveProgressOnly;
+      if (mode !== undefined) listener(mode, changed, reordered);
     }
   }
 
@@ -3992,10 +4179,10 @@ function applyCancellation(delegation: RunDelegation, at: string, reason: string
 }
 
 /** Repair a worker loss recorded during an older host's cancellation before the confirmed stop arrived. */
-function repairPmCancellation(delegation: RunDelegation): void {
-  if (delegation.state !== 'interrupted') return;
+function repairPmCancellation(delegation: RunDelegation): boolean {
+  if (delegation.state !== 'interrupted') return false;
   const status = pmCancellationStatus(delegation);
-  if (!status) return;
+  if (!status) return false;
   const closure = pmClosureOf(delegation)!;
   if (status === 'unverified') {
     delete delegation.interruption;
@@ -4003,7 +4190,8 @@ function repairPmCancellation(delegation: RunDelegation): void {
   } else if (closure.stop === 'stopped' || closure.stop === 'not-started') {
     delete delegation.interruption;
     applyCancellation(delegation, closure.updatedAt, 'Cancelled by the user');
-  }
+  } else return false;
+  return true;
 }
 
 function countsAsStoppedWork(delegation: RunDelegation): boolean {

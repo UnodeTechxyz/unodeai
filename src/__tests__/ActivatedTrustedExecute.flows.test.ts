@@ -2,6 +2,8 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import JSZip from 'jszip';
 import { expect, it, vi } from 'vitest';
+import { commandShellIdentity } from '../backend/CommandShell';
+import * as directCommand from '../backend/DirectCommandExecution';
 import { allowActivatedFixtureCommand } from './support/activatedCliIsolation';
 import {
   agent, type chatScreen, installActivatedExtension, lastToolResult, pumpWhile, replies, scripts, sibling, workspace,
@@ -37,6 +39,44 @@ async function enableCommands() {
   await vscode.workspace.getConfiguration('unode').update('commandApproval', 'all', vscode.ConfigurationTarget.Global);
   await screen.select('dev');
 }
+
+it('denies a folder delete when its approval window is dismissed', async () => {
+  await enableCommands();
+  const folder = path.join(workspace, 'older-drafts');
+  const target = path.join(folder, 'draft.txt');
+  fs.mkdirSync(folder);
+  fs.writeFileSync(target, 'keep this draft');
+  const shell = vi.spyOn(directCommand, 'resolveDeclaredDirectShell').mockReturnValue({
+    identity: commandShellIdentity('sh', 'direct-fallback'), executable: process.execPath,
+  });
+  const warningKey = 'vscode.window.showWarningMessage';
+  const previous = host.overrides[warningKey] as (...args: unknown[]) => unknown;
+  const prompt = vi.fn(async (...args: unknown[]) => {
+    if (String(args[0]).startsWith('Dev wants to delete files in older-drafts.')) return undefined;
+    return previous(...args);
+  });
+  host.overrides[warningKey] = prompt;
+  const command = 'rm -rf older-drafts/draft.txt && git status';
+  let result: string | undefined;
+  scripts.set('trusted-execute-model', request => {
+    result = lastToolResult(request);
+    return result ? { text: 'Folder approval fixture finished.' } : { calls: [{ name: 'run_command', args: { command } }] };
+  });
+  try {
+    await screen.send('Delete the fixture draft in older-drafts.');
+    await pumpWhile(() => !replies('dev').includes('Folder approval fixture finished.'), screen.pump);
+    expect(prompt).toHaveBeenCalledWith(
+      'Dev wants to delete files in older-drafts. You can allow this for all files directly in this folder until the task ends.',
+      { modal: true, detail: expect.stringContaining(command) },
+      { title: 'Deny', isCloseAffordance: true }, { title: 'Allow once' }, { title: 'Allow for this folder' },
+    );
+    expect(result).toContain('run_command refused: consent. The user did not approve this, so it did not happen.');
+    expect(fs.readFileSync(target, 'utf8')).toBe('keep this draft');
+  } finally {
+    host.overrides[warningKey] = previous;
+    shell.mockRestore();
+  }
+}, 30_000);
 
 it.runIf(process.platform === 'win32')('moves an agent-owned unpacked folder to the trash without asking', async () => {
   await enableCommands();

@@ -10,7 +10,7 @@ export type HandoffState = ReturnType<HistoryStore['handoffState']>;
 export type HandoffGate =
   | { kind: 'ordinary' }
   | { kind: 'handoff'; intentId: string }
-  | { kind: 'held'; reason: string };
+  | { kind: 'held'; reason: string; awaitingChoice?: true };
 
 /** This is narrower than a request that starts a new usage unit. */
 export function isNewHumanHandoffSend(message: Message): boolean {
@@ -55,7 +55,7 @@ export function handoffGate(state: HandoffState | undefined, actual: HandoffIden
   if (intent.state === 'cleared' && intent.clearReason === 'cancelled-edit' && actual
     && handoffDigest(JSON.stringify([actual.backend, actual.connectionId, actual.destination, actual.account])) === intent.require.configBefore) return ordinary;
   if (!intent.configured || intent.state === 'choice-required' || intent.state === 'cleared') {
-    return hold('Choose Send earlier conversation or Start fresh before work can start.');
+    return { kind: 'held', reason: 'Choose Send earlier conversation or Start fresh before work can start.', awaitingChoice: true };
   }
   if (!actual || handoffNeedsChoice(intent.require.target.identity, actual)
     || (conversation && (conversation.conversation !== intent.require.target.conversation

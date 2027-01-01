@@ -11,6 +11,7 @@ import { resolveCompletionVerificationPolicy } from '../CompletionVerificationPo
 import { prepareCompletionVerificationCheck, type CompletionVerificationCheckOptions } from '../CompletionVerificationCheck';
 import type { VerificationAdmissionReaders } from '../CompletionVerificationAdmission';
 import { WorkspaceTools } from '../WorkspaceTools';
+import { hostToolRefusalDetail } from '../toolSummary';
 import { REQUEST_LIMIT_STOPPED_REFUSAL } from '../requestBoundary';
 import { captureCwdIdentity, composeCommandStartCheck, sameCwdIdentity, CWD_APPEARED_MESSAGE, CWD_CHANGED_MESSAGE } from '../commandStartCheck';
 import { BASH_SHELL } from './shellFixtures';
@@ -81,7 +82,7 @@ describe('S4.2 physical cwd identity', () => {
     const later = path.join(f.root, 'later'); const appeared = composeCommandStartCheck(gate, await captureCwdIdentity(later), () => undefined);
     expect(await appeared()).toBeUndefined();
     await fs.mkdir(later);
-    expect(await appeared()).toEqual({ ok: false, reason: 'policy-changed', message: CWD_APPEARED_MESSAGE });
+    expect(await appeared()).toEqual({ ok: false, reason: 'policy-changed', message: CWD_APPEARED_MESSAGE, detail: CWD_APPEARED_MESSAGE });
   });
 
   it('the real gate binds an ordinary command (npm test) to its physical folder, not only an outward one (C2 probe)', async () => {
@@ -205,7 +206,8 @@ describe('S4.2 the completion check command is re-validated where it starts (rea
 
 describe('S4.2 an ordinary run_command is bound to its physical folder (real WorkspaceTools, real executor)', () => {
   type Folders = Awaited<ReturnType<typeof folders>>;
-  async function workspace(change: { duringApproval?: (f: Folders) => Promise<void>; beforeStart?: (f: Folders) => Promise<void> }) {
+  async function workspace(change: { duringApproval?: (f: Folders) => Promise<void> | void; beforeStart?: (f: Folders) => Promise<void> | void;
+    decision?: Partial<CommandApprovalDecision>; policy?: CommandPolicy }) {
     const f = await folders(); const started: string[] = [];
     const provider = createDirectExecutionProvider(createDirectCommandPreparer({
       spawn: (_command, options) => { started.push(String(options.cwd));
@@ -216,8 +218,8 @@ describe('S4.2 an ordinary run_command is bound to its physical folder (real Wor
       const lease = await provider.acquire(opts);
       return lease.ok ? { ...lease, execute: async (...args) => { await change.beforeStart?.(f); return lease.execute(...args); } } : lease;
     } };
-    const asked = vi.fn(async (): Promise<CommandApprovalDecision> => { await change.duringApproval?.(f); return { allow: true }; });
-    const tools = new WorkspaceTools(f.first, new Set(['execute']), 'agent', undefined, new CommandPolicy('ask'), 30_000,
+    const asked = vi.fn(async (): Promise<CommandApprovalDecision> => { await change.duringApproval?.(f); return { allow: true, ...change.decision }; });
+    const tools = new WorkspaceTools(f.first, new Set(['execute']), 'agent', undefined, change.policy ?? new CommandPolicy('ask'), 30_000,
       asked, undefined, undefined, execution);
     return { f, tools, started, asked };
   }
@@ -244,5 +246,23 @@ describe('S4.2 an ordinary run_command is bound to its physical folder (real Wor
     // Audit R2: the folder change is the reason, not a request-limit Stop by the person.
     expect(outcome.output).not.toContain(REQUEST_LIMIT_STOPPED_REFUSAL);
     expect(w.started).toEqual([]); expect(w.asked).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ['commands were switched off', 'revoked', 'Command not run: command execution was revoked while this action was waiting. A later enable cannot reuse this approval.',
+      'Command not run: its command permission, workspace trust or task scope changed while waiting. Respect the current settings and task scope.'],
+    ['the task changed', 'task', 'Command not run: the task changed while you were deciding. Ask again for the current task.', undefined],
+    ['the reviewed files changed', 'files', 'Command not run: the files changed after review.', undefined],
+  ] as const)('tells the agent word for word that %s, during the review and at the start', async (_name, kind, review, start) => {
+    for (const moment of ['duringApproval', 'beforeStart'] as const) {
+      let changed = false; const policy = new CommandPolicy('ask');
+      const w = await workspace({ policy, [moment]: () => { changed = true; if (kind === 'revoked') policy.reload('none', []); },
+        decision: kind === 'task' ? { approvalCurrent: () => !changed, approvalChangeReason: () => changed ? hostToolRefusalDetail('Command not run: the task changed while you were deciding. Ask again for the current task.') : undefined }
+          : kind === 'files' ? { deleteEffectCurrent: async () => !changed } : {} });
+      const text = moment === 'beforeStart' ? start ?? review : review;
+      expect(await w.tools.run('run_command', { command: 'npm test' })).toMatchObject({ status: 'refused',
+        reason: kind === 'files' ? 'safety-limit' : 'capability', output: expect.stringContaining(text), detail: text });
+      expect(w.started).toEqual([]);
+    }
   });
 });

@@ -15,43 +15,42 @@ export function findMalformedKnownToolCall(
   return findMalformedKnownToolCalls(content, knownToolNames)[0];
 }
 
-/** All actionable malformed openings, used by the streaming display filter as the same decision source. */
+type Fence = '`' | '~' | undefined;
+
+/** All actionable malformed openings in a completed response. */
 export function findMalformedKnownToolCalls(
   content: string,
   knownToolNames: ReadonlySet<string>,
 ): MalformedToolCall[] {
   const found: MalformedToolCall[] = [];
-  let inFence: '`' | '~' | undefined;
+  let fence: Fence;
   let offset = 0;
   for (const line of content.split(/(?<=\n)/)) {
-    const trimmed = line.trimStart();
-    const fence = trimmed.match(/^(`{3,}|~{3,})/);
-    if (fence) {
-      const kind = fence[1][0] as '`' | '~';
-      if (!inFence) inFence = kind;
-      else if (inFence === kind) inFence = undefined;
-      offset += line.length;
-      continue;
-    }
-    if (inFence || /^\s*>/.test(line)) {
-      offset += line.length;
-      continue;
-    }
-
-    const visible = stripInlineCode(line);
-    // A tool call begins its own line. Mentioning `use < memory_note> syntax` is prose, not an action.
-    const pattern = /^[ \t]*<\s+([A-Za-z][\w.-]*)\b[^>]*>/g;
-    for (let match = pattern.exec(visible); match; match = pattern.exec(visible)) {
-      const canonical = [...knownToolNames].find((name) => name.toLowerCase() === match[1].toLowerCase());
-      if (canonical) found.push({
-        name: canonical,
-        markup: match[0].trimStart(),
-        index: offset + match.index + match[0].length - match[0].trimStart().length,
-      });
-    }
+    const scanned = scanMalformedToolLine(line, knownToolNames, fence);
+    fence = scanned.fence;
+    if (scanned.call) found.push({ ...scanned.call, index: offset + scanned.call.index });
     offset += line.length;
   }
   return found;
+}
+
+/** Scan one LF-delimited line, with the fence state at its start. */
+export function scanMalformedToolLine(
+  line: string,
+  knownToolNames: ReadonlySet<string>,
+  fence: Fence,
+): { fence: Fence; call?: MalformedToolCall } {
+  const marker = line.trimStart().match(/^(`{3,}|~{3,})/)?.[1][0] as Fence;
+  if (marker) return { fence: fence === marker ? undefined : fence ?? marker };
+  // Only spaces, tabs and masked inline code can precede a malformed opening.
+  if (fence || !/^[ \t]*[<`]/.test(line)) return { fence };
+
+  const match = /^[ \t]*<\s+([A-Za-z][\w.-]*)\b[^>]*>/.exec(stripInlineCode(line));
+  if (!match) return { fence };
+  const name = [...knownToolNames].find((tool) => tool.toLowerCase() === match[1].toLowerCase());
+  if (!name) return { fence };
+  const markup = match[0].trimStart();
+  return { fence, call: { name, markup, index: match[0].length - markup.length } };
 }
 
 function stripInlineCode(line: string): string {

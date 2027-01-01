@@ -11,6 +11,7 @@
 import * as fs from 'fs/promises';
 import * as path from 'path';
 import { isPathInsideOrEqual } from '../backend/pathContainment';
+import { isTaskTemporaryPath } from '../backend/taskTemporaryPath';
 
 export type FileReader = (absPath: string) => Promise<string>;
 /** Resolves symlinks/junctions to a canonical absolute path (fs.realpath); injectable for tests. */
@@ -84,7 +85,7 @@ export async function expandFileMentions(
       continue;
     }
     const abs = safeResolve(root, rel);
-    if (!abs) {
+    if (!abs || isTaskTemporaryPath(root, abs)) {
       continue;
     }
     // Realpath guard: a symlink/junction inside the workspace could resolve to a file OUTSIDE it.
@@ -95,7 +96,7 @@ export async function expandFileMentions(
     } catch {
       continue; // doesn't exist / not resolvable — leave the mention as plain text
     }
-    if (!isInside(realRoot, realAbs)) {
+    if (!isInside(realRoot, realAbs) || isTaskTemporaryPath(realRoot, realAbs)) {
       continue; // escapes the workspace via a symlink/junction
     }
     let content: string;

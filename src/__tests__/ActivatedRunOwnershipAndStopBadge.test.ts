@@ -99,15 +99,14 @@ it('isolates two activations under the telemetry-off placeholder and honors the 
     expect(log).toContainEqual(expect.stringContaining('activation handle="foreign-live" branch=foreign-owner-lease-active action=keep-active'));
 
     const observer = reconcile.mock.contexts[0] as RunLedger;
-    const reader = new PersistenceManager(peerContext as never, undefined, () => workspace, second, undefined, state);
     const maintenance = { previousTickAtMs: heartbeat };
-    const load = (observedAt: string) => reader.loadRuns(observedAt);
+    const load = async () => [];
     const row = () => observer.snapshot().flatMap((run) => run.delegations).find((item) => item.handle === 'foreign-live');
     expect(row()).toMatchObject({ state: 'active', owner: { ...firstHost, heartbeatAt: at(0) } });
     await maintainRunOwnershipTick(observer, load, maintenance, at(29_999));
     expect(row()?.state).toBe('active');
     const oldShard = `roam.runs.host.${first.hostInstanceId}`;
-    expect(state.keys()).toContain(oldShard);
+    expect(state.keys()).not.toContain(oldShard);
     await maintainRunOwnershipTick(observer, load, maintenance, at(30_000));
     expect(row()).toMatchObject({ state: 'interrupted', interruption: { reason: 'host-restarted', detectedAt: at(30_000) } });
     expect(state.keys()).not.toContain(oldShard);
@@ -120,7 +119,7 @@ it('isolates two activations under the telemetry-off placeholder and honors the 
   }
 });
 
-it.each([false, true])('renews and reconciles through the activated interval (cloned reads: %s)', async (cloneReads) => {
+it.each([false, true])('renews and reconciles in the legacy fallback (cloned reads: %s)', async (cloneReads) => {
   const started = Date.now();
   const at = (age: number) => new Date(started + age).toISOString();
   const values = new Map<string, unknown>();
@@ -136,7 +135,8 @@ it.each([false, true])('renews and reconciles through the activated interval (cl
       else values.set(key, JSON.parse(JSON.stringify(value)));
     },
   };
-  const peerContext = { ...context, workspaceState, subscriptions: [] as typeof context.subscriptions };
+  const peerContext = { ...context, storageUri: { ...context.storageUri, scheme: 'unsupported' },
+    workspaceState, subscriptions: [] as typeof context.subscriptions };
   const stored = new RootScopedWorkspaceState(workspaceState as never, workspace);
   const foreign = { hostInstanceId: 'synthetic-peer', epoch: 'synthetic-peer-epoch' };
   const seed = new RunLedger([], { host: foreign });

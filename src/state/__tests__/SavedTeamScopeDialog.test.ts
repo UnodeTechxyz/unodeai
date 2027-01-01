@@ -9,7 +9,7 @@ describe('saved-team scope modal', () => {
       library: 'Save to All projects',
       cancel: 'Cancel',
     });
-    expect(SAVE_TEAM_SCOPE_DIALOG.detail).toContain('Save to This project');
+    expect(SAVE_TEAM_SCOPE_DIALOG.detail.split('\n')[0]).toBe('Save to This project — share .unode/teams/ with this repository.');
     expect(SAVE_TEAM_SCOPE_DIALOG.detail).toContain('Save to All projects');
     expect(SAVE_TEAM_SCOPE_DIALOG.detail).toContain('Cancel');
   });

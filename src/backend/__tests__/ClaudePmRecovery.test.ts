@@ -104,6 +104,7 @@ function fixture(options: {
   const bus = new MessageBus();
   const snapshots = new Map<string, ConversationSnapshot>();
   const notices: string[] = [];
+  const stops: Array<{ at: string; reason: string }> = [];
   const errors: Array<{ error: string; programNotChosen?: true }> = [];
   const events: BackendEvent[] = [];
   const closeRecord = Promise.withResolvers<void>();
@@ -230,7 +231,10 @@ function fixture(options: {
   });
   if (options.pm === false) manager.create({ ...config, id: 'pm', name: 'PM', role: 'pm' });
   manager.create(config);
-  manager.on('session.runtimeNotice', event => notices.push(event.data.text));
+  manager.on('session.runtimeNotice', event => {
+    notices.push(event.data.text);
+    if (event.data.pmStopped) stops.push(event.data.pmStopped);
+  });
   manager.on('session.error', event => errors.push(event.data));
   cleanups.push(async () => {
     oldTerminal.resolve();
@@ -292,7 +296,7 @@ function fixture(options: {
     return packet;
   }
 
-  return { agentId, manager, bus, snapshots, team, events, notices, errors, launches, child, start, send, steer,
+  return { agentId, manager, bus, snapshots, team, events, notices, stops, errors, launches, child, start, send, steer,
     toolUse, unjoinedResult, refusedCommand, recoveryPacket, recovered, limits, egress, repository, requestToolApproval,
     resumeHeld, oldTerminal, recoveryTerminal, closeRecord, secondEnvironment, spend, resolveClaudeLaunch, programStarted };
 }
@@ -324,6 +328,17 @@ describe('11B recovery on the Claude backend', () => {
     await vi.waitFor(() => expect(h.manager.get('pm')?.status).toBe('stopped'));
     expect(h.launches).toHaveLength(1);
     expect(stops()).toEqual([expect.stringMatching(/The process ended and UnodeAi could not confirm that its commands stopped\.$/)]);
+  });
+
+  it('reports a confirmed natural exit once even when recovery succeeds', async () => {
+    const h = fixture({ autoRestart: false, confirmedNaturalExit: true });
+    await h.start(true, 'act');
+    h.child().exitCode = 17;
+    h.child().emit('exit', 17);
+    await h.recovered();
+    expect(h.stops).toEqual([
+      { at: expect.any(String), reason: 'The process ended before its reply was complete.' },
+    ]);
   });
 
   it('keeps one stop line if a confirmed unexpected exit is followed by a refused recovery launch', async () => {
@@ -758,6 +773,26 @@ describe('Claude Project Manager enforcement recovery', () => {
     ]);
   });
 
+  it('links a queued Chat message to its own request when it runs after the PM recovers', async () => {
+    const h = fixture({ delayExit: true });
+    const original = await h.start();
+    const admitted = vi.fn();
+    h.manager.on('session.requestAdmitted', event => admitted(event.data));
+    h.toolUse();
+    h.unjoinedResult();
+    await vi.waitFor(() => expect(h.bus.query({ type: 'system.error', from: h.agentId })).toHaveLength(1));
+    h.manager.interjectAgent(h.agentId, 'Review the waiting notes.', { messageId: 'chat-waiting', ts: new Date().toISOString() });
+    expect(admitted).not.toHaveBeenCalled();
+    h.oldTerminal.resolve();
+    await h.recovered();
+    h.child(1).receive(terminal);
+    await vi.waitFor(() => expect(h.child(1).packets[1]?.message.content).toContain('Review the waiting notes.'));
+    const requestId = h.manager.currentRequestId(h.agentId);
+    expect(requestId).toBeDefined();
+    expect(requestId).not.toBe(original.requestId);
+    expect(admitted).toHaveBeenCalledExactlyOnceWith({ requestId, messageId: 'chat-waiting' });
+  });
+
   it('F1 gives the waiting message an error when recovery startup failed with a process still present', async () => {
     const h = fixture({ failRecoveryChild: true });
     await h.start();
@@ -834,13 +869,17 @@ describe('Claude Project Manager enforcement recovery', () => {
     expect((await bridge.callToolOutcome('collect_ready_tasks', { handles: [handle] })).output).toContain('Independent result held for the person.');
     expect((await bridge.callToolOutcome('collect_ready_tasks', { handles: [handle] })).output).not.toContain('Independent result held for the person.');
     h.child(1).receive(done);
-    for (const [index, instruction] of ['Teammate update already waiting.', automatic.payload.instruction, afterExit.payload.instruction].entries()) {
-      await vi.waitFor(() => expect(h.child(1).packets).toHaveLength(index + 2));
-      expect(h.child(1).packets[index + 1].message.content).toContain(instruction);
-      h.child(1).receive(done);
-    }
+    await vi.waitFor(() => expect(h.child(1).packets).toHaveLength(2));
+    const teammatePacket = h.child(1).packets[1].message.content;
+    expect(teammatePacket).toContain('Teammate update already waiting.');
+    expect(teammatePacket).toContain(afterExit.payload.instruction);
+    expect(teammatePacket).not.toContain(automatic.payload.instruction);
+    h.child(1).receive(done);
+    await vi.waitFor(() => expect(h.child(1).packets).toHaveLength(3));
+    expect(h.child(1).packets[2].message.content).toContain(automatic.payload.instruction);
+    h.child(1).receive(done);
     await vi.waitFor(() => expect(h.manager.get(h.agentId)?.status).toBe('idle'));
-    expect(h.child(1).packets).toHaveLength(4);
+    expect(h.child(1).packets).toHaveLength(3);
   });
 
   it('refuses a command in a follow-up that waited for the end of a Plan turn', async () => {
@@ -933,13 +972,23 @@ describe('Claude Project Manager enforcement recovery', () => {
     expect(h.child().exitCode).toBeNull();
     expect(h.manager.liveRequestAgents(requestId)).toEqual([h.agentId]);
     expect(h.spend.settleUsageUnit).toHaveBeenCalledOnce();
-    h.oldTerminal.resolve();
-    await vi.waitFor(() => expect(h.child().exitCode).toBe(0));
-    expect(h.launches).toHaveLength(1);
-    expect(h.snapshots.get(h.agentId)?.hostTurnState).toBe('incomplete');
-    h.closeRecord.resolve();
-
-    const packet = await h.recovered();
+    const exitTime = new Date();
+    const confirmationTime = new Date(exitTime.getTime() + 1_000);
+    let packet: Packet;
+    vi.setSystemTime(exitTime);
+    try {
+      h.oldTerminal.resolve();
+      await vi.waitFor(() => expect(h.child().exitCode).toBe(0));
+      expect(h.launches).toHaveLength(1);
+      expect(h.snapshots.get(h.agentId)?.hostTurnState).toBe('incomplete');
+      h.closeRecord.resolve();
+      await h.recoveryPacket();
+      expect(h.stops).toEqual([]);
+      vi.setSystemTime(confirmationTime);
+      packet = await h.recovered();
+    } finally {
+      vi.useRealTimers();
+    }
     expect(h.launches[1].spawnSnapshot?.hostTurnState).toBe('complete');
     expect(h.launches[1].argv).toEqual(expect.arrayContaining(['--resume', sessionId]));
     expect(packet.message.content).toContain('The last command may or may not have run.');
@@ -955,6 +1004,7 @@ describe('Claude Project Manager enforcement recovery', () => {
     expect(vi.mocked(h.limits.boundary).mock.calls.map(call => call[0])).toEqual([requestId, requestId]);
     expect(h.bus.query({ from: 'user', type: 'ask.question' })).toEqual([user]);
     expect(h.notices).toEqual([recoveryLine]);
+    expect(h.stops).toEqual([{ at: exitTime.toISOString(), reason: 'UnodeAi stopped the process and resumed the request.' }]);
     expect(h.egress.mock.calls[1]).toEqual([expect.any(Function), true]);
     expect(h.repository.mock.calls[1]).toEqual([expect.any(Object), true]);
     expect(h.resumeHeld).toHaveBeenCalledOnce();

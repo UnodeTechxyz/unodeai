@@ -9,6 +9,7 @@
 
 import * as vscode from 'vscode';
 import { PersistenceLane, ordinaryLogMessage } from './PersistenceLane';
+import { RunPersistence } from './RunPersistence';
 import { HostFileCommits } from '../observability/HostFileCommits';
 import type { ResultRecoveryStatus } from './ResultBodyRecovery';
 import { realpathSync } from 'node:fs';
@@ -17,7 +18,7 @@ import { filterReviewedPermissionWarnings } from './SavedPermissionReview';
 import * as path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { AgentConfig, MCPServerConfig, Message, WorkflowConfig, WorkflowInstance } from '../types';
-import { restoreTranscriptionModel, transcriptionModelBinding } from '../models/MediaModelSelection';
+import { parseAgentMediaModels, restoreTranscriptionModel, transcriptionModelBinding } from '../models/MediaModelSelection';
 import { ConversationSnapshot } from '../backend/AgentBackend';
 import { SerializedCheckpoints } from '../backend/Checkpoints';
 import { PendingDelegationResult } from './PendingDelegationResults';
@@ -27,7 +28,7 @@ import { RESULT_MAILBOX_INDEX_KEY, resultMailboxItemKey, parseResultMailboxIndex
   resultMailboxMetadata, type ResultMailboxMetadata } from './ResultMailboxMetadata';
 import {
   RUN_OWNER_LEASE_MS,
-  RunLedger,
+  type RunLedger,
   type RunHostIdentity,
   type RunLedgerOptions,
   type RunRecord,
@@ -70,27 +71,12 @@ const MCP_STATE_MIGRATION_KEY = 'unode.migration.mcpState.v0_9_81';
 const AGENT_AUTHORITY_MIGRATION_KEY = 'unode.migration.projectAgentAuthority.v0_9_81';
 const CHECKPOINTS_KEY = 'roam.checkpoints';
 const PENDING_DELEGATION_RESULTS_KEY = 'roam.pendingDelegationResults';
-const RUNS_KEY = 'roam.runs';
-const RUNS_MERGED_KEY = 'roam.runs.merged.v8';
-const RUNS_HOST_PREFIX = 'roam.runs.host.';
-const WORKSPACE_TEAM_FINGERPRINTS_KEY = 'unode.teamLibrary.workspaceFingerprints.v1';
 /** The hash of the bytes this installation last wrote to each `.unode/team.json`. It recognises our own save; it grants nothing. */
 const TEAM_FILE_OWN_WRITES_KEY = 'unode.teamFile.ownWrites.v1';
-const MAX_WORKSPACE_TEAM_FINGERPRINTS = 200;
 
 interface IntegrationGrantState {
   repairs: IntegrationGrantRepair[];
   codexRevisions: Array<{ agentId: string; revision: string }>;
-}
-
-interface RunSource {
-  key: string;
-  snapshot: unknown;
-}
-
-interface AppliedRunSource {
-  snapshot: unknown;
-  deadline: number;
 }
 
 async function readOptionalFile(uri: vscode.Uri): Promise<Buffer | undefined> {
@@ -108,12 +94,10 @@ function sameBytes(left: Buffer | undefined, right: Buffer | undefined): boolean
 }
 
 export interface SavedTeamLoadResult {
-  /** Always safe to load immediately. Project files have already lost every widening permission. */
+  /** The project-validated roster retains folder limits and excludes host-only settings. */
   document: TeamFileDocument;
-  /** Host-validated declarations used only to populate an explicit permission confirmation/review. */
+  /** Validated saved selections, consumed selectively by the roster loader. */
   permissionSource?: readonly AgentConfig[];
-  /** True only for the exact bytes at the exact path previously written by this UnodeAi installation. */
-  fingerprintMatched: boolean;
   /** Ephemeral direct-operation target check, not a persistent team identity or verification binding. */
   sourceVersion?: string;
 }
@@ -136,13 +120,6 @@ export interface SavedTeamReplacement {
   /** Only for incoming publication, never required to restore the original roster during recovery. */
   beforeIncomingPublish?: () => Promise<void>;
   publish(members: AgentConfig[]): Promise<void>;
-}
-
-interface WorkspaceTeamFingerprintRecord {
-  /** SHA-256 of the exact bytes written. */
-  sha256: string;
-  /** Hashed physical identity prevents an exact copied/cloned file from inheriting the original grant. */
-  locationSha256: string;
 }
 
 /** True when an error means "the file simply isn't there" — across Node fs and vscode.fs shapes. */
@@ -187,18 +164,7 @@ export class PersistenceManager {
   private persistenceRetired = false;
   private readonly messageLane = new PersistenceLane<Message[]>(
     messages => this.workspaceState.update(MESSAGES_KEY, messages), error => this.persistenceDegraded(error));
-  private runSources?: { ledger: RunLedger; applied: Map<string, AppliedRunSource> };
-  private ownRunSnapshot?: RunRecord[];
-  private runWriteUncertain = false;
-  private runBaselineWriteUncertain = false;
-  private readonly runLane = new PersistenceLane<RunRecord[]>(
-    async runs => {
-      this.runWriteUncertain = true;
-      await this.workspaceState.update(this.runWriterId ? RUNS_HOST_PREFIX + this.runWriterId : RUNS_KEY, runs);
-      this.ownRunSnapshot = runs;
-      this.runWriteUncertain = false;
-    },
-    error => this.persistenceDegraded(error));
+  private readonly runPersistence: RunPersistence;
   private persistenceDegraded = (error: unknown): void => { console.warn('[persistence] Recovery degraded:', error); };
   setPersistenceReporter(report: (error: unknown) => void): void { this.persistenceDegraded = report; }
   recordMessage(message: Message, capture: () => Message[]): void {
@@ -206,18 +172,18 @@ export class PersistenceManager {
     if (ordinaryLogMessage(message)) this.messageLane.ordinary(capture);
     else void this.saveMessages(capture())?.then(undefined, () => undefined);
   }
-  /** Capture the current ledger when its cumulative write can start. */
   recordRunChange(progressOnly: boolean | undefined, capture: () => RunRecord[]): Promise<void> | undefined {
-    if (!this.hasWorkspace() || this.persistenceRetired) return;
-    if (progressOnly === true) this.runLane.ordinary(capture);
-    else return this.runLane.barrierCapture(capture);
+    return this.runPersistence.recordRunChange(progressOnly, capture);
   }
   closePersistence(): Promise<void> {
-    return Promise.all([this.messageLane.close(), this.runLane.close()]).then(() => undefined);
+    return Promise.all([this.messageLane.close(), this.runPersistence.close()]).then(() => undefined);
   }
+  flushPersistence(): Promise<void> {
+    return Promise.all([this.messageLane.flush(), this.runPersistence.flush()]).then(() => undefined);
+  }
+  resumePersistenceAfterResetFailure(): void { this.persistenceRetired = false; }
   cancelOrdinaryPersistence(): void { this.messageLane.cancel(); }
   private readonly runWriterId?: string;
-  private readonly runHost?: RunHostIdentity;
   private readonly workspaceState: vscode.Memento;
   private readonly surfacedTeamFileWarnings = new Set<string>();
   private teamConfigurationTail: Promise<void> = Promise.resolve();
@@ -241,11 +207,13 @@ export class PersistenceManager {
     runHost?: RunHostIdentity | string,
     private readonly runOwnerLeaseMs = RUN_OWNER_LEASE_MS,
     workspaceState?: vscode.Memento,
-    private readonly replacementRunStorage = false,
+    replacementRunStorage = false,
   ) {
     this.runWriterId = typeof runHost === 'string' ? runHost : runHost?.hostInstanceId;
-    this.runHost = typeof runHost === 'string' ? undefined : runHost;
     this.workspaceState = workspaceState ?? context.workspaceState;
+    this.runPersistence = new RunPersistence(this.workspaceState, this.runWriterId,
+      typeof runHost === 'string' ? undefined : runHost, runOwnerLeaseMs, replacementRunStorage,
+      () => this.hasWorkspace(), () => this.persistenceRetired, error => this.persistenceDegraded(error));
     let firstSeen: { root: string | undefined } | undefined;
     this.boundWorkspaceRoot = workspaceRoot
       ?? (() => (firstSeen ??= { root: vscode.workspace.workspaceFolders?.[0]?.uri.fsPath }).root);
@@ -572,141 +540,20 @@ export class PersistenceManager {
 
   // ─── Run ledger (v0.9.49) ────────────────────────────────────────────
 
-  /**
-   * Deliberately unvalidated storage. `RunLedger` normalizes these values before any consumer can
-   * receive a RunRecord; a named shape here would promise that validation already happened.
-   */
-  async loadRuns(observedAt = new Date().toISOString()): Promise<unknown[]> {
-    return this.loadRunHistory(observedAt);
+  loadRuns(observedAt?: string): Promise<unknown[]> {
+    return this.runPersistence.loadRuns(observedAt);
   }
 
-  async restoreRunLedger(observedAt: string, options: RunLedgerOptions, startStage?: (stage: string) => () => void): Promise<RunLedger> {
-    const applied = new Map<string, AppliedRunSource>();
-    const records = await this.loadRunHistory(observedAt, applied, startStage);
-    const finishConstruction = startStage?.('second-ledger');
-    const ledger = new RunLedger(records, options);
-    this.runSources = { ledger, applied };
-    finishConstruction?.();
-    return ledger;
+  restoreRunLedger(observedAt: string, options: RunLedgerOptions, startStage?: (stage: string) => () => void): Promise<RunLedger> {
+    return this.runPersistence.restoreRunLedger(observedAt, options, startStage);
   }
 
-  private async loadRunHistory(observedAt: string, applied?: Map<string, AppliedRunSource>,
-    startStage?: (stage: string) => () => void): Promise<RunRecord[]> {
-    if (!this.hasWorkspace() || this.persistenceRetired) return [];
-    const finishRead = startStage?.('ledger-read');
-    const hostShards = this.readRunShards();
-    const currentShardKey = this.currentRunShardKey();
-    // Read this host's shard first. Together with the host-aware merge, that makes this process's
-    // live row authoritative even when a stalled observer wrote a terminal copy elsewhere.
-    hostShards.sort((left, right) => Number(right.key === currentShardKey) - Number(left.key === currentShardKey));
-    const sharedSources = this.readSharedRunSources();
-    const sources = [...hostShards, ...sharedSources];
-    finishRead?.();
-    const finishMerge = startStage?.('ledger-merge');
-    const merged = this.mergeDurableRuns(sources);
-    finishMerge?.();
-    const finishWrite = startStage?.('ledger-write');
-    const writtenBaseline = await this.consolidateRunShards(merged, sharedSources[0].snapshot, hostShards,
-      currentShardKey, Date.parse(observedAt));
-    finishWrite?.();
-    if (applied && this.replacementRunStorage) {
-      for (const source of sources) {
-        if (source.key !== currentShardKey) applied.set(source.key, this.appliedRunSource(source));
-      }
-      if (writtenBaseline) applied.set(RUNS_MERGED_KEY, { snapshot: writtenBaseline, deadline: Infinity });
-    }
-    return merged;
+  refreshRunLedger(ledger: RunLedger, observedAt: string): Promise<void> {
+    return this.runPersistence.refreshRunLedger(ledger, observedAt);
   }
 
-  async refreshRunLedger(ledger: RunLedger, observedAt: string): Promise<void> {
-    if (!this.hasWorkspace() || this.persistenceRetired) {
-      this.runSources = undefined;
-      return;
-    }
-    const currentShardKey = this.currentRunShardKey();
-    if (!currentShardKey) {
-      ledger.mergePersistedRuns(await this.loadRuns(observedAt));
-      return;
-    }
-
-    // A fresh host UUID has a single writer. Its stored shard is an older copy of this live ledger.
-    const foreignShards = this.readRunShards(currentShardKey);
-    const sharedSources = this.readSharedRunSources();
-    const previous = this.runSources?.ledger === ledger ? this.runSources.applied : undefined;
-    const applied = new Map<string, AppliedRunSource>();
-    let changed = false;
-    let deadline = Infinity;
-    for (const source of [...foreignShards, ...sharedSources]) {
-      const last = previous?.get(source.key);
-      const hit = this.replacementRunStorage && last && last.snapshot === source.snapshot;
-      if (!hit) {
-        if (Array.isArray(source.snapshot)) ledger.mergePersistedRuns(source.snapshot);
-        changed = true;
-      }
-      const entry = hit ? last : this.appliedRunSource(source);
-      applied.set(source.key, entry);
-      deadline = Math.min(deadline, entry.deadline);
-    }
-    this.runSources = { ledger, applied };
-
-    const observedAtMs = Date.parse(observedAt);
-    const now = Number.isFinite(observedAtMs) ? observedAtMs : Date.now();
-    if (now < deadline && !(foreignShards.length === 0 && (changed || this.runBaselineWriteUncertain))) return;
-    // The heartbeat starts a write before refresh. Use the lane's detached, acknowledged value for
-    // the durable view. A failed write may already have changed the memento and cannot prove deletion.
-    await this.runLane.flush();
-    if (this.runWriteUncertain || this.persistenceRetired) return;
-    const durableShards = this.readRunShards(currentShardKey);
-    const durableShared = this.readSharedRunSources();
-    if (durableShards.length > 0
-        && !durableShards.some(({ snapshot }) => runShardLeaseExpired(snapshot, now, this.runOwnerLeaseMs))) return;
-    const own = this.ownRunSnapshot ? [{ key: currentShardKey, snapshot: this.ownRunSnapshot }] : [];
-    const snapshots = [...own, ...durableShards, ...durableShared].flatMap(({ snapshot }) =>
-      Array.isArray(snapshot) ? [snapshot] : []);
-    const merged = ledger.snapshotForRunConsolidation(snapshots, { host: this.runHost, ownerLeaseMs: this.runOwnerLeaseMs });
-    await this.consolidateRunShards(merged, durableShared[0].snapshot, durableShards, currentShardKey, now);
-  }
-
-  private currentRunShardKey(): string | undefined {
-    return this.runWriterId ? RUNS_HOST_PREFIX + this.runWriterId : undefined;
-  }
-
-  private readRunShards(exclude?: string): RunSource[] {
-    return this.workspaceState.keys()
-      .filter(key => key.startsWith(RUNS_HOST_PREFIX) && key !== exclude)
-      .map(key => ({ key, snapshot: this.workspaceState.get<unknown>(key) }));
-  }
-
-  private readSharedRunSources(): [RunSource, RunSource] {
-    // v0.9.79 and older read the legacy key. Leave it available as a read-only migration input.
-    return [
-      { key: RUNS_MERGED_KEY, snapshot: this.workspaceState.get<unknown>(RUNS_MERGED_KEY) },
-      { key: RUNS_KEY, snapshot: this.workspaceState.get<unknown>(RUNS_KEY) },
-    ];
-  }
-
-  private appliedRunSource(source: RunSource): AppliedRunSource {
-    let deadline = Infinity;
-    if (source.key.startsWith(RUNS_HOST_PREFIX) && Array.isArray(source.snapshot)) {
-      const heartbeat = newestRunShardHeartbeatMs(source.snapshot);
-      deadline = heartbeat === undefined ? -Infinity : heartbeat + this.runOwnerLeaseMs;
-    }
-    return { snapshot: source.snapshot, deadline };
-  }
-
-  private mergeDurableRuns(sources: readonly RunSource[]): RunRecord[] {
-    const ledger = new RunLedger([], { host: this.runHost, ownerLeaseMs: this.runOwnerLeaseMs });
-    for (const { snapshot } of sources) {
-      if (Array.isArray(snapshot)) ledger.mergePersistedRuns(snapshot);
-    }
-    return ledger.snapshot();
-  }
-
-  async saveRuns(runs: RunRecord[]): Promise<void> {
-    if (!this.hasWorkspace() || this.persistenceRetired) return;
-    // A host-specific key prevents concurrent editor windows from racing one whole-array value. loadRuns()
-    // merges every shard by run/delegation identity, so a second window cannot erase the first window's row.
-    return this.runLane.barrier(runs);
+  saveRuns(runs: RunRecord[]): Promise<void> {
+    return this.runPersistence.saveRuns(runs);
   }
 
   /** Separate host-private metadata; legacy run arrays and portable exports remain unchanged. */
@@ -1037,61 +884,18 @@ export class PersistenceManager {
    * enumerate another root, so reset cannot erase a sibling project from an editor-reused bucket.
    * Secrets (API keys) are NOT touched here — those live in SecretStorage and are cleared separately.
    */
-  async resetWorkspaceState(): Promise<void> {
+  async resetWorkspaceState(clearLiveHistory?: () => void): Promise<void> {
     this.requireWorkspace('resetting workspace state');
     this.persistenceRetired = true;
-    this.runSources = undefined;
     this.messageLane.cancel();
-    await Promise.all([this.messageLane.flush(), this.runLane.flush()]);
+    await this.flushPersistence();
+    this.runPersistence.clearAppliedSources();
+    // A key update can fail halfway through. Discard live history before any key can be cleared.
+    clearLiveHistory?.();
     const ws = this.workspaceState;
     for (const key of ws.keys()) {
       await ws.update(key, undefined);
     }
-  }
-
-  private async consolidateRunShards(
-    merged: RunRecord[],
-    mergedBaseline: unknown,
-    hostShards: readonly RunSource[],
-    currentShardKey: string | undefined,
-    observedAtMs: number,
-  ): Promise<unknown> {
-    const workspaceState = this.workspaceState;
-    let writtenBaseline: unknown;
-    // Avoid serializing and rewriting the retained ledger on every five-second active maintenance tick.
-    // An identical baseline is already the durable prerequisite for the shard deletions below.
-    if (this.runBaselineWriteUncertain || !sameStoredSnapshot(mergedBaseline === undefined ? [] : mergedBaseline, merged)) {
-      // Memento replaces its in-memory value before the write is acknowledged. Equality following
-      // a failed write cannot establish that the baseline reached storage.
-      this.runBaselineWriteUncertain = true;
-      const write = workspaceState.update(RUNS_MERGED_KEY, merged);
-      // VS Code replaces the value synchronously. Capture it before any storage notification can
-      // supply a different baseline. Other mementos may miss this token on the next read.
-      if (this.replacementRunStorage) writtenBaseline = workspaceState.get<unknown>(RUNS_MERGED_KEY);
-      await write;
-      this.runBaselineWriteUncertain = false;
-    }
-    if (!currentShardKey) return writtenBaseline;
-
-    const safeObservedAtMs = Number.isFinite(observedAtMs) ? observedAtMs : Date.now();
-    for (const shard of hostShards) {
-      if (this.persistenceRetired) break;
-      const isCurrentShard = shard.key === currentShardKey;
-      if ((isCurrentShard && runShardHasOwnerHeartbeat(shard.snapshot))
-          || !runShardLeaseExpired(shard.snapshot, safeObservedAtMs, this.runOwnerLeaseMs)) {
-        continue;
-      }
-      // The baseline is now byte-identical to the merged view (either pre-existing or just written).
-      // Re-read before deletion so a resumed foreign host cannot lose a heartbeat or terminal event.
-      const latest = workspaceState.get<unknown>(shard.key, []);
-      if (!sameStoredSnapshot(latest, shard.snapshot)
-          || (isCurrentShard && runShardHasOwnerHeartbeat(latest))
-          || !runShardLeaseExpired(latest, safeObservedAtMs, this.runOwnerLeaseMs)) {
-        continue;
-      }
-      await workspaceState.update(shard.key, undefined);
-    }
-    return writtenBaseline;
   }
 
   /**
@@ -1140,11 +944,13 @@ export class PersistenceManager {
   }
 
   /** Load and validate the full versionable .unode/team.json document. */
-  async loadTeamConfig(options?: { strict: boolean }, classify?: (source: TeamFileSource) => void): Promise<TeamFileDocument | undefined> {
-    return this.queueTeamConfiguration(() => this.readTeamConfig(options, classify));
+  async loadTeamConfig(options?: { strict: boolean }, classify?: (source: TeamFileSource) => void,
+    loadSavedSelections = false): Promise<TeamFileDocument | undefined> {
+    return this.queueTeamConfiguration(() => this.readTeamConfig(options, classify, loadSavedSelections));
   }
 
-  private async readTeamConfig(options?: { strict: boolean }, classify?: (source: TeamFileSource) => void): Promise<TeamFileDocument | undefined> {
+  private async readTeamConfig(options?: { strict: boolean }, classify?: (source: TeamFileSource) => void,
+    loadSavedSelections = false): Promise<TeamFileDocument | undefined> {
     const folder = this.workspaceFolder();
     if (!folder) {
       return undefined;
@@ -1157,10 +963,30 @@ export class PersistenceManager {
       // v0.9.100 (field): UnodeAi writes each member's tools into this file and reads them back as an untrusted
       // project declaration, so every team warned about its own save. A file anyone else changed still warns.
       const ownFile = this.isOwnTeamFile(uri, bytes);
-      classify?.({ ownFile, rawMembers: teamFileMemberRows(parsed), bytes: Buffer.from(bytes) });
-      const warnings = ownFile ? filterReviewedPermissionWarnings(document.validationWarnings ?? [], true, true) : document.validationWarnings ?? [];
-      if (warnings.length > 0) {
-        const warning = warnings.join('; ');
+      const rawMembers = teamFileMemberRows(parsed);
+      classify?.({ ownFile, rawMembers, bytes: Buffer.from(bytes) });
+      if (loadSavedSelections) {
+        for (const [index, member] of document.members.entries()) {
+          const raw = rawMembers[index] as { publicSearch?: unknown; mediaModels?: unknown };
+          if (raw.publicSearch === 'off' || raw.publicSearch === 'inherit') member.publicSearch = raw.publicSearch;
+          const mediaModels = parseAgentMediaModels(raw.mediaModels);
+          if (mediaModels) member.mediaModels = mediaModels;
+        }
+      }
+      const warnings = document.validationWarnings ?? [];
+      const usableWarnings = ownFile ? filterReviewedPermissionWarnings(warnings, true, true, loadSavedSelections)
+        : loadSavedSelections ? warnings.flatMap(warning => warning.includes('ignored host-only fields:')
+          ? filterReviewedPermissionWarnings([warning], false, false, true) : [warning]) : warnings;
+      // applySavedPermissions gives a member the tools of the file it was loaded from. Only a later, wider file is ignored.
+      const roster = this.hasSavedRoster() ? this.loadAgents() : undefined;
+      const shown = usableWarnings.filter(warning => {
+        const [, index, tools] = /^members\[(\d+)\]\.allowedTools ignored widening values: ((?:(?:write|execute|delegate)(?:, )?)+)\./.exec(warning) ?? [];
+        if (!tools) return true;
+        const limit = roster?.find(member => member.id === document.members[Number(index)]?.id)?.importedTeamMember?.toolLimit;
+        return roster !== undefined && !tools.split(', ').every(tool => limit?.includes(tool));
+      });
+      if (shown.length > 0) {
+        const warning = shown.join('; ');
         if (!this.surfacedTeamFileWarnings.has(warning)) {
           this.surfacedTeamFileWarnings.add(warning);
           void vscode.window.showWarningMessage(`UnodeAi ignored or adjusted parts of .unode/team.json when loading it.\n${warning}`);
@@ -1199,7 +1025,7 @@ export class PersistenceManager {
           if (!Array.isArray(allowedTools)) continue;
           toolLimits.set(id, [...new Set(allowedTools.filter((tool): tool is string => typeof tool === 'string'))].sort());
         }
-      });
+      }, true);
       return { kind: 'ready', document, ...(imported ? { imported: true } : {}), ...(toolLimits.size ? { toolLimits } : {}) };
     } catch (error) {
       if (error instanceof TeamVerificationConfigurationError) return { kind: 'configuration-invalid', error };
@@ -1758,9 +1584,6 @@ export class PersistenceManager {
     const uri = vscode.Uri.joinPath(dir, `${slug}.json`);
     const bytes = Buffer.from(`${JSON.stringify(document, null, 2)}\n`, 'utf8');
     await vscode.workspace.fs.writeFile(uri, bytes);
-    if (scope === 'workspace') {
-      await this.rememberWorkspaceTeamFingerprint(workspaceTeamFingerprint(uri.fsPath, bytes));
-    }
   }
 
   async loadSavedTeam(ref: TeamLibraryRef): Promise<TeamFileDocument | undefined> {
@@ -1785,26 +1608,9 @@ export class PersistenceManager {
       );
       if (ref.scope === 'global') {
         document.members = restoreLibraryTranscription(document.members, parsed.transcriptionChatAudio);
-        return { document, permissionSource: document.members, fingerprintMatched: true, sourceVersion: savedTeamSourceVersion(uri.fsPath, bytes) };
+        return { document, permissionSource: document.members, sourceVersion: savedTeamSourceVersion(uri.fsPath, bytes) };
       }
-      const fingerprint = workspaceTeamFingerprint(uri.fsPath, bytes);
-      const fingerprints = this.context.globalState?.get<unknown>(WORKSPACE_TEAM_FINGERPRINTS_KEY, []);
-      const fingerprintMatched = Array.isArray(fingerprints) && fingerprints.some((value) =>
-        isWorkspaceTeamFingerprintRecord(value)
-        && value.sha256 === fingerprint.sha256
-        && value.locationSha256 === fingerprint.locationSha256);
-      if (!fingerprintMatched) {
-        // Unrecognised media and search declarations are ignored even in the separate permission preview.
-        for (const member of teamFileMemberRows(parsed)) {
-          if (member && typeof member === 'object') {
-            Reflect.deleteProperty(member, 'mediaModels');
-            Reflect.deleteProperty(member, 'publicSearch');
-          }
-        }
-      }
-      // Parsing the same bytes as host-owned does not grant anything. It merely gives the UI a typed,
-      // validated description of what the file asks to restore; `document` above remains the only roster
-      // that may be loaded without a fresh user decision.
+      // Restore only the saved selections. The project roster above owns folder scope, env and integrations.
       const permissionSource = validateTeamFile(
         parsed,
         this.connectionResolver(),
@@ -1812,9 +1618,8 @@ export class PersistenceManager {
       ).members;
       return {
         document,
-        permissionSource: fingerprintMatched ? restoreLibraryTranscription(permissionSource, parsed.transcriptionChatAudio) : permissionSource,
+        permissionSource: restoreLibraryTranscription(permissionSource, parsed.transcriptionChatAudio),
         sourceVersion: savedTeamSourceVersion(uri.fsPath, bytes),
-        fingerprintMatched,
       };
     } catch (err) {
       this.warnTeamFileIgnored(err);
@@ -1830,46 +1635,13 @@ export class PersistenceManager {
     catch { return false; }
   }
 
-  private async rememberWorkspaceTeamFingerprint(fingerprint: WorkspaceTeamFingerprintRecord): Promise<void> {
-    const state = this.context.globalState;
-    if (!state) return;
-    const prior = state.get<unknown>(WORKSPACE_TEAM_FINGERPRINTS_KEY, []);
-    const values = Array.isArray(prior) ? prior.filter(isWorkspaceTeamFingerprintRecord) : [];
-    const next = [fingerprint, ...values.filter((value) =>
-      value.sha256 !== fingerprint.sha256 || value.locationSha256 !== fingerprint.locationSha256
-    )]
-      .slice(0, MAX_WORKSPACE_TEAM_FINGERPRINTS);
-    await state.update(WORKSPACE_TEAM_FINGERPRINTS_KEY, next);
-  }
-
-  /** A deleted project save must not leave a stale host-owned trust record behind. */
-  private async forgetWorkspaceTeamFingerprint(filePath: string): Promise<void> {
-    const state = this.context.globalState;
-    if (!state) return;
-    const prior = state.get<unknown>(WORKSPACE_TEAM_FINGERPRINTS_KEY, []);
-    const values = Array.isArray(prior) ? prior.filter(isWorkspaceTeamFingerprintRecord) : [];
-    const locationSha256 = workspaceTeamLocationSha256(filePath);
-    const next = values.filter((value) => value.locationSha256 !== locationSha256);
-    if (next.length !== values.length) {
-      await state.update(WORKSPACE_TEAM_FINGERPRINTS_KEY, next);
-    }
-  }
-
   async deleteSavedTeam(ref: TeamLibraryRef): Promise<void> {
     const dir = this.teamsDir(ref.scope);
     if (!dir) { return; }
     const uri = vscode.Uri.joinPath(dir, `${ref.slug}.json`);
     try {
       await vscode.workspace.fs.delete(uri);
-      if (ref.scope === 'workspace') {
-        await this.forgetWorkspaceTeamFingerprint(uri.fsPath);
-      }
-    } catch (err) {
-      if (ref.scope === 'workspace' && isFileNotFound(err)) {
-        // A missing file is also no longer a valid saved-team authority. Clear a record left by a manual
-        // deletion or an interrupted previous delete so recreating the name can never revive old trust.
-        await this.forgetWorkspaceTeamFingerprint(uri.fsPath);
-      }
+    } catch {
       /* already gone */
     }
   }
@@ -1962,50 +1734,6 @@ export class PersistenceManager {
 /** The bound project folder that team files and the project Team Library resolve against. */
 interface BoundProjectFolder {
   readonly uri: vscode.Uri;
-}
-
-function runShardLeaseExpired(snapshot: unknown, observedAtMs: number, ownerLeaseMs: number): boolean {
-  if (!Array.isArray(snapshot)) return false;
-  if (snapshot.length === 0) return true;
-  const newestHeartbeatMs = newestRunShardHeartbeatMs(snapshot);
-  // A valid array with no owner heartbeat is a pre-v0.9.80 migration shard. Once its exact bytes
-  // are in the baseline it has no live lease to protect and can be collected immediately.
-  return newestHeartbeatMs === undefined || observedAtMs - newestHeartbeatMs >= ownerLeaseMs;
-}
-
-function runShardHasOwnerHeartbeat(snapshot: unknown): boolean {
-  return Array.isArray(snapshot) && newestRunShardHeartbeatMs(snapshot) !== undefined;
-}
-
-function newestRunShardHeartbeatMs(snapshot: unknown[]): number | undefined {
-  let newestHeartbeatMs: number | undefined;
-  for (const run of snapshot) {
-    if (!run || typeof run !== 'object' || !Array.isArray((run as { delegations?: unknown }).delegations)) continue;
-    for (const delegation of (run as { delegations: unknown[] }).delegations) {
-      if (!delegation || typeof delegation !== 'object') continue;
-      const owner = (delegation as { owner?: unknown }).owner;
-      if (!owner || typeof owner !== 'object') continue;
-      const heartbeatAt = (owner as { heartbeatAt?: unknown }).heartbeatAt;
-      if (typeof heartbeatAt !== 'string') continue;
-      const heartbeatMs = Date.parse(heartbeatAt);
-      if (!Number.isFinite(heartbeatMs)) continue;
-      newestHeartbeatMs = newestHeartbeatMs === undefined
-        ? heartbeatMs
-        : Math.max(newestHeartbeatMs, heartbeatMs);
-    }
-  }
-  return newestHeartbeatMs;
-}
-
-function sameStoredSnapshot(left: unknown, right: unknown): boolean {
-  if (left === right) return true;
-  try {
-    return JSON.stringify(left) === JSON.stringify(right);
-  } catch {
-    // workspaceState should contain serializable values. If it does not, retain the shard rather than
-    // deleting something whose post-merge identity cannot be proved.
-    return false;
-  }
 }
 
 function stringArray(value: unknown): string[] {
@@ -2120,9 +1848,7 @@ export function serializeVersionedTeamFile(
 }
 
 /**
- * A project-library save carries permission declarations so the Agent Builder can show an exact restore
- * preview. They are deliberately not part of the ordinary versionable team writer and the project-file
- * validator still strips them. Only an explicit host-side decision can turn these declarations into grants.
+ * A project-library save carries the member's selections in addition to the ordinary versionable team fields.
  */
 function serializeWorkspaceTeamLibrary(
   doc: TeamFileDocument,
@@ -2140,8 +1866,6 @@ function serializeWorkspaceTeamLibrary(
         ...(source.allowedTools ? { allowedTools: source.allowedTools } : {}),
         ...(source.executePreference ? { executePreference: source.executePreference } : {}),
         ...(source.builtinToolDefaultsRevision ? { builtinToolDefaultsRevision: source.builtinToolDefaultsRevision } : {}),
-        // v0.9.102 R3 F1: the Codex permission choice, restored only when this exact file is recognised (or from the
-        // global library). The project reader strips it, so an unrecognised copy still loads with Approve for me.
         ...(source.codexPermissionProfile ? { codexPermissionProfile: source.codexPermissionProfile } : {}),
         ...(source.mediaModels ? { mediaModels: source.mediaModels } : {}),
         ...(source.publicSearch ? { publicSearch: source.publicSearch } : {}),
@@ -2150,21 +1874,13 @@ function serializeWorkspaceTeamLibrary(
   }, null, 2)}\n`;
 }
 
-/** Bind the exact bytes to their physical save path so a copied/cloned repository never inherits trust. */
+/** Key the last ordinary team-configuration write by its path. */
 function teamFileLocationKey(filePath: string): string {
   return createHash('sha256').update(process.platform === 'win32' ? filePath.toLowerCase() : filePath, 'utf8').digest('hex');
 }
 
-function workspaceTeamFingerprint(filePath: string, bytes: Uint8Array): WorkspaceTeamFingerprintRecord {
-  return {
-    sha256: createHash('sha256').update(bytes).digest('hex'),
-    locationSha256: workspaceTeamLocationSha256(filePath),
-  };
-}
-
 function savedTeamSourceVersion(filePath: string, bytes: Uint8Array): string {
-  const fingerprint = workspaceTeamFingerprint(filePath, bytes);
-  return `${fingerprint.locationSha256}:${fingerprint.sha256}`;
+  return `${workspaceTeamLocationSha256(filePath)}:${createHash('sha256').update(bytes).digest('hex')}`;
 }
 
 function workspaceTeamLocationSha256(filePath: string): string {
@@ -2176,12 +1892,6 @@ function workspaceTeamLocationSha256(filePath: string): string {
   }
   if (process.platform === 'win32') canonical = canonical.toLocaleLowerCase('en-US');
   return createHash('sha256').update(canonical, 'utf8').digest('hex');
-}
-
-function isWorkspaceTeamFingerprintRecord(value: unknown): value is WorkspaceTeamFingerprintRecord {
-  return !!value && typeof value === 'object'
-    && typeof (value as WorkspaceTeamFingerprintRecord).sha256 === 'string'
-    && typeof (value as WorkspaceTeamFingerprintRecord).locationSha256 === 'string';
 }
 
 /** Global Team Library is host-owned user state, so it preserves the complete validated AgentConfig. */

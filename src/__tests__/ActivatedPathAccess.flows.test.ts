@@ -350,7 +350,9 @@ describe('outside file access through activation', () => {
       const contents = () => descendants(row()[0]).map(node => node.textContent).join(' | ');
       expect(contents()).toContain('1 of 3 files delivered.');
       if (unknown) {
-        expect(contents()).toContain('Tool outcome unknown. Check the affected files before repeating the command.');
+        const unknownOutcome = 'Tool outcome unknown. Check the affected files before repeating the command.';
+        await pumpWhile(() => !row()[0] || !contents().includes(unknownOutcome), screen.pump, { deadlineMs: 4_000 });
+        expect(contents()).toContain(unknownOutcome);
         expect(contents()).toContain('Check the files, then ask the Project Manager to finish the remaining work.');
         expect(contents()).not.toMatch(/Try again|Continue task/);
       }
